@@ -74,6 +74,10 @@ void main(){
     state.x = level;
   }
 
+  // For how long the body has been wholly under the water, its highest point below the level, see state.z in
+  // getWaterBodyObstacle
+  state.z = ((state.x > 0.0) && ((bodyDistance + shape.x) < state.x)) ? (state.z + deltaTime) : 0.0;
+
   waterBodies.bodyState[bodyIndex] = state;
 
 }
