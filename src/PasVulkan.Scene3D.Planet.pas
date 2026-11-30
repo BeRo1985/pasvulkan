@@ -2474,6 +2474,115 @@ type TpvScene3DPlanets=class;
                      property Buffer:TpvVulkanBuffer read fBuffer;
                      property CountSlots:TpvSizeInt read fCountSlots;
                    end;
+                   { TWaterDrivers (nested) }
+                   // Pumps, driven wheels and probes, see planet_water_drivers.glsl. Unlike bodies they are not
+                   // enqueued every frame but added once and kept until they are removed, under a handle. Pumps and
+                   // driven wheels keep the water around them awake while they run. What the pumps really moved and
+                   // what the probes measured is read back a few frames later, for the game to turn wheels with or to
+                   // tell a pump that runs dry.
+                   TWaterDrivers=class
+                    public
+                     const MaxPumps=16; // Must match WATER_PUMPS_MAX in planet_water_drivers.glsl
+                           MaxPushes=16; // Must match WATER_PUSHES_MAX
+                           MaxProbes=16; // Must match WATER_PROBES_MAX
+                           TakenScale=1e6; // Must match WATER_DRIVERS_TAKEN_SCALE
+                           ProbeScale=1e3; // Must match WATER_DRIVERS_PROBE_SCALE
+                           WakeInterval=0.1; // Seconds between two wakes of the water around running pumps and wheels
+                     type TPump=record
+                           Used:Boolean;
+                           Generation:TpvUInt32;
+                           Intake:TpvVector3; // Centre of the intake in planet space
+                           IntakeRadius:TpvFloat; // Metres
+                           Outlet:TpvVector3; // Centre of the outlet in planet space
+                           OutletRadius:TpvFloat; // Metres
+                           Rate:TpvFloat; // Cubic metres per second the intake takes where there is enough water
+                           ActualRate:TpvFloat; // Cubic metres per second it really moved, read back
+                           ResultValid:Boolean;
+                          end;
+                          PPump=^TPump;
+                          TPush=record
+                           Used:Boolean;
+                           Generation:TpvUInt32;
+                           Position:TpvVector3; // Centre in planet space
+                           Radius:TpvFloat; // Metres
+                           Velocity:TpvVector3; // Metres per second in planet space
+                          end;
+                          PPush=^TPush;
+                          TProbe=record
+                           Used:Boolean;
+                           Generation:TpvUInt32;
+                           Position:TpvVector3; // Centre in planet space
+                           Radius:TpvFloat; // Metres
+                           Velocity:TpvVector3; // Mean velocity of the water under it in planet space, read back
+                           Water:TpvFloat; // Water under it in cubic metres, weighted by its footprint, read back
+                           ResultValid:Boolean;
+                          end;
+                          PProbe=^TProbe;
+                          // The part of the buffer the CPU writes every frame with a step; the frame sums at its end
+                          // are zeroed by that and read back
+                          TUploadData=packed record
+                           Header:array[0..3] of TpvUInt32;
+                           PumpIntake:array[0..MaxPumps-1] of TpvVector4;
+                           PumpOutlet:array[0..MaxPumps-1] of TpvVector4;
+                           PumpRate:array[0..MaxPumps-1] of TpvVector4;
+                           PushPositionRadius:array[0..MaxPushes-1] of TpvVector4;
+                           PushVelocity:array[0..MaxPushes-1] of TpvVector4;
+                           ProbePositionRadius:array[0..MaxProbes-1] of TpvVector4;
+                           PumpFrameTaken:array[0..MaxPumps-1] of TpvUInt32;
+                           ProbeSums:array[0..MaxProbes-1,0..3] of TpvInt32;
+                          end;
+                          PUploadData=^TUploadData;
+                          // The frame sums at the end of TUploadData
+                          TReadbackData=packed record
+                           PumpFrameTaken:array[0..MaxPumps-1] of TpvUInt32;
+                           ProbeSums:array[0..MaxProbes-1,0..3] of TpvInt32;
+                          end;
+                          PReadbackData=^TReadbackData;
+                          // What a readback in flight was taken from, to match its sums to the drivers
+                          TReadbackSlot=record
+                           Pending:Boolean;
+                           Seconds:TpvDouble; // Simulated time of the steps it sums
+                           PumpGenerations:array[0..MaxPumps-1] of TpvUInt32;
+                           ProbeGenerations:array[0..MaxProbes-1] of TpvUInt32;
+                          end;
+                          PReadbackSlot=^TReadbackSlot;
+                    private
+                     fWaterSimulation:TWaterSimulation;
+                     fPlanet:TpvScene3DPlanet;
+                     fVulkanDevice:TpvVulkanDevice;
+                     fBuffer:TpvVulkanBuffer; // TUploadData, then the two halves of the pump sums kept on the GPU
+                     fHostBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer; // Readback copies of the frame sums
+                     fReadbackSlots:array[0..MaxInFlightFrames-1] of TReadbackSlot;
+                     fLock:TPasMPCriticalSection; // Guards the drivers, which are changed from any thread
+                     fPumps:array[0..MaxPumps-1] of TPump;
+                     fPushes:array[0..MaxPushes-1] of TPush;
+                     fProbes:array[0..MaxProbes-1] of TProbe;
+                     fGeneration:TpvUInt32;
+                     fUploadData:TUploadData;
+                     fUploadNeeded:Boolean; // The GPU still holds drivers that are gone, or none were uploaded yet
+                     fInitialClearPending:Boolean;
+                     fWakeTimeAccumulator:TpvDouble;
+                     class function ProfileArea(const aRadius:TpvFloat):TpvFloat; static;
+                     function NextGeneration:TpvUInt32;
+                     procedure WakeAround(const aPosition:TpvVector3;const aRadius:TpvFloat);
+                     function CellArea(const aPosition:TpvVector3):TpvFloat;
+                    public
+                     constructor Create(const aWaterSimulation:TWaterSimulation); reintroduce;
+                     destructor Destroy; override;
+                     function SetPump(const aHandle:TpvInt32;const aIntake:TpvVector3;const aIntakeRadius:TpvFloat;const aOutlet:TpvVector3;const aOutletRadius,aRate:TpvFloat):TpvInt32;
+                     function SetPush(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat;const aVelocity:TpvVector3):TpvInt32;
+                     function SetProbe(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat):TpvInt32;
+                     function Remove(const aHandle:TpvInt32):Boolean;
+                     function GetPump(const aHandle:TpvInt32;out aActualRate:TpvFloat):Boolean;
+                     function GetProbe(const aHandle:TpvInt32;out aVelocity:TpvVector3;out aWater:TpvFloat):Boolean;
+                     procedure Clear;
+                     procedure Update(const aDeltaTime:TpvDouble);
+                     procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer);
+                     procedure Readback(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;const aSeconds:TpvDouble);
+                     procedure Download(const aQueue:TpvVulkanQueue;const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aInFlightFrameIndex:TpvSizeInt);
+                    public
+                     property Buffer:TpvVulkanBuffer read fBuffer;
+                   end;
              private
               fPlanet:TpvScene3DPlanet;
               fVulkanDevice:TpvVulkanDevice;
@@ -2606,6 +2715,7 @@ type TpvScene3DPlanets=class;
               fWaterRipplesSimulation:TWaterRipplesSimulation;
               fWaterTiles:TWaterTiles; // Tiled mode, see TWaterTiles; created whenever there is a device, used while WaterSimulationTiles is on
               fWaterBodies:TWaterBodies; // Bodies in the water, see TWaterBodies
+              fWaterDrivers:TWaterDrivers; // Pumps, driven wheels and probes, see TWaterDrivers
               fBodiesComputeShaderModule:TpvVulkanShaderModule;
               fBodiesComputeShaderStage:TpvVulkanPipelineShaderStage;
               fBodiesPipeline:TpvVulkanComputePipeline; // planet_water_simulation_bodies.comp, on the layout and descriptor sets of the simulation passes
@@ -2628,6 +2738,7 @@ type TpvScene3DPlanets=class;
               property WaterRipplesSimulation:TWaterRipplesSimulation read fWaterRipplesSimulation;
               property WaterTiles:TWaterTiles read fWaterTiles;
               property WaterBodies:TWaterBodies read fWaterBodies;
+              property WaterDrivers:TWaterDrivers read fWaterDrivers;
             end;
             { THeightMapDataInitialization }
             THeightMapDataInitialization=class
@@ -21307,6 +21418,7 @@ begin
  // Before the descriptor sets below, which bind their buffers
  fWaterTiles:=TWaterTiles.Create(self);
  fWaterBodies:=TWaterBodies.Create(self);
+ fWaterDrivers:=TWaterDrivers.Create(self);
 
  if assigned(fVulkanDevice) then begin
 
@@ -21464,6 +21576,12 @@ begin
                                        TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                        [],
                                        0);
+  fWaterDescriptorSetLayout.AddBinding(10, // WaterDrivers (pumps, driven wheels and probes)
+                                       TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                       1,
+                                       TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                       [],
+                                       0);
   fWaterDescriptorSetLayout.Initialize;
   fVulkanDevice.DebugUtils.SetObjectName(fWaterDescriptorSetLayout.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.TWaterSimulation.fDescriptorSetLayout');
 
@@ -21588,7 +21706,7 @@ begin
                                                        TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                        4);
   fWaterDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1*4);
-  fWaterDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),10*4);
+  fWaterDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),11*4);
   fWaterDescriptorPool.Initialize;
 
   fVulkanDevice.DebugUtils.SetObjectName(fWaterDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TWaterSimulation.fDescriptorPool');
@@ -21705,6 +21823,14 @@ begin
                                                     TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                                                     [],
                                                     [fWaterBodies.Buffer.DescriptorBufferInfo],
+                                                    [],
+                                                    false);
+   fWaterDescriptorSets[Index].WriteToDescriptorSet(10, // WaterDrivers
+                                                    0,
+                                                    1,
+                                                    TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                    [],
+                                                    [fWaterDrivers.Buffer.DescriptorBufferInfo],
                                                     [],
                                                     false);
    fWaterDescriptorSets[Index].Flush;
@@ -22678,6 +22804,7 @@ begin
  FreeAndNil(fBodiesComputeShaderModule);
 
  // Last, since the descriptor sets freed above refer to their buffers
+ FreeAndNil(fWaterDrivers);
  FreeAndNil(fWaterBodies);
  FreeAndNil(fWaterTiles);
 
@@ -22702,6 +22829,10 @@ begin
  // was copied into this slot's host buffers is complete. Reading a copy before then could hand out the state
  // from before the copy, and if the simulation fell asleep right after, that stale state would stay for good.
  if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+
+  if assigned(fWaterDrivers) then begin
+   fWaterDrivers.Download(aQueue,aCommandBuffer,aFence,aInFlightFrameIndex);
+  end;
 
   Generation:=fDownsampleSlotGenerations[aInFlightFrameIndex];
   if Generation<>0 then begin
@@ -23134,7 +23265,7 @@ var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     DoDownsample,DoInterpolate,First,LevelBakeGated,DoFlowForRendering,DoFlowReadback,DoProbe,ValidSlot:Boolean;
     TilesActive,TilesStepping,TilesReady,LevelBakeTiled:Boolean;
     ProbeTexel,ProbeX,ProbeY,ProbeDX,ProbeDY,ProbeTX,ProbeTY,ProbeResolution:TpvInt32;
-    LevelBakeLevelStep:TpvInt32;
+    LevelBakeLevelStep,StepsBefore:TpvInt32;
     ModificationBufferCount,ModificationBufferIndex:TpvSizeInt;
     MaximumTimeAccumulator:TpvDouble;
 begin
@@ -23299,6 +23430,11 @@ begin
   end;
  end;
 
+ // Running pumps and driven wheels keep the water around them awake, before the settle gate below as well
+ if assigned(fWaterDrivers) and fPlanet.fWaterSimulationEnabled then begin
+  fWaterDrivers.Update(aDeltaTime);
+ end;
+
 //fTimeAccumulator:=Min(fTimeAccumulator+aDeltaTime,0.1); // Limit to 100ms for avoid too long frame times
  // The accumulator cap doubles as the per-frame substep limit: each full-map substep costs real GPU time
  // (multiple passes over the whole water map), so after frame hitches the former 100ms cap burst up to six
@@ -23400,6 +23536,12 @@ begin
  if assigned(fWaterBodies) and (fTimeAccumulator>=fTimeStep) and (fPlanet.fData.fWaterFrameIndex<>0) then begin
   fPushConstants.CountBodies:=fWaterBodies.Execute(aCommandBuffer,fPlanet.fData.fWaterBufferIndex and 1);
  end;
+
+ // Pumps, driven wheels and probes, read by the outflow and water height passes of all steps of this frame
+ if assigned(fWaterDrivers) and (fTimeAccumulator>=fTimeStep) then begin
+  fWaterDrivers.Execute(aCommandBuffer);
+ end;
+ StepsBefore:=fStepsThisFrame;
 
  First:=true;
 
@@ -23828,6 +23970,11 @@ begin
 
   fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
+ end;
+
+ // What the pumps moved and the probes measured in the steps of this frame, for the CPU side
+ if assigned(fWaterDrivers) and (fStepsThisFrame>StepsBefore) then begin
+  fWaterDrivers.Readback(aCommandBuffer,aInFlightFrameIndex,(fStepsThisFrame-StepsBefore)*fTimeStep);
  end;
 
  // Update the water activity map for the calm-surface normal handling, when enabled and the simulation actually ran
@@ -26448,6 +26595,669 @@ begin
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
  result:=fCountSlots;
+
+end;
+
+{ TpvScene3DPlanet.TWaterSimulation.TWaterDrivers }
+
+// A handle holds the slot in its low six bits, the kind of driver (1 = pump, 2 = driven wheel, 3 = probe) in the two
+// bits above and the generation of the slot from bit 8 up, so a handle of a removed driver never reaches the driver
+// that took its slot over.
+const WaterDriverKindPump=1;
+      WaterDriverKindPush=2;
+      WaterDriverKindProbe=3;
+
+constructor TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Create(const aWaterSimulation:TWaterSimulation);
+var Index:TpvSizeInt;
+begin
+
+ inherited Create;
+
+ fWaterSimulation:=aWaterSimulation;
+ fPlanet:=fWaterSimulation.fPlanet;
+ fVulkanDevice:=fWaterSimulation.fVulkanDevice;
+
+ fLock:=TPasMPCriticalSection.Create;
+
+ FillChar(fPumps,SizeOf(fPumps),#0);
+ FillChar(fPushes,SizeOf(fPushes),#0);
+ FillChar(fProbes,SizeOf(fProbes),#0);
+ FillChar(fUploadData,SizeOf(fUploadData),#0);
+ FillChar(fReadbackSlots,SizeOf(fReadbackSlots),#0);
+ fGeneration:=0;
+ fUploadNeeded:=true;
+ fInitialClearPending:=true;
+ fWakeTimeAccumulator:=0.0;
+
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fHostBuffers[Index]:=nil;
+ end;
+
+ if assigned(fVulkanDevice) then begin
+
+  fBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                  SizeOf(TUploadData)+(MaxPumps*2*2*SizeOf(TpvUInt32)),
+                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                  fPlanet.fGlobalBufferSharingMode,
+                                  fPlanet.fGlobalBufferQueueFamilyIndices,
+                                  0,
+                                  TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  [],
+                                  0,
+                                  pvAllocationGroupIDScene3DPlanetStatic,
+                                  'TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.fBuffer');
+  fVulkanDevice.DebugUtils.SetObjectName(fBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.fBuffer');
+
+  for Index:=0 to TpvScene3D(fPlanet.fScene3D).CountInFlightFrames-1 do begin
+   fHostBuffers[Index]:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                               SizeOf(TReadbackData),
+                                               TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                               fPlanet.fGlobalBufferSharingMode,
+                                               fPlanet.fGlobalBufferQueueFamilyIndices,
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                               0,
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                               0,
+                                               pvAllocationGroupIDScene3DPlanetStatic,
+                                               'TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.fHostBuffers['+IntToStr(Index)+']');
+   fVulkanDevice.DebugUtils.SetObjectName(fHostBuffers[Index].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.fHostBuffers['+IntToStr(Index)+']');
+  end;
+
+ end;
+
+end;
+
+destructor TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Destroy;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fHostBuffers[Index]);
+ end;
+ FreeAndNil(fBuffer);
+ FreeAndNil(fLock);
+ inherited Destroy;
+end;
+
+// The area the footprint of the given radius covers at full strength, pi r^2 times the mean of the profile over the
+// disc, the profile being 1 - smoothstep(0.3, 1, distance / radius) as in getWaterDriverProfile
+class function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.ProfileArea(const aRadius:TpvFloat):TpvFloat;
+const CountSamples=256;
+var Index:TpvInt32;
+    s,t,Sum:TpvDouble;
+begin
+ Sum:=0.0;
+ for Index:=0 to CountSamples-1 do begin
+  s:=(Index+0.5)/CountSamples;
+  t:=Min(Max((s-0.3)/0.7,0.0),1.0);
+  Sum:=Sum+((1.0-(t*t*(3.0-(2.0*t))))*2.0*s);
+ end;
+ result:=pi*sqr(aRadius)*(Sum/CountSamples);
+end;
+
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.NextGeneration:TpvUInt32;
+begin
+ fGeneration:=(fGeneration+1) and $7fffff;
+ if fGeneration=0 then begin
+  fGeneration:=1;
+ end;
+ result:=fGeneration;
+end;
+
+procedure TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.WakeAround(const aPosition:TpvVector3;const aRadius:TpvFloat);
+var Distance:TpvFloat;
+begin
+ Distance:=aPosition.Length;
+ if Distance>1e-3 then begin
+  fPlanet.WakeWaterAt(aPosition,aRadius/Distance);
+ end;
+end;
+
+// Every cell of the equal area map covers the same area, 4 pi r^2 / N^2, at the radius of the given point
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.CellArea(const aPosition:TpvVector3):TpvFloat;
+begin
+ result:=(4.0*pi*aPosition.SquaredLength)/Max(1.0,sqr(TpvDouble(fPlanet.fWaterMapResolution)));
+end;
+
+// Adds a pump (aHandle <= 0) or changes the one of aHandle. Returns its handle, or -1 if every slot is taken or the
+// handle is not a pump any more. A rate of 0 keeps the pump without running it.
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.SetPump(const aHandle:TpvInt32;const aIntake:TpvVector3;const aIntakeRadius:TpvFloat;const aOutlet:TpvVector3;const aOutletRadius,aRate:TpvFloat):TpvInt32;
+var Index,Slot:TpvInt32;
+    Pump:PPump;
+begin
+ result:=-1;
+ fLock.Acquire;
+ try
+  Slot:=-1;
+  if aHandle>0 then begin
+   Index:=aHandle and 63;
+   if (((aHandle shr 6) and 3)=WaterDriverKindPump) and (Index<MaxPumps) and fPumps[Index].Used and (fPumps[Index].Generation=TpvUInt32(aHandle shr 8)) then begin
+    Slot:=Index;
+   end else begin
+    exit;
+   end;
+  end else begin
+   for Index:=0 to MaxPumps-1 do begin
+    if not fPumps[Index].Used then begin
+     Slot:=Index;
+     FillChar(fPumps[Index],SizeOf(TPump),#0);
+     fPumps[Index].Used:=true;
+     fPumps[Index].Generation:=NextGeneration;
+     break;
+    end;
+   end;
+   if Slot<0 then begin
+    exit;
+   end;
+  end;
+  Pump:=@fPumps[Slot];
+  Pump^.Intake:=aIntake;
+  Pump^.IntakeRadius:=Max(aIntakeRadius,1e-3);
+  Pump^.Outlet:=aOutlet;
+  Pump^.OutletRadius:=Max(aOutletRadius,1e-3);
+  Pump^.Rate:=Max(aRate,0.0);
+  fUploadNeeded:=true;
+  WakeAround(Pump^.Intake,Pump^.IntakeRadius*2.0);
+  WakeAround(Pump^.Outlet,Pump^.OutletRadius*2.0);
+  result:=TpvInt32((Pump^.Generation shl 8) or (WaterDriverKindPump shl 6) or TpvUInt32(Slot));
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Adds a driven wheel (aHandle <= 0) or changes the one of aHandle, see SetPump
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.SetPush(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat;const aVelocity:TpvVector3):TpvInt32;
+var Index,Slot:TpvInt32;
+    Push:PPush;
+begin
+ result:=-1;
+ fLock.Acquire;
+ try
+  Slot:=-1;
+  if aHandle>0 then begin
+   Index:=aHandle and 63;
+   if (((aHandle shr 6) and 3)=WaterDriverKindPush) and (Index<MaxPushes) and fPushes[Index].Used and (fPushes[Index].Generation=TpvUInt32(aHandle shr 8)) then begin
+    Slot:=Index;
+   end else begin
+    exit;
+   end;
+  end else begin
+   for Index:=0 to MaxPushes-1 do begin
+    if not fPushes[Index].Used then begin
+     Slot:=Index;
+     FillChar(fPushes[Index],SizeOf(TPush),#0);
+     fPushes[Index].Used:=true;
+     fPushes[Index].Generation:=NextGeneration;
+     break;
+    end;
+   end;
+   if Slot<0 then begin
+    exit;
+   end;
+  end;
+  Push:=@fPushes[Slot];
+  Push^.Position:=aPosition;
+  Push^.Radius:=Max(aRadius,1e-3);
+  Push^.Velocity:=aVelocity;
+  fUploadNeeded:=true;
+  WakeAround(Push^.Position,Push^.Radius*2.0);
+  result:=TpvInt32((Push^.Generation shl 8) or (WaterDriverKindPush shl 6) or TpvUInt32(Slot));
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Adds a probe (aHandle <= 0) or moves the one of aHandle, see SetPump. A probe does not wake the water: still
+// water has no current to measure.
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.SetProbe(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat):TpvInt32;
+var Index,Slot:TpvInt32;
+    Probe:PProbe;
+begin
+ result:=-1;
+ fLock.Acquire;
+ try
+  Slot:=-1;
+  if aHandle>0 then begin
+   Index:=aHandle and 63;
+   if (((aHandle shr 6) and 3)=WaterDriverKindProbe) and (Index<MaxProbes) and fProbes[Index].Used and (fProbes[Index].Generation=TpvUInt32(aHandle shr 8)) then begin
+    Slot:=Index;
+   end else begin
+    exit;
+   end;
+  end else begin
+   for Index:=0 to MaxProbes-1 do begin
+    if not fProbes[Index].Used then begin
+     Slot:=Index;
+     FillChar(fProbes[Index],SizeOf(TProbe),#0);
+     fProbes[Index].Used:=true;
+     fProbes[Index].Generation:=NextGeneration;
+     break;
+    end;
+   end;
+   if Slot<0 then begin
+    exit;
+   end;
+  end;
+  Probe:=@fProbes[Slot];
+  Probe^.Position:=aPosition;
+  Probe^.Radius:=Max(aRadius,1e-3);
+  fUploadNeeded:=true;
+  result:=TpvInt32((Probe^.Generation shl 8) or (WaterDriverKindProbe shl 6) or TpvUInt32(Slot));
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Removes the driver of the handle, whatever kind it is. False if there is none under it.
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Remove(const aHandle:TpvInt32):Boolean;
+var Index:TpvInt32;
+    Generation:TpvUInt32;
+begin
+ result:=false;
+ if aHandle<=0 then begin
+  exit;
+ end;
+ Index:=aHandle and 63;
+ Generation:=TpvUInt32(aHandle shr 8);
+ fLock.Acquire;
+ try
+  case (aHandle shr 6) and 3 of
+   WaterDriverKindPump:begin
+    if (Index<MaxPumps) and fPumps[Index].Used and (fPumps[Index].Generation=Generation) then begin
+     // The water the pump moved last flows back into place
+     WakeAround(fPumps[Index].Intake,fPumps[Index].IntakeRadius*2.0);
+     WakeAround(fPumps[Index].Outlet,fPumps[Index].OutletRadius*2.0);
+     fPumps[Index].Used:=false;
+     result:=true;
+    end;
+   end;
+   WaterDriverKindPush:begin
+    if (Index<MaxPushes) and fPushes[Index].Used and (fPushes[Index].Generation=Generation) then begin
+     WakeAround(fPushes[Index].Position,fPushes[Index].Radius*2.0);
+     fPushes[Index].Used:=false;
+     result:=true;
+    end;
+   end;
+   WaterDriverKindProbe:begin
+    if (Index<MaxProbes) and fProbes[Index].Used and (fProbes[Index].Generation=Generation) then begin
+     fProbes[Index].Used:=false;
+     result:=true;
+    end;
+   end;
+  end;
+  if result then begin
+   fUploadNeeded:=true;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// What the pump of the handle really moved, in cubic metres per second, over the steps of a recent frame. Less than
+// its rate where its intake runs dry. False before the first readback or for a handle that is not a pump.
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.GetPump(const aHandle:TpvInt32;out aActualRate:TpvFloat):Boolean;
+var Index:TpvInt32;
+begin
+ result:=false;
+ aActualRate:=0.0;
+ Index:=aHandle and 63;
+ fLock.Acquire;
+ try
+  if (aHandle>0) and (((aHandle shr 6) and 3)=WaterDriverKindPump) and (Index<MaxPumps) and fPumps[Index].Used and (fPumps[Index].Generation=TpvUInt32(aHandle shr 8)) then begin
+   aActualRate:=fPumps[Index].ActualRate;
+   result:=fPumps[Index].ResultValid;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// The mean velocity of the water under the probe of the handle, in metres per second in planet space and weighted by
+// the water, and that water in cubic metres, weighted by the footprint. False before the first readback or for a
+// handle that is not a probe.
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.GetProbe(const aHandle:TpvInt32;out aVelocity:TpvVector3;out aWater:TpvFloat):Boolean;
+var Index:TpvInt32;
+begin
+ result:=false;
+ aVelocity:=TpvVector3.InlineableCreate(0.0,0.0,0.0);
+ aWater:=0.0;
+ Index:=aHandle and 63;
+ fLock.Acquire;
+ try
+  if (aHandle>0) and (((aHandle shr 6) and 3)=WaterDriverKindProbe) and (Index<MaxProbes) and fProbes[Index].Used and (fProbes[Index].Generation=TpvUInt32(aHandle shr 8)) then begin
+   aVelocity:=fProbes[Index].Velocity;
+   aWater:=fProbes[Index].Water;
+   result:=fProbes[Index].ResultValid;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Removes every driver, when the planet's water starts afresh
+procedure TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Clear;
+var Index:TpvSizeInt;
+begin
+ fLock.Acquire;
+ try
+  for Index:=0 to MaxPumps-1 do begin
+   fPumps[Index].Used:=false;
+  end;
+  for Index:=0 to MaxPushes-1 do begin
+   fPushes[Index].Used:=false;
+  end;
+  for Index:=0 to MaxProbes-1 do begin
+   fProbes[Index].Used:=false;
+  end;
+  fUploadNeeded:=true;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Keeps the water around running pumps and driven wheels awake. A woken tile stays awake for the settle frames, so
+// waking it every WakeInterval is enough, and their own movement mostly keeps it awake anyway.
+procedure TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Update(const aDeltaTime:TpvDouble);
+var Index:TpvSizeInt;
+begin
+ fWakeTimeAccumulator:=fWakeTimeAccumulator+Max(aDeltaTime,0.0);
+ if fWakeTimeAccumulator<WakeInterval then begin
+  exit;
+ end;
+ fWakeTimeAccumulator:=0.0;
+ fLock.Acquire;
+ try
+  for Index:=0 to MaxPumps-1 do begin
+   if fPumps[Index].Used and (fPumps[Index].Rate>0.0) then begin
+    WakeAround(fPumps[Index].Intake,fPumps[Index].IntakeRadius*2.0);
+    WakeAround(fPumps[Index].Outlet,fPumps[Index].OutletRadius*2.0);
+   end;
+  end;
+  for Index:=0 to MaxPushes-1 do begin
+   if fPushes[Index].Used and (fPushes[Index].Velocity.SquaredLength>0.0) then begin
+    WakeAround(fPushes[Index].Position,fPushes[Index].Radius*2.0);
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Uploads the drivers, on frames with at least one simulation step, before the first one. The buffer has to hold
+// valid counts before any simulation pass reads it, so the very first such frame clears it even without drivers.
+procedure TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Execute(const aCommandBuffer:TpvVulkanCommandBuffer);
+var Index,CountPumps,CountPushes,CountProbes:TpvSizeInt;
+    BufferMemoryBarrier:TVkBufferMemoryBarrier;
+begin
+
+ if not assigned(fBuffer) then begin
+  exit;
+ end;
+
+ if fInitialClearPending then begin
+  fInitialClearPending:=false;
+  BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                     TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                     VK_QUEUE_FAMILY_IGNORED,
+                                                     VK_QUEUE_FAMILY_IGNORED,
+                                                     fBuffer.Handle,
+                                                     0,
+                                                     VK_WHOLE_SIZE);
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    1,@BufferMemoryBarrier,
+                                    0,nil);
+  aCommandBuffer.CmdFillBuffer(fBuffer.Handle,0,VK_WHOLE_SIZE,0);
+  BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                     TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                     VK_QUEUE_FAMILY_IGNORED,
+                                                     VK_QUEUE_FAMILY_IGNORED,
+                                                     fBuffer.Handle,
+                                                     0,
+                                                     VK_WHOLE_SIZE);
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    1,@BufferMemoryBarrier,
+                                    0,nil);
+ end;
+
+ fLock.Acquire;
+ try
+
+  if not fUploadNeeded then begin
+   exit;
+  end;
+
+  FillChar(fUploadData,SizeOf(fUploadData),#0);
+
+  CountPumps:=0;
+  for Index:=0 to MaxPumps-1 do begin
+   if fPumps[Index].Used then begin
+    CountPumps:=Index+1;
+    fUploadData.PumpIntake[Index]:=TpvVector4.InlineableCreate(fPumps[Index].Intake,fPumps[Index].IntakeRadius);
+    fUploadData.PumpOutlet[Index]:=TpvVector4.InlineableCreate(fPumps[Index].Outlet,fPumps[Index].OutletRadius);
+    // The rate as the column the intake takes per second at full profile
+    fUploadData.PumpRate[Index]:=TpvVector4.InlineableCreate(fPumps[Index].Rate/Max(ProfileArea(fPumps[Index].IntakeRadius),1e-9),0.0,0.0,0.0);
+   end;
+  end;
+
+  CountPushes:=0;
+  for Index:=0 to MaxPushes-1 do begin
+   if fPushes[Index].Used then begin
+    CountPushes:=Index+1;
+    fUploadData.PushPositionRadius[Index]:=TpvVector4.InlineableCreate(fPushes[Index].Position,fPushes[Index].Radius);
+    fUploadData.PushVelocity[Index]:=TpvVector4.InlineableCreate(fPushes[Index].Velocity,0.0);
+   end;
+  end;
+
+  CountProbes:=0;
+  for Index:=0 to MaxProbes-1 do begin
+   if fProbes[Index].Used then begin
+    CountProbes:=Index+1;
+    fUploadData.ProbePositionRadius[Index]:=TpvVector4.InlineableCreate(fProbes[Index].Position,fProbes[Index].Radius);
+   end;
+  end;
+
+  fUploadData.Header[0]:=CountPumps;
+  fUploadData.Header[1]:=CountPushes;
+  fUploadData.Header[2]:=CountProbes;
+  fUploadData.Header[3]:=0;
+
+  // Uploaded every frame with a step while there are drivers, which also zeroes the frame sums, and once more after
+  // the last one went, so the GPU forgets it
+  fUploadNeeded:=(CountPumps+CountPushes+CountProbes)>0;
+
+ finally
+  fLock.Release;
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterDrivers',[0.5,0.5,0.75,1.0]);
+
+ // The previous frame's passes and its readback copy read the buffer
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ // Small enough to travel inside the command buffer
+ aCommandBuffer.CmdUpdateBuffer(fBuffer.Handle,0,SizeOf(TUploadData),@fUploadData);
+
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+
+end;
+
+// Copies the frame sums of the steps just recorded into the readback buffer of the in flight frame, while there are
+// pumps or probes to read them for
+procedure TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Readback(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;const aSeconds:TpvDouble);
+var Index:TpvSizeInt;
+    Slot:PReadbackSlot;
+    Any:Boolean;
+    BufferMemoryBarrier:TVkBufferMemoryBarrier;
+    BufferCopy:TVkBufferCopy;
+begin
+
+ if (not assigned(fBuffer)) or
+    (aInFlightFrameIndex<0) or
+    (aInFlightFrameIndex>=MaxInFlightFrames) or
+    (not assigned(fHostBuffers[aInFlightFrameIndex])) then begin
+  exit;
+ end;
+
+ Slot:=@fReadbackSlots[aInFlightFrameIndex];
+
+ Any:=false;
+ fLock.Acquire;
+ try
+  for Index:=0 to MaxPumps-1 do begin
+   if fPumps[Index].Used then begin
+    Slot^.PumpGenerations[Index]:=fPumps[Index].Generation;
+    Any:=true;
+   end else begin
+    Slot^.PumpGenerations[Index]:=0;
+   end;
+  end;
+  for Index:=0 to MaxProbes-1 do begin
+   if fProbes[Index].Used then begin
+    Slot^.ProbeGenerations[Index]:=fProbes[Index].Generation;
+    Any:=true;
+   end else begin
+    Slot^.ProbeGenerations[Index]:=0;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+
+ if not Any then begin
+  exit;
+ end;
+
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ BufferCopy:=TVkBufferCopy.Create(SizeOf(TUploadData)-SizeOf(TReadbackData),0,SizeOf(TReadbackData));
+ aCommandBuffer.CmdCopyBuffer(fBuffer.Handle,fHostBuffers[aInFlightFrameIndex].Handle,1,@BufferCopy);
+
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fHostBuffers[aInFlightFrameIndex].Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ Slot^.Seconds:=aSeconds;
+ Slot^.Pending:=true;
+
+end;
+
+// Takes in the readback of the in flight frame, when its slot comes round again after the wait for that frame
+procedure TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Download(const aQueue:TpvVulkanQueue;const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aInFlightFrameIndex:TpvSizeInt);
+var Index:TpvSizeInt;
+    Slot:PReadbackSlot;
+    Data:TReadbackData;
+    Area:TpvFloat;
+begin
+
+ if (aInFlightFrameIndex<0) or
+    (aInFlightFrameIndex>=MaxInFlightFrames) or
+    (not assigned(fHostBuffers[aInFlightFrameIndex])) then begin
+  exit;
+ end;
+
+ Slot:=@fReadbackSlots[aInFlightFrameIndex];
+ if not Slot^.Pending then begin
+  exit;
+ end;
+ Slot^.Pending:=false;
+
+ fVulkanDevice.MemoryStaging.Download(aQueue,
+                                      aCommandBuffer,
+                                      aFence,
+                                      fHostBuffers[aInFlightFrameIndex],
+                                      0,
+                                      Data,
+                                      SizeOf(TReadbackData));
+
+ fLock.Acquire;
+ try
+  for Index:=0 to MaxPumps-1 do begin
+   if fPumps[Index].Used and (fPumps[Index].Generation=Slot^.PumpGenerations[Index]) and (Slot^.Seconds>0.0) then begin
+    fPumps[Index].ActualRate:=((Data.PumpFrameTaken[Index]/TakenScale)*CellArea(fPumps[Index].Intake))/Slot^.Seconds;
+    fPumps[Index].ResultValid:=true;
+   end;
+  end;
+  for Index:=0 to MaxProbes-1 do begin
+   if fProbes[Index].Used and (fProbes[Index].Generation=Slot^.ProbeGenerations[Index]) then begin
+    Area:=CellArea(fProbes[Index].Position);
+    if Data.ProbeSums[Index,3]>0 then begin
+     fProbes[Index].Velocity:=TpvVector3.InlineableCreate(Data.ProbeSums[Index,0],Data.ProbeSums[Index,1],Data.ProbeSums[Index,2])/Data.ProbeSums[Index,3];
+    end else begin
+     fProbes[Index].Velocity:=TpvVector3.InlineableCreate(0.0,0.0,0.0);
+    end;
+    // The sums run over all steps of the frame, so the water is their mean
+    fProbes[Index].Water:=((Data.ProbeSums[Index,3]/ProbeScale)*Area)/Max(1.0,Round(Slot^.Seconds/Max(fWaterSimulation.fTimeStep,1e-6)));
+    fProbes[Index].ResultValid:=true;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
 
 end;
 

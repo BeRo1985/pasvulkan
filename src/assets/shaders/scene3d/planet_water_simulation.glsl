@@ -155,6 +155,7 @@ float readWaterSimulationTerrainRadius(const in ivec2 p, const in uint index){
 }
 
 #include "planet_water_bodies.glsl"
+#include "planet_water_drivers.glsl"
 
 uint getIndex(ivec2 position){
   const ivec2 intPosition = wrapOctahedralTexelCoordinates(ivec2(position), ivec2(pushConstants.waterHeightMapResolution));  

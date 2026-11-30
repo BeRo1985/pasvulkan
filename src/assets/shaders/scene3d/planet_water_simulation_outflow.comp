@@ -172,7 +172,8 @@ void computeWaterTileBorderCell(){
     conductance = getWaterMetric(wrappedPosition).conductance;
   }
   const vec4 newFlow = max(vec4(0.0), heightDifferences * conductance * pushConstants.crossSectionalPipeArea * pushConstants.gravity * pushConstants.compensationFactor * pushConstants.deltaTime);
-  vec4 outFlow = applyWaterTileWalls(realPosition, max(vec4(0.0), (newFlow * pushConstants.strength) + (oldFlow * pushConstants.attenuation)));
+  // Driven wheels push like in main below
+  vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterDriversPush(realPosition, centerHeight.y, max(vec4(0.0), (newFlow * pushConstants.strength) + (oldFlow * pushConstants.attenuation))));
   // K factor, the same as in main below
   const float absMinTotalFlow = abs(pushConstants.minTotalFlow);
   if(absMinTotalFlow > 1e-7){
@@ -198,6 +199,11 @@ void main(){
   if(pushConstants.tileMode == 2u){
     computeWaterTileBorderCell();
     return;
+  }
+
+  // The half of the pump sums the water height pass of this step writes starts from zero, see planet_water_drivers.glsl
+  if((pushConstants.frameIndex != 0) && all(equal(gl_WorkGroupID, uvec3(0u)))){
+    clearWaterDriversStepHalf(gl_LocalInvocationIndex);
   }
 
   // Origin of this workgroup's block in the coordinates of the bordered flow map: the whole map mode covers the
@@ -313,6 +319,9 @@ void main(){
       outFlow = (vec2(newFlow.x - newFlow.z, newFlow.y - newFlow.w) * pushConstants.strength) + (oldFlow * pushConstants.attenuation);
 #else
       outFlow = max(vec4(0.0), (newFlow * pushConstants.strength) + (oldFlow * pushConstants.attenuation));
+      // Driven wheels push the water along, before the walls and the K factor, which keep them from pushing more water
+      // than there is or into a tile that is not computed
+      outFlow = applyWaterDriversPush(realPosition, centerHeight.y, outFlow);
       // Tiled mode: no flow into a tile that is not computed, before the K factor, so that it only spreads the
       // available water over the open directions
       if(pushConstants.tileMode != 0u){

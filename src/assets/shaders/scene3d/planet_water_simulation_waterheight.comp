@@ -204,6 +204,13 @@ void main(){
         rainFallValue
       );
 
+      // Pumps take water at their intakes and give it out at their outlets, and probes measure the current, see
+      // planet_water_drivers.glsl
+      waterOutHeight = applyWaterDriversPumps(position, waterOutHeight);
+#ifndef USE_COMPACT_FLOW
+      addWaterDriversProbes(position, waterOutHeight, ownOutFlow);
+#endif
+
       // Calculate the absolute height differences
       sharedHeightDifferences[gl_LocalInvocationIndex] = abs(inWaterHeight - waterOutHeight);
 

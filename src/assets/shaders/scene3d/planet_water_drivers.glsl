@@ -1,0 +1,195 @@
+#ifndef PLANET_WATER_DRIVERS_GLSL
+#define PLANET_WATER_DRIVERS_GLSL
+
+// Things that drive or sample the water: pumps, driven wheels and probes for wheels that turn freely.
+//
+// - A pump takes water away at its intake and gives the same amount out at its outlet, in the water height pass.
+//   The intake takes at most what is there, so a pump on nearly dry ground moves less. The outlet gives what the
+//   intake really took in the previous step, spread by the outlet's own profile, so no water is made or lost: the
+//   intake sums what it took and the outlet sums its profile weights, both in fixed point with integer atomics, and
+//   the next step divides the one by the other. The two halves of those sums alternate with the step.
+// - A driven wheel pulls the flows under it to the flux of water of its speed in the outflow pass, before the K
+//   factor, which keeps it from moving more than there is.
+// - A probe sums the velocity of the water under it, weighted by the water there, in the water height pass. The CPU
+//   reads the sums back to turn a free wheel or to measure a current.
+//
+// All of them have a round footprint of a radius in metres with a soft rim: full up to 30 % of the radius, nothing
+// beyond it. The equal area octahedral map gives every cell the same area, 4 pi r^2 / N^2, so a column times the cell
+// area is a volume everywhere.
+//
+// Requires octahedral.glsl and the push constants of planet_water_simulation.glsl.
+
+#define WATER_PUMPS_MAX 16 // Must match TWaterDrivers.MaxPumps on the Pascal side
+#define WATER_PUSHES_MAX 16 // Must match TWaterDrivers.MaxPushes
+#define WATER_PROBES_MAX 16 // Must match TWaterDrivers.MaxProbes
+
+#define WATER_DRIVERS_TAKEN_SCALE 1e6 // Fixed point of the column sums of the pumps, units per metre
+#define WATER_DRIVERS_WEIGHT_SCALE 1e4 // Fixed point of the profile weights of the pump outlets
+#define WATER_DRIVERS_PROBE_SCALE 1e3 // Fixed point of the probe sums
+
+layout(set = 0, binding = 10, std430) buffer WaterDrivers {
+  // x = pump slots in use, y = driven wheel slots in use, z = probe slots in use, w unused
+  uvec4 header;
+  // xyz = centre of the intake in planet space (metres), w = its radius in metres, 0 = slot unused
+  vec4 pumpIntake[WATER_PUMPS_MAX];
+  // xyz = centre of the outlet in planet space, w = its radius in metres
+  vec4 pumpOutlet[WATER_PUMPS_MAX];
+  // x = column the intake takes per second at full profile, in metres
+  vec4 pumpRate[WATER_PUMPS_MAX];
+  // xyz = centre in planet space, w = radius in metres, 0 = slot unused
+  vec4 pushPositionRadius[WATER_PUSHES_MAX];
+  // xyz = velocity in planet space in metres per second
+  vec4 pushVelocity[WATER_PUSHES_MAX];
+  // xyz = centre in planet space, w = radius in metres, 0 = slot unused
+  vec4 probePositionRadius[WATER_PROBES_MAX];
+  // Zeroed by the CPU once per frame, summed over all steps of the frame, read back: the column the intake of each
+  // pump took (WATER_DRIVERS_TAKEN_SCALE) ...
+  uint pumpFrameTaken[WATER_PUMPS_MAX];
+  // ... and per probe, the velocity times the water (xyz) and the water (w), each times its profile
+  // (WATER_DRIVERS_PROBE_SCALE)
+  ivec4 probeSums[WATER_PROBES_MAX];
+  // Kept on the GPU only, two halves alternating with the step: the column the intake took and the profile weights
+  // of the outlet (WATER_DRIVERS_WEIGHT_SCALE)
+  uint pumpTaken[WATER_PUMPS_MAX * 2];
+  uint pumpOutletWeight[WATER_PUMPS_MAX * 2];
+} waterDrivers;
+
+// The footprint of a driver centred at center with the given radius, at the cell in the unit direction
+float getWaterDriverProfile(const in vec4 centerRadius, const in vec3 direction){
+  if(centerRadius.w <= 0.0){
+    return 0.0;
+  }
+  const float distanceToCenter = length((direction * length(centerRadius.xyz)) - centerRadius.xyz);
+  return 1.0 - smoothstep(centerRadius.w * 0.3, centerRadius.w, distanceToCenter);
+}
+
+// Edge length of a cell at the radius of the given point, from the equal area of all cells
+float getWaterDriverCellSize(const in vec3 position){
+  return (3.5449077018 * length(position)) / float(pushConstants.waterHeightMapResolution); // sqrt(4 pi) r / N
+}
+
+// World directions of the map's +x and +y at a cell (inside the map), from its neighbours
+void getWaterDriverMapAxes(const in ivec2 p, out vec3 axisX, out vec3 axisY){
+  const ivec2 size = ivec2(int(pushConstants.waterHeightMapResolution));
+  const vec2 inverseSize = vec2(1.0) / vec2(size);
+  const vec3 east = normalize(octPlanetUnsignedDecode((vec2(wrapOctahedralTexelCoordinates(p + ivec2(1, 0), size)) + vec2(0.5)) * inverseSize));
+  const vec3 west = normalize(octPlanetUnsignedDecode((vec2(wrapOctahedralTexelCoordinates(p - ivec2(1, 0), size)) + vec2(0.5)) * inverseSize));
+  const vec3 south = normalize(octPlanetUnsignedDecode((vec2(wrapOctahedralTexelCoordinates(p + ivec2(0, 1), size)) + vec2(0.5)) * inverseSize));
+  const vec3 north = normalize(octPlanetUnsignedDecode((vec2(wrapOctahedralTexelCoordinates(p - ivec2(0, 1), size)) + vec2(0.5)) * inverseSize));
+  axisX = east - west;
+  axisY = south - north;
+  const float lengthX = length(axisX);
+  const float lengthY = length(axisY);
+  axisX = (lengthX > 1e-12) ? (axisX / lengthX) : vec3(0.0);
+  axisY = (lengthY > 1e-12) ? (axisY / lengthY) : vec3(0.0);
+}
+
+// The four outflows (east, south, west, north) of the cell at p, which holds the given column, as the driven wheels
+// over it make them: the paddles carry the water at the wheel's speed, so within the footprint the flows are pulled
+// to the flux of water of that speed, v times the column per cell width in the units of the flow map (where a flow f
+// lowers the column by f dt / pipeLengthSquared), fully at the centre and less towards the rim. Adding that flux
+// every step instead would pile up on the flow kept from the step before.
+vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow){
+  const uint countPushes = min(waterDrivers.header.y, uint(WATER_PUSHES_MAX));
+  if((countPushes == 0u) || (column <= 0.0)){
+    return outFlow;
+  }
+  const ivec2 size = ivec2(int(pushConstants.waterHeightMapResolution));
+  const ivec2 wrapped = wrapOctahedralTexelCoordinates(p, size);
+  const vec3 direction = normalize(octPlanetUnsignedDecode((vec2(wrapped) + vec2(0.5)) / vec2(size)));
+  bool axesKnown = false;
+  vec3 axisX = vec3(0.0), axisY = vec3(0.0);
+  for(uint index = 0u; index < countPushes; index++){
+    const vec4 centerRadius = waterDrivers.pushPositionRadius[index];
+    const float profile = getWaterDriverProfile(centerRadius, direction);
+    if(profile > 0.0){
+      if(!axesKnown){
+        getWaterDriverMapAxes(wrapped, axisX, axisY);
+        axesKnown = true;
+      }
+      const vec3 velocity = waterDrivers.pushVelocity[index].xyz;
+      const vec2 mapFlux = vec2(dot(axisX, velocity), dot(axisY, velocity)) * (column * pushConstants.pipeLengthSquared / getWaterDriverCellSize(centerRadius.xyz));
+      outFlow = mix(outFlow, max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)), profile);
+    }
+  }
+  return outFlow;
+}
+
+// The pumps' share of the new column of the cell at p (inside the map), from the column after the flows. The step's
+// half of the sums is frameIndex & 1, the previous step's the other one.
+float applyWaterDriversPumps(const in uvec2 p, float column){
+  const uint countPumps = min(waterDrivers.header.x, uint(WATER_PUMPS_MAX));
+  if(countPumps == 0u){
+    return column;
+  }
+  const uint writeHalf = (uint(pushConstants.frameIndex) & 1u) * uint(WATER_PUMPS_MAX);
+  const uint readHalf = ((uint(pushConstants.frameIndex) + 1u) & 1u) * uint(WATER_PUMPS_MAX);
+  const vec3 direction = normalize(octPlanetUnsignedDecode((vec2(p) + vec2(0.5)) / vec2(pushConstants.waterHeightMapResolution)));
+  for(uint index = 0u; index < countPumps; index++){
+    const vec4 intake = waterDrivers.pumpIntake[index];
+    if(intake.w <= 0.0){
+      continue;
+    }
+    const float intakeProfile = getWaterDriverProfile(intake, direction);
+    if(intakeProfile > 0.0){
+      const uint taken = uint(min(column, waterDrivers.pumpRate[index].x * pushConstants.deltaTime * intakeProfile) * WATER_DRIVERS_TAKEN_SCALE);
+      if(taken > 0u){
+        // Taken by the rounded amount, so that the outlet gives out exactly that
+        column = max(0.0, column - (float(taken) / WATER_DRIVERS_TAKEN_SCALE));
+        atomicAdd(waterDrivers.pumpTaken[writeHalf + index], taken);
+        atomicAdd(waterDrivers.pumpFrameTaken[index], taken);
+      }
+    }
+    const uint outletWeight = uint(getWaterDriverProfile(waterDrivers.pumpOutlet[index], direction) * WATER_DRIVERS_WEIGHT_SCALE);
+    if(outletWeight > 0u){
+      atomicAdd(waterDrivers.pumpOutletWeight[writeHalf + index], outletWeight);
+      const uint previousWeights = waterDrivers.pumpOutletWeight[readHalf + index];
+      if(previousWeights > 0u){
+        column += (float(waterDrivers.pumpTaken[readHalf + index]) / WATER_DRIVERS_TAKEN_SCALE) * (float(outletWeight) / float(previousWeights));
+      }
+    }
+  }
+  return column;
+}
+
+// Adds the cell at p (inside the map), with its column and its four outflows, to the probes over it
+void addWaterDriversProbes(const in uvec2 p, const in float column, const in vec4 outFlow){
+  const uint countProbes = min(waterDrivers.header.z, uint(WATER_PROBES_MAX));
+  if((countProbes == 0u) || (column <= 1e-4)){
+    return;
+  }
+  const vec3 direction = normalize(octPlanetUnsignedDecode((vec2(p) + vec2(0.5)) / vec2(pushConstants.waterHeightMapResolution)));
+  bool axesKnown = false;
+  vec3 axisX = vec3(0.0), axisY = vec3(0.0);
+  for(uint index = 0u; index < countProbes; index++){
+    const vec4 centerRadius = waterDrivers.probePositionRadius[index];
+    const float profile = getWaterDriverProfile(centerRadius, direction);
+    if(profile > 0.0){
+      if(!axesKnown){
+        getWaterDriverMapAxes(ivec2(p), axisX, axisY);
+        axesKnown = true;
+      }
+      // v = f L / (column pipeLengthSquared), so v times the column is f L / pipeLengthSquared
+      const vec3 flux = ((axisX * (outFlow.x - outFlow.z)) + (axisY * (outFlow.y - outFlow.w))) * (getWaterDriverCellSize(centerRadius.xyz) / pushConstants.pipeLengthSquared);
+      const ivec4 value = ivec4(round(vec4(flux, column) * (profile * WATER_DRIVERS_PROBE_SCALE)));
+      atomicAdd(waterDrivers.probeSums[index].x, value.x);
+      atomicAdd(waterDrivers.probeSums[index].y, value.y);
+      atomicAdd(waterDrivers.probeSums[index].z, value.z);
+      atomicAdd(waterDrivers.probeSums[index].w, value.w);
+    }
+  }
+}
+
+// Zeroes the half of the pump sums the water height pass of this step writes. Called by the first invocations of the
+// outflow pass of the step: the water height pass of the previous step, which read this half, is done by then, and
+// the barrier between the outflow and the water height pass orders it before the writes.
+void clearWaterDriversStepHalf(const in uint invocationIndex){
+  const uint countPumps = min(waterDrivers.header.x, uint(WATER_PUMPS_MAX));
+  if(invocationIndex < countPumps){
+    const uint writeHalf = (uint(pushConstants.frameIndex) & 1u) * uint(WATER_PUMPS_MAX);
+    waterDrivers.pumpTaken[writeHalf + invocationIndex] = 0u;
+    waterDrivers.pumpOutletWeight[writeHalf + invocationIndex] = 0u;
+  }
+}
+
+#endif
