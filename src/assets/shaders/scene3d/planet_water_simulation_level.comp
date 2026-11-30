@@ -1,0 +1,620 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Levelling of standing water, in the tiled mode, on the cells of the tiles computed in the current frame.
+//
+// Real water forms no bumps: the water a still body holds only has to be handed out so that it forms a piece of a
+// perfect sphere around the planet's centre. So instead of smoothing it, the water of each body is redistributed:
+//
+//  1. Connected still water is found as one body.
+//  2. For the body the one level R is searched at which it holds exactly its water:
+//     sum of max(0, R - ground_i) over its cells = sum of column_i.
+//  3. Every column is set anew: column_i = max(0, R - ground_i).
+//
+// The rules of what belongs to a body:
+//
+//  - A film thinner than the film limit belongs to no body.
+//  - A cell that passes on more than the running share of its water in one step is running water (a chute, a fall,
+//    the pull towards an outlet) and belongs to no body either.
+//  - Two neighbours belong to the same body only when their levels lie less than the steep limit apart, otherwise a
+//    waterfall would join its upper and its lower basin, and the upper one would be drawn empty.
+//  - The water on which or right beside which a body in the water stands (planet_water_bodies.glsl) belongs to no
+//    body either: for the water the body is raised ground, which the levelling does not know.
+//  - A body that is still more uneven in itself than the uneven limit is still flowing and is left alone, as is a
+//    body whose water moves faster on average than the speed limit.
+//
+// A body is taken a part of the way towards its level per frame, after the levelling time as a time constant, so that
+// small waves fade out over it instead of vanishing from one frame to the next, and all the way once it is less
+// uneven than the snap limit, so that nothing is left over when the water falls asleep.
+//
+// The flows are not touched, neither reset nor slowed, otherwise the water never comes to rest.
+//
+// Everything runs on the GPU, in stages of one dispatch each, all on the same blocks of the computed tiles as the
+// simulation passes (indirect dispatch from the compute list), except for the solve stages, which run one invocation
+// per body:
+//
+//  INIT      marks the cells that may belong to a body and joins them within their block of 16 x 16 cells in shared
+//            memory, so that each cell points straight at the root of its piece of the block; notes where each
+//            computed tile stands in the compute list
+//  UNION     joins the pieces across the block edges, a union find on the labels with atomicMin, so that the root of a
+//            body is its lowest label
+//  COMPRESS  points the root of each piece straight at the root of its body, and gives each body root a body slot
+//  STATS     counts the cells of each body, its lowest and highest level, its water and its momentum, and sums its
+//            levels relative to the level of its root cell
+//  SOLVE     decides whether the body is levelled and starts it at its mean level, which is exact when no cell of it
+//            falls dry
+//  NEWTON    sums how much more water the body would hold at the current level than it has
+//  STEP      moves the level of each body by one Newton step towards the level that holds its water exactly
+//  APPLY     writes the new columns, together with all others of the computed tiles, into the other buffer of the
+//            pair, which then becomes the current one; a cell is taken a part of the way to its level per frame,
+//            all the way with a levelling time of 0, so that small waves fade out instead of vanishing at once
+//
+// Sums are kept as 64-bit fixed point numbers in micrometres, made of two 32-bit words, so that no float atomics
+// are needed and the water stays where it is to the micrometre.
+//
+// The tiles are only levelled while there are at most as many computed tiles as the levelling buffer has room for,
+// otherwise (every tile awake after a load) not at all in that frame.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#endif
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+/* clang-format off */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#define READONLY_WATERFLOW
+#include "planet_water_simulation.glsl"
+
+layout(set = 0, binding = 11, std430) coherent buffer WaterLevelling {
+  uint values[]; // see the WATER_LEVEL_* offsets below
+} waterLevelling;
+
+/* clang-format on */
+
+#define WATER_LEVEL_STAGE_INIT 0u
+#define WATER_LEVEL_STAGE_UNION 1u
+#define WATER_LEVEL_STAGE_COMPRESS 2u
+#define WATER_LEVEL_STAGE_STATS 3u
+#define WATER_LEVEL_STAGE_SOLVE 4u
+#define WATER_LEVEL_STAGE_NEWTON 5u
+#define WATER_LEVEL_STAGE_STEP 6u
+#define WATER_LEVEL_STAGE_APPLY 7u
+
+// Header, written by the CPU every frame before the first stage
+#define WATER_LEVEL_HEADER_COUNT_BODIES 0u // Body slots handed out, counted up by the COMPRESS stage
+#define WATER_LEVEL_HEADER_MAX_TILES 1u // Computed tiles the cell arrays have room for
+#define WATER_LEVEL_HEADER_MAX_BODIES 2u // Body slots
+#define WATER_LEVEL_HEADER_FILM 4u // float, metres: thinner water belongs to no body
+#define WATER_LEVEL_HEADER_STEEP 5u // float, metres: neighbours whose levels lie further apart belong to different bodies
+#define WATER_LEVEL_HEADER_RUNNING 6u // float: share of its water a cell may pass on in one step and still stand
+#define WATER_LEVEL_HEADER_UNEVEN 7u // float, metres: a body more uneven than this still flows
+#define WATER_LEVEL_HEADER_MAX_SPEED 8u // float, metres per second: a body whose water moves faster on average still moves, 0 = no limit
+#define WATER_LEVEL_HEADER_FLUX_SCALE 9u // float: cell size over squared pipe length, net outflow times this over column is a speed
+#define WATER_LEVEL_HEADER_PART 10u // float: part of the way towards its level a cell is taken in this frame, 1 = all the way
+#define WATER_LEVEL_HEADER_SNAP 11u // float, metres: a body less uneven than this is taken all the way at once
+#define WATER_LEVEL_HEADER_SIZE 16u
+
+// One body slot
+#define WATER_LEVEL_BODY_COUNT 0u // Cells
+#define WATER_LEVEL_BODY_LOW 1u // Lowest level relative to the bottom radius, float bits
+#define WATER_LEVEL_BODY_HIGH 2u // Highest level relative to the bottom radius, float bits
+#define WATER_LEVEL_BODY_REFERENCE 3u // Level of the root cell relative to the bottom radius, float bits, which the sums and the level below are relative to
+#define WATER_LEVEL_BODY_SUM 4u // Sum of the levels relative to the reference, 64-bit fixed point, two words
+#define WATER_LEVEL_BODY_EXCESS 6u // Water held at the current level minus the water the body has, 64-bit fixed point, two words; after APPLY the water of the levelled body
+#define WATER_LEVEL_BODY_UNDER 8u // Cells whose ground lies below the current level
+#define WATER_LEVEL_BODY_LEVEL 9u // Current level relative to the reference, float bits
+#define WATER_LEVEL_BODY_VALID 10u // Non-zero when the body is levelled
+#define WATER_LEVEL_BODY_MOMENTUM 11u // Sum of speed times column, 64-bit fixed point, two words
+#define WATER_LEVEL_BODY_WATER 13u // Sum of the columns, 64-bit fixed point, two words
+#define WATER_LEVEL_BODY_SPEED 15u // Mean speed, float bits, written by the SOLVE stage
+#define WATER_LEVEL_BODY_SIZE 16u
+
+#define WATER_LEVEL_INVALID 0xffffffffu
+#define WATER_LEVEL_PIECE_ROOT 0xfffffffeu // In the slot array between INIT and COMPRESS: the cell is the root of its piece of a block
+
+#define WATER_LEVEL_FIXED_SCALE 1e6 // Micrometres
+#define WATER_LEVEL_FIXED_LIMIT 30.0 // Metres a single cell may add, so that a subgroup sum of them stays within 32 bits
+
+uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+const uint cellsPerTile = uint(WATER_TILE_SIZE * WATER_TILE_SIZE);
+
+shared uint sharedParents[256];
+shared float sharedLevels[256];
+
+uint maxLevelTiles(){
+  return waterLevelling.values[WATER_LEVEL_HEADER_MAX_TILES];
+}
+
+uint maxLevelBodies(){
+  return waterLevelling.values[WATER_LEVEL_HEADER_MAX_BODIES];
+}
+
+float levelHeaderFloat(const in uint index){
+  return uintBitsToFloat(waterLevelling.values[index]);
+}
+
+uint tilePositionOffset(){
+  return WATER_LEVEL_HEADER_SIZE;
+}
+
+uint bodiesOffset(){
+  return WATER_LEVEL_HEADER_SIZE + countTiles;
+}
+
+uint parentsOffset(){
+  return bodiesOffset() + (maxLevelBodies() * WATER_LEVEL_BODY_SIZE);
+}
+
+uint slotsOffset(){
+  return parentsOffset() + (maxLevelTiles() * cellsPerTile);
+}
+
+uint bodyOffset(const in uint slot){
+  return bodiesOffset() + (slot * WATER_LEVEL_BODY_SIZE);
+}
+
+// Signed 64-bit fixed point sums out of two 32-bit words, in two's complement
+void addFixed(const in uint offset, const in int value){
+  if(value != 0){
+    const uint unsignedValue = uint(value);
+    const uint previous = atomicAdd(waterLevelling.values[offset], unsignedValue);
+    const uint high = ((((previous + unsignedValue) < previous) ? 1u : 0u) + ((value < 0) ? 0xffffffffu : 0u));
+    if(high != 0u){
+      atomicAdd(waterLevelling.values[offset + 1u], high);
+    }
+  }
+}
+
+float readFixed(const in uint offset){
+  const uint low = waterLevelling.values[offset];
+  const int high = int(waterLevelling.values[offset + 1u]);
+  float value;
+  if((high == 0) && (low < 0x80000000u)){
+    value = float(low);
+  }else if((high == -1) && (low >= 0x80000000u)){
+    value = float(int(low));
+  }else{
+    value = (float(high) * 4294967296.0) + float(low);
+  }
+  return value / WATER_LEVEL_FIXED_SCALE;
+}
+
+int toFixed(const in float value){
+  return int(round(clamp(value, -WATER_LEVEL_FIXED_LIMIT, WATER_LEVEL_FIXED_LIMIT) * WATER_LEVEL_FIXED_SCALE));
+}
+
+// Where a tile stands in the compute list, or WATER_LEVEL_INVALID when it is not computed in this frame
+uint levelTileListPosition(const in uint tileIndex){
+  if(waterTileStates.values[countTiles + tileIndex] == 0u){
+    return WATER_LEVEL_INVALID;
+  }
+  const uint listPosition = waterLevelling.values[tilePositionOffset() + tileIndex];
+  if((listPosition >= min(waterTileLists.values[WATER_TILE_LIST_COMPUTE], maxLevelTiles())) ||
+     (waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_COMPUTE, countTiles) + listPosition] != tileIndex)){
+    return WATER_LEVEL_INVALID;
+  }
+  return listPosition;
+}
+
+uint levelCellLabel(const in uint listPosition, const in ivec2 position){
+  const ivec2 positionInTile = position & ivec2(WATER_TILE_SIZE - 1);
+  return (listPosition * cellsPerTile) + uint((positionInTile.y * WATER_TILE_SIZE) + positionInTile.x);
+}
+
+uint levelFind(uint label){
+  const uint base = parentsOffset();
+  uint parent = waterLevelling.values[base + label];
+  while(parent != label){
+    label = parent;
+    parent = waterLevelling.values[base + label];
+  }
+  return label;
+}
+
+// Joins the bodies of two labels, the root with the higher label hangs itself below the lower one
+void levelUnite(uint a, uint b){
+  const uint base = parentsOffset();
+  for(;;){
+    a = levelFind(a);
+    b = levelFind(b);
+    if(a < b){
+      const uint previous = atomicMin(waterLevelling.values[base + b], a);
+      if(previous == b){
+        break;
+      }
+      b = previous;
+    }else if(b < a){
+      const uint previous = atomicMin(waterLevelling.values[base + a], b);
+      if(previous == a){
+        break;
+      }
+      a = previous;
+    }else{
+      break;
+    }
+  }
+}
+
+// The same within a block, in shared memory
+uint sharedFind(uint index){
+  uint parent = sharedParents[index];
+  while(parent != index){
+    index = parent;
+    parent = sharedParents[index];
+  }
+  return index;
+}
+
+void sharedUnite(uint a, uint b){
+  for(;;){
+    a = sharedFind(a);
+    b = sharedFind(b);
+    if(a < b){
+      const uint previous = atomicMin(sharedParents[b], a);
+      if(previous == b){
+        break;
+      }
+      b = previous;
+    }else if(b < a){
+      const uint previous = atomicMin(sharedParents[a], b);
+      if(previous == a){
+        break;
+      }
+      a = previous;
+    }else{
+      break;
+    }
+  }
+}
+
+// Ground relative to the bottom radius
+float levelGround(const in ivec2 position, const in uint index){
+  return readWaterSimulationTerrainRadius(position, index) - pushConstants.bottomRadius;
+}
+
+// Whether a body in the water (see planet_water_bodies.glsl) stands on the cell or right beside it. For the water a
+// body is raised ground, which the levelling does not know, so the water there belongs to no body of water: levelled,
+// it would flow back under the body every frame.
+bool levelNearWaterBody(const in ivec2 position){
+  if(pushConstants.countBodies == 0u){
+    return false;
+  }
+  const vec3 direction = octPlanetUnsignedDecode((vec2(position) + vec2(0.5)) / vec2(pushConstants.waterHeightMapResolution));
+  for(uint bodyIndex = 0u; bodyIndex < min(pushConstants.countBodies, uint(WATER_BODIES_MAX)); bodyIndex++){
+    const vec4 positionRadius = waterBodies.bodyPositionRadius[bodyIndex];
+    if((positionRadius.w > 0.0) && (waterBodies.bodyState[bodyIndex].y > 0.0)){
+      const float along = dot(positionRadius.xyz, direction);
+      if((along > 0.0) && (length(positionRadius.xyz - (direction * along)) < (positionRadius.w * 1.5))){
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+vec4 levelOutFlow(const in ivec2 position){
+  return vec4(waterFlowMap.values[((uint(position.y) + pushConstants.waterHeightMapBorder) * waterHeightMapResolutionWithBorder) + (uint(position.x) + pushConstants.waterHeightMapBorder)]);
+}
+
+void main(){
+
+  const uint stage = pushConstants.levelStage;
+
+  // Too many computed tiles for the cell arrays: no levelling in this frame. The APPLY stage still copies the cells
+  // of all computed tiles into the other buffer, which becomes the current one in any case.
+  const bool levelling = waterTileLists.values[WATER_TILE_LIST_COMPUTE] <= maxLevelTiles();
+  if((!levelling) && (stage != WATER_LEVEL_STAGE_APPLY)){
+    return;
+  }
+
+  // The stages per body slot
+  if((stage == WATER_LEVEL_STAGE_SOLVE) || (stage == WATER_LEVEL_STAGE_STEP)){
+    const uint slot = (gl_WorkGroupID.x * 256u) + gl_LocalInvocationIndex;
+    if(slot < min(waterLevelling.values[WATER_LEVEL_HEADER_COUNT_BODIES], maxLevelBodies())){
+      const uint body = bodyOffset(slot);
+      if(stage == WATER_LEVEL_STAGE_SOLVE){
+        const uint count = waterLevelling.values[body + WATER_LEVEL_BODY_COUNT];
+        const float low = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_LOW]);
+        const float high = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_HIGH]);
+        const float speed = readFixed(body + WATER_LEVEL_BODY_MOMENTUM) / max(readFixed(body + WATER_LEVEL_BODY_WATER), 1e-6);
+        const float maxSpeed = levelHeaderFloat(WATER_LEVEL_HEADER_MAX_SPEED);
+        const bool valid = (count >= 2u) &&
+                           ((high - low) <= levelHeaderFloat(WATER_LEVEL_HEADER_UNEVEN)) &&
+                           ((maxSpeed <= 0.0) || (speed <= maxSpeed));
+        waterLevelling.values[body + WATER_LEVEL_BODY_VALID] = valid ? 1u : 0u;
+        waterLevelling.values[body + WATER_LEVEL_BODY_SPEED] = floatBitsToUint(speed);
+        waterLevelling.values[body + WATER_LEVEL_BODY_LEVEL] = floatBitsToUint(valid ? (readFixed(body + WATER_LEVEL_BODY_SUM) / float(max(count, 1u))) : 0.0);
+      }else if(waterLevelling.values[body + WATER_LEVEL_BODY_VALID] != 0u){
+        // A Newton step on the held water as a function of the level, which is convex and piecewise linear, so
+        // starting at the mean level, which holds at least the body's water, the steps go down to the exact level
+        const float excess = readFixed(body + WATER_LEVEL_BODY_EXCESS);
+        const uint under = max(waterLevelling.values[body + WATER_LEVEL_BODY_UNDER], 1u);
+        const float level = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_LEVEL]);
+        waterLevelling.values[body + WATER_LEVEL_BODY_LEVEL] = floatBitsToUint(level - (excess / float(under)));
+      }
+      waterLevelling.values[body + WATER_LEVEL_BODY_EXCESS + 0u] = 0u;
+      waterLevelling.values[body + WATER_LEVEL_BODY_EXCESS + 1u] = 0u;
+      waterLevelling.values[body + WATER_LEVEL_BODY_UNDER] = 0u;
+    }
+    return;
+  }
+
+  // The stages per cell, on the blocks of the computed tiles
+  const uint listPosition = gl_WorkGroupID.x / WATER_TILE_BLOCKS;
+  const bool labelled = levelling && (listPosition < maxLevelTiles());
+  if((!labelled) && (stage != WATER_LEVEL_STAGE_APPLY)){
+    return;
+  }
+  const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_COMPUTE, countTiles) + listPosition];
+  const ivec2 position = waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy);
+  const int resolution = int(pushConstants.waterHeightMapResolution);
+  const bool inBounds = all(lessThan(position, ivec2(resolution)));
+  const uint label = levelCellLabel(listPosition, position);
+  const uint index = (uint(position.y) * uint(resolution)) + uint(position.x);
+  const uint localIndex = gl_LocalInvocationIndex;
+
+  switch(stage){
+
+    case WATER_LEVEL_STAGE_INIT:{
+      if((localIndex == 0u) && ((gl_WorkGroupID.x % WATER_TILE_BLOCKS) == 0u)){
+        waterLevelling.values[tilePositionOffset() + tileIndex] = listPosition;
+      }
+      bool member = false;
+      float level = 0.0;
+      if(inBounds){
+        const float column = inWaterHeightMap.values[index];
+        if(column > levelHeaderFloat(WATER_LEVEL_HEADER_FILM)){
+          const float passedOn = (dot(levelOutFlow(position), vec4(1.0)) * pushConstants.deltaTime) / pushConstants.pipeLengthSquared;
+          member = (passedOn <= (levelHeaderFloat(WATER_LEVEL_HEADER_RUNNING) * column)) && !levelNearWaterBody(position);
+          level = levelGround(position, index) + column;
+        }
+      }
+      sharedParents[localIndex] = member ? localIndex : WATER_LEVEL_INVALID;
+      sharedLevels[localIndex] = level;
+      memoryBarrierShared();
+      barrier();
+      // The pieces within the block, from the neighbours to the right and below
+      if(member){
+        const float steep = levelHeaderFloat(WATER_LEVEL_HEADER_STEEP);
+        if((gl_LocalInvocationID.x < 15u) && (sharedParents[localIndex + 1u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 1u]) < steep)){
+          sharedUnite(localIndex, localIndex + 1u);
+        }
+        if((gl_LocalInvocationID.y < 15u) && (sharedParents[localIndex + 16u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 16u]) < steep)){
+          sharedUnite(localIndex, localIndex + 16u);
+        }
+      }
+      memoryBarrierShared();
+      barrier();
+      uint parentLabel = WATER_LEVEL_INVALID;
+      uint pieceRoot = WATER_LEVEL_INVALID;
+      if(member){
+        const uint root = sharedFind(localIndex);
+        // The label of the root cell, which lies in the same block of the same tile
+        parentLabel = levelCellLabel(listPosition, (position - ivec2(gl_LocalInvocationID.xy)) + ivec2(int(root & 15u), int(root >> 4u)));
+        pieceRoot = (root == localIndex) ? WATER_LEVEL_PIECE_ROOT : WATER_LEVEL_INVALID;
+      }
+      waterLevelling.values[parentsOffset() + label] = parentLabel;
+      waterLevelling.values[slotsOffset() + label] = pieceRoot;
+      break;
+    }
+
+    case WATER_LEVEL_STAGE_UNION:{
+      // Only across the edges of the blocks: to the right and below at the right and the lower edge of a block,
+      // and in all four directions at the edges of the map, where the octahedral wrapping does not mirror the
+      // neighbourhood one to one
+      const bool rightEdge = gl_LocalInvocationID.x == 15u;
+      const bool lowerEdge = gl_LocalInvocationID.y == 15u;
+      const bool mapEdge = (position.x == 0) || (position.y == 0) || (position.x == (resolution - 1)) || (position.y == (resolution - 1));
+      if(inBounds && (rightEdge || lowerEdge || mapEdge) && (waterLevelling.values[parentsOffset() + label] != WATER_LEVEL_INVALID)){
+        const float level = levelGround(position, index) + inWaterHeightMap.values[index];
+        const float steep = levelHeaderFloat(WATER_LEVEL_HEADER_STEEP);
+        const ivec2 offsets[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(-1, 0), ivec2(0, -1));
+        [[unroll]] for(int direction = 0; direction < 4; direction++){
+          if(mapEdge || ((direction == 0) && rightEdge) || ((direction == 1) && lowerEdge)){
+            const ivec2 neighbour = wrapOctahedralTexelCoordinates(position + offsets[direction], ivec2(resolution));
+            const uint neighbourListPosition = levelTileListPosition((uint(neighbour.y >> WATER_TILE_SHIFT) * pushConstants.tileResolution) + uint(neighbour.x >> WATER_TILE_SHIFT));
+            if(neighbourListPosition != WATER_LEVEL_INVALID){
+              const uint neighbourLabel = levelCellLabel(neighbourListPosition, neighbour);
+              if((neighbourLabel != label) && (waterLevelling.values[parentsOffset() + neighbourLabel] != WATER_LEVEL_INVALID)){
+                const uint neighbourIndex = (uint(neighbour.y) * uint(resolution)) + uint(neighbour.x);
+                const float neighbourLevel = levelGround(neighbour, neighbourIndex) + inWaterHeightMap.values[neighbourIndex];
+                if(abs(level - neighbourLevel) < steep){
+                  levelUnite(label, neighbourLabel);
+                }
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    case WATER_LEVEL_STAGE_COMPRESS:{
+      if(inBounds && (waterLevelling.values[slotsOffset() + label] == WATER_LEVEL_PIECE_ROOT)){
+        const uint root = levelFind(label);
+        uint slot = WATER_LEVEL_INVALID;
+        if(root == label){
+          slot = atomicAdd(waterLevelling.values[WATER_LEVEL_HEADER_COUNT_BODIES], 1u);
+          if(slot < maxLevelBodies()){
+            const uint body = bodyOffset(slot);
+            waterLevelling.values[body + WATER_LEVEL_BODY_COUNT] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_LOW] = floatBitsToUint(3.0e38);
+            waterLevelling.values[body + WATER_LEVEL_BODY_HIGH] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_REFERENCE] = floatBitsToUint(levelGround(position, index) + inWaterHeightMap.values[index]);
+            waterLevelling.values[body + WATER_LEVEL_BODY_SUM + 0u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_SUM + 1u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_EXCESS + 0u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_EXCESS + 1u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_UNDER] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_LEVEL] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_VALID] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_MOMENTUM + 0u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_MOMENTUM + 1u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_WATER + 0u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_WATER + 1u] = 0u;
+            waterLevelling.values[body + WATER_LEVEL_BODY_SPEED] = 0u;
+          }else{
+            slot = WATER_LEVEL_INVALID;
+          }
+        }else{
+          // Straight at the root of the body, so that every cell finds it in two steps
+          waterLevelling.values[parentsOffset() + label] = root;
+        }
+        waterLevelling.values[slotsOffset() + label] = slot;
+      }
+      break;
+    }
+
+    case WATER_LEVEL_STAGE_STATS:{
+      uint slot = WATER_LEVEL_INVALID;
+      float level = 0.0;
+      float column = 0.0;
+      float momentum = 0.0;
+      float reference = 0.0;
+      if(inBounds && (waterLevelling.values[parentsOffset() + label] != WATER_LEVEL_INVALID)){
+        const uint root = levelFind(label);
+        slot = waterLevelling.values[slotsOffset() + root];
+        if(slot != WATER_LEVEL_INVALID){
+          if(root != label){
+            waterLevelling.values[slotsOffset() + label] = slot;
+          }
+          column = inWaterHeightMap.values[index];
+          level = levelGround(position, index) + column;
+          reference = uintBitsToFloat(waterLevelling.values[bodyOffset(slot) + WATER_LEVEL_BODY_REFERENCE]);
+          // Speed times column, the net outflow over the cell size
+          const vec4 outFlow = levelOutFlow(position);
+          momentum = length(vec2(outFlow.x - outFlow.z, outFlow.y - outFlow.w)) * levelHeaderFloat(WATER_LEVEL_HEADER_FLUX_SCALE);
+        }else if(root != label){
+          waterLevelling.values[slotsOffset() + label] = WATER_LEVEL_INVALID;
+        }
+      }
+      if(slot != WATER_LEVEL_INVALID){
+        // Once per body among the cells of this subgroup
+        for(;;){
+          const uint firstSlot = subgroupBroadcastFirst(slot);
+          if(slot == firstSlot){
+            const uint count = subgroupAdd(1u);
+            const float low = subgroupMin(level);
+            const float high = subgroupMax(level);
+            const int sum = subgroupAdd(toFixed(level - reference));
+            const int water = subgroupAdd(toFixed(column));
+            const int moving = subgroupAdd(toFixed(momentum));
+            if(subgroupElect()){
+              const uint body = bodyOffset(slot);
+              atomicAdd(waterLevelling.values[body + WATER_LEVEL_BODY_COUNT], count);
+              atomicMin(waterLevelling.values[body + WATER_LEVEL_BODY_LOW], floatBitsToUint(max(low, 0.0)));
+              atomicMax(waterLevelling.values[body + WATER_LEVEL_BODY_HIGH], floatBitsToUint(max(high, 0.0)));
+              addFixed(body + WATER_LEVEL_BODY_SUM, sum);
+              addFixed(body + WATER_LEVEL_BODY_WATER, water);
+              addFixed(body + WATER_LEVEL_BODY_MOMENTUM, moving);
+            }
+            break;
+          }
+        }
+      }
+      break;
+    }
+
+    case WATER_LEVEL_STAGE_NEWTON:{
+      uint slot = WATER_LEVEL_INVALID;
+      int value = 0;
+      uint under = 0u;
+      if(inBounds){
+        slot = waterLevelling.values[slotsOffset() + label];
+        if(slot != WATER_LEVEL_INVALID){
+          const uint body = bodyOffset(slot);
+          if(waterLevelling.values[body + WATER_LEVEL_BODY_VALID] == 0u){
+            slot = WATER_LEVEL_INVALID;
+          }else{
+            // Everything relative to the reference of the body, which keeps the numbers small
+            const float reference = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_REFERENCE]);
+            const float column = inWaterHeightMap.values[index];
+            const float ground = levelGround(position, index) - reference;
+            const float bodyLevel = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_LEVEL]);
+            // What this cell would hold at the body's level, minus what it holds now
+            if(ground < bodyLevel){
+              value = toFixed(bodyLevel - (ground + column));
+              under = 1u;
+            }else{
+              value = toFixed(-column);
+            }
+          }
+        }
+      }
+      if(slot != WATER_LEVEL_INVALID){
+        for(;;){
+          const uint firstSlot = subgroupBroadcastFirst(slot);
+          if(slot == firstSlot){
+            const int sum = subgroupAdd(value);
+            const uint countUnder = subgroupAdd(under);
+            if(subgroupElect()){
+              const uint body = bodyOffset(slot);
+              addFixed(body + WATER_LEVEL_BODY_EXCESS, sum);
+              atomicAdd(waterLevelling.values[body + WATER_LEVEL_BODY_UNDER], countUnder);
+            }
+            break;
+          }
+        }
+      }
+      break;
+    }
+
+    case WATER_LEVEL_STAGE_APPLY:{
+      // Writes every cell of the computed tiles into the other buffer of the pair, which then becomes the current
+      // one, the levelled ones taken the given part of the way towards their level, the others as they are
+      uint levelledSlot = WATER_LEVEL_INVALID;
+      float column = 0.0;
+      if(inBounds){
+        column = inWaterHeightMap.values[index];
+        const uint slot = labelled ? waterLevelling.values[slotsOffset() + label] : WATER_LEVEL_INVALID;
+        if(slot != WATER_LEVEL_INVALID){
+          const uint body = bodyOffset(slot);
+          if(waterLevelling.values[body + WATER_LEVEL_BODY_VALID] != 0u){
+            const float reference = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_REFERENCE]);
+            const float bodyLevel = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_LEVEL]);
+            const float uneven = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_HIGH]) - uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_LOW]);
+            const float part = (uneven <= levelHeaderFloat(WATER_LEVEL_HEADER_SNAP)) ? 1.0 : levelHeaderFloat(WATER_LEVEL_HEADER_PART);
+            column = mix(column, max(0.0, bodyLevel - (levelGround(position, index) - reference)), part);
+            levelledSlot = slot;
+          }
+        }
+        outWaterHeightMap.values[index] = _float(column);
+      }
+      // The water of each levelled body afterwards into its excess words, which are free after the last step, so
+      // that it can be checked against the water before
+      if(levelledSlot != WATER_LEVEL_INVALID){
+        for(;;){
+          const uint firstSlot = subgroupBroadcastFirst(levelledSlot);
+          if(levelledSlot == firstSlot){
+            const int sum = subgroupAdd(toFixed(column));
+            if(subgroupElect()){
+              addFixed(bodyOffset(levelledSlot) + WATER_LEVEL_BODY_EXCESS, sum);
+            }
+            break;
+          }
+        }
+      }
+      break;
+    }
+
+    default:{
+      break;
+    }
+
+  }
+
+}

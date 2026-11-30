@@ -138,6 +138,14 @@ type TpvScene3DPlanets=class;
              // Bytes of the bodies buffer a water debug window copies along: the header, then the positions, the
              // shapes and the states of all 64 slots, one vec4 each (see TWaterSimulation.TWaterBodies).
              WaterDebugBodiesBufferSize=(1+(64*3))*16;
+             // Byte offset of the ground heights a water debug window copies along from the planet height map buffer,
+             // after the columns and the bodies buffer
+             WaterDebugGroundsOffset=(WaterDebugWindowMaxSize*WaterDebugWindowMaxSize*4)+WaterDebugBodiesBufferSize;
+             // The levelling of standing water a water debug window copies along, after the ground heights: the header
+             // of the levelling buffer, then its first body slots (see TWaterSimulation.ExecuteLevelling)
+             WaterDebugLevelBodies=256;
+             WaterDebugLevelOffset=WaterDebugGroundsOffset+(WaterDebugWindowMaxSize*WaterDebugWindowMaxSize*4);
+             WaterDebugLevelSize=(16+(WaterDebugLevelBodies*16))*4;
              // Water grid, the water surface geometry without tessellation (planet_water_grid.glsl): cells per node
              // side, root nodes per side of the map, and the capacity of the node list and of each work list. The
              // node buffer holds the node list and the two work lists of the selection behind it.
@@ -338,6 +346,8 @@ type TpvScene3DPlanets=class;
              OriginY:TpvInt32;
              Size:TpvInt32; // Edge length in texels
              Columns:TpvFloatDynamicArray; // Size*Size water columns in metres, row by row, each texel wrapped on its own
+             Grounds:TpvFloatDynamicArray; // Size*Size ground radii in metres in the same order, empty when the height map is no buffer of the water map's resolution
+             Level:array of TpvUInt32; // Header and first body slots of the levelling of standing water, empty without one
              CountSlots:TpvInt32; // Body slots in use on the CPU side when the window was copied
              CountBodies:TpvInt32; // Body count the simulation passes of that frame were given, 0 = no body pass ran
              Header:TpvVector4; // The bodies buffer as the GPU had it, see planet_water_bodies.glsl
@@ -2088,6 +2098,20 @@ type TpvScene3DPlanets=class;
                     // whole image: a height map change, a new stencil width, or the first bake. More than one,
                     // because the height map image the bake reads is per in flight frame and catches up later.
                     LevelBakeFullBakesAfterChange=8;
+                    // Levelling of standing water, see ExecuteLevelling and planet_water_simulation_level.comp, whose
+                    // header and body slot layouts these have to match
+                    LevelHeaderSize=16; // Words
+                    LevelBodySize=16; // Words per body slot
+                    LevelMaxBodies=4096; // Body slots, bodies beyond them are not levelled in that frame
+                    LevelMaxTiles=512; // Computed tiles the cell arrays have room for, with more no levelling in that frame
+                    LevelStageInit=0;
+                    LevelStageUnion=1;
+                    LevelStageCompress=2;
+                    LevelStageStats=3;
+                    LevelStageSolve=4;
+                    LevelStageNewton=5;
+                    LevelStageStep=6;
+                    LevelStageApply=7;
               type TPushConstants=packed record
 
                     Attenuation:TpvFloat; // The attenuation factor for the water flow, used to scale the water flow based on the height difference
@@ -2123,6 +2147,7 @@ type TpvScene3DPlanets=class;
 
                     TileFlowActivity:TpvFloat; // Weight of the net flow in the activity measure of the tiled mode, 0 = the height change alone
                     CountBodies:TpvUInt32; // Body slots in use, 0 = no bodies in the water, see TWaterBodies
+                    LevelStage:TpvUInt32; // Stage of the levelling of standing water, see TWaterSimulation.ExecuteLevelling
 
                    end;
                    PPushConstants=^TPushConstants;
@@ -2704,6 +2729,7 @@ type TpvScene3DPlanets=class;
               fDebugWindowSlotSizes:array[0..MaxInFlightFrames-1] of TpvInt32;
               fDebugWindowSlotCountSlots:array[0..MaxInFlightFrames-1] of TpvInt32;
               fDebugWindowSlotCountBodies:array[0..MaxInFlightFrames-1] of TpvInt32;
+              fDebugWindowSlotGrounds:array[0..MaxInFlightFrames-1] of Boolean; // Whether the ground heights were copied along
               fDebugWindowLastSerial:TpvUInt32;
               // GPU time of the water simulation, see GPUTimingEnabled: one timer query per in flight frame around
               // Execute, read when its slot comes round again, and the simulation steps of that frame
@@ -2728,6 +2754,13 @@ type TpvScene3DPlanets=class;
               fBodiesComputeShaderModule:TpvVulkanShaderModule;
               fBodiesComputeShaderStage:TpvVulkanPipelineShaderStage;
               fBodiesPipeline:TpvVulkanComputePipeline; // planet_water_simulation_bodies.comp, on the layout and descriptor sets of the simulation passes
+              fLevelComputeShaderModule:TpvVulkanShaderModule;
+              fLevelComputeShaderStage:TpvVulkanPipelineShaderStage;
+              fLevelPipeline:TpvVulkanComputePipeline; // planet_water_simulation_level.comp, on the layout and descriptor sets of the simulation passes
+              fLevelBuffer:TpvVulkanBuffer; // Header, tile positions, body slots, cell labels and cell body slots of the levelling, see ExecuteLevelling
+              fLevelMaxTiles:TpvUInt32; // Computed tiles the cell arrays of fLevelBuffer have room for
+              fLevelHeader:array[0..LevelHeaderSize-1] of TpvUInt32; // Uploaded to the start of fLevelBuffer before the levelling of a frame
+              procedure ExecuteLevelling(const aCommandBuffer:TpvVulkanCommandBuffer;const aDeltaTime:TpvDouble);
              public
               constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
               destructor Destroy; override;
@@ -4326,6 +4359,23 @@ type TpvScene3DPlanets=class;
        // Weight of the net flow through a cell in the activity measure of the tiled mode, so that a steady current,
        // which changes no height, keeps its tiles awake. 0 judges by the change of the height alone.
        fWaterSimulationTileFlowActivity:TpvFloat;
+       // Levelling of standing water in the tiled mode (see TWaterSimulation.ExecuteLevelling): the water of each still
+       // body is handed out anew so that it forms one level surface, once per frame with simulation steps. Film:
+       // thinner water belongs to no body, in metres. Steep: neighbours whose levels lie further apart than this share
+       // of the cell size belong to different bodies. Running: a cell passing on more than this share of its water in
+       // one step is running water. Uneven: a body more uneven than this in metres still flows. MaxSpeed: a body whose
+       // water moves faster than this on average in metres per second still moves, 0 = no limit. Iterations: Newton
+       // steps per frame. Time: time constant in seconds over which the water is taken to its level, 0 = at once.
+       // Snap: a body less uneven than this in metres is taken to its level at once.
+       fWaterLevelling:LongBool;
+       fWaterLevellingFilm:TpvFloat;
+       fWaterLevellingSteep:TpvFloat;
+       fWaterLevellingRunning:TpvFloat;
+       fWaterLevellingUneven:TpvFloat;
+       fWaterLevellingMaxSpeed:TpvFloat;
+       fWaterLevellingIterations:TpvInt32;
+       fWaterLevellingTime:TpvFloat;
+       fWaterLevellingSnap:TpvFloat;
        // Bodies in the water (see EnqueueWaterBody and TWaterSimulation.TWaterBodies): whether they displace water,
        // the seconds a body takes to take its full place in the water and to give it back, and the distance of the
        // water level probe beside a body in body radii.
@@ -4953,6 +5003,15 @@ type TpvScene3DPlanets=class;
        property WaterSimulationMetricCompensation:LongBool read fWaterSimulationMetricCompensation write fWaterSimulationMetricCompensation;
        property WaterSimulationTiles:LongBool read fWaterSimulationTiles write fWaterSimulationTiles;
        property WaterSimulationTileFlowActivity:TpvFloat read fWaterSimulationTileFlowActivity write fWaterSimulationTileFlowActivity;
+       property WaterLevelling:LongBool read fWaterLevelling write fWaterLevelling;
+       property WaterLevellingFilm:TpvFloat read fWaterLevellingFilm write fWaterLevellingFilm;
+       property WaterLevellingSteep:TpvFloat read fWaterLevellingSteep write fWaterLevellingSteep;
+       property WaterLevellingRunning:TpvFloat read fWaterLevellingRunning write fWaterLevellingRunning;
+       property WaterLevellingUneven:TpvFloat read fWaterLevellingUneven write fWaterLevellingUneven;
+       property WaterLevellingMaxSpeed:TpvFloat read fWaterLevellingMaxSpeed write fWaterLevellingMaxSpeed;
+       property WaterLevellingIterations:TpvInt32 read fWaterLevellingIterations write fWaterLevellingIterations;
+       property WaterLevellingTime:TpvFloat read fWaterLevellingTime write fWaterLevellingTime;
+       property WaterLevellingSnap:TpvFloat read fWaterLevellingSnap write fWaterLevellingSnap;
        property WaterSimulation:TWaterSimulation read fWaterSimulation;
        property WaterGridLODFactor:TpvFloat read fWaterGridLODFactor write fWaterGridLODFactor;
        property WaterNeighbourLevel:LongBool read fWaterNeighbourLevel write fWaterNeighbourLevel;
@@ -21435,7 +21494,31 @@ begin
  fWaterBodies:=TWaterBodies.Create(self);
  fWaterDrivers:=TWaterDrivers.Create(self);
 
+ FillChar(fLevelHeader,SizeOf(fLevelHeader),#0);
+ fLevelMaxTiles:=Min(TpvUInt32(LevelMaxTiles),fWaterTiles.fCountTiles);
+
  if assigned(fVulkanDevice) then begin
+
+  // Levelling of standing water: header, the list position of each tile, the body slots, then a label and a body
+  // slot per cell of the computed tiles it has room for
+  fLevelBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                       TVkDeviceSize(LevelHeaderSize+fWaterTiles.fCountTiles+(LevelMaxBodies*LevelBodySize)+(fLevelMaxTiles*TWaterTiles.TileSize*TWaterTiles.TileSize*2))*SizeOf(TpvUInt32),
+                                       TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                       fPlanet.fGlobalBufferSharingMode,
+                                       fPlanet.fGlobalBufferQueueFamilyIndices,
+                                       0,
+                                       TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                       0,
+                                       0,
+                                       0,
+                                       0,
+                                       0,
+                                       0,
+                                       [],
+                                       0,
+                                       pvAllocationGroupIDScene3DPlanetStatic,
+                                       'TpvScene3DPlanet.TWaterSimulation.fLevelBuffer');
+  fVulkanDevice.DebugUtils.SetObjectName(fLevelBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TWaterSimulation.fLevelBuffer');
 
   if fPlanet.fUse16Bit then begin
    if fPlanet.fUsePlanetHeightMapBuffer then begin
@@ -21471,6 +21554,29 @@ begin
   end;
   fVulkanDevice.DebugUtils.SetObjectName(fBodiesComputeShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TWaterSimulation.fBodiesComputeShaderModule');
   fBodiesComputeShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fBodiesComputeShaderModule,'main');
+
+  // The levelling reads the terrain like the outflow pass and the flow map like the water height pass, so it comes
+  // in the flavours of both
+  if fPlanet.fUse16Bit then begin
+   if fPlanet.fUsePlanetHeightMapBuffer then begin
+    Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_simulation_level_buffer_fp16_comp.spv');
+   end else begin
+    Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_simulation_level_fp16_comp.spv');
+   end;
+  end else begin
+   if fPlanet.fUsePlanetHeightMapBuffer then begin
+    Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_simulation_level_buffer_comp.spv');
+   end else begin
+    Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_simulation_level_comp.spv');
+   end;
+  end;
+  try
+   fLevelComputeShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  fVulkanDevice.DebugUtils.SetObjectName(fLevelComputeShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TWaterSimulation.fLevelComputeShaderModule');
+  fLevelComputeShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fLevelComputeShaderModule,'main');
 
   if fPlanet.fUse16Bit then begin
    Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_simulation_waterheight_fp16_comp.spv');
@@ -21592,6 +21698,12 @@ begin
                                        [],
                                        0);
   fWaterDescriptorSetLayout.AddBinding(10, // WaterDrivers (pumps, driven wheels and probes)
+                                       TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                       1,
+                                       TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                       [],
+                                       0);
+  fWaterDescriptorSetLayout.AddBinding(11, // WaterLevelling (levelling of standing water)
                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                                        1,
                                        TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
@@ -21721,7 +21833,7 @@ begin
                                                        TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                        4);
   fWaterDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1*4);
-  fWaterDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),11*4);
+  fWaterDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),12*4);
   fWaterDescriptorPool.Initialize;
 
   fVulkanDevice.DebugUtils.SetObjectName(fWaterDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TWaterSimulation.fDescriptorPool');
@@ -21846,6 +21958,14 @@ begin
                                                     TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                                                     [],
                                                     [fWaterDrivers.Buffer.DescriptorBufferInfo],
+                                                    [],
+                                                    false);
+   fWaterDescriptorSets[Index].WriteToDescriptorSet(11, // WaterLevelling
+                                                    0,
+                                                    1,
+                                                    TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                    [],
+                                                    [fLevelBuffer.DescriptorBufferInfo],
                                                     [],
                                                     false);
    fWaterDescriptorSets[Index].Flush;
@@ -22048,6 +22168,14 @@ begin
                                                    fPipelineLayout,
                                                    nil,
                                                    0);
+
+  fLevelPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                  pvApplication.VulkanPipelineCache,
+                                                  TVkPipelineCreateFlags(0),
+                                                  fLevelComputeShaderStage,
+                                                  fPipelineLayout,
+                                                  nil,
+                                                  0);
 
   fRainfallPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
                                                      pvApplication.VulkanPipelineCache,
@@ -22668,6 +22796,7 @@ begin
   fDebugWindowSlotSizes[Index]:=0;
   fDebugWindowSlotCountSlots[Index]:=0;
   fDebugWindowSlotCountBodies[Index]:=0;
+  fDebugWindowSlotGrounds[Index]:=false;
   fGPUTimerQueries[Index]:=nil;
   fGPUTimerQueryStarted[Index]:=false;
   fGPUTimerQuerySteps[Index]:=0;
@@ -22773,6 +22902,8 @@ begin
 
  FreeAndNil(fBodiesPipeline);
 
+ FreeAndNil(fLevelPipeline);
+
  FreeAndNil(fRainfallPipeline);
 
  FreeAndNil(fDownsampleDescriptorSets[1]);
@@ -22853,7 +22984,12 @@ begin
 
  FreeAndNil(fBodiesComputeShaderModule);
 
+ FreeAndNil(fLevelComputeShaderStage);
+
+ FreeAndNil(fLevelComputeShaderModule);
+
  // Last, since the descriptor sets freed above refer to their buffers
+ FreeAndNil(fLevelBuffer);
  FreeAndNil(fWaterDrivers);
  FreeAndNil(fWaterBodies);
  FreeAndNil(fWaterTiles);
@@ -23073,8 +23209,9 @@ type TBodiesData=packed record
       State:array[0..63] of TpvVector4;
      end;
 var Serial:TpvUInt32;
-    Texel,Size:TpvInt32;
-    Columns:TpvFloatDynamicArray;
+    Texel,Size,Index:TpvInt32;
+    Columns,Grounds:TpvFloatDynamicArray;
+    Level:array of TpvUInt32;
     BodiesData:TBodiesData;
     HostBuffer:TpvVulkanBuffer;
 begin
@@ -23095,6 +23232,32 @@ begin
                                               0,
                                               Columns[0],
                                               Size*Size*SizeOf(TpvFloat));
+ Grounds:=nil;
+ if fDebugWindowSlotGrounds[aInFlightFrameIndex] then begin
+  SetLength(Grounds,Size*Size);
+  fPlanet.fVulkanDevice.MemoryStaging.Download(aQueue,
+                                               aCommandBuffer,
+                                               aFence,
+                                               HostBuffer,
+                                               WaterDebugGroundsOffset,
+                                               Grounds[0],
+                                               Size*Size*SizeOf(TpvFloat));
+  // From the normalized height map to radii
+  for Index:=0 to (Size*Size)-1 do begin
+   Grounds[Index]:=fPlanet.fBottomRadius+((fPlanet.fTopRadius-fPlanet.fBottomRadius)*Grounds[Index]);
+  end;
+ end;
+ Level:=nil;
+ if assigned(fLevelBuffer) then begin
+  SetLength(Level,WaterDebugLevelSize div SizeOf(TpvUInt32));
+  fPlanet.fVulkanDevice.MemoryStaging.Download(aQueue,
+                                               aCommandBuffer,
+                                               aFence,
+                                               HostBuffer,
+                                               WaterDebugLevelOffset,
+                                               Level[0],
+                                               WaterDebugLevelSize);
+ end;
  FillChar(BodiesData,SizeOf(TBodiesData),#0);
  if assigned(fWaterBodies) and assigned(fWaterBodies.fBuffer) then begin
   fPlanet.fVulkanDevice.MemoryStaging.Download(aQueue,
@@ -23113,6 +23276,8 @@ begin
   fPlanet.fWaterDebugWindowResult.OriginY:=(Texel div fPlanet.fWaterMapResolution)-(Size shr 1);
   fPlanet.fWaterDebugWindowResult.Size:=Size;
   fPlanet.fWaterDebugWindowResult.Columns:=Columns;
+  fPlanet.fWaterDebugWindowResult.Grounds:=Grounds;
+  fPlanet.fWaterDebugWindowResult.Level:=Level;
   fPlanet.fWaterDebugWindowResult.CountSlots:=fDebugWindowSlotCountSlots[aInFlightFrameIndex];
   fPlanet.fWaterDebugWindowResult.CountBodies:=fDebugWindowSlotCountBodies[aInFlightFrameIndex];
   fPlanet.fWaterDebugWindowResult.Header:=BodiesData.Header;
@@ -23135,7 +23300,11 @@ var Serial:TpvUInt32;
     BodiesBufferCopy:TVkBufferCopy;
     BufferMemoryBarriers:array[0..1] of TVkBufferMemoryBarrier;
     HostBuffer:TpvVulkanBuffer;
-    HasBodies:Boolean;
+    ImageCopies:array of TVkBufferImageCopy;
+    ImageMemoryBarrier:TVkImageMemoryBarrier;
+    LevelBufferCopies:array[0..1] of TVkBufferCopy;
+    GroundImage:TpvScene3DRendererMipmapImage2D;
+    HasBodies,HasGrounds:Boolean;
 begin
 
  fPlanet.fWaterDebugWindowLock.Acquire;
@@ -23161,7 +23330,7 @@ begin
  HostBuffer:=fPlanet.fData.fWaterDebugWindowHostBuffers[aInFlightFrameIndex];
  if not assigned(HostBuffer) then begin
   HostBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
-                                     (WaterDebugWindowMaxSize*WaterDebugWindowMaxSize*SizeOf(TpvFloat))+WaterDebugBodiesBufferSize,
+                                     WaterDebugLevelOffset+WaterDebugLevelSize,
                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                      fPlanet.fGlobalBufferSharingMode,
                                      fPlanet.fGlobalBufferQueueFamilyIndices,
@@ -23253,6 +23422,141 @@ begin
                                @BodiesBufferCopy);
  end;
 
+ // The ground beneath the columns along, from the same texels of the height map, when it has the water map's
+ // resolution: from its buffer where the simulation reads that one, otherwise from its image, but only while the
+ // simulation shares the queue with the rendering, which reads the image as well, since the copy changes its layout
+ HasGrounds:=false;
+ // The same image the simulation passes read, see their descriptor sets
+ if fPlanet.fUseHeightMapSmoothing and assigned(fPlanet.fData.fHeightMapSmoothedImage) then begin
+  GroundImage:=fPlanet.fData.fHeightMapSmoothedImage;
+ end else begin
+  GroundImage:=fPlanet.fData.fHeightMapImage;
+ end;
+ if (fPlanet.fHeightMapResolution=Resolution) and
+    (not fPlanet.fUsePlanetHeightMapBuffer) and
+    (not fPlanet.fUseConcurrentWaterHeightMapImage) and
+    assigned(GroundImage) then begin
+  HasGrounds:=true;
+  ImageCopies:=nil;
+  SetLength(ImageCopies,CountCopies);
+  for DX:=0 to CountCopies-1 do begin
+   TX:=(BufferCopies[DX].srcOffset div SizeOf(TpvFloat)) mod TpvUInt32(Resolution);
+   TY:=(BufferCopies[DX].srcOffset div SizeOf(TpvFloat)) div TpvUInt32(Resolution);
+   ImageCopies[DX]:=TVkBufferImageCopy.Create(BufferCopies[DX].dstOffset+WaterDebugGroundsOffset,
+                                              0,
+                                              0,
+                                              TVkImageSubresourceLayers.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,0,1),
+                                              TVkOffset3D.Create(TX,TY,0),
+                                              TVkExtent3D.Create(BufferCopies[DX].size div SizeOf(TpvFloat),1,1));
+  end;
+  ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                   TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   GroundImage.VulkanImage.Handle,
+                                                   TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    0,nil,
+                                    1,@ImageMemoryBarrier);
+  aCommandBuffer.CmdCopyImageToBuffer(GroundImage.VulkanImage.Handle,
+                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      HostBuffer.Handle,
+                                      CountCopies,
+                                      @ImageCopies[0]);
+  ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                   TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   GroundImage.VulkanImage.Handle,
+                                                   TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                    0,
+                                    0,nil,
+                                    0,nil,
+                                    1,@ImageMemoryBarrier);
+ end else if fPlanet.fUsePlanetHeightMapBuffer and
+             assigned(fPlanet.fData.fHeightMapBuffer) and
+             (fPlanet.fHeightMapResolution=Resolution) then begin
+  HasGrounds:=true;
+  BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         fPlanet.fData.fHeightMapBuffer.Handle,
+                                                         0,
+                                                         VK_WHOLE_SIZE);
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    1,@BufferMemoryBarriers[0],
+                                    0,nil);
+  for DX:=0 to CountCopies-1 do begin
+   inc(BufferCopies[DX].dstOffset,WaterDebugGroundsOffset);
+  end;
+  aCommandBuffer.CmdCopyBuffer(fPlanet.fData.fHeightMapBuffer.Handle,
+                               HostBuffer.Handle,
+                               CountCopies,
+                               @BufferCopies[0]);
+  BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         fPlanet.fData.fHeightMapBuffer.Handle,
+                                                         0,
+                                                         VK_WHOLE_SIZE);
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    1,@BufferMemoryBarriers[0],
+                                    0,nil);
+ end;
+ fDebugWindowSlotGrounds[aInFlightFrameIndex]:=HasGrounds;
+
+ // The header and the first body slots of the levelling along
+ if assigned(fLevelBuffer) then begin
+  BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         fLevelBuffer.Handle,
+                                                         0,
+                                                         VK_WHOLE_SIZE);
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    1,@BufferMemoryBarriers[0],
+                                    0,nil);
+  LevelBufferCopies[0]:=TVkBufferCopy.Create(0,WaterDebugLevelOffset,LevelHeaderSize*SizeOf(TpvUInt32));
+  LevelBufferCopies[1]:=TVkBufferCopy.Create((LevelHeaderSize+fWaterTiles.fCountTiles)*SizeOf(TpvUInt32),
+                                             WaterDebugLevelOffset+(LevelHeaderSize*SizeOf(TpvUInt32)),
+                                             WaterDebugLevelBodies*LevelBodySize*SizeOf(TpvUInt32));
+  aCommandBuffer.CmdCopyBuffer(fLevelBuffer.Handle,HostBuffer.Handle,2,@LevelBufferCopies[0]);
+  BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         fLevelBuffer.Handle,
+                                                         0,
+                                                         VK_WHOLE_SIZE);
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    1,@BufferMemoryBarriers[0],
+                                    0,nil);
+ end;
+
  // Host visibility of the copies, and the next writes of the source buffers ordered after these reads of them
  BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
@@ -23299,6 +23603,136 @@ begin
   fDebugWindowSlotCountSlots[aInFlightFrameIndex]:=0;
  end;
  fDebugWindowSlotCountBodies[aInFlightFrameIndex]:=fPushConstants.CountBodies;
+
+end;
+
+// Levelling of standing water, see planet_water_simulation_level.comp: the water of each still body in the tiles
+// computed in this frame is handed out anew so that it forms one level surface around the planet's centre, holding
+// exactly the water it held before. Recorded after the simulation steps of a frame in the tiled mode, on the current
+// water buffer, as a chain of dispatches of the one levelling pipeline, each stage on the blocks of the computed tiles
+// from the compute list, or one invocation per body slot. Everything stays on the GPU; the stages find out by
+// themselves when there are more computed tiles than the cell arrays have room for, and then do nothing.
+procedure TpvScene3DPlanet.TWaterSimulation.ExecuteLevelling(const aCommandBuffer:TpvVulkanCommandBuffer;const aDeltaTime:TpvDouble);
+var CurrentBufferIndex,Iteration:TpvSizeInt;
+    CellSize,Value:TpvFloat;
+    BufferMemoryBarrier:TVkBufferMemoryBarrier;
+    MemoryBarrier:TVkMemoryBarrier;
+ procedure SetHeaderFloat(const aIndex:TpvSizeInt;const aValue:TpvFloat);
+ begin
+  Value:=aValue;
+  fLevelHeader[aIndex]:=PpvUInt32(Pointer(@Value))^;
+ end;
+ procedure Dispatch(const aStage:TpvUInt32);
+ begin
+  fPushConstants.LevelStage:=aStage;
+  aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,
+                                  SizeOf(TPushConstants),
+                                  @fPushConstants);
+  if (aStage=LevelStageSolve) or (aStage=LevelStageStep) then begin
+   aCommandBuffer.CmdDispatch((LevelMaxBodies+255) shr 8,1,1);
+  end else begin
+   aCommandBuffer.CmdDispatchIndirect(fWaterTiles.fArgsBuffer.Handle,TWaterTiles.ArgsComputeOffset);
+  end;
+  // Each stage reads what the one before wrote, the last one writes the current water buffer for the passes after it
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    1,@MemoryBarrier,
+                                    0,nil,
+                                    0,nil);
+ end;
+begin
+
+ fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterLevelling',[0.5,0.5,0.5,1.0]);
+
+ // Average size of a cell of the equal area map, which is also the length of the pipes
+ CellSize:=(Sqrt(4.0*PI)*((fPushConstants.BottomRadius+fPushConstants.TopRadius)*0.5))/Max(1,fPlanet.fWaterMapResolution);
+
+ fLevelHeader[0]:=0; // Body slots handed out
+ fLevelHeader[1]:=fLevelMaxTiles;
+ fLevelHeader[2]:=LevelMaxBodies;
+ SetHeaderFloat(4,fPlanet.fWaterLevellingFilm);
+ SetHeaderFloat(5,fPlanet.fWaterLevellingSteep*CellSize);
+ SetHeaderFloat(6,fPlanet.fWaterLevellingRunning);
+ SetHeaderFloat(7,fPlanet.fWaterLevellingUneven);
+ SetHeaderFloat(8,fPlanet.fWaterLevellingMaxSpeed);
+ SetHeaderFloat(9,CellSize/Max(1e-12,fPushConstants.PipeLengthSquared));
+ // The part of the way towards the level per frame, from the levelling time as a time constant
+ if fPlanet.fWaterLevellingTime>1e-6 then begin
+  SetHeaderFloat(10,1.0-Exp(-Max(0.0,aDeltaTime)/fPlanet.fWaterLevellingTime));
+ end else begin
+  SetHeaderFloat(10,1.0);
+ end;
+ SetHeaderFloat(11,fPlanet.fWaterLevellingSnap);
+
+ // The previous frame's levelling read and wrote the buffer
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fLevelBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ aCommandBuffer.CmdUpdateBuffer(fLevelBuffer.Handle,0,SizeOf(fLevelHeader),@fLevelHeader);
+
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fLevelBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+
+ CurrentBufferIndex:=fPlanet.fData.fWaterBufferIndex and 1;
+
+ aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fLevelPipeline.Handle);
+
+ // All stages but the last read the current water buffer, which is the input buffer of its descriptor set
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      fPipelineLayout.Handle,
+                                      0,
+                                      1,
+                                      @fWaterDescriptorSets[CurrentBufferIndex].Handle,
+                                      0,
+                                      nil);
+
+ Dispatch(LevelStageInit);
+ Dispatch(LevelStageUnion);
+ Dispatch(LevelStageCompress);
+ Dispatch(LevelStageStats);
+ Dispatch(LevelStageSolve);
+ for Iteration:=1 to Max(0,fPlanet.fWaterLevellingIterations) do begin
+  Dispatch(LevelStageNewton);
+  Dispatch(LevelStageStep);
+ end;
+
+ // The last one writes every cell of the computed tiles into the other buffer of the pair, the output buffer of
+ // the same descriptor set, which becomes the current one then. The cells of the tiles that are not computed hold
+ // the same in both buffers anyway.
+ Dispatch(LevelStageApply);
+ fPlanet.fData.fWaterBufferIndex:=(fPlanet.fData.fWaterBufferIndex+1) and 1;
+
+ fPushConstants.LevelStage:=0;
+
+ fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
 end;
 
@@ -23950,6 +24384,12 @@ begin
 
   First:=false;
 
+ end;
+
+ // Levelling of standing water, once per frame with steps in the tiled mode, on the water of the last step, before
+ // the passes that derive the maps for the rendering from it
+ if TilesStepping and fPlanet.fWaterLevelling and (fStepsThisFrame>StepsBefore) and assigned(fLevelPipeline) then begin
+  ExecuteLevelling(aCommandBuffer,aDeltaTime);
  end;
 
  // Water ripple subsystem: it must also step when the pipe model above has settled and its substep loop is
@@ -40707,6 +41147,15 @@ begin
 
  fWaterSimulationTiles:=false; // Whole map stepping by default, switched live or via JSON "water"."simulation"."tiles"
  fWaterSimulationTileFlowActivity:=1.0;
+ fWaterLevelling:=true;
+ fWaterLevellingFilm:=0.01;
+ fWaterLevellingSteep:=0.2;
+ fWaterLevellingRunning:=0.4;
+ fWaterLevellingUneven:=0.1;
+ fWaterLevellingMaxSpeed:=0.02;
+ fWaterLevellingIterations:=3;
+ fWaterLevellingTime:=1.0;
+ fWaterLevellingSnap:=0.005;
  fWaterBodiesEnabled:=true;
  fWaterBodyRampInTime:=0.4;
  fWaterBodyRampOutTime:=1.0/6.0;
@@ -46266,6 +46715,15 @@ begin
    fWaterSimulationMetricCompensation:=TPasJSON.GetBoolean(JSONSimulationObject.Properties['metriccompensation'],fWaterSimulationMetricCompensation);
    fWaterSimulationTiles:=TPasJSON.GetBoolean(JSONSimulationObject.Properties['tiles'],fWaterSimulationTiles);
    fWaterSimulationTileFlowActivity:=TPasJSON.GetNumber(JSONSimulationObject.Properties['tileflowactivity'],fWaterSimulationTileFlowActivity);
+   fWaterLevelling:=TPasJSON.GetBoolean(JSONSimulationObject.Properties['level'],fWaterLevelling);
+   fWaterLevellingFilm:=TPasJSON.GetNumber(JSONSimulationObject.Properties['levelfilm'],fWaterLevellingFilm);
+   fWaterLevellingSteep:=TPasJSON.GetNumber(JSONSimulationObject.Properties['levelsteep'],fWaterLevellingSteep);
+   fWaterLevellingRunning:=TPasJSON.GetNumber(JSONSimulationObject.Properties['levelrunning'],fWaterLevellingRunning);
+   fWaterLevellingUneven:=TPasJSON.GetNumber(JSONSimulationObject.Properties['leveluneven'],fWaterLevellingUneven);
+   fWaterLevellingMaxSpeed:=TPasJSON.GetNumber(JSONSimulationObject.Properties['levelmaxspeed'],fWaterLevellingMaxSpeed);
+   fWaterLevellingIterations:=Round(TPasJSON.GetNumber(JSONSimulationObject.Properties['leveliterations'],fWaterLevellingIterations));
+   fWaterLevellingTime:=TPasJSON.GetNumber(JSONSimulationObject.Properties['leveltime'],fWaterLevellingTime);
+   fWaterLevellingSnap:=TPasJSON.GetNumber(JSONSimulationObject.Properties['levelsnap'],fWaterLevellingSnap);
    fWaterBodiesEnabled:=TPasJSON.GetBoolean(JSONSimulationObject.Properties['bodies'],fWaterBodiesEnabled);
    fWaterBodyRampInTime:=TPasJSON.GetNumber(JSONSimulationObject.Properties['bodyrampintime'],fWaterBodyRampInTime);
    fWaterBodyRampOutTime:=TPasJSON.GetNumber(JSONSimulationObject.Properties['bodyrampouttime'],fWaterBodyRampOutTime);
