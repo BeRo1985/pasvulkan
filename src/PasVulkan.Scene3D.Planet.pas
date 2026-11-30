@@ -2105,6 +2105,9 @@ type TpvScene3DPlanets=class;
                     LevelBakeFullBakesAfterChange=8;
                     // Levelling of standing water, see ExecuteLevelling and planet_water_simulation_level.comp, whose
                     // header and body slot layouts these have to match
+                    // Share of the way from the bottom to the top radius at which the mean cell size is taken, the
+                    // radius where the water mostly lies (70 + 30 * 0.3725 = 81.175 m on a planet from 70 to 100 m)
+                    CellRadiusShare=0.3725;
                     LevelHeaderSize=16; // Words
                     LevelBodySize=16; // Words per body slot
                     LevelMaxBodies=4096; // Body slots, bodies beyond them are not levelled in that frame
@@ -23717,8 +23720,8 @@ begin
 
  fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterLevelling',[0.5,0.5,0.5,1.0]);
 
- // Average size of a cell of the equal area map, which is also the length of the pipes
- CellSize:=(Sqrt(4.0*PI)*((fPushConstants.BottomRadius+fPushConstants.TopRadius)*0.5))/Max(1,fPlanet.fWaterMapResolution);
+ // Mean size of a cell of the equal area map, see the water simulation's push constants
+ CellSize:=fPushConstants.CellSize;
 
  fLevelHeader[0]:=0; // Body slots handed out
  fLevelHeader[1]:=fLevelMaxTiles;
@@ -24090,7 +24093,9 @@ begin
  end else begin
   fPushConstants.FlowActivity:=0.0;
  end;
- fPushConstants.CellSize:=(Sqrt(4.0*PI)*((fPushConstants.BottomRadius+fPushConstants.TopRadius)*0.5))/Max(1,fPlanet.fWaterMapResolution);
+ // Mean edge length of a cell of the equal area map, sqrt(4 pi) r / N, at the radius where the water mostly lies,
+ // CellRadiusShare of the way from the bottom to the top radius
+ fPushConstants.CellSize:=(Sqrt(4.0*PI)*(fPushConstants.BottomRadius+((fPushConstants.TopRadius-fPushConstants.BottomRadius)*CellRadiusShare)))/Max(1,fPlanet.fWaterMapResolution);
  if TilesStepping then begin
   fPushConstants.TileMode:=1;
  end else begin
@@ -24750,7 +24755,7 @@ begin
   end;
   // The cell edge of the equal area map, sqrt(4 pi) r / N, at the middle of the terrain height range, which is where
   // the water lies; off by a few percent at the lowest and highest ground
-  fFlowDownsamplePushConstants.FluxScale:=((3.5449077018*(fPlanet.fBottomRadius+fPlanet.fTopRadius)*0.5)/Max(1,fPlanet.fWaterMapResolution))/Max(1e-12,fPushConstants.PipeLengthSquared);
+  fFlowDownsamplePushConstants.FluxScale:=fPushConstants.CellSize/Max(1e-12,fPushConstants.PipeLengthSquared);
   // The current flows as they are where they are computed. With tiles, water that is not computed shows no current
   // at once. Without tiles the current fades out linearly over 0.83 s once the whole water has fallen asleep.
   fFlowDownsamplePushConstants.LiveBlend:=1.0;
