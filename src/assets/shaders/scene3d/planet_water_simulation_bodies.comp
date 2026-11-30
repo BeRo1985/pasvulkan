@@ -1,0 +1,79 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Bodies in the water, see planet_water_bodies.glsl. Runs once per frame before the simulation steps, with one
+// invocation per body slot, and writes the state the outflow pass reads: the water level beside the body and the
+// weight of its displacement.
+//
+// The level is never measured beneath the body: there the water level contains the body itself, and fed back that
+// way its share would grow by itself and the water would never come to rest. It is measured beside the body
+// instead, in a fixed direction, and beneath it only where the water beside it is too shallow.
+//
+// The displacement weight ramps in while the body is in the water and out again when it has left or is about to
+// disappear. Taken in one step, the displacement of a body that falls in gives a hard blow shaped like a cross.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_GOOGLE_include_directive : enable
+
+/* clang-format off */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in; // WATER_BODIES_MAX
+
+#include "planet_water_simulation.glsl"
+
+/* clang-format on */
+
+// Water level at a unit direction as a radius in metres, or 0 where there are less than 5 mm of water
+float getWaterLevelAt(const in vec3 direction){
+  const int resolution = int(pushConstants.waterHeightMapResolution);
+  const ivec2 texel = clamp(ivec2(octPlanetUnsignedEncode(direction) * float(resolution)), ivec2(0), ivec2(resolution - 1));
+  const uint index = (uint(texel.y) * uint(resolution)) + uint(texel.x);
+  const float column = inWaterHeightMap.values[index];
+  return (column > 0.005) ? (readWaterSimulationTerrainRadius(texel, index) + column) : 0.0;
+}
+
+void main(){
+
+  const uint bodyIndex = gl_LocalInvocationIndex;
+  if(bodyIndex >= min(pushConstants.countBodies, uint(WATER_BODIES_MAX))){
+    return;
+  }
+
+  const vec4 positionRadius = waterBodies.bodyPositionRadius[bodyIndex];
+  const vec4 shape = waterBodies.bodyShape[bodyIndex];
+  const float bodyDistance = length(positionRadius.xyz);
+  if((positionRadius.w <= 0.0) || (bodyDistance < 1e-3)){
+    waterBodies.bodyState[bodyIndex] = vec4(0.0);
+    return;
+  }
+
+  // A new body in the slot starts from nothing
+  vec4 state = (shape.z > 0.5) ? vec4(0.0) : waterBodies.bodyState[bodyIndex];
+
+  // Beside the body, header.w body radii away from its centre, in a direction fixed in planet space
+  const vec3 normal = positionRadius.xyz / bodyDistance;
+  vec3 tangent = cross(normal, vec3(0.31, 0.83, 0.46));
+  tangent = (dot(tangent, tangent) > 1e-8) ? normalize(tangent) : normalize(cross(normal, vec3(0.0, 0.0, 1.0)));
+  const vec3 side = normalize(normal + (tangent * ((positionRadius.w * waterBodies.header.w) / bodyDistance)));
+  float level = getWaterLevelAt(side);
+  if(level <= 0.0){
+    level = getWaterLevelAt(normal);
+  }
+
+  // In the water means: its lowest point lies below the level. A body that fades out counts as gone already.
+  const bool inWater = (shape.w < 0.5) && (level > 0.0) && ((bodyDistance - shape.x) < level);
+  const float deltaTime = waterBodies.header.x;
+  state.y = inWater ? min(1.0, state.y + (deltaTime * waterBodies.header.y)) : max(0.0, state.y - (deltaTime * waterBodies.header.z));
+
+  // Where no water is seen any more, the last level stays, so that the body leaves the water the way it came in
+  if(level > 0.0){
+    state.x = level;
+  }
+
+  waterBodies.bodyState[bodyIndex] = state;
+
+}

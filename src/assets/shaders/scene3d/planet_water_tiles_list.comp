@@ -1,0 +1,87 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Tiled water simulation, second pass of a tile frame: builds the tile lists. See planet_water_tiles.glsl.
+//
+// One invocation per tile. A tile is computed when it or one of its eight neighbours is awake, the neighbours taken
+// across the seams of the octahedral map with the same mirroring as texels. Computed tiles go into the compute
+// list, tiles that were computed in the previous frame and are not any more go into the leave list, and both into
+// the update list. The counters in the header are cleared by the CPU side right before this pass.
+//
+// A tile that leaves also gets its per workgroup activity maxima cleared. The water height pass only writes them for
+// computed tiles, so otherwise the last value would stand there for good, and the reduction for the global settle
+// detection and the water activity map read every slot.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+
+/* clang-format off */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+  uint tileResolution; // Tiles per axis
+  uint workGroupResolution; // Workgroups of 16x16 texels per axis of the water height pass, the grid of its maxima
+} pushConstants;
+
+layout(set = 0, binding = 0, std430) buffer TileStates {
+  uint values[]; // countTiles awake/calm words (read only here), then countTiles computed flags (written here)
+} tileStates;
+
+layout(set = 0, binding = 1, std430) buffer TileLists {
+  uint values[]; // Header of four counters, then the compute, leave and update lists
+} tileLists;
+
+layout(set = 0, binding = 2, std430) writeonly buffer MaxHeightDifferences {
+  uint values[]; // Per workgroup maxima of the water height pass, as float bits
+} maxHeightDifferences;
+
+/* clang-format on */
+
+#include "octahedral.glsl"
+#include "planet_water_tiles.glsl"
+
+void main(){
+
+  const uint tileIndex = gl_GlobalInvocationID.x;
+  const uint tileResolution = pushConstants.tileResolution;
+  const uint countTiles = tileResolution * tileResolution;
+  if(tileIndex >= countTiles){
+    return;
+  }
+
+  const ivec2 tileXY = ivec2(int(tileIndex % tileResolution), int(tileIndex / tileResolution));
+
+  bool computed = false;
+  for(int offsetY = -1; offsetY <= 1; offsetY++){
+    for(int offsetX = -1; offsetX <= 1; offsetX++){
+      const ivec2 neighbourXY = wrapOctahedralTexelCoordinates(tileXY + ivec2(offsetX, offsetY), ivec2(int(tileResolution)));
+      if((tileStates.values[(uint(neighbourXY.y) * tileResolution) + uint(neighbourXY.x)] & WATER_TILE_STATE_AWAKE) != 0u){
+        computed = true;
+      }
+    }
+  }
+
+  const bool previouslyComputed = tileStates.values[countTiles + tileIndex] != 0u;
+
+  if(computed){
+    tileLists.values[waterTileListOffset(WATER_TILE_LIST_COMPUTE, countTiles) + atomicAdd(tileLists.values[WATER_TILE_LIST_COMPUTE], 1u)] = tileIndex;
+  }else if(previouslyComputed){
+    tileLists.values[waterTileListOffset(WATER_TILE_LIST_LEAVE, countTiles) + atomicAdd(tileLists.values[WATER_TILE_LIST_LEAVE], 1u)] = tileIndex;
+    const uint workGroupResolution = pushConstants.workGroupResolution;
+    for(uint blockIndex = 0u; blockIndex < WATER_TILE_BLOCKS; blockIndex++){
+      const uvec2 workGroup = uvec2(waterTileBlockOrigin(tileIndex, blockIndex, tileResolution) / WATER_TILE_BLOCK_SIZE);
+      if(all(lessThan(workGroup, uvec2(workGroupResolution)))){
+        maxHeightDifferences.values[(workGroup.y * workGroupResolution) + workGroup.x] = 0u;
+      }
+    }
+  }
+  if(computed || previouslyComputed){
+    tileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + atomicAdd(tileLists.values[WATER_TILE_LIST_UPDATE], 1u)] = tileIndex;
+  }
+
+  tileStates.values[countTiles + tileIndex] = computed ? 1u : 0u;
+
+}

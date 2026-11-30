@@ -58,10 +58,23 @@ vec2 applyOctaCheckerboardFlip(vec2 v, ivec2 fromXY, ivec2 toXY){
 
 void main(){
 
+  // Origin of this workgroup's block in map coordinates, from the dispatch grid in the whole map mode and from the
+  // compute list in the tiled mode, and the block's slot in the per workgroup maxima, which keep their layout in
+  // both modes.
+  ivec2 blockOrigin;
+  uint maximumSlot;
+  if(pushConstants.tileMode != 0u){
+    blockOrigin = waterTileComputeBlockOrigin();
+    maximumSlot = (uint(blockOrigin.y / WORKGROUP_SIZE) * ((pushConstants.waterHeightMapResolution + 15u) >> 4u)) + uint(blockOrigin.x / WORKGROUP_SIZE);
+  }else{
+    blockOrigin = ivec2(gl_WorkGroupID.xy) * WORKGROUP_SIZE;
+    maximumSlot = (gl_WorkGroupID.y * gl_NumWorkGroups.x) + gl_WorkGroupID.x;
+  }
+
   if(pushConstants.frameIndex != 0){
 
     const ivec2 localPos = ivec2(gl_LocalInvocationID.xy);
-    const ivec2 tileOrigin = (ivec2(gl_WorkGroupID.xy) * WORKGROUP_SIZE) - ivec2(1, 1);
+    const ivec2 tileOrigin = blockOrigin - ivec2(1, 1);
       
     const int dimension = WORKGROUP_SIZE + 2;
     const int totalElements = dimension * dimension;
@@ -81,7 +94,7 @@ void main(){
   memoryBarrierShared();
   barrier();
 
-  const uvec2 position = uvec2(gl_GlobalInvocationID.xy);
+  const uvec2 position = uvec2(blockOrigin + ivec2(gl_LocalInvocationID.xy));
 
   bool inBounds = all(lessThan(position, uvec2(pushConstants.waterHeightMapResolution)));
 
@@ -135,11 +148,32 @@ void main(){
       const float flowDivergence = ((totalInflow - totalOutflow) * pushConstants.deltaTime) / pushConstants.pipeLengthSquared;
 #else
       // Traditional inflow/outflow calculation
-      const float totalInFlow = dot(vec4(waterFlowMap.values[flowMapIndex]), vec4(1.0));
-      const float totalOutFlow = sharedFlowMapValues[gl_LocalInvocationID.y + 1][gl_LocalInvocationID.x + 2].z + // ivec2( 1,  0)
-                                 sharedFlowMapValues[gl_LocalInvocationID.y + 2][gl_LocalInvocationID.x + 1].w + // ivec2( 0,  1)
-                                 sharedFlowMapValues[gl_LocalInvocationID.y + 1][gl_LocalInvocationID.x + 0].x + // ivec2(-1,  0)
-                                 sharedFlowMapValues[gl_LocalInvocationID.y + 0][gl_LocalInvocationID.x + 1].y;  // ivec2( 0, -1)
+      const vec4 ownOutFlow = vec4(waterFlowMap.values[flowMapIndex]);
+      const float totalInFlow = dot(ownOutFlow, vec4(1.0));
+      vec4 neighbourInFlows = vec4(sharedFlowMapValues[gl_LocalInvocationID.y + 1][gl_LocalInvocationID.x + 2].z,  // ivec2( 1,  0)
+                                   sharedFlowMapValues[gl_LocalInvocationID.y + 2][gl_LocalInvocationID.x + 1].w,  // ivec2( 0,  1)
+                                   sharedFlowMapValues[gl_LocalInvocationID.y + 1][gl_LocalInvocationID.x + 0].x,  // ivec2(-1,  0)
+                                   sharedFlowMapValues[gl_LocalInvocationID.y + 0][gl_LocalInvocationID.x + 1].y); // ivec2( 0, -1)
+      // Tiled mode: a neighbour in a tile that is not computed gives nothing, its flow is frozen with its tile. Only a
+      // cell at the edge of its tile or of the map can have such a neighbour; the far edge of the map is not a tile
+      // edge when the resolution is not a multiple of the tile size.
+      if(pushConstants.tileMode != 0u){
+        const ivec2 positionInTile = ivec2(position) & ivec2(WATER_TILE_SIZE - 1);
+        const int lastTexel = int(pushConstants.waterHeightMapResolution) - 1;
+        if(((positionInTile.x == (WATER_TILE_SIZE - 1)) || (int(position.x) == lastTexel)) && !waterTileComputedAt(ivec2(position) + ivec2(1, 0))){
+          neighbourInFlows.x = 0.0;
+        }
+        if(((positionInTile.y == (WATER_TILE_SIZE - 1)) || (int(position.y) == lastTexel)) && !waterTileComputedAt(ivec2(position) + ivec2(0, 1))){
+          neighbourInFlows.y = 0.0;
+        }
+        if((positionInTile.x == 0) && !waterTileComputedAt(ivec2(position) + ivec2(-1, 0))){
+          neighbourInFlows.z = 0.0;
+        }
+        if((positionInTile.y == 0) && !waterTileComputedAt(ivec2(position) + ivec2(0, -1))){
+          neighbourInFlows.w = 0.0;
+        }
+      }
+      const float totalOutFlow = neighbourInFlows.x + neighbourInFlows.y + neighbourInFlows.z + neighbourInFlows.w;
       // Metric aware compensation: divide the volume change by the baked relative cell area, so a
       // larger distorted cell needs proportionally more volume for the same height change. With the equal area
       // planet mapping this factor stays close to one; it becomes significant only for a non equal area mapping.
@@ -173,6 +207,16 @@ void main(){
       // Calculate the absolute height differences
       sharedHeightDifferences[gl_LocalInvocationIndex] = abs(inWaterHeight - waterOutHeight);
 
+#ifndef USE_COMPACT_FLOW
+      // Tiled mode: the water running through the cell counts as movement as well, not only the change of its
+      // height. A steady current changes no height, and tiles judged by height alone fall asleep under a running
+      // river, wall it in and dam it up.
+      if((pushConstants.tileMode != 0u) && (pushConstants.tileFlowActivity > 0.0)){
+        sharedHeightDifferences[gl_LocalInvocationIndex] = max(sharedHeightDifferences[gl_LocalInvocationIndex],
+                                                               (((abs(ownOutFlow.x - ownOutFlow.z) + abs(ownOutFlow.y - ownOutFlow.w)) * pushConstants.deltaTime) / pushConstants.pipeLengthSquared) * pushConstants.tileFlowActivity);
+      }
+#endif
+
     }
 
     outWaterHeightMap.values[heightMapIndex] = _float(waterOutHeight);
@@ -198,7 +242,9 @@ void main(){
   memoryBarrierShared();
   barrier();
 
-  if(gl_LocalInvocationIndex == 0){
+  // A tile at the far edge of a map whose resolution is not a multiple of the tile size can have blocks wholly
+  // outside the map, which have no slot of their own. The whole map mode never dispatches such a block.
+  if((gl_LocalInvocationIndex == 0) && all(lessThan(blockOrigin, ivec2(int(pushConstants.waterHeightMapResolution))))){
     float workGroupMaxDifference = 0.0;
     for(uint subgroupIndex = 0u; subgroupIndex < gl_NumSubgroups; subgroupIndex++){
       workGroupMaxDifference = max(workGroupMaxDifference, sharedSubgroupMaxDifferences[subgroupIndex]);
@@ -207,7 +253,7 @@ void main(){
     // writes a distinct slot, so there is no contention at all; planet_water_maxabsdiff_reduce.comp then folds the whole
     // per workgroup array down to the single global maximum in two cheap passes. This replaces the former single address
     // atomicMax that serialized all workgroups on one cache line and dominated the water simulation cost.
-    waterMaxHeightDifference.values[(gl_WorkGroupID.y * gl_NumWorkGroups.x) + gl_WorkGroupID.x] = floatBitsToUint(workGroupMaxDifference);
+    waterMaxHeightDifference.values[maximumSlot] = floatBitsToUint(workGroupMaxDifference);
   }
 
 }

@@ -1,0 +1,50 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Tiled water simulation: copies the water column of the tiles that leave the computed region from the current
+// buffer into the other one of the ping-pong pair. See planet_water_tiles.glsl.
+//
+// A tile that is not computed is written by neither pass, so its two buffers must hold the same column, otherwise
+// the interpolation between them and the next step after waking up would see an older state in one of them. The
+// copy runs once, in the first step of the frame in which the tile leaves; from then on neither buffer changes.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+
+/* clang-format off */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+  uint waterHeightMapResolution;
+  uint tileResolution;
+} pushConstants;
+
+layout(set = 0, binding = 0, std430) readonly buffer TileLists {
+  uint values[];
+} tileLists;
+
+layout(set = 0, binding = 1, std430) readonly buffer InWaterHeightMap {
+  float values[];
+} inWaterHeightMap;
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutWaterHeightMap {
+  float values[];
+} outWaterHeightMap;
+
+/* clang-format on */
+
+#include "octahedral.glsl"
+#include "planet_water_tiles.glsl"
+
+void main(){
+  const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+  const uint tileIndex = tileLists.values[waterTileListOffset(WATER_TILE_LIST_LEAVE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
+  const ivec2 position = waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy);
+  if(all(lessThan(position, ivec2(int(pushConstants.waterHeightMapResolution))))){
+    const uint index = (uint(position.y) * pushConstants.waterHeightMapResolution) + uint(position.x);
+    outWaterHeightMap.values[index] = inWaterHeightMap.values[index];
+  }
+}

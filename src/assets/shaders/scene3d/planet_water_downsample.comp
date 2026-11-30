@@ -19,11 +19,21 @@ layout(set = 0, binding = 1) buffer DestinationBuffer {
 layout(push_constant) uniform PushConstants {
   int waterMapResolution;
   int targetMipMapLevel;
+  int tileMode; // 0 = whole map, 1 = the blocks of the tiles in the update list (indirect dispatch), see planet_water_tiles.glsl
+  int tileResolution; // Tiles per axis
 } pushConstants;
+
+// Tile lists of the tiled mode, only read when pushConstants.tileMode is not zero
+layout(set = 0, binding = 2, std430) readonly buffer WaterTileLists {
+  uint values[];
+} waterTileLists;
 
 shared float sharedHeights[8 * 8];
 
 /* clang-format on */
+
+#include "octahedral.glsl"
+#include "planet_water_tiles.glsl"
 
 float reduceOp(const in float a, const in float b){
   return (a + b) * 0.5;
@@ -33,7 +43,17 @@ void main() {
 
   // Downsample towards pushConstants.targetMipMapLevel to destinationBuffer.
 
-  ivec2 invocationPosition = ivec2(gl_GlobalInvocationID.xy);
+  // One workgroup covers a block of 16x16 source texels. The tiled mode takes the blocks of the tiles in the update
+  // list, the computed ones and the ones that just left; the mini map texels of all other tiles stay as they are,
+  // since their water did not change.
+  ivec2 invocationPosition;
+  if(pushConstants.tileMode != 0){
+    const uint countTiles = uint(pushConstants.tileResolution * pushConstants.tileResolution);
+    const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
+    invocationPosition = (waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, uint(pushConstants.tileResolution)) >> 1) + ivec2(gl_LocalInvocationID.xy);
+  }else{
+    invocationPosition = ivec2(gl_GlobalInvocationID.xy);
+  }
               
   ivec2 sourceSize = ivec2(pushConstants.waterMapResolution);
 

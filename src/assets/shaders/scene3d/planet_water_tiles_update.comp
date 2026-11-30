@@ -1,0 +1,110 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Tiled water simulation, first pass of a tile frame: decides which tiles are awake. See planet_water_tiles.glsl.
+//
+// One invocation per tile. A tile computed in the previous tile frame has fresh activity values in the per
+// workgroup maxima of the water height pass, sixteen of them per tile. Reaching the settle threshold wakes it, a
+// tile already awake counts calm steps and falls asleep once it has seen the settle step count of them in a row.
+// Wake requests from the CPU (brush strokes, terrain edits, bodies in the water) wake every tile they reach.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+
+/* clang-format off */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+  uint tileResolution; // Tiles per axis
+  uint workGroupResolution; // Blocks per axis of the per workgroup maxima grid
+  uint stepsSinceLastUpdate; // Simulation steps run since the previous tile frame, 0 = no fresh activity values
+  uint settleSteps; // Calm steps in a row after which an awake tile falls asleep
+  float settleThreshold; // Activity (metres per step) at or above which a tile counts as moving
+  float tileAngularRadius; // Bounding angle of a tile around the direction of its centre
+  uint countWakes; // Wake requests in the wake buffer
+  uint wakeAll; // Non-zero wakes every tile
+} pushConstants;
+
+layout(set = 0, binding = 0, std430) buffer TileStates {
+  uint values[]; // countTiles awake/calm words, then countTiles computed flags
+} tileStates;
+
+layout(set = 0, binding = 1, std430) readonly buffer MaxHeightDifferences {
+  uint values[]; // floatBitsToUint of the per workgroup activity maxima of the last simulation step
+} maxHeightDifferences;
+
+layout(set = 0, binding = 2, std430) readonly buffer Wakes {
+  vec4 values[]; // xyz = unit direction in planet space, w = angular radius
+} wakes;
+
+/* clang-format on */
+
+#include "octahedral.glsl"
+#include "planet_water_tiles.glsl"
+
+void main(){
+
+  const uint tileIndex = gl_GlobalInvocationID.x;
+  const uint tileResolution = pushConstants.tileResolution;
+  const uint countTiles = tileResolution * tileResolution;
+  if(tileIndex >= countTiles){
+    return;
+  }
+
+  const ivec2 tileXY = ivec2(int(tileIndex % tileResolution), int(tileIndex / tileResolution));
+
+  const uint state = tileStates.values[tileIndex];
+  bool awake = (state & WATER_TILE_STATE_AWAKE) != 0u;
+  uint calmSteps = state >> WATER_TILE_STATE_CALM_SHIFT;
+
+  // Only a tile which was computed has activity values of its own, the slots of the others are left from the
+  // last time they were computed.
+  if((tileStates.values[countTiles + tileIndex] != 0u) && (pushConstants.stepsSinceLastUpdate > 0u)){
+    const int workGroupResolution = int(pushConstants.workGroupResolution);
+    float activity = 0.0;
+    for(int blockY = 0; blockY < WATER_TILE_BLOCKS_PER_SIDE; blockY++){
+      for(int blockX = 0; blockX < WATER_TILE_BLOCKS_PER_SIDE; blockX++){
+        const ivec2 workGroupXY = (tileXY * WATER_TILE_BLOCKS_PER_SIDE) + ivec2(blockX, blockY);
+        if(all(lessThan(workGroupXY, ivec2(workGroupResolution)))){
+          activity = max(activity, uintBitsToFloat(maxHeightDifferences.values[(workGroupXY.y * workGroupResolution) + workGroupXY.x]));
+        }
+      }
+    }
+    if(activity >= pushConstants.settleThreshold){
+      awake = true;
+      calmSteps = 0u;
+    }else if(awake){
+      calmSteps = min(calmSteps + pushConstants.stepsSinceLastUpdate, 0xffffu);
+      if(calmSteps >= pushConstants.settleSteps){
+        awake = false;
+        calmSteps = 0u;
+      }
+    }
+  }
+
+  if(pushConstants.wakeAll != 0u){
+    awake = true;
+    calmSteps = 0u;
+  }else if(pushConstants.countWakes > 0u){
+    // Centre of the tile's part of the map. The tile grid overhangs the map when its resolution is not a multiple of
+    // the tile size, so the centre is taken in texels and clamped to the map, whose resolution the workgroup grid
+    // gives to within one block, well inside the margin of the tile's bounding angle.
+    const float mapResolution = float(pushConstants.workGroupResolution * uint(WATER_TILE_BLOCK_SIZE));
+    const vec2 tileCenter = clamp(((vec2(tileXY) + vec2(0.5)) * float(WATER_TILE_SIZE)) / mapResolution, vec2(0.0), vec2(1.0));
+    const vec3 tileDirection = octPlanetUnsignedDecode(tileCenter);
+    for(uint wakeIndex = 0u; wakeIndex < pushConstants.countWakes; wakeIndex++){
+      const vec4 wake = wakes.values[wakeIndex];
+      if(dot(tileDirection, wake.xyz) >= cos(min(wake.w + pushConstants.tileAngularRadius, 3.14159265358979))){
+        awake = true;
+        calmSteps = 0u;
+        break;
+      }
+    }
+  }
+
+  tileStates.values[tileIndex] = (awake ? WATER_TILE_STATE_AWAKE : 0u) | (calmSteps << WATER_TILE_STATE_CALM_SHIFT);
+
+}

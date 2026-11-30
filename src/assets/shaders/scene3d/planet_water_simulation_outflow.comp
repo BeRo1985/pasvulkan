@@ -28,22 +28,65 @@ layout(local_size_x = WORKGROUP_SIZE, local_size_y = WORKGROUP_SIZE, local_size_
 
 #include "planet_water_simulation.glsl"
 
-vec2 readHeight(ivec2 p){
+// Bodies in the water, see planet_water_bodies.glsl. The bodies whose reach overlaps a workgroup's window of cells
+// are collected once per workgroup, so that its cells only go through those, which are none almost everywhere.
+shared uint sharedCountBodies;
+shared uint sharedBodyIndices[WATER_BODIES_MAX];
+
+#define WATER_BODIES_NONE 0u // readHeight leaves the bodies out
+#define WATER_BODIES_SHARED 1u // readHeight takes the bodies the workgroup collected
+#define WATER_BODIES_ALL 2u // readHeight takes every body
+
+// Whether a body can reach into the window of cells a workgroup reads, whose first cell lies at windowOrigin in map
+// coordinates. A window reaching across the edge of the map holds cells from across a seam, which its centre does
+// not stand for, so there every body counts. Otherwise the window and the body are taken as cones around their
+// centre directions: the window's half angle generously from the mean angle of a texel of the equal area map, whose
+// cells are sheared towards the seams.
+bool waterBodyMayReachWindow(const in uint bodyIndex, const in ivec2 windowOrigin){
+  const vec4 positionRadius = waterBodies.bodyPositionRadius[bodyIndex];
+  if((positionRadius.w <= 0.0) || (waterBodies.bodyState[bodyIndex].y <= 0.0)){
+    return false;
+  }
+  const int resolution = int(pushConstants.waterHeightMapResolution);
+  const int windowSize = WORKGROUP_SIZE + 2;
+  if(any(lessThan(windowOrigin, ivec2(0))) || any(greaterThan(windowOrigin + ivec2(windowSize - 1), ivec2(resolution - 1)))){
+    return true;
+  }
+  const vec3 windowDirection = normalize(octPlanetUnsignedDecode((vec2(windowOrigin) + vec2(float(windowSize) * 0.5)) * texelSize));
+  const float windowAngle = float(windowSize) * 1.5 * (3.5449077018 / float(resolution)); // sqrt(4 pi) / resolution = mean texel angle
+  const float bodyDistance = max(length(positionRadius.xyz), 1e-6);
+  const float bodyAngle = asin(clamp(positionRadius.w / bodyDistance, 0.0, 1.0));
+  return dot(windowDirection, positionRadius.xyz / bodyDistance) >= cos(min(windowAngle + bodyAngle, 3.14159265359));
+}
+
+// How far the bodies raise the ground of the cell at p (inside the map) for the water, the largest of them counting
+float getWaterBodiesObstacle(const in ivec2 p, const in float groundRadius, const in uint bodyMode){
+  float obstacle = 0.0;
+  if((bodyMode == WATER_BODIES_SHARED) && (sharedCountBodies == 0u)){
+    return obstacle;
+  }
+  const vec3 direction = normalize(octPlanetUnsignedDecode(vec2(p) * texelSize));
+  if(bodyMode == WATER_BODIES_SHARED){
+    for(uint index = 0u; index < sharedCountBodies; index++){
+      obstacle = max(obstacle, getWaterBodyObstacle(sharedBodyIndices[index], direction, groundRadius));
+    }
+  }else{
+    const uint countBodies = min(pushConstants.countBodies, uint(WATER_BODIES_MAX));
+    for(uint index = 0u; index < countBodies; index++){
+      obstacle = max(obstacle, getWaterBodyObstacle(index, direction, groundRadius));
+    }
+  }
+  return obstacle;
+}
+
+// Ground and water column of a cell, the ground raised by the bodies in the water as bodyMode says
+vec2 readHeight(ivec2 p, const in uint bodyMode){
   p = clamp(wrapOctahedralTexelCoordinates(p, ivec2(pushConstants.waterHeightMapResolution)), ivec2(0), ivec2(pushConstants.waterHeightMapResolution - 1));
   uint index = (uint(p.y) * pushConstants.waterHeightMapResolution) + uint(p.x);
-  const float planetHeight = mix(
-    pushConstants.bottomRadius,
-    pushConstants.topRadius,
-#ifdef USE_HEIGHTMAP_BUFFER
-    // When using the height map buffer, we can just use the index directly, since in this case the height map has the same resolution as
-    // the water height map as fixed constraint for to avoid the need for interpolation.
-    inPlanetHeightMap.values[index]
-#else
-    (pushConstants.planetHeightMapResolution == pushConstants.waterHeightMapResolution) 
-      ? texelFetch(uPlanetHeightmap, ivec2(p), 0).x // When the planet height map resolution is the same as the water height map resolution, we can just use texelFetch.
-      : texturePlanetOctahedralMap(uPlanetHeightmap, (vec2(p) + vec2(0.5)) * texelSize).x // Otherwise we need to use interpolation.
-#endif
-  );
+  float planetHeight = readWaterSimulationTerrainRadius(p, index);
+  if(bodyMode != WATER_BODIES_NONE){
+    planetHeight += getWaterBodiesObstacle(p, planetHeight, bodyMode);
+  }
   const float waterHeight = inWaterHeightMap.values[index];
   // Carefully adjust the planet height to include spherical elevation differences and properly computing height differences between the center point 
   // and its neighbors for to effectively account for the sphere's curvature of spherical planet geometry in the simulation.
@@ -57,21 +100,148 @@ vec2 readHeight(ivec2 p){
 
 shared vec2 sharedHeights[WORKGROUP_SIZE + 2][WORKGROUP_SIZE + 2]; // WORKGROUP_SIZE x WORKGROUP_SIZE + 1x1 for the border on each side for the 3x3 kernel
 
+#ifndef USE_COMPACT_FLOW
+// Tiled mode: closes the directions of a cell's outflow which lead into a tile that is not computed, so that no
+// water leaves the computed region. Only a cell at the edge of its tile or of the map can have such a neighbour, the
+// others skip the lookups; a cell outside the map (a border cell) checks every direction. The far edge of the map
+// is not a tile edge when the resolution is not a multiple of the tile size.
+vec4 applyWaterTileWalls(const in ivec2 realPosition, vec4 outFlow){
+  const ivec2 positionInTile = realPosition & ivec2(WATER_TILE_SIZE - 1);
+  const int lastTexel = int(pushConstants.waterHeightMapResolution) - 1;
+  const bool inside = all(greaterThanEqual(realPosition, ivec2(0))) && all(lessThanEqual(realPosition, ivec2(lastTexel)));
+  if(((!inside) || (positionInTile.x == (WATER_TILE_SIZE - 1)) || (realPosition.x == lastTexel)) && !waterTileComputedAt(realPosition + ivec2(1, 0))){
+    outFlow.x = 0.0;
+  }
+  if(((!inside) || (positionInTile.y == (WATER_TILE_SIZE - 1)) || (realPosition.y == lastTexel)) && !waterTileComputedAt(realPosition + ivec2(0, 1))){
+    outFlow.y = 0.0;
+  }
+  if(((!inside) || (positionInTile.x == 0)) && !waterTileComputedAt(realPosition + ivec2(-1, 0))){
+    outFlow.z = 0.0;
+  }
+  if(((!inside) || (positionInTile.y == 0)) && !waterTileComputedAt(realPosition + ivec2(0, -1))){
+    outFlow.w = 0.0;
+  }
+  return outFlow;
+}
+#endif
+
+// Tiled mode, border cells of the flow map. Each of them is a virtual copy of the cell across the seam of the
+// octahedral map, with its neighbours as seen from this side, and the water height pass reads the flow back from
+// them. In the whole map mode they are covered by the bordered dispatch; in the tiled mode the blocks of the listed
+// tiles only cover the map itself, so this pass runs over the whole border ring, one cell per invocation and without
+// the shared height window, and leaves every cell alone whose copied cell is not computed.
+void computeWaterTileBorderCell(){
+#ifndef USE_COMPACT_FLOW
+  const int border = int(pushConstants.waterHeightMapBorder);
+  const int resolution = int(pushConstants.waterHeightMapResolution);
+  const int resolutionWithBorder = int(waterHeightMapResolutionWithBorder);
+  const int bandCells = border * resolutionWithBorder; // Cells of the top band, and as many of the bottom band
+  int index = int((gl_WorkGroupID.x * uint(WORKGROUP_SIZE * WORKGROUP_SIZE)) + gl_LocalInvocationIndex);
+  ivec2 position;
+  if(index < bandCells){
+    position = ivec2(index % resolutionWithBorder, index / resolutionWithBorder);
+  }else if((index - bandCells) < bandCells){
+    index -= bandCells;
+    position = ivec2(index % resolutionWithBorder, (resolutionWithBorder - border) + (index / resolutionWithBorder));
+  }else if((index - (bandCells * 2)) < (resolution * border * 2)){
+    index -= bandCells * 2;
+    const int column = index % (border * 2); // The left band, then the right band of the row
+    position = ivec2((column < border) ? column : (resolution + column), border + (index / (border * 2)));
+  }else{
+    return;
+  }
+  const ivec2 realPosition = position - ivec2(border);
+  if(!waterTileComputedAt(realPosition)){
+    return;
+  }
+  const ivec2 wrappedPosition = wrapOctahedralTexelCoordinates(realPosition, ivec2(resolution));
+  const uint flowMapIndex = (uint(position.y) * waterHeightMapResolutionWithBorder) + uint(position.x);
+  // Without a collected list here, so the few border cells go through every body
+  const uint bodyMode = (pushConstants.countBodies > 0u) ? WATER_BODIES_ALL : WATER_BODIES_NONE;
+  const vec2 centerHeight = readHeight(realPosition, bodyMode);
+  const vec4 oldFlow = vec4(waterFlowMap.values[flowMapIndex]);
+  const vec4 heightDifferences = vec4(dot(centerHeight, vec2(1.0))) -
+                                 vec4(
+                                   dot(readHeight(realPosition + ivec2(1, 0), bodyMode), vec2(1.0)),
+                                   dot(readHeight(realPosition + ivec2(0, 1), bodyMode), vec2(1.0)),
+                                   dot(readHeight(realPosition + ivec2(-1, 0), bodyMode), vec2(1.0)),
+                                   dot(readHeight(realPosition + ivec2(0, -1), bodyMode), vec2(1.0))
+                                 );
+  vec4 conductance = vec4(1.0);
+  if(pushConstants.metricCompensationEnabled != 0u){
+    conductance = getWaterMetric(wrappedPosition).conductance;
+  }
+  const vec4 newFlow = max(vec4(0.0), heightDifferences * conductance * pushConstants.crossSectionalPipeArea * pushConstants.gravity * pushConstants.compensationFactor * pushConstants.deltaTime);
+  vec4 outFlow = applyWaterTileWalls(realPosition, max(vec4(0.0), (newFlow * pushConstants.strength) + (oldFlow * pushConstants.attenuation)));
+  // K factor, the same as in main below
+  const float absMinTotalFlow = abs(pushConstants.minTotalFlow);
+  if(absMinTotalFlow > 1e-7){
+    const float totalOutFlow = dot(outFlow, vec4(1.0));
+    if(totalOutFlow > absMinTotalFlow){
+      if(pushConstants.minTotalFlow > 0.0){
+        outFlow *= min(1.0, (centerHeight.y * pushConstants.pipeLengthSquared) / (totalOutFlow * pushConstants.deltaTime));
+      }else{
+        outFlow *= min(1.0, centerHeight.y / totalOutFlow);
+      }
+    }else{
+      outFlow = vec4(0.0);
+    }
+  }
+  waterFlowMap.values[flowMapIndex] = _vec4(outFlow);
+#endif
+}
+
 void main(){
+
+  // The tiled mode needs the four component flow layout; the border pass is uniform for the whole dispatch, so it
+  // can return before the barrier below.
+  if(pushConstants.tileMode == 2u){
+    computeWaterTileBorderCell();
+    return;
+  }
+
+  // Origin of this workgroup's block in the coordinates of the bordered flow map: the whole map mode covers the
+  // bordered map with its dispatch grid, the tiled mode takes the blocks of the listed tiles, which lie within the
+  // map itself, its border cells being done by the border pass.
+  ivec2 blockOrigin;
+  if(pushConstants.tileMode == 1u){
+    blockOrigin = waterTileComputeBlockOrigin() + ivec2(int(pushConstants.waterHeightMapBorder));
+  }else{
+    blockOrigin = ivec2(gl_WorkGroupID.xy) * WORKGROUP_SIZE;
+  }
+
+  // Bodies in the water: the ones that can reach this workgroup's window, one invocation per body slot. The branch
+  // depends on a push constant only, so the barriers in it are reached by the whole workgroup or by none of it.
+  uint bodyMode = WATER_BODIES_NONE;
+  if((pushConstants.countBodies > 0u) && (pushConstants.frameIndex != 0)){
+    if(gl_LocalInvocationIndex == 0u){
+      sharedCountBodies = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    const uint bodyIndex = gl_LocalInvocationIndex;
+    if((bodyIndex < min(pushConstants.countBodies, uint(WATER_BODIES_MAX))) &&
+       waterBodyMayReachWindow(bodyIndex, (blockOrigin - ivec2(1, 1)) - ivec2(int(pushConstants.waterHeightMapBorder)))){
+      sharedBodyIndices[atomicAdd(sharedCountBodies, 1u)] = bodyIndex;
+    }
+    memoryBarrierShared();
+    barrier();
+    bodyMode = WATER_BODIES_SHARED;
+  }
 
   // Load all heights for the 3x3 kernel for the current thread, including the border, when it's not the first frame.
   if(pushConstants.frameIndex != 0){
 
     const ivec2 localPos = ivec2(gl_LocalInvocationID.xy);
-    const ivec2 tileOrigin = ((ivec2(gl_WorkGroupID.xy) * WORKGROUP_SIZE) - ivec2(1, 1)) - ivec2(int(pushConstants.waterHeightMapBorder));
-      
+    const ivec2 tileOrigin = (blockOrigin - ivec2(1, 1)) - ivec2(int(pushConstants.waterHeightMapBorder));
+
     const int dimension = WORKGROUP_SIZE + 2;
     const int totalElements = dimension * dimension;
     const int threadID = (localPos.y * WORKGROUP_SIZE) + localPos.x;
-          
+
     for(int i = threadID; i < totalElements; i += 256){
       ivec2 t = ivec2(i % dimension, i / dimension);
-      sharedHeights[t.y][t.x] = readHeight(tileOrigin + t);
+      sharedHeights[t.y][t.x] = readHeight(tileOrigin + t, bodyMode);
     }
 
   }
@@ -79,9 +249,13 @@ void main(){
   memoryBarrierShared();
   barrier();
 
-  const uvec2 position = uvec2(gl_GlobalInvocationID.xy);
+  const uvec2 position = uvec2(blockOrigin + ivec2(gl_LocalInvocationID.xy));
 
-  if(all(lessThan(position, uvec2(waterHeightMapResolutionWithBorder)))){
+  // The tiled mode stops at the map's own edge: a block of an edge tile reaching past it would otherwise compute
+  // border cells, which belong to the border pass, whether their copied cell is computed or not.
+  const uint positionLimit = (pushConstants.tileMode == 1u) ? (pushConstants.waterHeightMapResolution + pushConstants.waterHeightMapBorder) : waterHeightMapResolutionWithBorder;
+
+  if(all(lessThan(position, uvec2(positionLimit)))){
 
     const ivec2 realPosition = ivec2(position) - ivec2(pushConstants.waterHeightMapBorder);
 
@@ -139,6 +313,11 @@ void main(){
       outFlow = (vec2(newFlow.x - newFlow.z, newFlow.y - newFlow.w) * pushConstants.strength) + (oldFlow * pushConstants.attenuation);
 #else
       outFlow = max(vec4(0.0), (newFlow * pushConstants.strength) + (oldFlow * pushConstants.attenuation));
+      // Tiled mode: no flow into a tile that is not computed, before the K factor, so that it only spreads the
+      // available water over the open directions
+      if(pushConstants.tileMode != 0u){
+        outFlow = applyWaterTileWalls(realPosition, outFlow);
+      }
 #endif
 
       // Apply K factor from the paper:

@@ -35,6 +35,11 @@ layout(push_constant) uniform PushConstants {
   uint precipitationAtmosphereMapShift; // The shift for the precipitation atmosphere map relative to the water height map
   uint frameIndex; // The current frame index, used for random number generation
   uint metricCompensationEnabled; // Non-zero enables the metric aware octahedral compensation via the baked WaterMetricMap
+  uint tileMode; // 0 = whole map, 1 = the blocks of the tiles in the compute list (indirect dispatch), 2 = the border cells of the flow map alone (outflow pass), see planet_water_tiles.glsl
+  uint tileResolution; // Tiles per axis
+
+  float tileFlowActivity; // Weight of the net flow in the activity measure of the tiled mode, 0 = the height change alone
+  uint countBodies; // Body slots in use, 0 = no bodies in the water, see planet_water_bodies.glsl
 
 } pushConstants;
 
@@ -99,13 +104,57 @@ layout(set = 0, binding = 6, std430) readonly buffer WaterMetricMap {
   float values[]; // Five factors per texel: areaScale, kEast, kSouth, kWest, kNorth
 } waterMetricMap;
 
+// Tile state and tile lists of the tiled mode, see planet_water_tiles.glsl. Only read when pushConstants.tileMode
+// is not zero.
+layout(set = 0, binding = 7, std430) readonly buffer WaterTileStates {
+  uint values[]; // countTiles awake/calm words, then countTiles computed flags
+} waterTileStates;
+
+layout(set = 0, binding = 8, std430) readonly buffer WaterTileLists {
+  uint values[]; // Header of four counters, then the compute, leave and update lists
+} waterTileLists;
+
 #define OCTAHEDRAL_WRAP_INSIDE_FAST_PATH // see wrapOctahedralTexelCoordinates in octahedral.glsl
 #include "pcg.glsl"
 
 #include "octahedral.glsl"
 #include "octahedralmap.glsl"
+#include "planet_water_tiles.glsl"
+
+// Whether the tile of a texel, which may lie outside the map, is computed in the current frame. A cell next to a
+// tile that is not computed treats the edge towards it as a wall.
+bool waterTileComputedAt(const in ivec2 realPosition){
+  const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+  return waterTileStates.values[countTiles + waterTileIndexOfTexel(realPosition, int(pushConstants.waterHeightMapResolution), pushConstants.tileResolution)] != 0u;
+}
+
+// Origin of the block a workgroup of the tiled mode works on, from the compute list
+ivec2 waterTileComputeBlockOrigin(){
+  const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+  const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_COMPUTE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
+  return waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution);
+}
 
 vec2 texelSize = 1.0 / vec2(pushConstants.waterHeightMapResolution);
+
+// Radius of the terrain at a texel of the water map, which must lie inside the map, index being its linear index
+float readWaterSimulationTerrainRadius(const in ivec2 p, const in uint index){
+  return mix(
+    pushConstants.bottomRadius,
+    pushConstants.topRadius,
+#ifdef USE_HEIGHTMAP_BUFFER
+    // When using the height map buffer, we can just use the index directly, since in this case the height map has the same resolution as
+    // the water height map as fixed constraint for to avoid the need for interpolation.
+    inPlanetHeightMap.values[index]
+#else
+    (pushConstants.planetHeightMapResolution == pushConstants.waterHeightMapResolution)
+      ? texelFetch(uPlanetHeightmap, p, 0).x // When the planet height map resolution is the same as the water height map resolution, we can just use texelFetch.
+      : texturePlanetOctahedralMap(uPlanetHeightmap, (vec2(p) + vec2(0.5)) * texelSize).x // Otherwise we need to use interpolation.
+#endif
+  );
+}
+
+#include "planet_water_bodies.glsl"
 
 uint getIndex(ivec2 position){
   const ivec2 intPosition = wrapOctahedralTexelCoordinates(ivec2(position), ivec2(pushConstants.waterHeightMapResolution));  

@@ -23,6 +23,8 @@ layout(push_constant) uniform PushConstants {
   uint planetHeightMapResolution;
   uint waterHeightMapResolution;
   float factor;
+  uint tileMode; // 0 = whole map, 1 = the blocks of the tiles in the update list (indirect dispatch), see planet_water_tiles.glsl
+  uint tileResolution; // Tiles per axis
 } pushConstants;
 
 layout(set = 0, binding = 0, std430) readonly buffer InWaterHeightMapA {
@@ -33,15 +35,30 @@ layout(set = 0, binding = 1, std430) readonly buffer InWaterHeightMapB {
   float values[];
 } inWaterHeightMapB;
 
-layout(set = 0, binding = 2, r32f) writeonly uniform image2D uImageWaterMap;  
+layout(set = 0, binding = 2, r32f) writeonly uniform image2D uImageWaterMap;
+
+// Tile lists of the tiled mode, only read when pushConstants.tileMode is not zero
+layout(set = 0, binding = 3, std430) readonly buffer WaterTileLists {
+  uint values[];
+} waterTileLists;
 
 #define OCTAHEDRAL_WRAP_INSIDE_FAST_PATH // see wrapOctahedralTexelCoordinates in octahedral.glsl
 #include "octahedral.glsl"
 #include "octahedralmap.glsl"
+#include "planet_water_tiles.glsl"
 
 void main(){
 
-  const uvec2 position = uvec2(gl_GlobalInvocationID.xy);
+  // The tiled mode refreshes the computed tiles and the ones that just left, whose two buffers were made equal in
+  // their last step. All other tiles keep the image content of their last refresh, since neither buffer changed.
+  uvec2 position;
+  if(pushConstants.tileMode != 0u){
+    const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+    const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
+    position = uvec2(waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy));
+  }else{
+    position = uvec2(gl_GlobalInvocationID.xy);
+  }
 
   if(all(lessThan(position, uvec2(pushConstants.waterHeightMapResolution)))){
 

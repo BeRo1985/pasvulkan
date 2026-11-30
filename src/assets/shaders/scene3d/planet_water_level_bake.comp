@@ -59,6 +59,8 @@ layout(push_constant) uniform PushConstants {
   float activityThreshold; // Workgroups whose whole stencil reach stays below this activity keep their old bake; 0 bakes everything
   uint refreshPeriod; // Every refreshPeriod-th band of workgroup rows bakes regardless of the activity ...
   uint refreshPhase; // ... namely the band this selects, which advances by one per bake
+  uint tileMode; // 0 = whole map, 1 = the blocks of the tiles in the update list (indirect dispatch), see planet_water_tiles.glsl
+  uint tileResolution; // Tiles per axis
 } pushConstants;
 
 layout(set = 0, binding = 0) uniform sampler2D uTextureHeightMap;
@@ -67,11 +69,17 @@ layout(set = 0, binding = 2) uniform sampler2D uTextureRippleMaps[2];
 layout(set = 0, binding = 3, r32f) uniform writeonly image2D uImageWaterLevelMap;
 layout(set = 0, binding = 4, r32f) uniform readonly image2D uImageWaterActivityMap;
 
+// Tile lists of the tiled mode, only read when pushConstants.tileMode is not zero
+layout(set = 0, binding = 5, std430) readonly buffer WaterTileLists {
+  uint values[];
+} waterTileLists;
+
 /* clang-format on */
 
 #define OCTAHEDRAL_WRAP_INSIDE_FAST_PATH // see wrapOctahedralTexelCoordinates in octahedral.glsl, it dominated the cost of this pass
 #include "octahedral.glsl"
 #include "octahedralmap.glsl"
+#include "planet_water_tiles.glsl"
 
 // Same ring the inline getWaterLevelledColumn walks, in stencil units before the step width is applied.
 const ivec2 waterLevelStencilOffsets[8] = ivec2[8](
@@ -106,9 +114,8 @@ float getTerrainRadiusAt(ivec2 texel){
 
 shared bool sharedWorkGroupNeedsBake;
 
-bool workGroupNeedsBake(){
+bool workGroupNeedsBake(const in ivec2 workGroup){
   const uint localIndex = gl_LocalInvocationIndex;
-  const ivec2 workGroup = ivec2(gl_WorkGroupID.xy);
   if(localIndex == 0u){
     sharedWorkGroupNeedsBake = (pushConstants.activityThreshold <= 0.0) ||
                                ((uint(workGroup.y) % max(pushConstants.refreshPeriod, 1u)) == pushConstants.refreshPhase);
@@ -137,12 +144,24 @@ bool workGroupNeedsBake(){
 
 void main(){
 
+  // The block of this workgroup: from the dispatch grid in the whole map mode, from the update list in the tiled
+  // mode. That list holds the computed tiles, awake ones and the ring around them, and the ring is wider than the
+  // stencil reaches, so every bake a change can affect is in it.
+  ivec2 workGroup;
+  if(pushConstants.tileMode != 0u){
+    const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+    const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
+    workGroup = waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution) / WORKGROUP_SIZE;
+  }else{
+    workGroup = ivec2(gl_WorkGroupID.xy);
+  }
+
   // Nothing within reach moved, so the standing value is still the right one.
-  if(!workGroupNeedsBake()){
+  if(!workGroupNeedsBake(workGroup)){
     return;
   }
 
-  const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+  const ivec2 texel = (workGroup * WORKGROUP_SIZE) + ivec2(gl_LocalInvocationID.xy);
 
   const ivec2 texSize = ivec2(int(pushConstants.resolution));
 

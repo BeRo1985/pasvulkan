@@ -1,0 +1,39 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Tiled water simulation, third pass of a tile frame: turns the lengths of the tile lists into the indirect dispatch
+// commands of the passes working on them, one workgroup per block of each listed tile. See planet_water_tiles.glsl.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+
+/* clang-format off */
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer TileLists {
+  uint values[];
+} tileLists;
+
+layout(set = 0, binding = 1, std430) writeonly buffer TileArgs {
+  uint values[]; // Three VkDispatchIndirectCommand
+} tileArgs;
+
+/* clang-format on */
+
+#include "octahedral.glsl"
+#include "planet_water_tiles.glsl"
+
+void main(){
+  tileArgs.values[WATER_TILE_ARGS_COMPUTE + 0u] = tileLists.values[WATER_TILE_LIST_COMPUTE] * WATER_TILE_BLOCKS;
+  tileArgs.values[WATER_TILE_ARGS_COMPUTE + 1u] = 1u;
+  tileArgs.values[WATER_TILE_ARGS_COMPUTE + 2u] = 1u;
+  tileArgs.values[WATER_TILE_ARGS_LEAVE + 0u] = tileLists.values[WATER_TILE_LIST_LEAVE] * WATER_TILE_BLOCKS;
+  tileArgs.values[WATER_TILE_ARGS_LEAVE + 1u] = 1u;
+  tileArgs.values[WATER_TILE_ARGS_LEAVE + 2u] = 1u;
+  tileArgs.values[WATER_TILE_ARGS_UPDATE + 0u] = tileLists.values[WATER_TILE_LIST_UPDATE] * WATER_TILE_BLOCKS;
+  tileArgs.values[WATER_TILE_ARGS_UPDATE + 1u] = 1u;
+  tileArgs.values[WATER_TILE_ARGS_UPDATE + 2u] = 1u;
+}
