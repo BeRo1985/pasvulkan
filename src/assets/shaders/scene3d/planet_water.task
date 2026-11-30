@@ -2,6 +2,10 @@
 
 #pragma shader_stage(task)
 
+// The mesh path of the water grid, see planet_water_grid.glsl: one task workgroup per node chosen by
+// planet_water_grid_select.comp, which already culled and chose the level of detail, so this only hands the node on
+// to its meshlets of 8 x 8 cells.
+
 #extension GL_EXT_mesh_shader : enable
 #extension GL_ARB_separate_shader_objects : enable
 #extension GL_ARB_shading_language_420pack : enable
@@ -21,80 +25,20 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
 #include "octahedral.glsl"
 
-#define PASS_DESCRIPTOR_SET 1
-#define WATER_RENDER_DESCRIPTOR_SET 3
+#define WATER_GRID_SET 3
+#define WATER_GRID_NODES_BINDING 3
+#define WATER_GRID_STATE_BINDING 4
+#include "planet_water_grid.glsl"
 
-struct View {
-  mat4 viewMatrix;
-  mat4 projectionMatrix;
-  mat4 inverseViewMatrix;
-  mat4 inverseProjectionMatrix;
-};
-
-layout(set = PASS_DESCRIPTOR_SET, binding = 0, std140) uniform uboViews {
-  View views[256];
-} uView;
-
-// Terrain visibility bitmap written by planet_water_cull.comp (one bit per quad)
-layout(set = WATER_RENDER_DESCRIPTOR_SET, binding = 0, std430) readonly buffer VisibilityBitmap {
-  uint bitmap[];
-} visibilityBitmap;
+#define MESHLETS_PER_NODE_SIDE (WATER_GRID_SIZE / 8u)
 
 struct TaskData {
-  uint quadIndex;
-  uint meshletsPerSide; // M: M*M mesh workgroups dispatched per quad
+  uint node;
 };
 
 taskPayloadSharedEXT TaskData taskData;
 
 void main() {
-  uint quadIndex = gl_GlobalInvocationID.x;
-  uint countQ = pushConstants.countQuadPointsInOneDirection;
-
-  uint quadX = quadIndex % countQ;
-  uint quadY = quadIndex / countQ;
-
-  // Map quad UV to tile index for terrain visibility check (same as planet_water.vert)
-  vec2 quadUV = (vec2(quadX, quadY) + vec2(0.5)) / float(countQ);
-  uint tileRes = pushConstants.tileMapResolution;
-  ivec2 tileUV = ivec2(floor(quadUV * float(tileRes))) & ivec2(int(tileRes) - 1);
-  uint tileIndex = uint(tileUV.y) * tileRes + uint(tileUV.x);
-
-  // Terrain visibility check: skip quads whose tile is not visible
-  if ((visibilityBitmap.bitmap[tileIndex >> 5u] & (1u << (tileIndex & 31u))) == 0u) {
-    EmitMeshTasksEXT(0u, 0u, 0u);
-    return;
-  }
-
-  // Compute quad centre direction for back-face cull
-  vec3 quadCenterLocal = octPlanetUnsignedDecode(quadUV);
-  float topRadius = planetData.bottomRadiusTopRadiusHeightMapScale.y;
-  vec3 quadCenterWorld = (planetData.modelMatrix * vec4(quadCenterLocal * topRadius, 1.0)).xyz;
-
-  vec3 planetCenterWorld = (planetData.modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-  vec3 cameraPos = uView.views[pushConstants.viewBaseIndex].inverseViewMatrix[3].xyz;
-
-  vec3 worldNormal = normalize(mat3(planetData.modelMatrix) * quadCenterLocal);
-  vec3 planetCenterToCamera = normalize(cameraPos - planetCenterWorld);
-
-  // Back-face cull: skip quads facing away from camera
-  if (dot(worldNormal, planetCenterToCamera) < 0.0) {
-    EmitMeshTasksEXT(0u, 0u, 0u);
-    return;
-  }
-
-  // Distance-based LOD: M meshlets per side within the quad
-  float dist = length(cameraPos - quadCenterWorld);
-  uint meshletsPerSide;
-  if (dist < 2.0 * topRadius) {
-    meshletsPerSide = 4u;
-  } else if (dist < 5.0 * topRadius) {
-    meshletsPerSide = 2u;
-  } else {
-    meshletsPerSide = 1u;
-  }
-
-  taskData.quadIndex = quadIndex;
-  taskData.meshletsPerSide = meshletsPerSide;
-  EmitMeshTasksEXT(meshletsPerSide * meshletsPerSide, 1u, 1u);
+  taskData.node = waterGridNodes.nodes[gl_WorkGroupID.x];
+  EmitMeshTasksEXT(MESHLETS_PER_NODE_SIDE * MESHLETS_PER_NODE_SIDE, 1u, 1u);
 }

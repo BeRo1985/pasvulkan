@@ -2,6 +2,10 @@
 
 #pragma shader_stage(mesh)
 
+// The mesh path of the water grid, see planet_water_grid.glsl: one meshlet of 8 x 8 cells of a node handed on by
+// planet_water.task. The vertices are computed as in the vertex path (planet_water_grid.vert), so both give the same
+// surface, and the fragment shader gets the same block as from the tessellation evaluation shader.
+
 #extension GL_EXT_mesh_shader : enable
 #ifdef MULTIVIEW
   #extension GL_EXT_multiview : enable
@@ -67,9 +71,15 @@ mat4 planetInverseModelMatrix = inverse(planetModelMatrix);
 
 #include "planet_water.glsl"
 
+#define WATER_GRID_SET 3
+#define WATER_GRID_NODES_BINDING 3
+#define WATER_GRID_STATE_BINDING 4
+#include "planet_water_grid.glsl"
+
+#define MESHLETS_PER_NODE_SIDE (WATER_GRID_SIZE / MESHLET_K)
+
 struct TaskData {
-  uint quadIndex;
-  uint meshletsPerSide;
+  uint node;
 };
 taskPayloadSharedEXT TaskData taskData;
 
@@ -93,19 +103,13 @@ uint viewIndex = pushConstants.viewBaseIndex + uint(gl_ViewIndex);
 uint viewIndex = pushConstants.viewBaseIndex;
 #endif
 
-shared bool sharedUnderWater;
-
 void main() {
 
-  uint countQ = pushConstants.countQuadPointsInOneDirection;
-  uint M = taskData.meshletsPerSide;
-  uint quadIndex = taskData.quadIndex;
-  uint quadX = quadIndex % countQ;
-  uint quadY = quadIndex / countQ;
+  uint node = taskData.node;
 
-  // Which meshlet within this quad
-  uint mx = gl_WorkGroupID.x % M;
-  uint my = gl_WorkGroupID.x / M;
+  // Which meshlet of the node
+  uint meshletX = gl_WorkGroupID.x % MESHLETS_PER_NODE_SIDE;
+  uint meshletY = gl_WorkGroupID.x / MESHLETS_PER_NODE_SIDE;
 
   SetMeshOutputsEXT(MESHLET_VERT_COUNT, MESHLET_PRIM_COUNT);
 
@@ -115,71 +119,28 @@ void main() {
   mat4 viewProjectionMatrix = projectionMatrix * viewMatrix;
   vec3 cameraPosition = inverseViewMatrix[3].xyz;
 
-  // Compute underwater state once per thread group (thread 0 only), then broadcast via shared memory
   uint threadIdx = gl_LocalInvocationIndex;
-  if(threadIdx == 0u) {
-    vec3 planetSpaceCameraPos = (planetInverseModelMatrix * vec4(cameraPosition, 1.0)).xyz;
-    sharedUnderWater = map(planetSpaceCameraPos) <= 0.0;
-  }
-  barrier();
-  bool underWater = sharedUnderWater;
 
-  // Compute meshlet debug ID
+  // Meshlet debug colours, one per meshlet
   #define PLANET_WATER_FLAG_MESHLET_DEBUG_COLORS 3u
-  uint meshletGlobalID = taskData.quadIndex * (M * M) + gl_WorkGroupID.x;
+  uint meshletGlobalID = (node * 4u) + gl_WorkGroupID.x;
   uint meshletIDOut = ((pushConstants.flags & (1u << PLANET_WATER_FLAG_MESHLET_DEBUG_COLORS)) != 0u) ? (meshletGlobalID | 0x80000000u) : 0u;
 
   // Vertex processing: 81 vertices, threads 0..80 each handle one vertex
   if (threadIdx < MESHLET_VERT_COUNT) {
+
     uint localX = threadIdx % MESHLET_K_PLUS_1;
     uint localY = threadIdx / MESHLET_K_PLUS_1;
 
-    // Global position in the full countQ*M*K grid
-    uint totalK = countQ * M * MESHLET_K;
-    uint globalX = ((quadX * M * MESHLET_K) + (mx * MESHLET_K)) + localX;
-    uint globalY = ((quadY * M * MESHLET_K) + (my * MESHLET_K)) + localY;
-    vec2 uv = vec2(globalX, globalY) / float(totalK);
+    WaterGridVertex gridVertex = waterGridGetVertex(node, uvec2((meshletX * MESHLET_K) + localX, (meshletY * MESHLET_K) + localY));
 
-    vec3 sphereNormal = octPlanetUnsignedDecode(uv);
+    vec3 sphereNormal;
+    vec2 surface = waterGridVertexSurface(gridVertex, sphereNormal);
+    float sphereHeight = surface.x;
 
-    vec2 sphereHeightData = getSphereHeightData(sphereNormal);
-    float sphereHeight = dot(sphereHeightData, vec2(1.0));
+    vec3 localPosition = sphereNormal * ((sphereHeight > 1e-6) ? clamp(sphereHeight, planetBottomRadius * 0.5, planetTopRadius) : 1e-6);
 
-    // Wave height displacement: UV chop (computeWaveDisplacement) + Gerstner swell (computeGerstnerDisplacement).
-    // Only applied where water is present (sphereHeightData.y > 1e-6).
-#if !PLANET_WATER_DISABLE_PROCEDURAL_HEIGHT
-    if(sphereHeightData.y > 1e-6){
-      vec4 dp0 = vec4(unpackHalf2x16(planetData.waterDisplaceParams.x), unpackHalf2x16(planetData.waterDisplaceParams.y));
-      float displaceAmpl = dp0.x;
-      vec4 wvp0 = vec4(unpackHalf2x16(planetData.waterWaveParams.x), unpackHalf2x16(planetData.waterWaveParams.y));
-      vec4 wvp1 = vec4(unpackHalf2x16(planetData.waterWaveParams.z), unpackHalf2x16(planetData.waterWaveParams.w));
-      float gerstnerAmpl = wvp0.w;
-      if((displaceAmpl > 0.0) || (gerstnerAmpl > 0.0)){
-        float displacementFactor = smoothstep(dp0.y, dp0.z, sphereHeightData.y) * dp0.w;
-        if(displacementFactor > 0.0){
-          float waveH = 0.0;
-          if(displaceAmpl > 0.0){
-            vec4 uvwp0 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.x), unpackHalf2x16(planetData.waterUVWaveParams.y));
-            vec4 uvwp1 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.z), unpackHalf2x16(planetData.waterUVWaveParams.w));
-            waveH += computeWaveDisplacement(uv, pushConstants.time, uvwp0.y, uvwp0.z, uvwp1.z) * displaceAmpl * displacementFactor;
-          }
-          if(gerstnerAmpl > 0.0){
-            vec3 windDir = wvp0.xyz;
-            float wdL = length(windDir);
-            if(wdL > 1e-3){ windDir /= wdL; }
-            waveH += computeGerstnerDisplacement(sphereNormal * sphereHeight, windDir, wvp1.x, wvp1.z, wvp1.y, pushConstants.time) * gerstnerAmpl * displacementFactor;
-          }
-          sphereHeight = clamp(sphereHeight + waveH, planetData.bottomRadiusTopRadiusHeightMapScale.x * 0.5, planetData.bottomRadiusTopRadiusHeightMapScale.y);
-        }
-      }
-    }
-#endif
-
-    vec3 localPosition = sphereNormal * ((sphereHeight > 1e-6) ? clamp(sphereHeight, planetData.bottomRadiusTopRadiusHeightMapScale.x * 0.5, planetData.bottomRadiusTopRadiusHeightMapScale.y) : 1e-6);
-
-    vec3 position = (planetData.modelMatrix * vec4(localPosition, 1.0)).xyz;
-    vec3 worldSpacePosition = position;
-    vec3 normal = sphereNormal;
+    vec3 position = (planetModelMatrix * vec4(localPosition, 1.0)).xyz;
 
     vec4 viewSpacePositionH = viewMatrix * vec4(position, 1.0);
     viewSpacePositionH.xyz /= viewSpacePositionH.w;
@@ -187,16 +148,17 @@ void main() {
     outBlock[threadIdx].localPosition = localPosition;
     outBlock[threadIdx].position = position;
     outBlock[threadIdx].sphereNormal = sphereNormal;
-    outBlock[threadIdx].normal = normalize((planetData.normalMatrix * vec4(normal, 0.0)).xyz);
-    outBlock[threadIdx].worldSpacePosition = worldSpacePosition;
+    outBlock[threadIdx].normal = normalize((planetData.normalMatrix * vec4(sphereNormal, 0.0)).xyz);
+    outBlock[threadIdx].worldSpacePosition = position;
     outBlock[threadIdx].viewSpacePosition = viewSpacePositionH.xyz;
-    outBlock[threadIdx].cameraRelativePosition = worldSpacePosition - cameraPosition;
+    outBlock[threadIdx].cameraRelativePosition = position - cameraPosition;
     outBlock[threadIdx].mapValue = mapHeight(localPosition, sphereHeight);
-    outBlock[threadIdx].waterOverSurface = (sphereHeightData.y > 1e-6) ? 1.0 : 0.0;
-    outBlock[threadIdx].underWater = underWater ? 1.0 : 0.0;
+    outBlock[threadIdx].waterOverSurface = (surface.y > 1e-6) ? 1.0 : 0.0;
+    outBlock[threadIdx].underWater = (waterGridState.underWater != 0u) ? 1.0 : 0.0;
     outBlock[threadIdx].meshletID = meshletIDOut;
 
     gl_MeshVerticesEXT[threadIdx].gl_Position = viewProjectionMatrix * vec4(position, 1.0);
+
   }
 
   // Primitive processing: 128 primitives

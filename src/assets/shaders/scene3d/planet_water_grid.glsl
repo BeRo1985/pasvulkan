@@ -1,0 +1,196 @@
+#ifndef PLANET_WATER_GRID_GLSL
+#define PLANET_WATER_GRID_GLSL
+
+// Water surface geometry without tessellation. A quadtree over the octahedral map is chosen anew every frame on the GPU
+// (planet_water_grid_select.comp), and each chosen node is drawn with a fixed grid of WATER_GRID_SIZE x WATER_GRID_SIZE
+// cells, by the vertex path (planet_water_grid.vert, one instance per node) or the mesh path (planet_water.mesh, four
+// meshlets per node). Both compute their vertices here, so they give the same surface.
+//
+// Level of detail as in CDLOD: a node at a level whose cells are 2^lod of the finest cells is used up to the distance
+// lodRange0 * 2^lod, and towards the end of that range its odd grid points glide onto the grid of the next coarser level.
+// The glide depends only on where a point is, so two nodes meet without cracks: the finer one has glided fully where
+// the coarser one begins. Grid points are counted in whole cells of the finest level, so that the points two nodes
+// share come out bit for bit the same.
+//
+// The outer edges of the octahedral map are folds: the point (0, v) is the point (0, 1 - v), and so on. Gliding along
+// such an edge would go the opposite way on its two sides, so there an odd point keeps its place and takes the height
+// of the coarser grid instead, the mean of its two neighbours along the edge.
+//
+// Requires octahedral.glsl, and before including this file:
+//   WATER_GRID_SET, WATER_GRID_NODES_BINDING, WATER_GRID_STATE_BINDING: where the two buffers are bound
+//   WATER_GRID_WRITABLE: defined in the shader that writes them (the selection), left undefined everywhere else
+
+#define WATER_GRID_SIZE 16u // Cells per node side; must match TpvScene3DPlanet.WaterGridSize
+#define WATER_GRID_ROOT_NODES 8u // Root nodes per side of the map; must match TpvScene3DPlanet.WaterGridRootNodes
+#define WATER_GRID_MAX_NODES 32768u // Capacity of the node list and of each work list; must match TpvScene3DPlanet.WaterGridMaxNodes
+#define WATER_GRID_MORPH_START 0.75 // Share of a level's range where its points begin to glide
+#define WATER_GRID_MORPH_END 0.95 // Share of a level's range where they have glided fully
+
+#ifdef WATER_GRID_WRITABLE
+  #define WATER_GRID_ACCESS
+#else
+  #define WATER_GRID_ACCESS readonly
+#endif
+
+// The chosen nodes, followed by the two work lists of the selection
+layout(set = WATER_GRID_SET, binding = WATER_GRID_NODES_BINDING, std430) WATER_GRID_ACCESS buffer WaterGridNodes {
+  uint nodes[]; // Depth in bits 24..31, y in bits 12..23, x in bits 0..11
+} waterGridNodes;
+
+// The indirect arguments of both paths, followed by what the selection measured for the drawing
+layout(set = WATER_GRID_SET, binding = WATER_GRID_STATE_BINDING, std430) WATER_GRID_ACCESS buffer WaterGridState {
+  // VkDrawIndexedIndirectCommand of the vertex path
+  uint indexCount;
+  uint instanceCount;
+  uint firstIndex;
+  int vertexOffset;
+  uint firstInstance;
+  uint unused0;
+  uint unused1;
+  uint unused2;
+  // VkDrawMeshTasksIndirectCommandEXT of the mesh path
+  uint taskCountX;
+  uint taskCountY;
+  uint taskCountZ;
+  uint unused3;
+  vec4 cameraPositionReferenceRadius; // xyz = camera in planet space, w = radius at which distances are measured
+  vec4 lodParameters; // x = range of the finest level, y = morph start share, z = morph end share, w = unused
+  uint maximumDepth; // Depth of the finest level, where a cell is a cell of the water map
+  uint underWater; // 1 = the camera is under the water surface, nothing is drawn then
+  uint countNodes;
+  uint overflow; // 1 = the node list or a work list was full
+} waterGridState;
+
+uint waterGridEncodeNode(const in uint depth, const in uvec2 xy){
+  return (depth << 24u) | (xy.y << 12u) | xy.x;
+}
+
+uint waterGridNodeDepth(const in uint node){
+  return node >> 24u;
+}
+
+uvec2 waterGridNodeXY(const in uint node){
+  return uvec2(node & 0xfffu, (node >> 12u) & 0xfffu);
+}
+
+// A grid point of a node, as the map coordinate it ends up at after gliding
+struct WaterGridVertex {
+  vec2 uv;
+  float morph; // 0 = at its own place, 1 = fully on the grid of the next coarser level
+  bool heightMorph; // An odd point on a fold of the map, which keeps its place and blends its height instead
+  vec2 neighbourUV0; // Its two neighbours along the fold, for the blended height
+  vec2 neighbourUV1;
+};
+
+WaterGridVertex waterGridGetVertex(const in uint node, const in uvec2 gridPoint){
+
+  WaterGridVertex vertex;
+
+  uint depth = waterGridNodeDepth(node);
+  uint maximumDepth = waterGridState.maximumDepth;
+  uint shift = maximumDepth - min(depth, maximumDepth); // The level of detail: a cell is 2^shift finest cells
+  uint cellStep = 1u << shift;
+  uint totalCells = (WATER_GRID_ROOT_NODES * WATER_GRID_SIZE) << maximumDepth;
+  float inverseTotalCells = 1.0 / float(totalCells);
+
+  uvec2 coord = ((waterGridNodeXY(node) * WATER_GRID_SIZE) + gridPoint) << shift;
+  vec2 uv = vec2(coord) * inverseTotalCells;
+
+  // The glide, from the distance of the point at its own place
+  vec3 cameraPosition = waterGridState.cameraPositionReferenceRadius.xyz;
+  float referenceRadius = waterGridState.cameraPositionReferenceRadius.w;
+  float pointDistance = distance(octPlanetUnsignedDecode(uv) * referenceRadius, cameraPosition);
+  float range = waterGridState.lodParameters.x * float(cellStep);
+  float morphStart = range * waterGridState.lodParameters.y;
+  float morphEnd = range * waterGridState.lodParameters.z;
+  vertex.morph = (depth > 0u) ? clamp((pointDistance - morphStart) / max(morphEnd - morphStart, 1e-6), 0.0, 1.0) : 0.0;
+
+  uvec2 odd = gridPoint & uvec2(1u);
+  bvec2 onFold = bvec2((coord.x == 0u) || (coord.x == totalCells), (coord.y == 0u) || (coord.y == totalCells));
+
+  vertex.heightMorph = false;
+  vertex.neighbourUV0 = uv;
+  vertex.neighbourUV1 = uv;
+
+  if(vertex.morph > 0.0){
+    if(onFold.x && (odd.y != 0u)){
+      // On a fold running along v: the point stays, its neighbours along v give the height
+      vertex.heightMorph = true;
+      vertex.neighbourUV0 = vec2(coord.x, coord.y - cellStep) * inverseTotalCells;
+      vertex.neighbourUV1 = vec2(coord.x, coord.y + cellStep) * inverseTotalCells;
+    }else if(onFold.y && (odd.x != 0u)){
+      vertex.heightMorph = true;
+      vertex.neighbourUV0 = vec2(coord.x - cellStep, coord.y) * inverseTotalCells;
+      vertex.neighbourUV1 = vec2(coord.x + cellStep, coord.y) * inverseTotalCells;
+    }else{
+      // Inside the map: odd points glide to the even point below them, in whole finest cells
+      uv = (vec2(coord) - (vec2(odd) * (vertex.morph * float(cellStep)))) * inverseTotalCells;
+    }
+  }
+
+  vertex.uv = uv;
+
+  return vertex;
+
+}
+
+#ifdef PLANET_WATER_GLSL
+
+// The rendered surface radius in a direction: water level from the simulation plus the procedural waves, as the
+// tessellation evaluation shader computes it. x = surface radius, y = water column (0 = dry).
+vec2 waterGridSurfaceRadius(const in vec3 sphereNormal){
+
+  vec2 sphereHeightData = getSphereHeightData(sphereNormal);
+
+  float sphereHeight = dot(sphereHeightData, vec2(1.0));
+
+#if !PLANET_WATER_DISABLE_PROCEDURAL_HEIGHT
+  if(sphereHeightData.y > 1e-6){
+    vec4 dp0 = vec4(unpackHalf2x16(planetData.waterDisplaceParams.x), unpackHalf2x16(planetData.waterDisplaceParams.y));
+    float displaceAmplitude = dp0.x;
+    vec4 wvp0 = vec4(unpackHalf2x16(planetData.waterWaveParams.x), unpackHalf2x16(planetData.waterWaveParams.y));
+    vec4 wvp1 = vec4(unpackHalf2x16(planetData.waterWaveParams.z), unpackHalf2x16(planetData.waterWaveParams.w));
+    float gerstnerAmplitude = wvp0.w;
+    if((displaceAmplitude > 0.0) || (gerstnerAmplitude > 0.0)){
+      float displacementFactor = smoothstep(dp0.y, dp0.z, sphereHeightData.y) * dp0.w;
+      if(displacementFactor > 0.0){
+        float waveHeight = 0.0;
+        if(displaceAmplitude > 0.0){
+          vec4 uvwp0 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.x), unpackHalf2x16(planetData.waterUVWaveParams.y));
+          vec4 uvwp1 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.z), unpackHalf2x16(planetData.waterUVWaveParams.w));
+          waveHeight += computeWaveDisplacement(octPlanetUnsignedEncode(sphereNormal), pushConstants.time, uvwp0.y, uvwp0.z, uvwp1.z) * displaceAmplitude * displacementFactor;
+        }
+        if(gerstnerAmplitude > 0.0){
+          vec3 windDirection = wvp0.xyz;
+          float windDirectionLength = length(windDirection);
+          if(windDirectionLength > 1e-3){
+            windDirection /= windDirectionLength;
+          }
+          waveHeight += computeGerstnerDisplacement(sphereNormal * sphereHeight, windDirection, wvp1.x, wvp1.z, wvp1.y, pushConstants.time) * gerstnerAmplitude * displacementFactor;
+        }
+        sphereHeight = clamp(sphereHeight + waveHeight, planetData.bottomRadiusTopRadiusHeightMapScale.x * 0.5, planetData.bottomRadiusTopRadiusHeightMapScale.y);
+      }
+    }
+  }
+#endif
+
+  return vec2(sphereHeight, sphereHeightData.y);
+
+}
+
+// Where a grid point ends up: its direction from the planet centre and its surface radius, with the blended height
+// of a point on a fold. x = surface radius, y = water column (0 = dry).
+vec2 waterGridVertexSurface(const in WaterGridVertex vertex, out vec3 sphereNormal){
+  sphereNormal = octPlanetUnsignedDecode(vertex.uv);
+  vec2 surface = waterGridSurfaceRadius(sphereNormal);
+  if(vertex.heightMorph){
+    float coarseRadius = (waterGridSurfaceRadius(octPlanetUnsignedDecode(vertex.neighbourUV0)).x +
+                          waterGridSurfaceRadius(octPlanetUnsignedDecode(vertex.neighbourUV1)).x) * 0.5;
+    surface.x = mix(surface.x, coarseRadius, vertex.morph);
+  }
+  return surface;
+}
+
+#endif
+
+#endif

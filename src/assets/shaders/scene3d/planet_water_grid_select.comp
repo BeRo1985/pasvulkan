@@ -1,0 +1,318 @@
+#version 460 core
+
+#pragma shader_stage(compute)
+
+// Chooses the nodes of the water grid for one view of one planet, see planet_water_grid.glsl. One workgroup walks the
+// quadtree level by level: a node that is visible either goes to the node list, or, when the camera is within the
+// range of the next finer level, has its four children looked at on the next level. A node is visible when it lies in
+// a view frustum, faces the camera, has water in it and has ground in it that the terrain culling found visible. When
+// the camera is under the water surface nothing is chosen, the underwater pass draws the water from below then.
+//
+// Writes the indirect arguments of both draw paths and what the drawing needs to know about the choice.
+
+#extension GL_EXT_multiview : enable
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+#define WORKGROUP_SIZE 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "bufferreference_definitions.glsl"
+
+#define USE_PLANET_BUFFER_REFERENCE
+#include "planet_data.glsl"
+
+#define PLANET_WATER
+#include "planet_renderpass.glsl"
+
+#include "octahedral.glsl"
+#include "octahedralmap.glsl"
+
+struct View {
+  mat4 viewMatrix;
+  mat4 projectionMatrix;
+  mat4 inverseViewMatrix;
+  mat4 inverseProjectionMatrix;
+};
+
+layout(set = 0, binding = 0, std140) uniform uboViews {
+  View views[256];
+} uView;
+
+// One bit per tile of the planet: ground found visible by the terrain culling of this view
+layout(set = 0, binding = 1, std430) readonly buffer VisibilityBuffer {
+  uint bitmap[];
+} visibilityBuffer;
+
+// One bit per tile of the planet: water in it (planet_water_cull.comp)
+layout(set = 0, binding = 2, std430) readonly buffer WaterVisibilityBuffer {
+  uint bitmap[];
+} waterVisibilityBuffer;
+
+layout(set = 1, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(set = 1, binding = 0) uniform sampler2DArray uPlanetArrayTextures[];
+
+#include "planet_textures.glsl"
+
+vec3 planetCenter = vec3(0.0);
+float planetBottomRadius = planetData.bottomRadiusTopRadiusHeightMapScale.x;
+float planetTopRadius = planetData.bottomRadiusTopRadiusHeightMapScale.y;
+mat4 planetModelMatrix = planetData.modelMatrix;
+mat4 planetInverseModelMatrix = inverse(planetModelMatrix);
+
+#include "planet_water.glsl"
+
+#define WATER_GRID_SET 0
+#define WATER_GRID_NODES_BINDING 3
+#define WATER_GRID_STATE_BINDING 4
+#define WATER_GRID_WRITABLE
+#include "planet_water_grid.glsl"
+
+// Offsets of the two work lists behind the node list
+#define WORK_LIST_A WATER_GRID_MAX_NODES
+#define WORK_LIST_B (WATER_GRID_MAX_NODES * 2u)
+
+shared uint sharedCountIn;
+shared uint sharedCountNext;
+shared uint sharedCountOut;
+shared uint sharedOverflow;
+
+vec3 cameraPlanetPosition;
+float referenceRadius;
+float lodRange0;
+uint maximumDepth;
+float modelScale;
+
+// Whether any tile under the map rectangle has its bit set
+bool anyTileBit(const in vec2 uvMin, const in vec2 uvMax, const in bool water){
+  int tileMapResolution = int(pushConstants.tileMapResolution);
+  ivec2 tileMin = clamp(ivec2(floor(uvMin * float(tileMapResolution))), ivec2(0), ivec2(tileMapResolution - 1));
+  ivec2 tileMax = clamp(ivec2(ceil(uvMax * float(tileMapResolution))) - ivec2(1), tileMin, ivec2(tileMapResolution - 1));
+  for(int y = tileMin.y; y <= tileMax.y; y++){
+    for(int x = tileMin.x; x <= tileMax.x; x++){
+      uint tileIndex = (uint(y) * uint(tileMapResolution)) + uint(x);
+      uint bits = water ? waterVisibilityBuffer.bitmap[tileIndex >> 5u] : visibilityBuffer.bitmap[tileIndex >> 5u];
+      if((bits & (1u << (tileIndex & 31u))) != 0u){
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Whether a sphere in world space lies at least partly inside the side planes of a view's frustum. The near and far
+// planes are left out, the projection may be reversed or infinite; what is behind the camera is mostly gone by the
+// facing test already.
+bool sphereInFrustum(const in mat4 viewProjectionMatrix, const in vec3 center, const in float radius){
+  mat4 m = transpose(viewProjectionMatrix); // rows of the matrix as columns
+  vec4 planes[4] = vec4[4](m[3] + m[0], m[3] - m[0], m[3] + m[1], m[3] - m[1]);
+  [[unroll]] for(int planeIndex = 0; planeIndex < 4; planeIndex++){
+    vec4 plane = planes[planeIndex];
+    plane /= max(length(plane.xyz), 1e-12);
+    if((dot(plane.xyz, center) + plane.w) < -radius){
+      return false;
+    }
+  }
+  return true;
+}
+
+// Looks at one node: whether it is drawn at all, and whether it is to be split
+bool examineNode(const in uint depth, const in uvec2 xy, out bool split){
+
+  split = false;
+
+  float nodeSize = 1.0 / float(WATER_GRID_ROOT_NODES << depth);
+  vec2 uvMin = vec2(xy) * nodeSize;
+  vec2 uvMax = uvMin + vec2(nodeSize);
+
+  if(!(anyTileBit(uvMin, uvMax, true) && anyTileBit(uvMin, uvMax, false))){
+    return false;
+  }
+
+  // Corners, edge middles and centre, which bound the node well enough together with a margin
+  vec3 directions[9] = vec3[9](
+    octPlanetUnsignedDecode(uvMin),
+    octPlanetUnsignedDecode(vec2(uvMax.x, uvMin.y)),
+    octPlanetUnsignedDecode(vec2(uvMin.x, uvMax.y)),
+    octPlanetUnsignedDecode(uvMax),
+    octPlanetUnsignedDecode(vec2((uvMin.x + uvMax.x) * 0.5, uvMin.y)),
+    octPlanetUnsignedDecode(vec2((uvMin.x + uvMax.x) * 0.5, uvMax.y)),
+    octPlanetUnsignedDecode(vec2(uvMin.x, (uvMin.y + uvMax.y) * 0.5)),
+    octPlanetUnsignedDecode(vec2(uvMax.x, (uvMin.y + uvMax.y) * 0.5)),
+    octPlanetUnsignedDecode((uvMin + uvMax) * 0.5)
+  );
+
+  float bottomRadius = planetBottomRadius;
+  float topRadius = planetTopRadius;
+
+  // Facing: a point of the surface faces the camera when the camera is above its tangent plane, most easily at the
+  // lowest radius the water can have
+  bool facing = false;
+  [[unroll]] for(int index = 0; index < 9; index++){
+    if(dot(directions[index], cameraPlanetPosition) > (bottomRadius * 0.999)){
+      facing = true;
+    }
+  }
+  if(!facing){
+    return false;
+  }
+
+  // Frustum, with a sphere around the node between the lowest and the highest radius
+  vec3 centerDirection = directions[8];
+  vec3 boundsCenter = centerDirection * ((bottomRadius + topRadius) * 0.5);
+  float boundsRadius = 0.0;
+  [[unroll]] for(int index = 0; index < 9; index++){
+    boundsRadius = max(boundsRadius, max(distance(boundsCenter, directions[index] * bottomRadius), distance(boundsCenter, directions[index] * topRadius)));
+  }
+  boundsRadius *= 1.05;
+  vec3 worldCenter = (planetModelMatrix * vec4(boundsCenter, 1.0)).xyz;
+  float worldRadius = boundsRadius * modelScale;
+  bool inFrustum = false;
+  for(uint viewIndex = 0u; viewIndex < max(pushConstants.countViews, 1u); viewIndex++){
+    View view = uView.views[pushConstants.viewBaseIndex + viewIndex];
+    if(sphereInFrustum(view.projectionMatrix * view.viewMatrix, worldCenter, worldRadius)){
+      inFrustum = true;
+      break;
+    }
+  }
+  if(!inFrustum){
+    return false;
+  }
+
+  // Level of detail, with distances measured on the sphere of the reference radius, as the vertices do it
+  if(depth < maximumDepth){
+    vec3 referenceCenter = centerDirection * referenceRadius;
+    float referenceBoundsRadius = 0.0;
+    [[unroll]] for(int index = 0; index < 9; index++){
+      referenceBoundsRadius = max(referenceBoundsRadius, distance(referenceCenter, directions[index] * referenceRadius));
+    }
+    referenceBoundsRadius *= 1.05;
+    float finerRange = lodRange0 * float(1u << (maximumDepth - (depth + 1u)));
+    split = (distance(cameraPlanetPosition, referenceCenter) - referenceBoundsRadius) < finerRange;
+  }
+
+  return true;
+
+}
+
+void emitNode(const in uint node){
+  uint index = atomicAdd(sharedCountOut, 1u);
+  if(index < WATER_GRID_MAX_NODES){
+    waterGridNodes.nodes[index] = node;
+  }else{
+    sharedOverflow = 1u;
+  }
+}
+
+void main(){
+
+  uint threadIndex = gl_LocalInvocationIndex;
+
+  View view = uView.views[pushConstants.viewBaseIndex];
+  cameraPlanetPosition = (planetInverseModelMatrix * vec4(view.inverseViewMatrix[3].xyz, 1.0)).xyz;
+  referenceRadius = clamp(length(cameraPlanetPosition), planetBottomRadius, planetTopRadius);
+  maximumDepth = pushConstants.gridMaximumDepth;
+  modelScale = length(planetModelMatrix[0].xyz);
+
+  // A node of the finest level is about this long: the map side covers sqrt(4 pi) radii on average
+  float finestNodeSize = (3.5449077018 * referenceRadius) / float(WATER_GRID_ROOT_NODES << maximumDepth);
+  lodRange0 = max(pushConstants.gridLODFactor, 1.0) * finestNodeSize;
+
+  if(threadIndex == 0u){
+    bool underWater = map(cameraPlanetPosition) <= 0.0;
+    waterGridState.cameraPositionReferenceRadius = vec4(cameraPlanetPosition, referenceRadius);
+    waterGridState.lodParameters = vec4(lodRange0, WATER_GRID_MORPH_START, WATER_GRID_MORPH_END, 0.0);
+    waterGridState.maximumDepth = maximumDepth;
+    waterGridState.underWater = underWater ? 1u : 0u;
+    sharedCountIn = underWater ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
+    sharedCountNext = 0u;
+    sharedCountOut = 0u;
+    sharedOverflow = 0u;
+  }
+  memoryBarrierShared();
+  barrier();
+
+  // The root level: each entry is a node of its own
+  uint countIn = sharedCountIn;
+  for(uint index = threadIndex; index < countIn; index += WORKGROUP_SIZE){
+    uvec2 xy = uvec2(index % WATER_GRID_ROOT_NODES, index / WATER_GRID_ROOT_NODES);
+    bool split;
+    if(examineNode(0u, xy, split)){
+      uint node = waterGridEncodeNode(0u, xy);
+      if(split){
+        uint nextIndex = atomicAdd(sharedCountNext, 1u);
+        if(nextIndex < WATER_GRID_MAX_NODES){
+          waterGridNodes.nodes[WORK_LIST_A + nextIndex] = node;
+        }else{
+          sharedOverflow = 1u;
+          emitNode(node);
+        }
+      }else{
+        emitNode(node);
+      }
+    }
+  }
+  memoryBarrierBuffer();
+  memoryBarrierShared();
+  barrier();
+
+  // The deeper levels: each entry is a node that was split, whose four children are looked at here
+  uint inList = WORK_LIST_A;
+  uint outList = WORK_LIST_B;
+  for(uint depth = 1u; depth <= maximumDepth; depth++){
+    if(threadIndex == 0u){
+      sharedCountIn = min(sharedCountNext, WATER_GRID_MAX_NODES);
+      sharedCountNext = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    countIn = sharedCountIn;
+    if(countIn == 0u){
+      break;
+    }
+    for(uint index = threadIndex; index < (countIn * 4u); index += WORKGROUP_SIZE){
+      uint parent = waterGridNodes.nodes[inList + (index >> 2u)];
+      uvec2 xy = (waterGridNodeXY(parent) << uvec2(1u)) + uvec2(index & 1u, (index >> 1u) & 1u);
+      bool split;
+      if(examineNode(depth, xy, split)){
+        uint node = waterGridEncodeNode(depth, xy);
+        if(split){
+          uint nextIndex = atomicAdd(sharedCountNext, 1u);
+          if(nextIndex < WATER_GRID_MAX_NODES){
+            waterGridNodes.nodes[outList + nextIndex] = node;
+          }else{
+            sharedOverflow = 1u;
+            emitNode(node);
+          }
+        }else{
+          emitNode(node);
+        }
+      }
+    }
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+    uint swapList = inList;
+    inList = outList;
+    outList = swapList;
+  }
+
+  if(threadIndex == 0u){
+    uint countNodes = min(sharedCountOut, WATER_GRID_MAX_NODES);
+    waterGridState.indexCount = WATER_GRID_SIZE * WATER_GRID_SIZE * 6u;
+    waterGridState.instanceCount = countNodes;
+    waterGridState.firstIndex = 0u;
+    waterGridState.vertexOffset = 0;
+    waterGridState.firstInstance = 0u;
+    waterGridState.taskCountX = countNodes; // One task workgroup per node, which emits its meshlets
+    waterGridState.taskCountY = 1u;
+    waterGridState.taskCountZ = 1u;
+    waterGridState.countNodes = countNodes;
+    waterGridState.overflow = sharedOverflow;
+  }
+
+}

@@ -1,0 +1,22 @@
+#version 450 core
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+
+// What the temporal upscaler pass writes for a view whose backend wrote nothing, as when the backend failed
+// or there is none: the picture at render resolution, bilinearly scaled up to the output resolution, so
+// that the output is always a defined picture.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTextureInput;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uImageOutput;
+
+void main(){
+  ivec2 position = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 size = imageSize(uImageOutput);
+  if(all(lessThan(position, size))){
+    vec2 uv = (vec2(position) + vec2(0.5)) / vec2(size);
+    imageStore(uImageOutput, position, vec4(textureLod(uTextureInput, uv, 0.0).xyz, 1.0));
+  }
+}

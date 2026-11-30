@@ -954,6 +954,11 @@ compileshaderarguments=(
   "-V planet_water.tese -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_bufref_tese.spv"
   "-V planet_water.tese -DRAYTRACING -o ${tempPath}/planet_water_raytracing_tese.spv"
 
+  # Water grid: node selection and the vertex path (planet_water_grid.glsl)
+  "-V planet_water_grid_select.comp --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_grid_select_comp.spv"
+  "-V planet_water_grid.vert -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_grid_bufref_vert.spv"
+  "-V planet_water_grid.vert -DRAYTRACING -o ${tempPath}/planet_water_grid_raytracing_vert.spv"
+
   "-V planet_water.vert -DUNDERWATER -o ${tempPath}/planet_water_underwater_vert.spv"
   "-V planet_water.vert -DUNDERWATER -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_underwater_bufref_vert.spv"
   "-V planet_water.vert -DUNDERWATER -DRAYTRACING -o ${tempPath}/planet_water_underwater_raytracing_vert.spv"

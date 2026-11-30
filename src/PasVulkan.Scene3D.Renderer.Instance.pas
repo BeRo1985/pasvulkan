@@ -2281,6 +2281,7 @@ uses PasVulkan.Scene3D.Atmosphere,
      PasVulkan.Scene3D.Renderer.Passes.ReflectionProbeMipMapComputePass,
      PasVulkan.Scene3D.Renderer.Passes.ReflectionProbeComputePass,
 //   PasVulkan.Scene3D.Renderer.Passes.PlanetWaterPrepassComputePass,
+     PasVulkan.Scene3D.Renderer.Passes.PlanetWaterGridComputePass,
      PasVulkan.Scene3D.Renderer.Passes.WetnessMapComputePass,
      PasVulkan.Scene3D.Renderer.Passes.ForwardComputePass,
      PasVulkan.Scene3D.Renderer.Passes.ForwardRenderPass,
@@ -2458,6 +2459,7 @@ type TpvScene3DRendererInstancePasses=class
        fRainRenderPass:TpvScene3DRendererPassesRainRenderPass;
        fForwardResolveRenderPass:TpvScene3DRendererPassesForwardResolveRenderPass;
        fWaterWaitCustomPass:TpvScene3DRendererPassesWaterWaitCustomPass;
+       fPlanetWaterGridComputePass:TpvScene3DRendererPassesPlanetWaterGridComputePass;
        fWaterRenderPass:TpvScene3DRendererPassesWaterRenderPass;
        fWaterAerialPerspectiveRenderPass:TpvScene3DRendererPassesWaterAerialPerspectiveRenderPass;
        fPlanetWaterCausticsRenderPass:TpvScene3DRendererPassesPlanetWaterCausticsRenderPass;
@@ -7620,9 +7622,16 @@ TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterPrepassComputePass.AddExpl
   TpvScene3DRendererInstancePasses(fPasses).fTransparencyDepthRenderPass:=TpvScene3DRendererPassesDepthPrepassRenderPass.Create(fFrameGraph,self,true);
   TpvScene3DRendererInstancePasses(fPasses).fTransparencyDepthRenderPass.AddExplicitPassDependency(TpvScene3DRendererInstancePasses(fPasses).fDepthPrepassRenderPass);
 
+  // The nodes of the water grid: after the terrain culling (done by the depth mip map pass) and the water simulation
+  // (the wait pass), before the water render pass which draws them
+  TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterGridComputePass:=TpvScene3DRendererPassesPlanetWaterGridComputePass.Create(fFrameGraph,self);
+  TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterGridComputePass.AddExplicitPassDependency(TpvScene3DRendererInstancePasses(fPasses).fDepthMipMapComputePass);
+  TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterGridComputePass.AddExplicitPassDependency(TpvScene3DRendererInstancePasses(fPasses).fWaterWaitCustomPass);
+
   TpvScene3DRendererInstancePasses(fPasses).fWaterRenderPass:=TpvScene3DRendererPassesWaterRenderPass.Create(fFrameGraph,self);
   TpvScene3DRendererInstancePasses(fPasses).fWaterRenderPass.AddExplicitPassDependency(TpvScene3DRendererInstancePasses(fPasses).fDepthMipMapComputePass);
   TpvScene3DRendererInstancePasses(fPasses).fWaterRenderPass.AddExplicitPassDependency(TpvScene3DRendererInstancePasses(fPasses).fWaterWaitCustomPass);
+  TpvScene3DRendererInstancePasses(fPasses).fWaterRenderPass.AddExplicitPassDependency(TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterGridComputePass);
 
   TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterCausticsRenderPass:=TpvScene3DRendererPassesPlanetWaterCausticsRenderPass.Create(fFrameGraph,self);
   TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterCausticsRenderPass.AddExplicitPassDependency(TpvScene3DRendererInstancePasses(fPasses).fDepthMipMapComputePass);
@@ -7658,6 +7667,7 @@ TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterPrepassComputePass.AddExpl
  end else begin
 
   TpvScene3DRendererInstancePasses(fPasses).fWaterWaitCustomPass:=nil;
+  TpvScene3DRendererInstancePasses(fPasses).fPlanetWaterGridComputePass:=nil;
   fWaterExternalWaitingOnSemaphore:=nil;
   TpvScene3DRendererInstancePasses(fPasses).fTransparencyDepthRenderPass:=nil;
   TpvScene3DRendererInstancePasses(fPasses).fWaterRenderPass:=nil;

@@ -138,6 +138,18 @@ type TpvScene3DPlanets=class;
              // Bytes of the bodies buffer a water debug window copies along: the header, then the positions, the
              // shapes and the states of all 64 slots, one vec4 each (see TWaterSimulation.TWaterBodies).
              WaterDebugBodiesBufferSize=(1+(64*3))*16;
+             // Water grid, the water surface geometry without tessellation (planet_water_grid.glsl): cells per node
+             // side, root nodes per side of the map, and the capacity of the node list and of each work list. The
+             // node buffer holds the node list and the two work lists of the selection behind it.
+             WaterGridSize=16;
+             WaterGridRootNodes=8;
+             WaterGridMaxNodes=32768;
+             WaterGridNodeBufferSize=WaterGridMaxNodes*3*SizeOf(TpvUInt32);
+             // The state buffer: the indirect arguments of both paths and what the selection measured, see
+             // WaterGridState in planet_water_grid.glsl
+             WaterGridStateBufferSize=96;
+             WaterGridStateDrawIndexedIndirectOffset=0;
+             WaterGridStateDrawMeshTasksIndirectOffset=32;
              // Mask map fixed point scales: directions on the unit sphere (and chord lengths) carry 14 fractional
              // bits, polygon points in their projection plane 12 fractional bits, and the plane coordinates are
              // limited to four units, which is about 76 degrees away from the projection centre.
@@ -3832,8 +3844,8 @@ type TpvScene3DPlanets=class;
 
              SplashDensity:TpvFloat; // 0..1 spawn-probability multiplier for visual rain splashes
              RainIntensity:TpvFloat; // Rain intensity multiplier for the water render pass (separate from the simulation flow rate)
-             PaddingWater0:TpvFloat;
-             PaddingWater1:TpvFloat;
+             GridLODFactor:TpvFloat; // Water grid: range of a level of detail in node sizes, see planet_water_grid.glsl
+             GridMaximumDepth:TpvUInt32; // Water grid: depth of the finest level, where a cell is a cell of the water map
 
             end;
             PWaterRenderPassPushConstants=^TWaterRenderPassPushConstants;
@@ -3870,6 +3882,11 @@ type TpvScene3DPlanets=class;
               fWaterMeshShaderStage:TpvVulkanPipelineShaderStage;
               fWaterMeshPipelineLayout:TpvVulkanPipelineLayout;
               fWaterMeshPipeline:TpvVulkanGraphicsPipeline;
+              // Water grid, vertex path (planet_water_grid.vert): one indexed instance per chosen node
+              fWaterGridVertexShaderModule:TpvVulkanShaderModule;
+              fWaterGridVertexShaderStage:TpvVulkanPipelineShaderStage;
+              fWaterGridPipeline:TpvVulkanGraphicsPipeline;
+              fWaterGridIndexBuffer:TpvVulkanBuffer;
               fDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
               fDescriptorPool:TpvVulkanDescriptorPool;
               fDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
@@ -3899,6 +3916,26 @@ type TpvScene3DPlanets=class;
               procedure Draw(const aInFlightFrameIndex,aFrameIndex:TpvSizeInt;const aRenderPass:TpvScene3DRendererRenderPass;const aViewBaseIndex,aCountViews:TpvSizeInt;const aCommandBuffer:TpvVulkanCommandBuffer;const aPassDescriptorSet:TpvVulkanDescriptorSet);
              public
               property PushConstants:TWaterRenderPassPushConstants read fPushConstants write fPushConstants;
+            end;
+            { TWaterGridSelectPass }
+            // Chooses the nodes of the water grid for the view of a renderer instance, for every planet, before the
+            // water render pass draws them (planet_water_grid_select.comp, see planet_water_grid.glsl). Runs in a
+            // compute pass of its own in the frame graph, since the drawing happens inside a render pass.
+            TWaterGridSelectPass=class
+             private
+              fRenderer:TObject;
+              fRendererInstance:TObject;
+              fScene3D:TObject;
+              fVulkanDevice:TpvVulkanDevice;
+              fComputeShaderModule:TpvVulkanShaderModule;
+              fComputeShaderStage:TpvVulkanPipelineShaderStage;
+              fPipelineLayout:TpvVulkanPipelineLayout;
+              fPipeline:TpvVulkanComputePipeline;
+              fPushConstants:TWaterRenderPassPushConstants;
+             public
+              constructor Create(const aRenderer:TObject;const aRendererInstance:TObject;const aScene3D:TObject); reintroduce;
+              destructor Destroy; override;
+              procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex,aFrameIndex:TpvSizeInt);
             end;
             { TWaterCaustics }
             TWaterCaustics=class
@@ -4008,6 +4045,12 @@ type TpvScene3DPlanets=class;
               fWaterPrepassDescriptorSet:TpvVulkanDescriptorSet;
               fWaterRenderDescriptorPool:TpvVulkanDescriptorPool;
               fWaterRenderDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
+              // Water grid (planet_water_grid.glsl): the chosen nodes with the work lists of the selection, and the
+              // state of the selection with the indirect arguments, written by TWaterGridSelectPass and read by the
+              // water render pass; plus the descriptor sets of the selection, from fWaterRenderDescriptorPool
+              fWaterGridNodeBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              fWaterGridStateBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              fWaterGridSelectDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
              public
               constructor Create(const aPlanet:TpvScene3DPlanet;const aRendererInstance:TObject;const aRenderPass:TpvScene3DRendererRenderPass;const aMainViewPort:Boolean);
               destructor Destroy; override;
@@ -4162,6 +4205,9 @@ type TpvScene3DPlanets=class;
        fWaterBodyRampInTime:TpvFloat;
        fWaterBodyRampOutTime:TpvFloat;
        fWaterBodyLevelProbeDistance:TpvFloat;
+       // Water grid (planet_water_grid.glsl): a level of detail is used up to this many of its node sizes away from
+       // the camera. Larger means finer cells farther away, at the cost of more nodes.
+       fWaterGridLODFactor:TpvFloat;
        // Render-side water surface normal toggle: sample the simulated water height with a wider normal stencil so
        // the static octahedral wobble on still water averages out of the specular normal. Live switchable.
        fWaterCoarseSimNormal:LongBool;
@@ -4504,6 +4550,7 @@ type TpvScene3DPlanets=class;
        class function CreatePlanetWaterPrepassDescriptorPool(const aVulkanDevice:TpvVulkanDevice;const aCountInFlightFrames:TpvSizeInt):TpvVulkanDescriptorPool; static;
        class function CreatePlanetWaterRenderDescriptorSetLayout(const aVulkanDevice:TpvVulkanDevice;const aMeshShaders:Boolean=false):TpvVulkanDescriptorSetLayout; static;
        class function CreatePlanetWaterRenderDescriptorPool(const aVulkanDevice:TpvVulkanDevice;const aCountInFlightFrames:TpvSizeInt):TpvVulkanDescriptorPool; static;
+       class function CreatePlanetWaterGridSelectDescriptorSetLayout(const aVulkanDevice:TpvVulkanDevice):TpvVulkanDescriptorSetLayout; static;
        class function CreatePlanetPrecipitationAtmosphereDescriptorSetLayout(const aVulkanDevice:TpvVulkanDevice):TpvVulkanDescriptorSetLayout; static;
        class function CreatePlanetPrecipitationAtmosphereDescriptorPool(const aVulkanDevice:TpvVulkanDevice;const aCountInFlightFrames:TpvSizeInt):TpvVulkanDescriptorPool; static;
        class function CreatePlanetRainStreakSimulationDescriptorSetLayout(const aVulkanDevice:TpvVulkanDevice):TpvVulkanDescriptorSetLayout; static;
@@ -4686,6 +4733,8 @@ type TpvScene3DPlanets=class;
        function GetWaterDebugWindow(out aWindow:TWaterDebugWindow):Boolean;
        // Water map texel coordinates of a direction, as the simulation passes compute them
        procedure GetWaterMapTexel(const aNormal:TpvVector3;out aX,aY:TpvInt32);
+       // Depth of the finest level of the water grid, where a cell of a node is a cell of the water map
+       function GetWaterGridMaximumDepth:TpvUInt32;
        function GetBlendMap(const aUV:TpvVector2):TBlendMapValue; overload;
        function GetBlendMap(const aNormal:TpvVector3):TBlendMapValue; overload;
        function GetHeightMiniMap(const aUV:TpvVector2):TpvScalar; overload;
@@ -4770,6 +4819,7 @@ type TpvScene3DPlanets=class;
        property WaterSimulationTiles:LongBool read fWaterSimulationTiles write fWaterSimulationTiles;
        property WaterSimulationTileFlowActivity:TpvFloat read fWaterSimulationTileFlowActivity write fWaterSimulationTileFlowActivity;
        property WaterSimulation:TWaterSimulation read fWaterSimulation;
+       property WaterGridLODFactor:TpvFloat read fWaterGridLODFactor write fWaterGridLODFactor;
        property WaterBodiesEnabled:LongBool read fWaterBodiesEnabled write fWaterBodiesEnabled;
        property WaterBodyRampInTime:TpvFloat read fWaterBodyRampInTime write fWaterBodyRampInTime;
        property WaterBodyRampOutTime:TpvFloat read fWaterBodyRampOutTime write fWaterBodyRampOutTime;
@@ -36547,6 +36597,162 @@ end;
 
 { TpvScene3DPlanet.TWaterCaustics }
 
+{ TpvScene3DPlanet.TWaterGridSelectPass }
+
+constructor TpvScene3DPlanet.TWaterGridSelectPass.Create(const aRenderer:TObject;const aRendererInstance:TObject;const aScene3D:TObject);
+var Stream:TStream;
+begin
+
+ inherited Create;
+
+ fRenderer:=aRenderer;
+
+ fRendererInstance:=aRendererInstance;
+
+ fScene3D:=aScene3D;
+
+ fVulkanDevice:=TpvScene3D(fScene3D).VulkanDevice;
+
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_grid_select_comp.spv');
+ try
+  fComputeShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fComputeShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TWaterGridSelectPass.fComputeShaderModule');
+
+ fComputeShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fComputeShaderModule,'main');
+
+ // Set 0: views, visibility bits and the grid buffers of the planet's view instance; set 1: the planet's textures
+ fPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TWaterRenderPassPushConstants));
+ fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fScene3D).PlanetWaterGridSelectDescriptorSetLayout);
+ fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fScene3D).PlanetDescriptorSetLayout);
+ fPipelineLayout.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fPipelineLayout.Handle,VK_OBJECT_TYPE_PIPELINE_LAYOUT,'TpvScene3DPlanet.TWaterGridSelectPass.fPipelineLayout');
+
+ fPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                            pvApplication.VulkanPipelineCache,
+                                            TVkPipelineCreateFlags(0),
+                                            fComputeShaderStage,
+                                            fPipelineLayout,
+                                            nil,
+                                            0);
+ fVulkanDevice.DebugUtils.SetObjectName(fPipeline.Handle,VK_OBJECT_TYPE_PIPELINE,'TpvScene3DPlanet.TWaterGridSelectPass.fPipeline');
+
+end;
+
+destructor TpvScene3DPlanet.TWaterGridSelectPass.Destroy;
+begin
+ FreeAndNil(fPipeline);
+ FreeAndNil(fPipelineLayout);
+ FreeAndNil(fComputeShaderStage);
+ FreeAndNil(fComputeShaderModule);
+ inherited Destroy;
+end;
+
+procedure TpvScene3DPlanet.TWaterGridSelectPass.Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex,aFrameIndex:TpvSizeInt);
+var PlanetIndex:TpvSizeInt;
+    Planet:TpvScene3DPlanet;
+    DescriptorSets:array[0..1] of TVkDescriptorSet;
+    InFlightFrameState:TpvScene3DRendererInstance.PInFlightFrameState;
+    RendererViewInstance:TpvScene3DPlanet.TRendererViewInstance;
+    MemoryBarrier:TVkMemoryBarrier;
+    DestinationStageMask:TVkPipelineStageFlags;
+    Dispatched:Boolean;
+begin
+
+ // Runs whatever the water render pass draws in the end: should the drawing switch away from the tessellated surface
+ // within this frame, the indirect arguments it reads have to be this frame's, not whatever the buffer held before
+ InFlightFrameState:=@TpvScene3DRendererInstance(fRendererInstance).InFlightFrameStates^[aInFlightFrameIndex];
+
+ Dispatched:=false;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TWaterGridSelectPass.Execute',[0.25,0.5,1.0,1.0]);
+
+ TpvScene3DPlanets(TpvScene3D(fScene3D).Planets).Lock.AcquireRead;
+ try
+
+  for PlanetIndex:=0 to TpvScene3DPlanets(TpvScene3D(fScene3D).Planets).Count-1 do begin
+
+   Planet:=TpvScene3DPlanets(TpvScene3D(fScene3D).Planets).Items[PlanetIndex];
+
+   if Planet.fReady and
+      Planet.fInFlightFrameReady[aInFlightFrameIndex] and
+      Planet.fRendererViewInstanceHashMap.TryGet(TpvScene3DPlanet.TRendererViewInstance.TKey.Create(fRendererInstance,TpvScene3DRendererRenderPass.View),RendererViewInstance) and
+      assigned(RendererViewInstance.fWaterGridSelectDescriptorSets[aInFlightFrameIndex]) then begin
+
+    if not Dispatched then begin
+     Dispatched:=true;
+     aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPipeline.Handle);
+    end;
+
+    DescriptorSets[0]:=RendererViewInstance.fWaterGridSelectDescriptorSets[aInFlightFrameIndex].Handle;
+    DescriptorSets[1]:=Planet.fPlanetDescriptorSets[aInFlightFrameIndex].Handle;
+    aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         fPipelineLayout.Handle,
+                                         0,
+                                         2,
+                                         @DescriptorSets,
+                                         0,
+                                         nil);
+
+    // The same values as the water render pass gives its shaders, see TWaterRenderPass.Draw
+    FillChar(fPushConstants,SizeOf(TWaterRenderPassPushConstants),#0);
+    fPushConstants.ViewBaseIndex:=InFlightFrameState^.FinalViewIndex;
+    fPushConstants.CountViews:=InFlightFrameState^.CountFinalViews;
+    fPushConstants.CountAllViews:=TpvScene3DRendererInstance(fRendererInstance).Views[aInFlightFrameIndex].Count;
+    fPushConstants.CountQuadPointsInOneDirection:=64;
+    fPushConstants.TileMapResolution:=Planet.TileMapResolution;
+    fPushConstants.Flags:=TpvScene3DRendererInstance(fRendererInstance).RawRaytracingFlags;
+    fPushConstants.FrameIndex:=aFrameIndex;
+    fPushConstants.Time:=Modulo(TpvScene3D(Planet.Scene3D).SceneTimes^[aInFlightFrameIndex],65536.0);
+    fPushConstants.PlanetData:=Planet.fPlanetDataVulkanBuffers[aInFlightFrameIndex].DeviceAddress;
+    fPushConstants.Jitter:=InFlightFrameState^.Jitter;
+    fPushConstants.RainIntensity:=Planet.fWaterRainIntensity;
+    fPushConstants.SplashDensity:=Planet.fWaterRainSplashDensity;
+    fPushConstants.GridLODFactor:=Planet.fWaterGridLODFactor;
+    fPushConstants.GridMaximumDepth:=Planet.GetWaterGridMaximumDepth;
+
+    aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
+                                    TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                    0,
+                                    SizeOf(TWaterRenderPassPushConstants),
+                                    @fPushConstants);
+
+    aCommandBuffer.CmdDispatch(1,1,1);
+
+   end;
+
+  end;
+
+ finally
+  TpvScene3DPlanets(TpvScene3D(fScene3D).Planets).Lock.ReleaseRead;
+ end;
+
+ if Dispatched then begin
+  // The nodes and the indirect arguments for the drawing of the water render pass
+  DestinationStageMask:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) or
+                        TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+  if TpvScene3D(fScene3D).PlanetWaterMeshShaderSupport then begin
+   DestinationStageMask:=DestinationStageMask or
+                         TVkPipelineStageFlags(VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT) or
+                         TVkPipelineStageFlags(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT);
+  end;
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_INDIRECT_COMMAND_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    DestinationStageMask,
+                                    0,
+                                    1,@MemoryBarrier,
+                                    0,nil,
+                                    0,nil);
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+
+end;
+
 constructor TpvScene3DPlanet.TWaterCaustics.Create(const aRenderer:TObject;
                                                    const aRendererInstance:TObject;
                                                    const aScene3D:TObject);
@@ -37033,8 +37239,8 @@ begin
       PushConstants.Jitter:=InFlightFrameState^.Jitter;
       PushConstants.RainIntensity:=Planet.fWaterRainIntensity;
       PushConstants.SplashDensity:=Planet.fWaterRainSplashDensity;
-      PushConstants.PaddingWater0:=0.0;
-      PushConstants.PaddingWater1:=0.0;
+      PushConstants.GridLODFactor:=Planet.fWaterGridLODFactor;
+      PushConstants.GridMaximumDepth:=Planet.GetWaterGridMaximumDepth;
 
 {$ifdef PlanetWaterCausticsDebug}
       pvApplication.Log(LOG_VERBOSE,'TpvScene3DPlanet','[DEBUG] TWaterCaustics.Execute: Dispatching planet '+IntToStr(PlanetIndex)+
@@ -37091,6 +37297,9 @@ constructor TpvScene3DPlanet.TWaterRenderPass.Create(const aRenderer:TObject;
                                                      const aResourceSSAO:TpvFrameGraph.TPass.TUsedImageResource);
 var Stream:TStream;
     ShaderFileName:TpvUTF8String;
+    GridIndices:array of TpvUInt32;
+    GridIndexCount,GridX,GridY:TpvSizeInt;
+    GridIndex00,GridIndex10,GridIndex01,GridIndex11:TpvUInt32;
 begin
 
  inherited Create;
@@ -37264,6 +37473,61 @@ begin
  end;
  fVulkanDevice.DebugUtils.SetObjectName(fWaterTessellationEvaluationShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TWaterRenderPass.fWaterTessellationEvaluationShaderModule');
 
+ // Water grid, vertex path
+ if TpvScene3D(fScene3D).RaytracingActive then begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_grid_raytracing_vert.spv');
+ end else begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_grid_bufref_vert.spv');
+ end;
+ try
+  fWaterGridVertexShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fWaterGridVertexShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TWaterRenderPass.fWaterGridVertexShaderModule');
+
+ fWaterGridVertexShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_VERTEX_BIT,fWaterGridVertexShaderModule,'main');
+
+ // The indices of one node: WaterGridSize x WaterGridSize cells of two triangles over (WaterGridSize+1)^2 points
+ SetLength(GridIndices,WaterGridSize*WaterGridSize*6);
+ GridIndexCount:=0;
+ for GridY:=0 to WaterGridSize-1 do begin
+  for GridX:=0 to WaterGridSize-1 do begin
+   GridIndex00:=(GridY*(WaterGridSize+1))+GridX;
+   GridIndex10:=GridIndex00+1;
+   GridIndex01:=GridIndex00+(WaterGridSize+1);
+   GridIndex11:=GridIndex01+1;
+   GridIndices[GridIndexCount+0]:=GridIndex00;
+   GridIndices[GridIndexCount+1]:=GridIndex10;
+   GridIndices[GridIndexCount+2]:=GridIndex01;
+   GridIndices[GridIndexCount+3]:=GridIndex10;
+   GridIndices[GridIndexCount+4]:=GridIndex11;
+   GridIndices[GridIndexCount+5]:=GridIndex01;
+   inc(GridIndexCount,6);
+  end;
+ end;
+ fWaterGridIndexBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                               length(GridIndices)*SizeOf(TpvUInt32),
+                                               TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
+                                               TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                               [],
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               [],
+                                               0,
+                                               pvAllocationGroupIDScene3DPlanetStatic,
+                                               'TpvScene3DPlanet.TWaterRenderPass.fWaterGridIndexBuffer'
+                                              );
+ fVulkanDevice.DebugUtils.SetObjectName(fWaterGridIndexBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TWaterRenderPass.fWaterGridIndexBuffer');
+ fWaterGridIndexBuffer.UpdateData(GridIndices[0],0,length(GridIndices)*SizeOf(TpvUInt32),true);
+ GridIndices:=nil;
+
  ShaderFileName:='planet_water';
 
  if TpvScene3D(fScene3D).RaytracingActive then begin
@@ -37357,6 +37621,14 @@ begin
 
  end;
 
+ if TpvScene3D(fScene3D).PlanetWaterTessellation then begin
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TWaterRenderPass','Water surface: tessellation (for comparison)');
+ end else if assigned(fWaterMeshShaderStage) then begin
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TWaterRenderPass','Water surface: water grid, mesh path');
+ end else begin
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TWaterRenderPass','Water surface: water grid, vertex path');
+ end;
+
 end;
 
 destructor TpvScene3DPlanet.TWaterRenderPass.Destroy;
@@ -37365,6 +37637,14 @@ begin
  FreeAndNil(fWaterMeshPipeline);
 
  FreeAndNil(fWaterMeshPipelineLayout);
+
+ FreeAndNil(fWaterGridPipeline);
+
+ FreeAndNil(fWaterGridIndexBuffer);
+
+ FreeAndNil(fWaterGridVertexShaderStage);
+
+ FreeAndNil(fWaterGridVertexShaderModule);
 
  FreeAndNil(fWaterPipeline);
 
@@ -37713,6 +37993,88 @@ begin
 
   fVulkanDevice.DebugUtils.SetObjectName(fWaterPipeline.Handle,VK_OBJECT_TYPE_PIPELINE,'TpvScene3DPlanet.TWaterRenderPass.fWaterPipeline');
 
+  // The water grid, vertex path: the same states as above, with indexed triangles instead of patches
+  fWaterGridPipeline:=TpvVulkanGraphicsPipeline.Create(fVulkanDevice,
+                                                       TpvScene3DRenderer(fRenderer).VulkanPipelineCache,
+                                                       0,
+                                                       [],
+                                                       fPipelineLayout,
+                                                       aRenderPass,
+                                                       0,
+                                                       nil,
+                                                       0);
+
+  fWaterGridPipeline.AddStage(fWaterGridVertexShaderStage);
+  fWaterGridPipeline.AddStage(fWaterFragmentShaderStage);
+
+  fWaterGridPipeline.InputAssemblyState.Topology:=TVkPrimitiveTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+  fWaterGridPipeline.InputAssemblyState.PrimitiveRestartEnable:=false;
+
+  fWaterGridPipeline.ViewPortState.AddViewPort(0.0,0.0,aWidth,aHeight,0.0,1.0);
+  fWaterGridPipeline.ViewPortState.AddScissor(0,0,aWidth,aHeight);
+
+  fWaterGridPipeline.RasterizationState.DepthClampEnable:=false;
+  fWaterGridPipeline.RasterizationState.RasterizerDiscardEnable:=false;
+  fWaterGridPipeline.RasterizationState.PolygonMode:=VK_POLYGON_MODE_FILL;
+  fWaterGridPipeline.RasterizationState.CullMode:=TVkCullModeFlags(VK_CULL_MODE_NONE);
+  fWaterGridPipeline.RasterizationState.FrontFace:=VK_FRONT_FACE_COUNTER_CLOCKWISE;
+  fWaterGridPipeline.RasterizationState.DepthBiasEnable:=false;
+  fWaterGridPipeline.RasterizationState.DepthBiasConstantFactor:=0.0;
+  fWaterGridPipeline.RasterizationState.DepthBiasClamp:=0.0;
+  fWaterGridPipeline.RasterizationState.DepthBiasSlopeFactor:=0.0;
+  fWaterGridPipeline.RasterizationState.LineWidth:=1.0;
+
+  if fMSAA then begin
+   fWaterGridPipeline.MultisampleState.RasterizationSamples:=aVulkanSampleCountFlagBits;
+  end else begin
+   fWaterGridPipeline.MultisampleState.RasterizationSamples:=VK_SAMPLE_COUNT_1_BIT;
+  end;
+  fWaterGridPipeline.MultisampleState.SampleShadingEnable:=false;
+  fWaterGridPipeline.MultisampleState.MinSampleShading:=0.0;
+  fWaterGridPipeline.MultisampleState.CountSampleMasks:=0;
+  fWaterGridPipeline.MultisampleState.AlphaToCoverageEnable:=false;
+  fWaterGridPipeline.MultisampleState.AlphaToOneEnable:=false;
+
+  fWaterGridPipeline.ColorBlendState.LogicOpEnable:=false;
+  fWaterGridPipeline.ColorBlendState.LogicOp:=VK_LOGIC_OP_COPY;
+  fWaterGridPipeline.ColorBlendState.BlendConstants[0]:=0.0;
+  fWaterGridPipeline.ColorBlendState.BlendConstants[1]:=0.0;
+  fWaterGridPipeline.ColorBlendState.BlendConstants[2]:=0.0;
+  fWaterGridPipeline.ColorBlendState.BlendConstants[3]:=0.0;
+  fWaterGridPipeline.ColorBlendState.AddColorBlendAttachmentState(false,
+                                                                  VK_BLEND_FACTOR_ONE,
+                                                                  VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                                                  VK_BLEND_OP_ADD,
+                                                                  VK_BLEND_FACTOR_ONE,
+                                                                  VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                                                  VK_BLEND_OP_ADD,
+                                                                  TVkColorComponentFlags(VK_COLOR_COMPONENT_R_BIT) or
+                                                                  TVkColorComponentFlags(VK_COLOR_COMPONENT_G_BIT) or
+                                                                  TVkColorComponentFlags(VK_COLOR_COMPONENT_B_BIT) or
+                                                                  TVkColorComponentFlags(VK_COLOR_COMPONENT_A_BIT));
+  fWaterGridPipeline.ColorBlendState.AddColorBlendAttachmentState(false,
+                                                                  VK_BLEND_FACTOR_ONE,
+                                                                  VK_BLEND_FACTOR_ZERO,
+                                                                  VK_BLEND_OP_ADD,
+                                                                  VK_BLEND_FACTOR_ONE,
+                                                                  VK_BLEND_FACTOR_ZERO,
+                                                                  VK_BLEND_OP_ADD,
+                                                                  TVkColorComponentFlags(VK_COLOR_COMPONENT_R_BIT));
+
+  fWaterGridPipeline.DepthStencilState.DepthTestEnable:=true;
+  fWaterGridPipeline.DepthStencilState.DepthWriteEnable:=true;
+  if TpvScene3DRendererInstance(fRendererInstance).ZFar<0.0 then begin
+   fWaterGridPipeline.DepthStencilState.DepthCompareOp:=VK_COMPARE_OP_GREATER_OR_EQUAL;
+  end else begin
+   fWaterGridPipeline.DepthStencilState.DepthCompareOp:=VK_COMPARE_OP_LESS_OR_EQUAL;
+  end;
+  fWaterGridPipeline.DepthStencilState.DepthBoundsTestEnable:=false;
+  fWaterGridPipeline.DepthStencilState.StencilTestEnable:=false;
+
+  fWaterGridPipeline.Initialize;
+
+  fVulkanDevice.DebugUtils.SetObjectName(fWaterGridPipeline.Handle,VK_OBJECT_TYPE_PIPELINE,'TpvScene3DPlanet.TWaterRenderPass.fWaterGridPipeline');
+
  end;
 
  if TpvScene3D(fScene3D).PlanetWaterMeshShaderSupport and
@@ -37832,6 +38194,8 @@ begin
 
  FreeAndNil(fWaterMeshPipelineLayout);
 
+ FreeAndNil(fWaterGridPipeline);
+
  FreeAndNil(fWaterPipeline);
 
  FreeAndNil(fCausticsPipeline);
@@ -37937,10 +38301,10 @@ begin
 //     fPushConstants.Jitter:=TpvVector4.Null;
        fPushConstants.RainIntensity:=Planet.fWaterRainIntensity;
        fPushConstants.SplashDensity:=Planet.fWaterRainSplashDensity;
-       fPushConstants.PaddingWater0:=0.0;
-       fPushConstants.PaddingWater1:=0.0;
+       fPushConstants.GridLODFactor:=Planet.fWaterGridLODFactor;
+       fPushConstants.GridMaximumDepth:=Planet.GetWaterGridMaximumDepth;
 
-       if assigned(fWaterMeshPipeline) then begin
+       if assigned(fWaterMeshPipeline) and not TpvScene3D(fScene3D).PlanetWaterTessellation then begin
 
         // Underwater uses fPipelineLayout — sets 0-3 already bound with fPipelineLayout above
         aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
@@ -38042,10 +38406,12 @@ begin
         if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
          Planet.fVulkanDevice.BreadcrumbBuffer.BeginBreadcrumb(aCommandBuffer.Handle,TpvVulkanBreadcrumbType.Draw,'PlanetWaterMesh');
         end;
-        TpvScene3D(fScene3D).VulkanDevice.Commands.Commands.CmdDrawMeshTasksEXT(aCommandBuffer.Handle,
-                                                                                fPushConstants.CountQuadPointsInOneDirection*fPushConstants.CountQuadPointsInOneDirection,
-                                                                                1,
-                                                                                1);
+        // One task workgroup per node of the water grid, as many as the selection chose (TWaterGridSelectPass)
+        TpvScene3D(fScene3D).VulkanDevice.Commands.Commands.CmdDrawMeshTasksIndirectEXT(aCommandBuffer.Handle,
+                                                                                        RendererViewInstance.fWaterGridStateBuffers[aInFlightFrameIndex].Handle,
+                                                                                        WaterGridStateDrawMeshTasksIndirectOffset,
+                                                                                        1,
+                                                                                        SizeOf(TVkDrawMeshTasksIndirectCommandEXT));
         if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
          Planet.fVulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
         end;
@@ -38082,15 +38448,36 @@ begin
         end;
 {$endif}
 
-        // set 4 (DUGI probe field) is already bound with fPipelineLayout above (covers underwater + this tessellated surface).
+        // set 4 (DUGI probe field) is already bound with fPipelineLayout above (covers underwater + this water surface).
 
-        aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,fWaterPipeline.Handle);
-        if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
-         Planet.fVulkanDevice.BreadcrumbBuffer.BeginBreadcrumb(aCommandBuffer.Handle,TpvVulkanBreadcrumbType.Draw,'PlanetWater');
-        end;
-        aCommandBuffer.CmdDraw(fPushConstants.CountQuadPointsInOneDirection*fPushConstants.CountQuadPointsInOneDirection*4,1,0,0);
-        if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
-         Planet.fVulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
+        if TpvScene3D(fScene3D).PlanetWaterTessellation then begin
+
+         // The old tessellated surface, for comparison
+         aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,fWaterPipeline.Handle);
+         if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
+          Planet.fVulkanDevice.BreadcrumbBuffer.BeginBreadcrumb(aCommandBuffer.Handle,TpvVulkanBreadcrumbType.Draw,'PlanetWater');
+         end;
+         aCommandBuffer.CmdDraw(fPushConstants.CountQuadPointsInOneDirection*fPushConstants.CountQuadPointsInOneDirection*4,1,0,0);
+         if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
+          Planet.fVulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
+         end;
+
+        end else begin
+
+         // The water grid, vertex path: one instance per node, as many as the selection chose (TWaterGridSelectPass)
+         aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,fWaterGridPipeline.Handle);
+         aCommandBuffer.CmdBindIndexBuffer(fWaterGridIndexBuffer.Handle,0,VK_INDEX_TYPE_UINT32);
+         if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
+          Planet.fVulkanDevice.BreadcrumbBuffer.BeginBreadcrumb(aCommandBuffer.Handle,TpvVulkanBreadcrumbType.Draw,'PlanetWaterGrid');
+         end;
+         aCommandBuffer.CmdDrawIndexedIndirect(RendererViewInstance.fWaterGridStateBuffers[aInFlightFrameIndex].Handle,
+                                               WaterGridStateDrawIndexedIndirectOffset,
+                                               1,
+                                               SizeOf(TVkDrawIndexedIndirectCommand));
+         if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
+          Planet.fVulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
+         end;
+
         end;
 
        end;
@@ -38881,6 +39268,95 @@ begin
 
   for InFlightFrameIndex:=0 to TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames-1 do begin
 
+   fWaterGridNodeBuffers[InFlightFrameIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                                                     WaterGridNodeBufferSize,
+                                                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                                                     TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                                                     [],
+                                                                     0,
+                                                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                                                     0,
+                                                                     0,
+                                                                     0,
+                                                                     0,
+                                                                     0,
+                                                                     0,
+                                                                     [],
+                                                                     0,
+                                                                     pvAllocationGroupIDScene3DPlanetStatic,
+                                                                     'TpvScene3DPlanet.TRendererViewInstance.fWaterGridNodeBuffers['+IntToStr(InFlightFrameIndex)+']'
+                                                                    );
+   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterGridNodeBuffers[InFlightFrameIndex].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TRendererViewInstance.fWaterGridNodeBuffers['+IntToStr(InFlightFrameIndex)+']');
+
+   fWaterGridStateBuffers[InFlightFrameIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                                                      WaterGridStateBufferSize,
+                                                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT),
+                                                                      TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                                                      [],
+                                                                      0,
+                                                                      TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                                                      0,
+                                                                      0,
+                                                                      0,
+                                                                      0,
+                                                                      0,
+                                                                      0,
+                                                                      [],
+                                                                      0,
+                                                                      pvAllocationGroupIDScene3DPlanetStatic,
+                                                                      'TpvScene3DPlanet.TRendererViewInstance.fWaterGridStateBuffers['+IntToStr(InFlightFrameIndex)+']'
+                                                                     );
+   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterGridStateBuffers[InFlightFrameIndex].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TRendererViewInstance.fWaterGridStateBuffers['+IntToStr(InFlightFrameIndex)+']');
+
+   fWaterGridSelectDescriptorSets[InFlightFrameIndex]:=TpvVulkanDescriptorSet.Create(fWaterRenderDescriptorPool,TpvScene3D(fPlanet.Scene3D).PlanetWaterGridSelectDescriptorSetLayout);
+   fWaterGridSelectDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(0,
+                                                                           0,
+                                                                           1,
+                                                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+                                                                           [],
+                                                                           [TpvScene3DRendererInstance(fRendererInstance).VulkanViewUniformBuffers[InFlightFrameIndex].DescriptorBufferInfo],
+                                                                           [],
+                                                                           false);
+   fWaterGridSelectDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(1,
+                                                                           0,
+                                                                           1,
+                                                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                                           [],
+                                                                           [fVulkanVisiblityBuffers[InFlightFrameIndex].DescriptorBufferInfo],
+                                                                           [],
+                                                                           false);
+   fWaterGridSelectDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(2,
+                                                                           0,
+                                                                           1,
+                                                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                                           [],
+                                                                           [fPlanet.Data.fWaterVisibilityBuffer.DescriptorBufferInfo],
+                                                                           [],
+                                                                           false);
+   fWaterGridSelectDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(3,
+                                                                           0,
+                                                                           1,
+                                                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                                           [],
+                                                                           [fWaterGridNodeBuffers[InFlightFrameIndex].DescriptorBufferInfo],
+                                                                           [],
+                                                                           false);
+   fWaterGridSelectDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(4,
+                                                                           0,
+                                                                           1,
+                                                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                                           [],
+                                                                           [fWaterGridStateBuffers[InFlightFrameIndex].DescriptorBufferInfo],
+                                                                           [],
+                                                                           false);
+   fWaterGridSelectDescriptorSets[InFlightFrameIndex].Flush;
+   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterGridSelectDescriptorSets[InFlightFrameIndex].Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET,'TpvScene3DPlanet.TRendererViewInstance.fWaterGridSelectDescriptorSets['+IntToStr(InFlightFrameIndex)+']');
+
+  end;
+
+  for InFlightFrameIndex:=0 to TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames-1 do begin
+
    fWaterRenderDescriptorSets[InFlightFrameIndex]:=TpvVulkanDescriptorSet.Create(fWaterRenderDescriptorPool,TpvScene3D(fPlanet.Scene3D).PlanetWaterRenderDescriptorSetLayout);
 
    fWaterRenderDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(0,
@@ -38912,6 +39388,24 @@ begin
                                                                        [],
                                                                        false);
 
+   fWaterRenderDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(3,
+                                                                       0,
+                                                                       1,
+                                                                       TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                                       [],
+                                                                       [fWaterGridNodeBuffers[InFlightFrameIndex].DescriptorBufferInfo],
+                                                                       [],
+                                                                       false);
+
+   fWaterRenderDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(4,
+                                                                       0,
+                                                                       1,
+                                                                       TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                                       [],
+                                                                       [fWaterGridStateBuffers[InFlightFrameIndex].DescriptorBufferInfo],
+                                                                       [],
+                                                                       false);
+
    fWaterRenderDescriptorSets[InFlightFrameIndex].Flush;
 
    fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterRenderDescriptorSets[InFlightFrameIndex].Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET,'TpvScene3DPlanet.TRendererViewInstance.fWaterRenderDescriptorSets['+IntToStr(InFlightFrameIndex)+']');
@@ -38930,6 +39424,9 @@ begin
 
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fWaterRenderDescriptorSets[InFlightFrameIndex]:=nil;
+  fWaterGridNodeBuffers[InFlightFrameIndex]:=nil;
+  fWaterGridStateBuffers[InFlightFrameIndex]:=nil;
+  fWaterGridSelectDescriptorSets[InFlightFrameIndex]:=nil;
  end;
 
  end;
@@ -38943,6 +39440,9 @@ begin
  FreeAndNil(fWaterPrepassDescriptorPool);
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   FreeAndNil(fWaterRenderDescriptorSets[InFlightFrameIndex]);
+  FreeAndNil(fWaterGridSelectDescriptorSets[InFlightFrameIndex]);
+  FreeAndNil(fWaterGridNodeBuffers[InFlightFrameIndex]);
+  FreeAndNil(fWaterGridStateBuffers[InFlightFrameIndex]);
  end;
  FreeAndNil(fWaterRenderDescriptorPool);
  for Index:=0 to 1 do begin
@@ -39226,6 +39726,7 @@ begin
  fWaterCoarseSimNormalStep:=0.0; // 0 = keep the shader-side default of PLANET_WATER_COARSE_SIM_NORMAL_STEP
 
  fWaterCalmSurfaceNormal:=false; // Render-side normal toggle, default off, switched live or via JSON "water"."calmsurfacenormal"
+ fWaterGridLODFactor:=8.0; // See planet_water_grid.glsl; at least about 6, so that neighbouring nodes differ by one level at most
  fWaterWaveDisplaceAmplitude:=0.0; // disabled by default; enable via JSON "waves"."displace"
  fWaterDisplaceHeightLowThreshold:=0.0;  // fade starts at water depth 0 m
  fWaterDisplaceHeightHighThreshold:=0.5; // full displacement at 0.5 m depth
@@ -41471,16 +41972,57 @@ begin
                    TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT),
                    [],
                    0);
+ // The water grid: the chosen nodes and the state of the selection (planet_water_grid.glsl)
+ result.AddBinding(3,
+                   TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                   1,
+                   TVkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT) or
+                   MeshShaderStageFlags,
+                   [],
+                   0);
+ result.AddBinding(4,
+                   TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                   1,
+                   TVkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT) or
+                   MeshShaderStageFlags,
+                   [],
+                   0);
  result.Initialize;
  aVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.PlanetWaterRenderDescriptorSetLayout');
 end;
 
+// The water grid selection (planet_water_grid_select.comp), set 0: the views, the terrain and the water visibility
+// bits, and the node and the state buffer it writes
+class function TpvScene3DPlanet.CreatePlanetWaterGridSelectDescriptorSetLayout(const aVulkanDevice:TpvVulkanDevice):TpvVulkanDescriptorSetLayout;
+var Index:TpvSizeInt;
+begin
+ result:=TpvVulkanDescriptorSetLayout.Create(aVulkanDevice);
+ result.AddBinding(0,
+                   TVkDescriptorType(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+                   1,
+                   TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                   [],
+                   0);
+ for Index:=1 to 4 do begin
+  result.AddBinding(Index,
+                    TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                    1,
+                    TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                    [],
+                    0);
+ end;
+ result.Initialize;
+ aVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.PlanetWaterGridSelectDescriptorSetLayout');
+end;
+
 class function TpvScene3DPlanet.CreatePlanetWaterRenderDescriptorPool(const aVulkanDevice:TpvVulkanDevice;const aCountInFlightFrames:TpvSizeInt):TpvVulkanDescriptorPool;
 begin
+ // The water render sets and, from the same pool, the water grid selection sets
  result:=TpvVulkanDescriptorPool.Create(aVulkanDevice,
                                         TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
-                                        aCountInFlightFrames);
- result.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),2*aCountInFlightFrames);
+                                        aCountInFlightFrames*2);
+ result.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),(4+4)*aCountInFlightFrames);
+ result.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),1*aCountInFlightFrames);
  result.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1*aCountInFlightFrames);
  result.Initialize;
  aVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.PlanetWaterRenderDescriptorPool');
@@ -44735,6 +45277,7 @@ begin
    fWaterBodyRampOutTime:=TPasJSON.GetNumber(JSONSimulationObject.Properties['bodyrampouttime'],fWaterBodyRampOutTime);
    fWaterBodyLevelProbeDistance:=TPasJSON.GetNumber(JSONSimulationObject.Properties['bodylevelprobedistance'],fWaterBodyLevelProbeDistance);
   end;
+  fWaterGridLODFactor:=Max(TPasJSON.GetNumber(JSONWaterObject.Properties['gridlodfactor'],fWaterGridLODFactor),1.0);
   fWaterCoarseSimNormal:=TPasJSON.GetBoolean(JSONWaterObject.Properties['coarsesimnormal'],fWaterCoarseSimNormal);
   fWaterCoarseSimNormalStep:=TPasJSON.GetNumber(JSONWaterObject.Properties['coarsesimnormalstep'],fWaterCoarseSimNormalStep);
   fWaterSurfaceLevelAmount:=TPasJSON.GetNumber(JSONWaterObject.Properties['surfacelevelamount'],fWaterSurfaceLevelAmount);
@@ -45985,6 +46528,18 @@ begin
  UV:=WrapOctahedralCoordinates(OctEqualAreaUnsignedEncode(aNormal));
  aX:=Min(Max(Floor(UV.x*fWaterMapResolution),0),Max(fWaterMapResolution-1,0));
  aY:=Min(Max(Floor(UV.y*fWaterMapResolution),0),Max(fWaterMapResolution-1,0));
+end;
+
+function TpvScene3DPlanet.GetWaterGridMaximumDepth:TpvUInt32;
+var CountCells:TpvSizeInt;
+begin
+ // The node coordinates have 12 bits, so at most 8 shl 9 = 4096 nodes per side
+ result:=0;
+ CountCells:=WaterGridRootNodes*WaterGridSize;
+ while (CountCells<fWaterMapResolution) and (result<9) do begin
+  CountCells:=CountCells shl 1;
+  inc(result);
+ end;
 end;
 
 function TpvScene3DPlanet.RequestWaterDebugWindow(const aNormal:TpvVector3;const aSize:TpvInt32):TpvUInt32;

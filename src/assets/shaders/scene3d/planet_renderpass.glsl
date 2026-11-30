@@ -36,8 +36,8 @@ layout(push_constant) uniform PushConstants {
   // Fifth uvec4
   float splashDensity;
   float rainIntensity;
-  float paddingWater0;
-  float paddingWater1;
+  float gridLODFactor; // Water grid: range of a level in node sizes, see planet_water_grid.glsl
+  uint gridMaximumDepth; // Water grid: depth of the finest level
   
 } pushConstants;
 

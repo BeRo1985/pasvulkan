@@ -4715,6 +4715,7 @@ type EpvScene3D=class(Exception);
        fPlanetGrassMeshShaders:Boolean;
        fPlanetTerrainMeshShaders:Boolean;
        fPlanetWaterMeshShaders:Boolean;
+       fPlanetWaterTessellation:Boolean; // The old tessellated water surface instead of the water grid, for comparison
        fMaxGrassVertices:TpvSizeInt;
        fMaxGrassIndices:TpvSizeInt;
        fTotalActiveMeshletCount:TPasMPInt64; // Atomic: total meshlet count across all active instances and renderinstances (for buffer sizing)
@@ -4745,6 +4746,7 @@ type EpvScene3D=class(Exception);
        fPlanetWaterCullDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
        fPlanetWaterPrepassDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
        fPlanetWaterRenderDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
+       fPlanetWaterGridSelectDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
        fPlanetPrecipitationAtmosphereDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
        fPlanetRainStreakSimulationDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
        fPlanetRainStreakMeshGenerationDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
@@ -5766,6 +5768,7 @@ type EpvScene3D=class(Exception);
        property PlanetWaterCullDescriptorSetLayout:TpvVulkanDescriptorSetLayout read fPlanetWaterCullDescriptorSetLayout;
        property PlanetWaterPrepassDescriptorSetLayout:TpvVulkanDescriptorSetLayout read fPlanetWaterPrepassDescriptorSetLayout;
        property PlanetWaterRenderDescriptorSetLayout:TpvVulkanDescriptorSetLayout read fPlanetWaterRenderDescriptorSetLayout;
+       property PlanetWaterGridSelectDescriptorSetLayout:TpvVulkanDescriptorSetLayout read fPlanetWaterGridSelectDescriptorSetLayout;
        property PlanetPrecipitationAtmosphereDescriptorSetLayout:TpvVulkanDescriptorSetLayout read fPlanetPrecipitationAtmosphereDescriptorSetLayout;
        property PlanetRainStreakSimulationDescriptorSetLayout:TpvVulkanDescriptorSetLayout read fPlanetRainStreakSimulationDescriptorSetLayout;
        property PlanetRainStreakMeshGenerationDescriptorSetLayout:TpvVulkanDescriptorSetLayout read fPlanetRainStreakMeshGenerationDescriptorSetLayout;
@@ -5846,6 +5849,9 @@ type EpvScene3D=class(Exception);
        property PlanetTerrainMeshShaders:Boolean read fPlanetTerrainMeshShaders write fPlanetTerrainMeshShaders;
        property PlanetWaterMeshShaderSupport:Boolean read GetPlanetWaterMeshShaderSupport;
        property PlanetWaterMeshShaders:Boolean read fPlanetWaterMeshShaders write fPlanetWaterMeshShaders;
+       // Draws the water surface with the old tessellation shaders instead of the water grid (vertex or mesh path),
+       // for comparison only; switchable at any time
+       property PlanetWaterTessellation:Boolean read fPlanetWaterTessellation write fPlanetWaterTessellation;
        property MaxGrassVertices:TpvSizeInt read fMaxGrassVertices write fMaxGrassVertices;
        property MaxGrassIndices:TpvSizeInt read fMaxGrassIndices write fMaxGrassIndices;
        property TotalActiveMeshletCount:TPasMPInt64 read fTotalActiveMeshletCount;
@@ -37052,6 +37058,8 @@ begin
 
    fPlanetWaterRenderDescriptorSetLayout:=TpvScene3DPlanet.CreatePlanetWaterRenderDescriptorSetLayout(fVulkanDevice,fMeshShaderSupport and fPlanetWaterMeshShaders);
 
+   fPlanetWaterGridSelectDescriptorSetLayout:=TpvScene3DPlanet.CreatePlanetWaterGridSelectDescriptorSetLayout(fVulkanDevice);
+
    fPlanetPrecipitationAtmosphereDescriptorSetLayout:=TpvScene3DPlanet.CreatePlanetPrecipitationAtmosphereDescriptorSetLayout(fVulkanDevice);
 
    fPlanetRainStreakSimulationDescriptorSetLayout:=TpvScene3DPlanet.CreatePlanetRainStreakSimulationDescriptorSetLayout(fVulkanDevice);
@@ -37938,6 +37946,8 @@ begin
  FreeAndNil(fPlanetWaterPrepassDescriptorSetLayout);
 
  FreeAndNil(fPlanetWaterRenderDescriptorSetLayout);
+
+ FreeAndNil(fPlanetWaterGridSelectDescriptorSetLayout);
 
  FreeAndNil(fPlanetPrecipitationAtmosphereDescriptorSetLayout);
 
