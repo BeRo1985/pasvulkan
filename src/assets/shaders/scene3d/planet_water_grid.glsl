@@ -80,6 +80,7 @@ struct WaterGridVertex {
   bool heightMorph; // An odd point on a fold of the map, which keeps its place and blends its height instead
   vec2 neighbourUV0; // Its two neighbours along the fold, for the blended height
   vec2 neighbourUV1;
+  uint cellStep; // Finest cells, which are texels of the water map, per cell of its level of detail
 };
 
 WaterGridVertex waterGridGetVertex(const in uint node, const in uvec2 gridPoint){
@@ -111,6 +112,7 @@ WaterGridVertex waterGridGetVertex(const in uint node, const in uvec2 gridPoint)
   vertex.heightMorph = false;
   vertex.neighbourUV0 = uv;
   vertex.neighbourUV1 = uv;
+  vertex.cellStep = cellStep;
 
   if(vertex.morph > 0.0){
     if(onFold.x && (odd.y != 0u)){

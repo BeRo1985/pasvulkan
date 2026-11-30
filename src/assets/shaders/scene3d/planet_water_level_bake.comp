@@ -75,6 +75,7 @@ layout(push_constant) uniform PushConstants {
   uint waterHeightMapBorder; // Border cells the flow buffer carries on each side
   uint flowLiveMode; // Where the flows of the flow buffer are current: 0 = nowhere (the simulation sleeps), 1 = everywhere, 2 = in the computed tiles
   float flowStepTime; // Simulation step over the squared pipe length: outflow times this is the column a cell gives away per step
+  float flowSpeedScale; // Cell edge length over the squared pipe length: a net flow times this over the column is the speed of the water
 } pushConstants;
 
 layout(set = 0, binding = 0) uniform sampler2D uTextureHeightMap;
@@ -98,6 +99,10 @@ layout(set = 0, binding = 6, std430) readonly buffer InWaterFlowMap {
 layout(set = 0, binding = 7, std430) readonly buffer WaterTileStates {
   uint values[];
 } waterTileStates;
+
+// What the drawn point of each texel needs besides its place: x = its visibility value, y = the speed of its running
+// water in metres per second, see the neighbour level branch of main
+layout(set = 0, binding = 8, rg16f) uniform writeonly image2D uImageWaterDrawMap;
 
 /* clang-format on */
 
@@ -138,7 +143,7 @@ uint getFlowMapIndex(ivec2 position){
 // Whether a thin film runs, as water coming down a slope or the top of a fall does: it gives away more than a fifth
 // of its water per simulation step. Only where the water is being computed, since frozen water keeps its last flows,
 // and read as running they would make thin residue on a wall count as a current.
-bool isFilmRunning(const in ivec2 texel, const in float column){
+bool areFlowsCurrent(const in ivec2 texel){
   if(pushConstants.flowLiveMode == 0u){
     return false;
   }
@@ -148,8 +153,25 @@ bool isFilmRunning(const in ivec2 texel, const in float column){
       return false;
     }
   }
+  return true;
+}
+
+bool isFilmRunning(const in ivec2 texel, const in float column){
+  if(!areFlowsCurrent(texel)){
+    return false;
+  }
   const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
   return (dot(outFlow, vec4(1.0)) * pushConstants.flowStepTime) > (0.2 * column);
+}
+
+// The speed of the water of a texel in metres per second, from its net flow, over a column of at least 4 mm so that a
+// thin film does not get an absurd speed. Zero where the flows are not current, for the same reason as above.
+float getRunSpeed(const in ivec2 texel, const in float column){
+  if(!areFlowsCurrent(texel)){
+    return 0.0;
+  }
+  const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
+  return (length(vec2(outFlow.x - outFlow.z, outFlow.y - outFlow.w)) * pushConstants.flowSpeedScale) / max(column, 0.004);
 }
 
 // Whether this workgroup's region may have changed since its last bake. The water activity map holds the
@@ -224,22 +246,31 @@ void main(){
 
   // The surface from the level of the wet neighbours, as getWaterTexelSurfaceRadius in planet_water.glsl computes it
   // inline: a wet texel shows its own level, a dry texel beside water the mean level of its wet neighbours but never
-  // more than its own ground, a dry texel without wet neighbours lies 25 cm below its ground. A thin film that runs is
-  // drawn where it is, only a standing one is residue: otherwise a sheet coming down a slope took the level of the
-  // wet points further down, dived into the ground at the top and came out again lower down. The fragment shader
-  // reads this image bilinearly then, so the immediate neighbours are all the reach there is. It is made from the
-  // simulated columns alone; ripples and rain splashes come on top in the fragment shader, as on the inline path,
-  // so neither of them keeps this bake from running.
+  // more than its own ground, a dry texel without wet neighbours its ground. A thin film that runs is drawn where it
+  // is, only a standing one is residue: otherwise a sheet coming down a slope took the level of the wet points
+  // further down, dived into the ground at the top and came out again lower down. It is made from the simulated
+  // columns alone; ripples and rain splashes come on top in the fragment shader, as on the inline path, so neither
+  // of them keeps this bake from running.
+  //
+  // Beside the place, the drawn point of the texel gets its visibility value: its own column where it has water,
+  // 4 mm for a dry point beside water, which only makes the shore triangles reach the waterline, and a large
+  // negative number for a dry point without wet neighbours, which hides every triangle it belongs to. Interpolated
+  // over the triangle, the fragment shader discards where it says so. Which of the two dry cases a point is cannot
+  // be told from its place, at a steep wall the level of the water beside it lies far below its ground, so it is
+  // stored here. The second value is the speed of the running water of the texel, for the same decision.
   if(pushConstants.neighbourLevel != 0u){
     const float centerColumn = texelFetch(uTextureWaterMap, texel, 0).x;
     const float ground = getTerrainRadiusAt(texel);
     float surface;
+    float drawnColumn;
     if(centerColumn > 0.005){
       surface = ground + centerColumn;
+      drawnColumn = centerColumn;
     }else if((centerColumn > 1e-7) && isFilmRunning(texel, centerColumn)){
       // A running film where it is. Whether it is drawn at all the fragment shader decides, so that its point never
-      // jumps between the film and a quarter of a metre below the ground.
+      // jumps between the film and the level beside it.
       surface = ground + centerColumn;
+      drawnColumn = centerColumn;
     }else{
       float levelSum = 0.0;
       float levelCount = 0.0;
@@ -252,15 +283,24 @@ void main(){
         }
       }
       if(levelCount > 0.0){
-        surface = min(ground, levelSum / levelCount) - 1e-3;
+        surface = min(ground, levelSum / levelCount);
+        drawnColumn = 0.004;
+      }else if(centerColumn > 1e-7){
+        // A standing film without wet neighbours where it is
+        surface = ground + centerColumn;
+        drawnColumn = centerColumn;
       }else{
-        // A standing film without wet neighbours where it is, nothing below the ground
-        surface = (centerColumn > 1e-7) ? (ground + centerColumn) : (ground - 0.25);
+        surface = ground;
+        drawnColumn = -65504.0; // The most negative half float
       }
     }
     imageStore(uImageWaterLevelMap, texel, vec4(surface, 0.0, 0.0, 0.0));
+    imageStore(uImageWaterDrawMap, texel, vec4(drawnColumn, getRunSpeed(texel, centerColumn), 0.0, 0.0));
     return;
   }
+
+  // The averaged surface has no drawing values of its own: the column, and no running water
+  imageStore(uImageWaterDrawMap, texel, vec4(max(getColumnAt(texel), -65504.0), 0.0, 0.0, 0.0));
 
   const float centerColumn = getColumnAt(texel);
 

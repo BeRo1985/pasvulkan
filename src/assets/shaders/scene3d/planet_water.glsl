@@ -425,13 +425,14 @@ const vec2 waterLevelStencilOffsets[8] = vec2[8](
 // The rendered surface radius of one texel of the water map, by the rule of PLANET_WATER_FLAG_NEIGHBOUR_LEVEL:
 //
 // - A wet texel, with more than 5 mm of water, shows its own level, ground plus column.
-// - A dry texel beside water takes the mean level of its wet neighbours, but never more than its own ground, and
-//   a millimetre below that, so that where the level lies below the ground the surface goes into the ground.
+// - A dry texel beside water takes the mean level of its wet neighbours, but never more than its own ground, so that
+//   where the level lies below the ground the surface goes into the ground.
 // - A film thinner than 5 mm is not a body of water: the simulation step leaves such residue on the walls of spikes,
 //   and counted as wet it would pull a triangle of the surface up the wall. Without wet neighbours it is drawn
-//   where it is, and so is nothing: a dry texel without wet neighbours lies 25 cm below its ground.
+//   where it is, and a dry texel without wet neighbours lies at its ground.
 //
-// The interpolation pass writes -1 for dry cells, so a column is never mistaken for water there.
+// The interpolation pass writes -1 for dry cells, so a column is never mistaken for water there. This inline version
+// stands in until the first bake has run (planet_water_level_bake.comp), which also knows the flows.
 float getWaterTexelSurfaceRadius(ivec2 texel, ivec2 size){
   texel = wrapOctahedralTexelCoordinates(texel, size);
   float column = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], texel, 0).x;
@@ -450,18 +451,51 @@ float getWaterTexelSurfaceRadius(ivec2 texel, ivec2 size){
     }
   }
   if(levelCount > 0.0){
-    return min(ground, levelSum / levelCount) - 1e-3;
+    return min(ground, levelSum / levelCount);
   }
-  return (column > 1e-7) ? (ground + column) : (ground - 0.25);
+  return (column > 1e-7) ? (ground + column) : ground;
 }
 
-// The visibility value of a drawn point: its own column where it has water, a film included, 4 mm for a dry point
-// beside water, which lies at or below its ground and only makes the shore triangles reach the waterline, and nothing
-// at all for a dry point without wet neighbours. surfaceColumn is the drawn surface radius minus the ground there,
-// which by the rule above is at most a millimetre or so below zero beside water and a quarter of a metre below it far
-// from any. Interpolated over the triangle, the fragment shader discards where it says so (see the coverage there).
-float getWaterDrawnColumn(float surfaceColumn){
-  return (surfaceColumn > 1e-7) ? surfaceColumn : ((surfaceColumn > -0.2) ? 0.004 : -1e9);
+#ifdef PLANET_DATA_GLSL
+// The drawing values of the drawn point at uv, which the vertex stages pass on to the fragment shader interpolated
+// over the triangle: x = the visibility value (its own column where it has water, 4 mm for a dry point beside water,
+// the most negative half float for a dry point without wet neighbours, see planet_water_level_bake.comp), y = the
+// speed of its running water in metres per second. Taken from the bake, which knows both; until the first bake has
+// run, dry points are hidden and no water counts as running. surfaceColumn is the drawn column at uv.
+vec2 getWaterDrawData(vec2 uv, float surfaceColumn){
+  const uint flags = PLANET_WATER_FLAG_NEIGHBOUR_LEVEL | PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL;
+  if((planetData.flagsResolutions.x & flags) == flags){
+    return texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], uv).xy;
+  }
+  return vec2((surfaceColumn > 1e-7) ? surfaceColumn : -65504.0, 0.0);
+}
+
+vec2 getWaterDrawData(vec3 sphereNormal, float surfaceColumn){
+  return getWaterDrawData(octPlanetUnsignedEncode(sphereNormal) + (vec2(0.5) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], 0).xy)), surfaceColumn);
+}
+#endif
+
+// The place of the map point t for the normal of a drawn point: its ground plus its water, dry points at their ground.
+// Clamped to the map, not wrapped, at its edges.
+vec3 getWaterNormalStencilPoint(ivec2 t, ivec2 size){
+  const ivec2 c = clamp(t, ivec2(0), size);
+  const ivec2 texel = wrapOctahedralTexelCoordinates(c, size);
+  const float ground = mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], texel, 0).x);
+  return octPlanetUnsignedDecode(vec2(c) / vec2(size)) * (ground + max(0.0, texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], texel, 0).x));
+}
+
+// The normal of the drawn point at the map point t, from the points stride texels to each side, so that a coarser
+// level of detail takes it from its own coarser triangles. Ground plus water, not the levelled surface: beside the
+// shore the normal follows the ground the water meets there.
+vec3 getWaterPointNormal(ivec2 t, int stride){
+  const ivec2 size = textureSize(uPlanetTextures[PLANET_TEXTURE_WATERMAP], 0).xy;
+  vec3 normal = normalize(cross(getWaterNormalStencilPoint(t + ivec2(stride, 0), size) - getWaterNormalStencilPoint(t - ivec2(stride, 0), size),
+                                getWaterNormalStencilPoint(t + ivec2(0, stride), size) - getWaterNormalStencilPoint(t - ivec2(0, stride), size)));
+  return (dot(normal, octPlanetUnsignedDecode(vec2(t) / vec2(size))) < 0.0) ? -normal : normal;
+}
+
+vec3 getWaterPointNormal(vec2 uv, int stride){
+  return getWaterPointNormal(ivec2(round(uv * vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_WATERMAP], 0).xy))), stride);
 }
 
 // The rendered water column at a point, by the rule of PLANET_WATER_FLAG_NEIGHBOUR_LEVEL: the surface radii of the

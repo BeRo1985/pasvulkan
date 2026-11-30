@@ -125,9 +125,9 @@ type TpvScene3DPlanets=class;
              BrushSize=256;
              BrushSmoothLevels=16;
              // Descriptor count of binding 0 of the planet descriptor set layout: 11 planet textures +
-             // BrushSmoothLevels smoothed brush textures + 6 water and grass textures. Must match the
+             // BrushSmoothLevels smoothed brush textures + 9 water and grass textures. Must match the
              // array size in the shaders and the number of the actually written descriptor image infos.
-             CountPlanetTextureDescriptors=(11+BrushSmoothLevels)+8;
+             CountPlanetTextureDescriptors=(11+BrushSmoothLevels)+9;
              // Edge length of the window of full resolution water height texels that a water probe reads back.
              // Four texels allow a bilinear lookup anywhere within one texel of the requested point, so the
              // answer still holds while the point moves on before the readback arrives.
@@ -724,6 +724,7 @@ type TpvScene3DPlanets=class;
               fWaterActivityMapImage:TpvScene3DRendererImage2D; // R32_SFLOAT downsampled water activity map (dH/dt), GENERAL layout, read-write by the activity pass, sampled for the calm-surface normal blend
               fWaterFlowMapImage:TpvScene3DRendererImage2D; // R16G16_SFLOAT downsampled water flow map (net pipe velocity in the local octahedral UV frame), GENERAL layout, written by the flow downsample pass, sampled for the flow driven ripple detail
               fWaterLevelMapImage:TpvScene3DRendererImage2D; // R32_SFLOAT precomputed surface levelling average at water map resolution, GENERAL layout, written by the level bake pass, sampled instead of the inline stencil. R32 because it carries an absolute radius of planet scale while the bumps it fights are millimetres.
+              fWaterDrawMapImage:TpvScene3DRendererImage2D; // R16G16_SFLOAT per texel drawing values at water map resolution, GENERAL layout, written by the level bake pass: x = the visibility value of a drawn point, y = the speed of its running water
               fWaterMaxAbsoluteHeightDifferenceBuffer:TpvVulkanBuffer;
               fWaterMaxAbsHeightDiffPerWorkgroupBuffer:TpvVulkanBuffer; // one uint slot per water height workgroup: atomic free per workgroup maxima (binding 4 of the water height pass), reduced by the two pass reduce shader
               fWaterMaxAbsHeightDiffPartialsBuffer:TpvVulkanBuffer; // intermediate partials (one uint per 256 element block) for the two pass reduction
@@ -2245,6 +2246,7 @@ type TpvScene3DPlanets=class;
                     WaterHeightMapBorder:TpvUInt32; // Border cells the flow buffer carries on each side
                     FlowLiveMode:TpvUInt32; // Where the flows are current: 0 = nowhere (the simulation sleeps), 1 = everywhere, 2 = in the computed tiles
                     FlowStepTime:TpvFloat; // Simulation step over the squared pipe length
+                    FlowSpeedScale:TpvFloat; // Cell edge length over the squared pipe length: a net flow times this over the column is the speed of the water
                    end;
                    PLevelBakePushConstants=^TLevelBakePushConstants;
                    { TWaterRipplesSimulation (nested) }
@@ -6871,6 +6873,24 @@ begin
    fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterLevelMapImage.VulkanImage.Handle,VK_OBJECT_TYPE_IMAGE,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fWaterLevelMapImage.Image');
    fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterLevelMapImage.VulkanImageView.Handle,VK_OBJECT_TYPE_IMAGE_VIEW,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fWaterLevelMapImage.ImageView');
 
+   // What the drawn points of the surface need besides their place, per texel and baked with it: the visibility
+   // value (the column, 4 mm for a dry point beside water, a large negative number for a dry point without wet
+   // neighbours) and the speed of the running water there. The vertex stages read them at their own texels, and the
+   // fragment shader gets them interpolated over the triangle. Half floats are plenty for both.
+   fWaterDrawMapImage:=TpvScene3DRendererImage2D.Create(fPlanet.fVulkanDevice,
+                                                        fPlanet.fWaterMapResolution,
+                                                        fPlanet.fWaterMapResolution,
+                                                        VK_FORMAT_R16G16_SFLOAT,
+                                                        true, // aStorage: written as a VK_DESCRIPTOR_TYPE_STORAGE_IMAGE by the level bake pass
+                                                        VK_SAMPLE_COUNT_1_BIT,
+                                                        VK_IMAGE_LAYOUT_GENERAL,
+                                                        WaterHeightMapImageSharingMode,
+                                                        WaterHeightMapImageQueueFamilyIndices,
+                                                        pvAllocationGroupIDScene3DPlanetStatic,
+                                                        'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fWaterDrawMapImage');
+   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterDrawMapImage.VulkanImage.Handle,VK_OBJECT_TYPE_IMAGE,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fWaterDrawMapImage.Image');
+   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fWaterDrawMapImage.VulkanImageView.Handle,VK_OBJECT_TYPE_IMAGE_VIEW,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fWaterDrawMapImage.ImageView');
+
    fHeightMiniMapBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                 fPlanet.fHeightMiniMapResolution*fPlanet.fHeightMiniMapResolution*SizeOf(TpvFloat),
                                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
@@ -7598,6 +7618,8 @@ begin
  FreeAndNil(fWaterFlowMapImage);
 
  FreeAndNil(fWaterLevelMapImage);
+
+ FreeAndNil(fWaterDrawMapImage);
 
  FreeAndNil(fHeightMiniMapBuffer);
 
@@ -22613,6 +22635,12 @@ begin
                                            TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                            [],
                                            0);
+  fLevelBakeDescriptorSetLayout.AddBinding(8, // uImageWaterDrawMap
+                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                                           1,
+                                           TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                           [],
+                                           0);
   fLevelBakeDescriptorSetLayout.Initialize;
   fVulkanDevice.DebugUtils.SetObjectName(fLevelBakeDescriptorSetLayout.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.TWaterSimulation.fLevelBakeDescriptorSetLayout');
 
@@ -22626,7 +22654,7 @@ begin
                                                            TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                            TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
   fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),4*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
-  fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),2*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
+  fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),3*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
   fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),3*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
   fLevelBakeDescriptorPool.Initialize;
   fVulkanDevice.DebugUtils.SetObjectName(fLevelBakeDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TWaterSimulation.fLevelBakeDescriptorPool');
@@ -22708,6 +22736,16 @@ begin
                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                                                         [],
                                                         [fWaterTiles.StateBuffer.DescriptorBufferInfo],
+                                                        [],
+                                                        false);
+   fLevelBakeDescriptorSets[Index].WriteToDescriptorSet(8, // uImageWaterDrawMap
+                                                        0,
+                                                        1,
+                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                                                        [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                       fPlanet.fData.fWaterDrawMapImage.VulkanImageView.Handle,
+                                                                                       VK_IMAGE_LAYOUT_GENERAL)],
+                                                        [],
                                                         [],
                                                         false);
    fLevelBakeDescriptorSets[Index].Flush;
@@ -23832,7 +23870,7 @@ end;
 procedure TpvScene3DPlanet.TWaterSimulation.Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aDeltaTime:TpvDouble;const aInFlightFrameIndex:TpvSizeInt);
 var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     ImageMemoryBarrier:TVkImageMemoryBarrier;
-    LevelBakeImageMemoryBarriers:array[0..1] of TVkImageMemoryBarrier;
+    LevelBakeImageMemoryBarriers:array[0..2] of TVkImageMemoryBarrier;
     BufferMemoryBarriers:array[0..4] of TVkBufferMemoryBarrier;
     BufferImageCopy:TVkBufferImageCopy;
     WaterMiniMapBufferCopy:TVkBufferCopy;
@@ -25120,6 +25158,14 @@ begin
                                                                 VK_QUEUE_FAMILY_IGNORED,
                                                                 fPlanet.fData.fWaterActivityMapImage.VulkanImage.Handle,
                                                                 TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  LevelBakeImageMemoryBarriers[2]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                VK_IMAGE_LAYOUT_GENERAL,
+                                                                VK_IMAGE_LAYOUT_GENERAL,
+                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                fPlanet.fData.fWaterDrawMapImage.VulkanImage.Handle,
+                                                                TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
   // The flows the outflow pass wrote, for running films
   BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT),
@@ -25133,7 +25179,7 @@ begin
                                     0,
                                     0,nil,
                                     1,@BufferMemoryBarriers[0],
-                                    2,@LevelBakeImageMemoryBarriers[0]);
+                                    3,@LevelBakeImageMemoryBarriers[0]);
 
   fLevelBakePushConstants.BottomRadius:=fPlanet.fBottomRadius;
   fLevelBakePushConstants.TopRadius:=fPlanet.fTopRadius;
@@ -25182,6 +25228,7 @@ begin
   end;
   fLevelBakeFlowLive:=fLevelBakePushConstants.FlowLiveMode<>0;
   fLevelBakePushConstants.FlowStepTime:=fTimeStep/Max(1e-12,fPushConstants.PipeLengthSquared);
+  fLevelBakePushConstants.FlowSpeedScale:=fPushConstants.CellSize/Max(1e-12,fPushConstants.PipeLengthSquared);
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fLevelBakePipeline.Handle);
 
   aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -25206,29 +25253,38 @@ begin
                               1);
   end;
 
-  // Make the baked level visible to the fragment stage, with the same parallel-queue caveat as the other maps.
-  ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
-                                                   TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT),
-                                                   VK_IMAGE_LAYOUT_GENERAL,
-                                                   VK_IMAGE_LAYOUT_GENERAL,
-                                                   VK_QUEUE_FAMILY_IGNORED,
-                                                   VK_QUEUE_FAMILY_IGNORED,
-                                                   fPlanet.fData.fWaterLevelMapImage.VulkanImage.Handle,
-                                                   TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  // Make the baked level and drawing values visible to the stages that draw the water, the vertex stages as well as
+  // the fragment stage, with the same parallel-queue caveat as the other maps.
+  LevelBakeImageMemoryBarriers[0]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT),
+                                                                VK_IMAGE_LAYOUT_GENERAL,
+                                                                VK_IMAGE_LAYOUT_GENERAL,
+                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                fPlanet.fData.fWaterLevelMapImage.VulkanImage.Handle,
+                                                                TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  LevelBakeImageMemoryBarriers[1]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT),
+                                                                VK_IMAGE_LAYOUT_GENERAL,
+                                                                VK_IMAGE_LAYOUT_GENERAL,
+                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                fPlanet.fData.fWaterDrawMapImage.VulkanImage.Handle,
+                                                                TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
   if TpvScene3D(fPlanet.fScene3D).PlanetWaterSimulationUseParallelQueue then begin
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                      0,
                                      0,nil,
                                      0,nil,
-                                     1,@ImageMemoryBarrier);
+                                     2,@LevelBakeImageMemoryBarriers[0]);
   end else begin
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT),
                                      0,
                                      0,nil,
                                      0,nil,
-                                     1,@ImageMemoryBarrier);
+                                     2,@LevelBakeImageMemoryBarriers[0]);
   end;
 
   // Only now may the fragment shader take the one-sample path: the image holds a current bake. A gated bake
@@ -42120,6 +42176,9 @@ begin
                                                          VK_IMAGE_LAYOUT_GENERAL),
                            TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 34: precomputed surface levelling average (stays in GENERAL layout, written by the level bake pass)
                                                          fData.fWaterLevelMapImage.VulkanImageView.Handle,
+                                                         VK_IMAGE_LAYOUT_GENERAL),
+                           TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 35: drawing values of the water surface points (stays in GENERAL layout, written by the level bake pass)
+                                                         fData.fWaterDrawMapImage.VulkanImageView.Handle,
                                                          VK_IMAGE_LAYOUT_GENERAL)];
 
    // Better a clear exception here than an out-of-bounds read inside the Vulkan driver later on
@@ -43216,7 +43275,7 @@ begin
  // Height map + normal map + blend map + grass map + water map + brushes + precipitation map + atmosphere map + rain texture + rain normal texture + 16 smoothed brushes + 2 water ripple ping-pong images + water minimap + grass age map
  result.AddBinding(0,
                    TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                   CountPlanetTextureDescriptors, // 31 planet textures + water activity map (slot 31) + grass trample map (slot 32) + water flow map (slot 33) + water level map (slot 34)
+                   CountPlanetTextureDescriptors, // 31 planet textures + water activity map (slot 31) + grass trample map (slot 32) + water flow map (slot 33) + water level map (slot 34) + water draw map (slot 35)
                    ShaderStageFlags,
                    [],
                    TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));

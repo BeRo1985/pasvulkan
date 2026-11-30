@@ -42,7 +42,9 @@ layout(location = 0) in InBlock {
 //vec4 jitter;
   float mapValue;
   float waterOverSurface;
-  float drawnColumn; // see getWaterDrawnColumn in planet_water.glsl
+  float drawnColumn; // see getWaterDrawData in planet_water.glsl
+  float runSpeed; // likewise
+  vec3 pointNormal; // see getWaterPointNormal in planet_water.glsl, in planet space
   float underWater;
   flat uint meshletID;
 } inBlock;
@@ -565,7 +567,25 @@ vec3 getWaterNormal(vec3 position){
 
   vec3 normal;
 
-  {
+  // With the surface from the level of the wet neighbours, the normal is that of the drawn points, interpolated over
+  // the triangle (getWaterPointNormal): from ground plus water around each of them, so that beside the shore it
+  // follows the ground the water meets. Not where the geometry is displaced by waves or a wider stencil is asked for,
+  // which only the stencil below takes into account.
+#if defined(TESSELLATION) && defined(PLANET_DATA_GLSL)
+  const bool useDrawnPointNormal = ((planetData.flagsResolutions.x & (PLANET_WATER_FLAG_NEIGHBOUR_LEVEL | PLANET_WATER_FLAG_COARSE_SIM_NORMAL)) == PLANET_WATER_FLAG_NEIGHBOUR_LEVEL) &&
+                                   (waveDisplaceAmplitude <= 0.0) &&
+                                   (waveAmplitude <= 0.0);
+#else
+  const bool useDrawnPointNormal = false;
+#endif
+
+  if(useDrawnPointNormal){
+
+#if defined(TESSELLATION) && defined(PLANET_DATA_GLSL)
+    normal = safeNormalize(inBlock.pointNormal);
+#endif
+
+  }else{
 
     // Calculate the normal as the average of the normals of some temporary virtual triangles
     
@@ -639,11 +659,15 @@ vec3 getWaterNormal(vec3 position){
       safeNormalize(cross(d - e, a - e))   // Triangle EDA
     );
 
+  }
+
+  {
+
     // Blend the simulated base normal toward the radial normal where the water is calm, so still water renders as
     // the smooth equipotential surface it physically is. The procedural detail (rain splash) is applied afterward,
     // and active water keeps its full simulated normal because its activity stays above the threshold.
     if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_CALM_SURFACE_NORMAL) != 0u){
-      float activity = texture(uPlanetTextures[PLANET_TEXTURE_WATERACTIVITYMAP], euv).x;
+      float activity = texture(uPlanetTextures[PLANET_TEXTURE_WATERACTIVITYMAP], octPlanetUnsignedEncode(n) + (texelSize * 0.5)).x;
       float calm = 1.0 - smoothstep(PLANET_WATER_CALM_ACTIVITY_LOW, PLANET_WATER_CALM_ACTIVITY_HIGH, activity);
       normal = safeNormalize(mix(normal, n, calm));
     }
@@ -1334,19 +1358,16 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 
     float waterGate = clamp(1.0 - exp(-waterGateThickness * 6.0), 0.0, 1.0);
 #if defined(TESSELLATION) && defined(PLANET_DATA_GLSL)
-    // The visibility value of the drawn points (getWaterDrawnColumn), interpolated over the triangle, decides.
-    // Nothing is drawn where it says dry, and water thinner than 2 mm only where it runs at 0.4 m/s or more; water
-    // that runs that fast stays visible however thin it is. On a steep slope a strong current is only a millimetre
-    // thick, and hidden or drawn at a hundredth of its cover the water vanished at the rim of a crater and came back
-    // at its foot. Taken from the drawn points and not from the column sampled here, whose filter mixes the -1 of
-    // dry texels into the shore and tore holes into it.
-    {
-      const float flowSpeed = length(getWaterFlowVelocity(octPlanetUnsignedEncode(normalize(inLocalPosition))));
-      if((inBlock.drawnColumn <= 1e-5) || ((inBlock.drawnColumn < 0.002) && (flowSpeed < 0.4))){
-        discard;
-      }
-      waterGate = max(waterGate, 0.55 * smoothstep(0.4, 1.5, flowSpeed));
+    // The visibility value and the running speed of the drawn points (getWaterDrawData), interpolated over the
+    // triangle, decide. Nothing is drawn where it says dry, and water thinner than 2 mm only where it runs at 0.4 m/s
+    // or more; water that runs that fast stays visible however thin it is. On a steep slope a strong current is only
+    // a millimetre thick, and hidden or drawn at a hundredth of its cover the water vanished at the rim of a crater
+    // and came back at its foot. Taken from the drawn points and not from the column sampled here, whose filter
+    // mixes the -1 of dry texels into the shore and tore holes into it.
+    if((inBlock.drawnColumn <= 1e-5) || ((inBlock.drawnColumn < 0.002) && (inBlock.runSpeed < 0.4))){
+      discard;
     }
+    waterGate = max(waterGate, 0.55 * smoothstep(0.4, 1.5, inBlock.runSpeed));
 #endif
 
     color.xyz = mix(
