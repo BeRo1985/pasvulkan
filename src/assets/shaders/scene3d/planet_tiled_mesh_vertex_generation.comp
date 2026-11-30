@@ -39,6 +39,7 @@ layout(push_constant) uniform PushConstants {
   uint tileMapResolution;
   uint tileResolution;
   int lod;
+  uint conservativeHeights; // 1 = see getMeshHeightAt
 } pushConstants;
 
 #include "octahedral.glsl"
@@ -55,6 +56,27 @@ vec3 safeNormalize(vec3 v){
 
 #define PLANET_MESH
 #include "planet_map.glsl"
+
+// The height of a vertex. Where the mesh is coarser than the height map and conservativeHeights is set, the highest
+// height of the texels within half a vertex spacing around it, so that the drawn ground never lies below the ground
+// of the full resolution height map: a single texel per vertex misses the crest of a wall that is thinner than the
+// vertex spacing, or catches it only at some of the vertices, which draws such a wall too low and as a row of spikes.
+// The water is computed on the full resolution, and over a wall drawn too low it showed its open side. The ground
+// moves up by at most the rise over half a vertex spacing, which on even land is nothing.
+float getMeshHeightAt(ivec2 coordinate){
+  float height = getHeightAt(coordinate);
+  if((pushConstants.conservativeHeights != 0u) && (pushConstants.lod > 0)){
+    const ivec2 heightMapSize = ivec2(totalResolution << pushConstants.lod);
+    const ivec2 centre = coordinate << ivec2(pushConstants.lod);
+    const int radius = 1 << (pushConstants.lod - 1);
+    for(int y = -radius; y <= radius; y++){
+      for(int x = -radius; x <= radius; x++){
+        height = max(height, texelFetch(uTextureHeightMap, wrapOctahedralTexelCoordinates(centre + ivec2(x, y), heightMapSize), 0).x);
+      }
+    }
+  }
+  return height;
+}
 
 void main(){
 
@@ -103,15 +125,15 @@ void main(){
         ivec2 hxy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 0,  1), ivec2(totalResolution));
         ivec2 ixy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 1,  1), ivec2(totalResolution));
 
-        float ah = getHeightAt(axy);
-        float bh = getHeightAt(bxy);
-        float ch = getHeightAt(cxy);
-        float dh = getHeightAt(dxy);
-        float eh = getHeightAt(exy);
-        float fh = getHeightAt(fxy);
-        float gh = getHeightAt(gxy);
-        float hh = getHeightAt(hxy);
-        float ih = getHeightAt(ixy);
+        float ah = getMeshHeightAt(axy);
+        float bh = getMeshHeightAt(bxy);
+        float ch = getMeshHeightAt(cxy);
+        float dh = getMeshHeightAt(dxy);
+        float eh = getMeshHeightAt(exy);
+        float fh = getMeshHeightAt(fxy);
+        float gh = getMeshHeightAt(gxy);
+        float hh = getMeshHeightAt(hxy);
+        float ih = getMeshHeightAt(ixy);
         
         vec4 av = vec4(correctedOctPlanetUnsignedDecode(axy) * mix(pushConstants.bottomRadius, pushConstants.topRadius, ah), ah);
         vec4 bv = vec4(correctedOctPlanetUnsignedDecode(bxy) * mix(pushConstants.bottomRadius, pushConstants.topRadius, bh), bh);

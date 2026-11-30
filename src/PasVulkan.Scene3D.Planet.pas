@@ -3312,6 +3312,7 @@ type TpvScene3DPlanets=class;
                     TileMapResolution:TpvUInt32;
                     TileResolution:TpvUInt32;
                     LOD:TpvInt32;
+                    ConservativeHeights:TpvUInt32; // 1 = a vertex coarser than the height map takes the highest height around it, see planet_tiled_mesh_vertex_generation.comp
                    end;
                    PPushConstants=^TPushConstants;
              private
@@ -32256,9 +32257,14 @@ begin
   if fPhysics then begin
    fPushConstants.TileResolution:=fPlanet.fPhysicsTileResolution;
    fPushConstants.LOD:=Max(0,IntLog2(fPlanet.fHeightMapResolution)-IntLog2(fPlanet.fPhysicsResolution));
+   fPushConstants.ConservativeHeights:=0;
   end else begin
    fPushConstants.TileResolution:=fPlanet.fVisualTileResolution;
    fPushConstants.LOD:=Max(0,IntLog2(fPlanet.fHeightMapResolution)-IntLog2(fPlanet.fVisualResolution));
+   // The visible ground never below the ground the water is computed on, which has the full resolution of the
+   // height map: a single texel per vertex misses the crest of a wall thinner than the vertex spacing, and the
+   // water behind it then shows its open side over the wall that is drawn too low
+   fPushConstants.ConservativeHeights:=1;
   end;
 
  end;
