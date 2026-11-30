@@ -2245,7 +2245,6 @@ type TpvScene3DPlanets=class;
                     WaterHeightMapBorder:TpvUInt32; // Border cells the flow buffer carries on each side
                     FlowLiveMode:TpvUInt32; // Where the flows are current: 0 = nowhere (the simulation sleeps), 1 = everywhere, 2 = in the computed tiles
                     FlowStepTime:TpvFloat; // Simulation step over the squared pipe length
-                    FlowSpeedScale:TpvFloat; // Cell size over the squared pipe length: net outflow times this over the column is a speed
                    end;
                    PLevelBakePushConstants=^TLevelBakePushConstants;
                    { TWaterRipplesSimulation (nested) }
@@ -2733,6 +2732,7 @@ type TpvScene3DPlanets=class;
               fFlowImageInitialized:Boolean; // the flow image got its first pass, which starts from zero
               fFlowFadeTime:TpvDouble; // seconds since the simulation last stepped, for fading the flow image out while it sleeps
               fFlowLiveAmount:TpvDouble; // 1 while the water steps, then down to 0 over 0.83 s, the share of the current still shown without tiles
+              fLevelBakeFlowLive:Boolean; // Whether the last level bake took the flows as current, see the bake once the water stops
               fFlowZeroed:Boolean; // the CPU flow field has been cleared for the sleeping simulation
               fProbeSlotTexels:array[0..MaxInFlightFrames-1] of TpvInt32; // requested texel whose window was copied in each slot, -1 for none
               fProbeLastTexel:TpvInt32;
@@ -2758,6 +2758,7 @@ type TpvScene3DPlanets=class;
               fGPUTimingTotal:TpvDouble; // Seconds of GPU time in them
               fGPUTimingMaximum:TpvDouble; // Longest single frame
               fStepsThisFrame:TpvInt32;
+              fStepsSinceSettleCheck:TPasMPInt32; // Simulation steps run since the settle check of PrepareSimulation last counted them
               fTimeAccumulator:TpvDouble;
               fLastTimeAccumulator:TpvDouble;
               fTimeStep:TpvDouble;
@@ -22834,6 +22835,7 @@ begin
  fGPUTimingTotal:=0.0;
  fGPUTimingMaximum:=0.0;
  fStepsThisFrame:=0;
+ fStepsSinceSettleCheck:=0;
 
  fFlowReadbackTimeAccumulator:=0.0;
 
@@ -22844,6 +22846,8 @@ begin
  fFlowFadeTime:=0.0;
 
  fFlowLiveAmount:=1.0;
+
+ fLevelBakeFlowLive:=false;
 
  fFlowZeroed:=true;
 
@@ -23036,6 +23040,7 @@ var Value:TpvFloat;
     Texel,Index:TpvInt32;
     ProbeValues:array[0..(WaterProbeWindowSize*WaterProbeWindowSize)-1] of TpvFloat;
     FlowPending:Boolean;
+    StepsSinceCheck:TPasMPInt32;
 begin
 
  // This runs when the slot of aInFlightFrameIndex comes round again, after the wait for that frame, so whatever
@@ -23148,10 +23153,13 @@ begin
 
  fPlanet.fData.fWaterSimulationLastMaxAbsoluteHeightDifference:=Value;
 
+ // Counted in simulation steps, not in frames: a frame without a step would count the same maximum once more, and
+ // one with two steps only once, so the water froze after fewer steps at a high frame rate and after more at a low
+ // one
+ StepsSinceCheck:=TPasMPInterlocked.Exchange(fStepsSinceSettleCheck,0);
  if abs(Value)<fPlanet.fData.fWaterSimulationThreshold then begin
-  if fPlanet.fData.fWaterSimulationCountUnderThresholdFrames<fPlanet.fData.fWaterSimulationMaximumCountUnderThresholdFrames then begin
-   inc(fPlanet.fData.fWaterSimulationCountUnderThresholdFrames);
-  end;
+  fPlanet.fData.fWaterSimulationCountUnderThresholdFrames:=Min(fPlanet.fData.fWaterSimulationCountUnderThresholdFrames+StepsSinceCheck,
+                                                               fPlanet.fData.fWaterSimulationMaximumCountUnderThresholdFrames);
  end else begin
   fPlanet.fData.fWaterSimulationCountUnderThresholdFrames:=0;
  end;
@@ -23832,7 +23840,7 @@ var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     WaterProbeBufferCopies:array[0..(WaterProbeWindowSize*WaterProbeWindowSize)-1] of TVkBufferCopy;
     WaterModificationItem:PWaterModificationItem;
     DoDownsample,DoInterpolate,First,LevelBakeGated,DoFlowForRendering,DoFlowReadback,DoProbe,ValidSlot:Boolean;
-    TilesActive,TilesStepping,TilesReady,LevelBakeTiled:Boolean;
+    TilesActive,TilesStepping,TilesReady,LevelBakeTiled,LevelBakeSleep:Boolean;
     ProbeTexel,ProbeX,ProbeY,ProbeDX,ProbeDY,ProbeTX,ProbeTY,ProbeResolution:TpvInt32;
     LevelBakeLevelStep,StepsBefore:TpvInt32;
     ModificationBufferCount,ModificationBufferIndex:TpvSizeInt;
@@ -24136,6 +24144,7 @@ begin
   fTimeAccumulator:=fTimeAccumulator-fTimeStep;
 
   inc(fStepsThisFrame);
+  TPasMPInterlocked.Increment(fStepsSinceSettleCheck);
 
   SourceBufferIndex:=fPlanet.fData.fWaterBufferIndex and 1;
   DestinationBufferIndex:=(SourceBufferIndex+1) and 1;
@@ -25048,7 +25057,14 @@ begin
  end else begin
   LevelBakeLevelStep:=0;
  end;
- if (LevelBakeLevelStep>0) and (DoDownsample or DoInterpolate or (fLevelBakeFullBakes>0)) then begin
+ // Once the water has stopped stepping, the flows of its last step are not current any more, and a thin film that
+ // the last bake drew as running would stand there as a running one. So one more bake follows then, which treats no
+ // flow as current.
+ LevelBakeSleep:=(not DoDownsample) and
+                 (not DoInterpolate) and
+                 fLevelBakeFlowLive and
+                 (fFlowFadeTime>0.1);
+ if (LevelBakeLevelStep>0) and (DoDownsample or DoInterpolate or LevelBakeSleep or (fLevelBakeFullBakes>0)) then begin
 
   fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterLevelBake',[0.5,0.5,0.5,1.0]);
 
@@ -25061,9 +25077,10 @@ begin
                   fPlanet.fWaterCalmSurfaceNormal and
                   not (fPlanet.fWaterRipplesActive and (fPlanet.fWaterRippleMapResolution>0));
   // In the tiled mode only the tiles of the update list can have changed, as long as the stencil does not reach
-  // past the ring of computed tiles around the awake ones. Ripples are not bound to the tiles, and full bakes are
-  // meant to cover the whole map.
-  LevelBakeTiled:=TilesStepping and
+  // past the ring of computed tiles around the awake ones. The list stays valid between tile frames, so frames
+  // without a step, which bake the interpolated water, take it as well. Ripples are not bound to the tiles, and
+  // full bakes are meant to cover the whole map.
+  LevelBakeTiled:=TilesReady and
                   (fLevelBakeFullBakes<=0) and
                   (LevelBakeLevelStep<=TWaterTiles.TileSize) and
                   not (fPlanet.fWaterRipplesActive and (fPlanet.fWaterRippleMapResolution>0));
@@ -25139,7 +25156,9 @@ begin
   // Running films are told by the flows of the last step. In the tiled mode they are only current in the tiles
   // computed then, the others keep the flows they froze with.
   fLevelBakePushConstants.WaterHeightMapBorder:=fPlanet.fWaterMapBorder;
-  if TilesActive then begin
+  if LevelBakeSleep then begin
+   fLevelBakePushConstants.FlowLiveMode:=0;
+  end else if TilesActive then begin
    if TilesReady then begin
     fLevelBakePushConstants.FlowLiveMode:=2;
    end else begin
@@ -25148,9 +25167,8 @@ begin
   end else begin
    fLevelBakePushConstants.FlowLiveMode:=1;
   end;
+  fLevelBakeFlowLive:=fLevelBakePushConstants.FlowLiveMode<>0;
   fLevelBakePushConstants.FlowStepTime:=fTimeStep/Max(1e-12,fPushConstants.PipeLengthSquared);
-  fLevelBakePushConstants.FlowSpeedScale:=fPushConstants.CellSize/Max(1e-12,fPushConstants.PipeLengthSquared);
-
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fLevelBakePipeline.Handle);
 
   aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -27007,7 +27025,10 @@ begin
   exit;
  end;
 
- fTimeSinceLastPass:=Min(fTimeSinceLastPass+Max(aDeltaTime,0.0),0.25);
+ // The ramps advance by the time since the last body pass, but by no more than the steps one frame may run: while the
+ // water sleeps there is no pass, and the time gathered meanwhile, applied at once when a body wakes it, set the body
+ // into the water with most of its displacement in one step, a hard blow and a far too high first ring
+ fTimeSinceLastPass:=Min(fTimeSinceLastPass+Max(aDeltaTime,0.0),fWaterSimulation.fTimeStep*Max(1,fPlanet.fWaterRainSettings.fMaximumTimeStepsPerFrame));
 
  for SlotIndex:=0 to MaxBodies-1 do begin
   fSlots[SlotIndex].Seen:=false;

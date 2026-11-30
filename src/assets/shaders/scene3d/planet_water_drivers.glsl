@@ -69,7 +69,8 @@ float getWaterDriverCellSize(const in vec3 position){
   return (3.5449077018 * length(position)) / float(pushConstants.waterHeightMapResolution); // sqrt(4 pi) r / N
 }
 
-// World directions of the map's +x and +y at a cell (inside the map), from its neighbours
+// World directions of the map's +x and +y at a cell, from its neighbours, each wrapped on its own, so that a cell
+// outside the map (a border cell of the flow map) gets the axes of its own mirrored orientation
 void getWaterDriverMapAxes(const in ivec2 p, out vec3 axisX, out vec3 axisY){
   const ivec2 size = ivec2(int(pushConstants.waterHeightMapResolution));
   const vec2 inverseSize = vec2(1.0) / vec2(size);
@@ -105,7 +106,10 @@ vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow
     const float profile = getWaterDriverProfile(centerRadius, direction);
     if(profile > 0.0){
       if(!axesKnown){
-        getWaterDriverMapAxes(wrapped, axisX, axisY);
+        // From the cell's own neighbours, before wrapping: a border cell of the flow map is a virtual copy of the
+        // cell across the seam, mirrored, and its four flows run along its own neighbours, not along those of the
+        // real cell it copies, which point the other way across the seam
+        getWaterDriverMapAxes(p, axisX, axisY);
         axesKnown = true;
       }
       const vec3 velocity = waterDrivers.pushVelocity[index].xyz;

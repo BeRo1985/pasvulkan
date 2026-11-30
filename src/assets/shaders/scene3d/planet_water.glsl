@@ -452,8 +452,7 @@ float getWaterTexelSurfaceRadius(ivec2 texel, ivec2 size){
   if(levelCount > 0.0){
     return min(ground, levelSum / levelCount) - 1e-3;
   }
-  // A film thinner than 2 mm is not drawn; whether it runs fast enough to be drawn after all only the bake knows
-  return (column >= 0.002) ? (ground + column) : (ground - 0.25);
+  return (column > 1e-7) ? (ground + column) : (ground - 0.25);
 }
 
 // The rendered water column at a point, by the rule of PLANET_WATER_FLAG_NEIGHBOUR_LEVEL: the surface radii of the

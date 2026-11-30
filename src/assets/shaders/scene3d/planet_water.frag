@@ -554,7 +554,10 @@ vec3 getWaterNormal(vec3 position){
   vec3 n = normalize(position);
 
 #if 1
-  float texScale = 1.0 / 4096.0;
+  // One texel of the water map, and the half texel by which the geometry samples it (getSphereHeightData(vec3)), so
+  // that the normal is taken from the same surface the geometry shows and not from one half a texel beside it
+  const vec2 texelSize = vec2(1.0) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], 0).xy);
+  float texScale = texelSize.x;
   if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_COARSE_SIM_NORMAL) != 0u){
     texScale *= getWaterCoarseSimNormalStep(); // Wider stencil averages out the high-frequency simulation wobble
   }
@@ -569,8 +572,8 @@ vec3 getWaterNormal(vec3 position){
     // d(-1,  0) e( 0,  0) f( 1,  0)
     // g(-1,  1) h( 0,  1) i( 1,  1)
 
-    vec2 euv = octPlanetUnsignedEncode(n);
-    
+    vec2 euv = octPlanetUnsignedEncode(n) + (texelSize * 0.5);
+
     vec2 auv = wrapOctahedralCoordinates(euv + (vec2(-1.0, -1.0) * texScale)); // -1, -1
     vec2 buv = wrapOctahedralCoordinates(euv + (vec2(0.0, -1.0) * texScale)); //  0, -1
     vec2 cuv = wrapOctahedralCoordinates(euv + (vec2(1.0, -1.0) * texScale)); //  1, -1
@@ -1297,11 +1300,13 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
     // Shore foam overlay: fades in where the water becomes shallow and saturates near the
     // waterline. Pattern is a cheap 3D FBM sampled in planet-space (see applyShoreFoam).
     vec3 waterShadeBeforeFoam = waterShade;
-    waterShade = applyShoreFoam(waterShade, inBlock.position, waterDepth);
+    // All three in planet space, inBlock.localPosition, which is what the water maps are indexed by: the world space
+    // position only agrees with it while the planet's model matrix is the identity, and the floating origin moves it.
+    waterShade = applyShoreFoam(waterShade, inBlock.localPosition, waterDepth);
     // Whitecap foam on wave crests, driven by waveAmplitude*waveSteepness threshold.
-    waterShade = applyWhitecaps(waterShade, inBlock.position);
+    waterShade = applyWhitecaps(waterShade, inBlock.localPosition);
     // Foam on fast water, travelling with the current
-    waterShade = applyFlowFoam(waterShade, inBlock.position);
+    waterShade = applyFlowFoam(waterShade, inBlock.localPosition);
     // Foam is lit by sky and sun and is therefore own light as well. Rather than running both of the foam
     // patterns a second time on the own sum, which would mean evaluating their noise twice, whatever the
     // foam added is credited to the own side. That is exact where the foam only brightens, and slightly
@@ -1327,6 +1332,20 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 #endif
 
     float waterGate = clamp(1.0 - exp(-waterGateThickness * 6.0), 0.0, 1.0);
+#ifdef PLANET_DATA_GLSL
+    // Water thinner than 2 mm is not drawn, unless it runs at 0.4 m/s or more, and water that runs that fast stays
+    // visible however thin it is. On a steep slope a strong current is only a millimetre thick, and hidden or drawn
+    // at a hundredth of its cover the water vanished at the rim of a crater and came back at its foot. Decided here
+    // per fragment, so that the drawn surface itself never jumps.
+    {
+      const float flowSpeed = length(getWaterFlowVelocity(octPlanetUnsignedEncode(normalize(inLocalPosition))));
+      if((waterHeight < 0.002) && (flowSpeed < 0.4)){
+        waterGate = 0.0;
+      }else{
+        waterGate = max(waterGate, 0.55 * smoothstep(0.4, 1.5, flowSpeed));
+      }
+    }
+#endif
 
     color.xyz = mix(
       texelFetch(uPassTextures[1], ivec3(gl_FragCoord.xy, gl_ViewIndex), 0).xyz,
@@ -1466,7 +1485,8 @@ void main(){
 
 #if defined(TESSELLATION)
 
-  workNormal = normalize((planetModelMatrix * vec4(getWaterNormal(inBlock.position), 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
+  // From the planet space position, which the water maps are indexed by, see the foam above
+  workNormal = normalize((planetModelMatrix * vec4(getWaterNormal(inBlock.localPosition), 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
 
   workGeometricNormal = normalize((planetModelMatrix * vec4(inBlock.sphereNormal, 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
 //workNormal = normalize((planetModelMatrix * vec4(mapNormal(inBlock.localPosition), 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
