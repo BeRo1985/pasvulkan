@@ -352,6 +352,7 @@ type TpvScene3DPlanets=class;
              Grounds:TpvFloatDynamicArray; // Size*Size ground radii in metres in the same order, empty when the height map is no buffer of the water map's resolution
              Level:TpvUInt32DynamicArray; // Header and first body slots of the levelling of standing water, empty without one
              TileResolution:TpvInt32; // Tiles per axis of the tiled simulation
+             FrameIndex:TpvUInt32; // Simulation step counter when the window was copied
              ComputedTiles:TpvUInt32DynamicArray; // Non-zero for each tile computed in the last tile frame, empty without tiles
              CountSlots:TpvInt32; // Body slots in use on the CPU side when the window was copied
              CountBodies:TpvInt32; // Body count the simulation passes of that frame were given, 0 = no body pass ran
@@ -933,6 +934,7 @@ type TpvScene3DPlanets=class;
               property WaterMiniMapImage:TpvScene3DRendererImage2D read fWaterMiniMapImage;
               property HeightMiniMapImage:TpvScene3DRendererImage2D read fHeightMiniMapImage;
               property HeightMiniMapBuffer:TpvVulkanBuffer read fHeightMiniMapBuffer;
+              property WaterFrameIndex:TpvUInt32 read fWaterFrameIndex; // Simulation steps run so far
               property TileLODMapBuffer:TpvVulkanBuffer read fTileLODMapBuffer;
               property TileDirtyMapBuffer:TpvVulkanBuffer read fTileDirtyMapBuffer;
               property TileExpandedDirtyMapBuffer:TpvVulkanBuffer read fTileExpandedDirtyMapBuffer;
@@ -2742,6 +2744,7 @@ type TpvScene3DPlanets=class;
               fDebugWindowSlotCountSlots:array[0..MaxInFlightFrames-1] of TpvInt32;
               fDebugWindowSlotCountBodies:array[0..MaxInFlightFrames-1] of TpvInt32;
               fDebugWindowSlotGrounds:array[0..MaxInFlightFrames-1] of Boolean; // Whether the ground heights were copied along
+              fDebugWindowSlotFrameIndices:array[0..MaxInFlightFrames-1] of TpvUInt32; // Simulation step counter when the window was copied
               fDebugWindowLastSerial:TpvUInt32;
               // GPU time of the water simulation, see GPUTimingEnabled: one timer query per in flight frame around
               // Execute, read when its slot comes round again, and the simulation steps of that frame
@@ -22818,6 +22821,7 @@ begin
   fDebugWindowSlotCountSlots[Index]:=0;
   fDebugWindowSlotCountBodies[Index]:=0;
   fDebugWindowSlotGrounds[Index]:=false;
+  fDebugWindowSlotFrameIndices[Index]:=0;
   fGPUTimerQueries[Index]:=nil;
   fGPUTimerQueryStarted[Index]:=false;
   fGPUTimerQuerySteps[Index]:=0;
@@ -23315,6 +23319,7 @@ begin
   fPlanet.fWaterDebugWindowResult.ComputedTiles:=ComputedTiles;
   if assigned(fWaterTiles) then begin
    fPlanet.fWaterDebugWindowResult.TileResolution:=fWaterTiles.fTileResolution;
+   fPlanet.fWaterDebugWindowResult.FrameIndex:=fDebugWindowSlotFrameIndices[aInFlightFrameIndex];
   end else begin
    fPlanet.fWaterDebugWindowResult.TileResolution:=0;
   end;
@@ -23561,6 +23566,7 @@ begin
                                     0,nil);
  end;
  fDebugWindowSlotGrounds[aInFlightFrameIndex]:=HasGrounds;
+ fDebugWindowSlotFrameIndices[aInFlightFrameIndex]:=fPlanet.fData.fWaterFrameIndex;
 
  // The header and the first body slots of the levelling along
  if assigned(fLevelBuffer) then begin
