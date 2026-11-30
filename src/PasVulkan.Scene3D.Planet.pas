@@ -23840,12 +23840,14 @@ var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     WaterProbeBufferCopies:array[0..(WaterProbeWindowSize*WaterProbeWindowSize)-1] of TVkBufferCopy;
     WaterModificationItem:PWaterModificationItem;
     DoDownsample,DoInterpolate,First,LevelBakeGated,DoFlowForRendering,DoFlowReadback,DoProbe,ValidSlot:Boolean;
-    TilesActive,TilesStepping,TilesReady,LevelBakeTiled,LevelBakeSleep:Boolean;
+    TilesActive,TilesStepping,TilesReady,LevelBakeTiled,LevelBakeSleep,WaterResting:Boolean;
     ProbeTexel,ProbeX,ProbeY,ProbeDX,ProbeDY,ProbeTX,ProbeTY,ProbeResolution:TpvInt32;
     LevelBakeLevelStep,StepsBefore:TpvInt32;
     ModificationBufferCount,ModificationBufferIndex:TpvSizeInt;
     MaximumTimeAccumulator,FlowLiveAmountBefore:TpvDouble;
 begin
+
+ WaterResting:=false;
 
  fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterSimulation',[0.5,0.5,0.5,1.0]);
 
@@ -24023,12 +24025,14 @@ begin
   // entirely. The water surface freezes in place but still renders, dropping the per-frame simulation cost to
   // near zero.
   fTimeAccumulator:=0.0;
+  WaterResting:=true;
  end else if fPlanet.fData.fWaterActive and (fPlanet.fData.fWaterSimulationCountUnderThresholdFrames<fPlanet.fData.fWaterSimulationMaximumCountUnderThresholdFrames) then begin
   fTimeAccumulator:=Min(fTimeAccumulator+aDeltaTime,MaximumTimeAccumulator);
  end else if fPlanet.fData.fWaterFirst then begin
   fTimeAccumulator:=Min(Max(fTimeStep,fTimeAccumulator+aDeltaTime),MaximumTimeAccumulator);
  end else begin
   fTimeAccumulator:=0.0;
+  WaterResting:=true;
  end;//}
 
  // One-time metric bake: fill the static octahedral metric field before the simulation passes read it. Runs once
@@ -24676,8 +24680,11 @@ begin
 
  // The flow pass serves two readers: the rendering of moving water (the ripple detail drifting with it, the foam of
  // fast water), and the flow readback for the CPU side, which is throttled to its own interval.
+ // The coverage of thin running films in the water fragment shader reads it too, with the surface from the level of
+ // the wet neighbours
  DoFlowForRendering:=((fPlanet.fWaterDetailStrength>0.0) and ((fPlanet.fWaterDetailFlowFactor>0.0) or (fPlanet.fWaterDetailFlowAdvection>0.0))) or
-                     (fPlanet.fWaterFlowFoamSpeedHigh>0.0);
+                     (fPlanet.fWaterFlowFoamSpeedHigh>0.0) or
+                     fPlanet.fWaterNeighbourLevel;
  if DoDownsample then begin
   fFlowFadeTime:=0.0;
  end else begin
@@ -24912,7 +24919,13 @@ begin
   fInterpolationPushConstants.TopRadius:=fPlanet.fTopRadius;
   fInterpolationPushConstants.PlanetHeightMapResolution:=fPlanet.fHeightMapResolution;
   fInterpolationPushConstants.WaterHeightMapResolution:=fPlanet.fWaterMapResolution;
-  fInterpolationPushConstants.Factor:=fTimeAccumulator/fTimeStep;
+  // Between the previous step (0) and the last one (1). Water that has stopped stepping shows its last step; its
+  // accumulator is zero then, which would show the step before the last one.
+  if WaterResting then begin
+   fInterpolationPushConstants.Factor:=1.0;
+  end else begin
+   fInterpolationPushConstants.Factor:=fTimeAccumulator/fTimeStep;
+  end;
   // In the tiled mode only the tiles of the update list: everywhere else both buffers hold the same water, which
   // the image already shows
   if TilesReady then begin

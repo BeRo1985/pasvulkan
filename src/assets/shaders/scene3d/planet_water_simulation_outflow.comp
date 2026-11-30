@@ -211,6 +211,9 @@ void main(){
   // map itself, its border cells being done by the border pass.
   ivec2 blockOrigin;
   if(pushConstants.tileMode == 1u){
+    if(!waterTileComputeGroupListed()){
+      return;
+    }
     blockOrigin = waterTileComputeBlockOrigin() + ivec2(int(pushConstants.waterHeightMapBorder));
   }else{
     blockOrigin = ivec2(gl_WorkGroupID.xy) * WORKGROUP_SIZE;

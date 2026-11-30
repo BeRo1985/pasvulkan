@@ -34,6 +34,7 @@ layout(location = 0) out OutBlock {
 //vec4 jitter;
   float mapValue;
   float waterOverSurface;
+  float drawnColumn; // see getWaterDrawnColumn in planet_water.glsl
   float underWater;
   flat uint meshletID;
 } outBlock;
@@ -188,6 +189,7 @@ void main(){
 //outBlock.jitter = pushConstants.jitter;
   outBlock.mapValue = mapHeight(localPosition, sphereHeight);
   outBlock.waterOverSurface = (sphereHeightData.y > 1e-6) ? 1.0 : 0.0;
+  outBlock.drawnColumn = getWaterDrawnColumn(sphereHeightData.y);
   outBlock.underWater = ((inBlocks[0].flags & (1u << 0u)) != 0u) ? 1.0 : 0.0;
   outBlock.meshletID = 0u; // No meshlet debug in tessellation path
 

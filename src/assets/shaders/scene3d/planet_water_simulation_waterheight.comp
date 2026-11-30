@@ -64,6 +64,9 @@ void main(){
   ivec2 blockOrigin;
   uint maximumSlot;
   if(pushConstants.tileMode != 0u){
+    if(!waterTileComputeGroupListed()){
+      return;
+    }
     blockOrigin = waterTileComputeBlockOrigin();
     maximumSlot = (uint(blockOrigin.y / WORKGROUP_SIZE) * ((pushConstants.waterHeightMapResolution + 15u) >> 4u)) + uint(blockOrigin.x / WORKGROUP_SIZE);
   }else{

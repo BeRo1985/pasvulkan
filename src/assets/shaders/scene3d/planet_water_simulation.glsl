@@ -131,11 +131,17 @@ bool waterTileComputedAt(const in ivec2 realPosition){
   return waterTileStates.values[countTiles + waterTileIndexOfTexel(realPosition, int(pushConstants.waterHeightMapResolution), pushConstants.tileResolution)] != 0u;
 }
 
+// Whether a workgroup of the tiled mode has a block of the compute list at all: the dispatch runs in rows of tiles
+// (see WATER_TILE_GROUP), and the last row can have workgroups beyond the listed blocks
+bool waterTileComputeGroupListed(){
+  return WATER_TILE_GROUP < (waterTileLists.values[WATER_TILE_LIST_COMPUTE] * WATER_TILE_BLOCKS);
+}
+
 // Origin of the block a workgroup of the tiled mode works on, from the compute list
 ivec2 waterTileComputeBlockOrigin(){
   const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
-  const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_COMPUTE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
-  return waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution);
+  const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_COMPUTE, countTiles) + (WATER_TILE_GROUP / WATER_TILE_BLOCKS)];
+  return waterTileBlockOrigin(tileIndex, WATER_TILE_GROUP % WATER_TILE_BLOCKS, pushConstants.tileResolution);
 }
 
 vec2 texelSize = 1.0 / vec2(pushConstants.waterHeightMapResolution);

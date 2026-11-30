@@ -93,6 +93,7 @@ layout(location = 0) out OutBlock {
   vec3 cameraRelativePosition;
   float mapValue;
   float waterOverSurface;
+  float drawnColumn; // see getWaterDrawnColumn in planet_water.glsl
   float underWater;
   flat uint meshletID;
 } outBlock[];
@@ -154,6 +155,7 @@ void main() {
     outBlock[threadIdx].cameraRelativePosition = position - cameraPosition;
     outBlock[threadIdx].mapValue = mapHeight(localPosition, sphereHeight);
     outBlock[threadIdx].waterOverSurface = (surface.y > 1e-6) ? 1.0 : 0.0;
+    outBlock[threadIdx].drawnColumn = getWaterDrawnColumn(surface.y);
     outBlock[threadIdx].underWater = (waterGridState.underWater != 0u) ? 1.0 : 0.0;
     outBlock[threadIdx].meshletID = meshletIDOut;
 

@@ -45,6 +45,13 @@
 #define WATER_TILE_ARGS_LEAVE 3u
 #define WATER_TILE_ARGS_UPDATE 6u
 
+// The indirect dispatches of the listed tiles run in rows of at most this many tiles, so that no dimension ever
+// exceeds the 65535 workgroups every Vulkan device must support: with every tile of a 4096 map awake that are 65536
+// blocks. The workgroup of a block is then WATER_TILE_GROUP, and a shader leaves the workgroups beyond the blocks of
+// its list alone, which the last row can have.
+#define WATER_TILE_DISPATCH_ROW_TILES 4095u
+#define WATER_TILE_GROUP ((gl_WorkGroupID.y * gl_NumWorkGroups.x) + gl_WorkGroupID.x)
+
 uint waterTileListOffset(const in uint list, const in uint countTiles){
   return WATER_TILE_LIST_HEADER + (list * countTiles);
 }

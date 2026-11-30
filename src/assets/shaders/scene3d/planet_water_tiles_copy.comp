@@ -41,8 +41,11 @@ layout(set = 0, binding = 2, std430) writeonly buffer OutWaterHeightMap {
 
 void main(){
   const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
-  const uint tileIndex = tileLists.values[waterTileListOffset(WATER_TILE_LIST_LEAVE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
-  const ivec2 position = waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy);
+  if(WATER_TILE_GROUP >= (tileLists.values[WATER_TILE_LIST_LEAVE] * WATER_TILE_BLOCKS)){
+    return;
+  }
+  const uint tileIndex = tileLists.values[waterTileListOffset(WATER_TILE_LIST_LEAVE, countTiles) + (WATER_TILE_GROUP / WATER_TILE_BLOCKS)];
+  const ivec2 position = waterTileBlockOrigin(tileIndex, WATER_TILE_GROUP % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy);
   if(all(lessThan(position, ivec2(int(pushConstants.waterHeightMapResolution))))){
     const uint index = (uint(position.y) * pushConstants.waterHeightMapResolution) + uint(position.x);
     outWaterHeightMap.values[index] = inWaterHeightMap.values[index];

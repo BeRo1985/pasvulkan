@@ -455,6 +455,15 @@ float getWaterTexelSurfaceRadius(ivec2 texel, ivec2 size){
   return (column > 1e-7) ? (ground + column) : (ground - 0.25);
 }
 
+// The visibility value of a drawn point: its own column where it has water, a film included, 4 mm for a dry point
+// beside water, which lies at or below its ground and only makes the shore triangles reach the waterline, and nothing
+// at all for a dry point without wet neighbours. surfaceColumn is the drawn surface radius minus the ground there,
+// which by the rule above is at most a millimetre or so below zero beside water and a quarter of a metre below it far
+// from any. Interpolated over the triangle, the fragment shader discards where it says so (see the coverage there).
+float getWaterDrawnColumn(float surfaceColumn){
+  return (surfaceColumn > 1e-7) ? surfaceColumn : ((surfaceColumn > -0.2) ? 0.004 : -1e9);
+}
+
 // The rendered water column at a point, by the rule of PLANET_WATER_FLAG_NEIGHBOUR_LEVEL: the surface radii of the
 // four texels around the point, bilinearly, minus the ground there. Negative where the surface lies below the
 // ground, which hides it there, as it should be beside a spike. Ripples and rain splashes come on top where there is

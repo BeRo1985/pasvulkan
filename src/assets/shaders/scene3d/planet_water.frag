@@ -42,6 +42,7 @@ layout(location = 0) in InBlock {
 //vec4 jitter;
   float mapValue;
   float waterOverSurface;
+  float drawnColumn; // see getWaterDrawnColumn in planet_water.glsl
   float underWater;
   flat uint meshletID;
 } inBlock;
@@ -620,7 +621,7 @@ vec3 getWaterNormal(vec3 position){
     vec3 b = octPlanetUnsignedDecode(buv) * ((bh > 0.0) ? bh : eh);
     vec3 c = octPlanetUnsignedDecode(cuv) * ((ch > 0.0) ? ch : eh);
     vec3 d = octPlanetUnsignedDecode(duv) * ((dh > 0.0) ? dh : eh);
-    vec3 e = n * eh;
+    vec3 e = octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv)) * eh; // the same shifted point the eight neighbours are placed around
     vec3 f = octPlanetUnsignedDecode(fuv) * ((fh > 0.0) ? fh : eh);
     vec3 g = octPlanetUnsignedDecode(guv) * ((gh > 0.0) ? gh : eh);
     vec3 h = octPlanetUnsignedDecode(huv) * ((hh > 0.0) ? hh : eh);
@@ -1332,18 +1333,19 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 #endif
 
     float waterGate = clamp(1.0 - exp(-waterGateThickness * 6.0), 0.0, 1.0);
-#ifdef PLANET_DATA_GLSL
-    // Water thinner than 2 mm is not drawn, unless it runs at 0.4 m/s or more, and water that runs that fast stays
-    // visible however thin it is. On a steep slope a strong current is only a millimetre thick, and hidden or drawn
-    // at a hundredth of its cover the water vanished at the rim of a crater and came back at its foot. Decided here
-    // per fragment, so that the drawn surface itself never jumps.
+#if defined(TESSELLATION) && defined(PLANET_DATA_GLSL)
+    // The visibility value of the drawn points (getWaterDrawnColumn), interpolated over the triangle, decides.
+    // Nothing is drawn where it says dry, and water thinner than 2 mm only where it runs at 0.4 m/s or more; water
+    // that runs that fast stays visible however thin it is. On a steep slope a strong current is only a millimetre
+    // thick, and hidden or drawn at a hundredth of its cover the water vanished at the rim of a crater and came back
+    // at its foot. Taken from the drawn points and not from the column sampled here, whose filter mixes the -1 of
+    // dry texels into the shore and tore holes into it.
     {
       const float flowSpeed = length(getWaterFlowVelocity(octPlanetUnsignedEncode(normalize(inLocalPosition))));
-      if((waterHeight < 0.002) && (flowSpeed < 0.4)){
-        waterGate = 0.0;
-      }else{
-        waterGate = max(waterGate, 0.55 * smoothstep(0.4, 1.5, flowSpeed));
+      if((inBlock.drawnColumn <= 1e-5) || ((inBlock.drawnColumn < 0.002) && (flowSpeed < 0.4))){
+        discard;
       }
+      waterGate = max(waterGate, 0.55 * smoothstep(0.4, 1.5, flowSpeed));
     }
 #endif
 

@@ -54,8 +54,11 @@ void main(){
   uvec2 position;
   if(pushConstants.tileMode != 0u){
     const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
-    const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
-    position = uvec2(waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy));
+    if(WATER_TILE_GROUP >= (waterTileLists.values[WATER_TILE_LIST_UPDATE] * WATER_TILE_BLOCKS)){
+      return;
+    }
+    const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + (WATER_TILE_GROUP / WATER_TILE_BLOCKS)];
+    position = uvec2(waterTileBlockOrigin(tileIndex, WATER_TILE_GROUP % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy));
   }else{
     position = uvec2(gl_GlobalInvocationID.xy);
   }

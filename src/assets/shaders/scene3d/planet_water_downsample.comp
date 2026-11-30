@@ -49,8 +49,11 @@ void main() {
   ivec2 invocationPosition;
   if(pushConstants.tileMode != 0){
     const uint countTiles = uint(pushConstants.tileResolution * pushConstants.tileResolution);
-    const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + (gl_WorkGroupID.x / WATER_TILE_BLOCKS)];
-    invocationPosition = (waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, uint(pushConstants.tileResolution)) >> 1) + ivec2(gl_LocalInvocationID.xy);
+    if(WATER_TILE_GROUP >= (waterTileLists.values[WATER_TILE_LIST_UPDATE] * WATER_TILE_BLOCKS)){
+      return;
+    }
+    const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_UPDATE, countTiles) + (WATER_TILE_GROUP / WATER_TILE_BLOCKS)];
+    invocationPosition = (waterTileBlockOrigin(tileIndex, WATER_TILE_GROUP % WATER_TILE_BLOCKS, uint(pushConstants.tileResolution)) >> 1) + ivec2(gl_LocalInvocationID.xy);
   }else{
     invocationPosition = ivec2(gl_GlobalInvocationID.xy);
   }

@@ -357,14 +357,18 @@ void main(){
     return;
   }
 
-  // The stages per cell, on the blocks of the computed tiles
-  const uint listPosition = gl_WorkGroupID.x / WATER_TILE_BLOCKS;
+  // The stages per cell, on the blocks of the computed tiles, in rows (see WATER_TILE_GROUP)
+  if(WATER_TILE_GROUP >= (waterTileLists.values[WATER_TILE_LIST_COMPUTE] * WATER_TILE_BLOCKS)){
+    return;
+  }
+  const uint listPosition = WATER_TILE_GROUP / WATER_TILE_BLOCKS;
+  const uint blockIndex = WATER_TILE_GROUP % WATER_TILE_BLOCKS;
   const bool labelled = levelling && (listPosition < maxLevelTiles());
   if((!labelled) && (stage != WATER_LEVEL_STAGE_APPLY)){
     return;
   }
   const uint tileIndex = waterTileLists.values[waterTileListOffset(WATER_TILE_LIST_COMPUTE, countTiles) + listPosition];
-  const ivec2 position = waterTileBlockOrigin(tileIndex, gl_WorkGroupID.x % WATER_TILE_BLOCKS, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy);
+  const ivec2 position = waterTileBlockOrigin(tileIndex, blockIndex, pushConstants.tileResolution) + ivec2(gl_LocalInvocationID.xy);
   const int resolution = int(pushConstants.waterHeightMapResolution);
   const bool inBounds = all(lessThan(position, ivec2(resolution)));
   const uint label = levelCellLabel(listPosition, position);
@@ -374,7 +378,7 @@ void main(){
   switch(stage){
 
     case WATER_LEVEL_STAGE_INIT:{
-      if((localIndex == 0u) && ((gl_WorkGroupID.x % WATER_TILE_BLOCKS) == 0u)){
+      if((localIndex == 0u) && (blockIndex == 0u)){
         waterLevelling.values[tilePositionOffset() + tileIndex] = listPosition;
       }
       bool member = false;

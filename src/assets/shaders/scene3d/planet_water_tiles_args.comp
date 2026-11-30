@@ -26,14 +26,15 @@ layout(set = 0, binding = 1, std430) writeonly buffer TileArgs {
 #include "octahedral.glsl"
 #include "planet_water_tiles.glsl"
 
+// One dispatch command for the given number of tiles, in rows of at most WATER_TILE_DISPATCH_ROW_TILES tiles
+void writeTileArgs(const in uint offset, const in uint countListed){
+  tileArgs.values[offset + 0u] = min(countListed, WATER_TILE_DISPATCH_ROW_TILES) * WATER_TILE_BLOCKS;
+  tileArgs.values[offset + 1u] = max(1u, (countListed + (WATER_TILE_DISPATCH_ROW_TILES - 1u)) / WATER_TILE_DISPATCH_ROW_TILES);
+  tileArgs.values[offset + 2u] = 1u;
+}
+
 void main(){
-  tileArgs.values[WATER_TILE_ARGS_COMPUTE + 0u] = tileLists.values[WATER_TILE_LIST_COMPUTE] * WATER_TILE_BLOCKS;
-  tileArgs.values[WATER_TILE_ARGS_COMPUTE + 1u] = 1u;
-  tileArgs.values[WATER_TILE_ARGS_COMPUTE + 2u] = 1u;
-  tileArgs.values[WATER_TILE_ARGS_LEAVE + 0u] = tileLists.values[WATER_TILE_LIST_LEAVE] * WATER_TILE_BLOCKS;
-  tileArgs.values[WATER_TILE_ARGS_LEAVE + 1u] = 1u;
-  tileArgs.values[WATER_TILE_ARGS_LEAVE + 2u] = 1u;
-  tileArgs.values[WATER_TILE_ARGS_UPDATE + 0u] = tileLists.values[WATER_TILE_LIST_UPDATE] * WATER_TILE_BLOCKS;
-  tileArgs.values[WATER_TILE_ARGS_UPDATE + 1u] = 1u;
-  tileArgs.values[WATER_TILE_ARGS_UPDATE + 2u] = 1u;
+  writeTileArgs(WATER_TILE_ARGS_COMPUTE, tileLists.values[WATER_TILE_LIST_COMPUTE]);
+  writeTileArgs(WATER_TILE_ARGS_LEAVE, tileLists.values[WATER_TILE_LIST_LEAVE]);
+  writeTileArgs(WATER_TILE_ARGS_UPDATE, tileLists.values[WATER_TILE_LIST_UPDATE]);
 }
