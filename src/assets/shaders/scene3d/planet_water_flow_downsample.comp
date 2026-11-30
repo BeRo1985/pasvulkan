@@ -2,7 +2,7 @@
 
 #pragma shader_stage(compute)
 
-// Water flow map for the flow-driven surface ripple detail of the planet water rendering.
+// Water flow map for the rendering of moving water: the ripple detail drifts with it and fast water turns white.
 //
 // The pipe simulation already produces everything needed to know where the water is moving: for every cell it
 // stores the outflow towards its four neighbours. What it stores is not directly usable by the water fragment
@@ -10,22 +10,30 @@
 // 16-bit storage is available, vec4 otherwise), it is bound to the simulation descriptor set rather than to the
 // render one, and reading raw cells gives no filtering at all.
 //
-// This pass turns that buffer into a small two channel velocity image once per simulation step. Per destination
-// texel it averages the net velocity over the corresponding full resolution block, which both smooths out the
-// per cell grid noise of the pipe solver and keeps the image small. Flow is a low frequency quantity, so the
-// downsampled resolution is plenty and the fragment shader gets bilinear filtering for free, which is exactly
-// what an advection of the ripple pattern wants.
+// This pass turns that buffer into a small two channel velocity image. Per destination texel it forms the mean
+// velocity of the water of the corresponding full resolution block, in metres per second along the two axes of the
+// octahedral map: a flow f out of a cell moves f L / pipeLengthSquared cubic metres per second over a cell edge of
+// length L, which is the velocity times the column times L, so the sum of the net flows times L / pipeLengthSquared
+// over the wet cells, divided by the sum of their columns, is the velocity weighted by the water. Weighted that way a
+// thin film on a slope, which runs fast, counts with what it carries, and the dry cells of a shore do not drag the
+// mean down. The block mean smooths out the per cell grid noise of the pipe solver and keeps the image small; flow is
+// a low frequency quantity, and the fragment shader gets bilinear filtering for free.
+//
+// Only where the water is being computed do its flows count. Frozen water keeps the flows it froze with, and read
+// as moving it would make thin residue on a wall stream and foam. Where the flows are not current the velocity goes
+// towards zero over about a second instead, and the same happens everywhere while the whole simulation sleeps, so
+// a stream that falls asleep fades out rather than stopping in one frame. Where they are current the image follows
+// the new velocity quickly, but not in one step, so the pipe solver's flicker does not reach the screen.
 //
 // Component convention of the flow buffer, read off planet_water_simulation_waterheight.comp where the
-// neighbours contribute their return flow: x = east, y = south, z = west, w = north. The net velocity of a cell
-// is therefore (east - west, south - north), in the local octahedral UV frame. Only the cell's own four values
-// are involved, never a neighbour's, so the octahedral seam handling (applyOctaCheckerboardFlip, which exists
-// solely for the compact vector layout) is not needed here.
+// neighbours contribute their return flow: x = east, y = south, z = west, w = north. The net flow of a cell is
+// therefore (east - west, south - north), in the local octahedral UV frame. Only the cell's own four values are
+// involved, never a neighbour's, so the octahedral seam handling is not needed here.
 //
 // Beside the image, the same pass writes the mean speed of the cells of each block into a plain buffer, for the
-// CPU side (the water sounds read it back). That is the mean of the per cell magnitudes rather than the
-// magnitude of the mean: a stream that turns or splits inside a block is still moving water, even where the
-// directions cancel.
+// CPU side (the water sounds read it back), unchanged from before and from every cell: the mean of the per cell
+// magnitudes of the raw net flows rather than the magnitude of the mean, since a stream that turns or splits inside
+// a block is still moving water, even where the directions cancel.
 
 #extension GL_ARB_separate_shader_objects : enable
 #extension GL_ARB_shading_language_420pack : enable
@@ -43,6 +51,9 @@
 
 #define WORKGROUP_SIZE 16
 
+// See planet_water_tiles.glsl. A block of the flow image is at most 16 texels wide, so it lies within one tile.
+#define WATER_TILE_SHIFT 6
+
 layout(local_size_x = WORKGROUP_SIZE, local_size_y = WORKGROUP_SIZE, local_size_z = 1) in;
 
 #ifdef USE_FP16
@@ -56,17 +67,32 @@ layout(push_constant) uniform PushConstants {
   uint waterHeightMapBorder; // Border cells the flow buffer carries on each side
   uint flowMapResolution; // Resolution of the downsampled flow image
   uint flowMapShift; // log2(waterHeightMapResolution / flowMapResolution)
+  uint liveMode; // Where the flows of the flow buffer are current: 0 = nowhere, 1 = everywhere, 2 = in the computed tiles
+  uint writeMagnitude; // 1 = also write the mean speeds for the CPU readback, from every cell
+  uint tileResolution; // Tiles per side of the tiled mode
+  uint ignorePrevious; // 1 = the image holds nothing yet, start from zero
+  float fluxScale; // Cell edge length over the squared pipe length: a net flow times this is the velocity times the column
+  float liveBlend; // Share of the new velocity taken in this pass where the flows are current
+  float fadeBlend; // Share by which the velocity goes towards zero in this pass where they are not
 } pushConstants;
 
 layout(set = 0, binding = 0, std430) readonly buffer InWaterFlowMap {
   _vec4 values[];
 } inWaterFlowMap;
 
-layout(set = 0, binding = 1, rg16f) uniform writeonly image2D uImageWaterFlowMap;
+layout(set = 0, binding = 1, rg16f) uniform image2D uImageWaterFlowMap;
 
 layout(set = 0, binding = 2, std430) writeonly buffer OutWaterFlowMagnitudeMap {
   float values[];
 } outWaterFlowMagnitudeMap;
+
+// The water columns, as PLANET_TEXTURE_WATERMAP (dry cells hold -1)
+layout(set = 0, binding = 3) uniform sampler2D uTextureWaterMap;
+
+// The tile states of the tiled mode: behind the first countTiles words, whether a tile is computed in this frame
+layout(set = 0, binding = 4, std430) readonly buffer WaterTileStates {
+  uint values[];
+} waterTileStates;
 
 /* clang-format on */
 
@@ -77,6 +103,13 @@ uint getFlowMapIndex(ivec2 position){
   position = (((position + ivec2(int(pushConstants.waterHeightMapBorder))) % ivec2(resolutionWithBorder)) + ivec2(resolutionWithBorder)) % ivec2(resolutionWithBorder);
   return uint((position.y * resolutionWithBorder) + position.x);
 }
+
+// A cell with less water than this is dry for the velocity
+const float WET_COLUMN = 1e-4;
+
+// The column a wet cell counts with at least, so that a film of a fraction of a millimetre, whose flows are mostly
+// the rounding of the solver, cannot come out as a torrent
+const float MINIMUM_COLUMN = 1e-3;
 
 void main(){
 
@@ -90,34 +123,62 @@ void main(){
   const ivec2 blockOrigin = flowTexel * blockSize;
   const int resolution = int(pushConstants.waterHeightMapResolution);
 
-  // Average the net velocity over the full resolution block that maps to this flow texel. Averaging rather than
-  // taking a maximum is deliberate: opposing flows inside a block really do cancel, and a block where the water
-  // only sloshes back and forth carries no net transport for the ripples to follow.
-  vec2 flowSum = vec2(0.0);
+  bool live = pushConstants.liveMode == 1u;
+  if(pushConstants.liveMode == 2u){
+    const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+    const uvec2 tile = uvec2(blockOrigin) >> uvec2(WATER_TILE_SHIFT);
+    live = waterTileStates.values[countTiles + ((tile.y * pushConstants.tileResolution) + tile.x)] != 0u;
+  }
+
+  const bool writeMagnitude = pushConstants.writeMagnitude != 0u;
+
+  vec2 fluxSum = vec2(0.0);
+  float columnSum = 0.0;
   float flowMagnitudeSum = 0.0;
   float flowCount = 0.0;
-  for(int dy = 0; dy < blockSize; dy++){
-    const int y = blockOrigin.y + dy;
-    if(y >= resolution){
-      break;
-    }
-    for(int dx = 0; dx < blockSize; dx++){
-      const int x = blockOrigin.x + dx;
-      if(x >= resolution){
+  if(live || writeMagnitude){
+    for(int dy = 0; dy < blockSize; dy++){
+      const int y = blockOrigin.y + dy;
+      if(y >= resolution){
         break;
       }
-      const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(ivec2(x, y))]);
-      const vec2 cellFlow = vec2(outFlow.x - outFlow.z, outFlow.y - outFlow.w);
-      flowSum += cellFlow;
-      flowMagnitudeSum += length(cellFlow);
-      flowCount += 1.0;
+      for(int dx = 0; dx < blockSize; dx++){
+        const int x = blockOrigin.x + dx;
+        if(x >= resolution){
+          break;
+        }
+        const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(ivec2(x, y))]);
+        const vec2 cellFlow = vec2(outFlow.x - outFlow.z, outFlow.y - outFlow.w);
+        flowMagnitudeSum += length(cellFlow);
+        flowCount += 1.0;
+        if(live){
+          const float column = texelFetch(uTextureWaterMap, ivec2(x, y), 0).x;
+          if(column > WET_COLUMN){
+            fluxSum += cellFlow;
+            columnSum += max(column, MINIMUM_COLUMN);
+          }
+        }
+      }
     }
   }
 
-  const vec2 flow = (flowCount > 0.0) ? (flowSum / flowCount) : vec2(0.0);
+  const vec2 previousVelocity = (pushConstants.ignorePrevious != 0u) ? vec2(0.0) : imageLoad(uImageWaterFlowMap, flowTexel).xy;
+  vec2 velocity;
+  if(live){
+    const vec2 currentVelocity = (columnSum > 0.0) ? ((fluxSum * pushConstants.fluxScale) / columnSum) : vec2(0.0);
+    velocity = mix(previousVelocity, currentVelocity, pushConstants.liveBlend);
+  }else{
+    velocity = previousVelocity * (1.0 - pushConstants.fadeBlend);
+  }
+  // Below a millimetre per second it is still water, and an exact zero lets a lake keep its plain pattern
+  if(dot(velocity, velocity) < 1e-6){
+    velocity = vec2(0.0);
+  }
 
-  imageStore(uImageWaterFlowMap, flowTexel, vec4(flow, 0.0, 0.0));
+  imageStore(uImageWaterFlowMap, flowTexel, vec4(velocity, 0.0, 0.0));
 
-  outWaterFlowMagnitudeMap.values[(uint(flowTexel.y) * pushConstants.flowMapResolution) + uint(flowTexel.x)] = (flowCount > 0.0) ? (flowMagnitudeSum / flowCount) : 0.0;
+  if(writeMagnitude){
+    outWaterFlowMagnitudeMap.values[(uint(flowTexel.y) * pushConstants.flowMapResolution) + uint(flowTexel.x)] = (flowCount > 0.0) ? (flowMagnitudeSum / flowCount) : 0.0;
+  }
 
 }

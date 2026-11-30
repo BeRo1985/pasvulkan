@@ -294,7 +294,7 @@ type TpvScene3DPlanets=class;
              WaterDetailParams1:TpvHalfFloatVector4; // x=detailFadeEnd (camera distance where it is gone), y=detailDepthThresholdLow, z=detailDepthThresholdHigh, w=coarse sim normal stencil width override (0 = keep the shader default)
 
              WaterDetailParams2:TpvHalfFloatVector4; // x=detailFlowFactor (how much the flow drives the ripple amplitude, 0 = ignore the flow), y=detailFlowAdvection (how far the flow carries the pattern), z=detailFlowReference (flow magnitude that counts as full strength), w=surface level amount (0 = raw simulated column, 1 = fully levelled rendered surface)
-             WaterDetailParams3:TpvHalfFloatVector4; // x=surface level stencil width in height map texels (0 = levelling off), yzw=unused
+             WaterDetailParams3:TpvHalfFloatVector4; // x=surface level stencil width in height map texels (0 = levelling off), y=flow foam speed low, z=flow foam speed high (0 = off), w=flow pattern period in seconds
 
              GrassColorParams0:TpvHalfFloatVector4; // xyz = grass base color (linear), w = fake self shadowing floor at the blade base
              GrassColorParams1:TpvHalfFloatVector4; // x = roughness, y = occlusion, z = blade roundness fake angle in degrees, w = blade leaning factor
@@ -2182,6 +2182,13 @@ type TpvScene3DPlanets=class;
                     WaterHeightMapBorder:TpvUInt32;
                     FlowMapResolution:TpvUInt32;
                     FlowMapShift:TpvUInt32;
+                    LiveMode:TpvUInt32; // Where the flows are current: 0 = nowhere, 1 = everywhere, 2 = in the computed tiles
+                    WriteMagnitude:TpvUInt32; // 1 = also write the mean speeds for the CPU readback
+                    TileResolution:TpvUInt32;
+                    IgnorePrevious:TpvUInt32; // 1 = the flow image holds nothing yet
+                    FluxScale:TpvFloat; // Cell edge length over the squared pipe length
+                    LiveBlend:TpvFloat; // Share of the new velocity taken where the flows are current
+                    FadeBlend:TpvFloat; // Share by which the velocity goes towards zero where they are not
                    end;
                    PFlowDownsamplePushConstants=^TFlowDownsamplePushConstants;
                    TLevelBakePushConstants=packed record
@@ -2685,6 +2692,8 @@ type TpvScene3DPlanets=class;
               fFlowSlotGenerations:array[0..MaxInFlightFrames-1] of TpvUInt64;
               fFlowReadbackTimeAccumulator:TpvDouble;
               fFlowMagnitudeCleared:Boolean; // the device buffer got its initial zero fill
+              fFlowImageInitialized:Boolean; // the flow image got its first pass, which starts from zero
+              fFlowFadeTime:TpvDouble; // seconds since the simulation last stepped, for fading the flow image out while it sleeps
               fFlowZeroed:Boolean; // the CPU flow field has been cleared for the sleeping simulation
               fProbeSlotTexels:array[0..MaxInFlightFrames-1] of TpvInt32; // requested texel whose window was copied in each slot, -1 for none
               fProbeLastTexel:TpvInt32;
@@ -4256,9 +4265,12 @@ type TpvScene3DPlanets=class;
        fWaterDetailFadeEnd:TpvFloat;               // Camera distance (m) at which the ripple detail is gone; beyond this a pixel covers many ripples and keeping them would only shimmer.
        fWaterDetailDepthThresholdLow:TpvFloat;     // Water depth (m) below which the ripple detail is fully suppressed, so shores and puddles stay calm.
        fWaterDetailDepthThresholdHigh:TpvFloat;    // Water depth (m) at which the ripple detail reaches full strength.
-       fWaterDetailFlowFactor:TpvFloat;            // How much the simulated flow drives the ripple amplitude. 0 ignores the flow and the detail keeps its base strength everywhere; 1 means a still surface stays smooth and only moving water gets its structure. Also gates the flow downsample pass.
-       fWaterDetailFlowAdvection:TpvFloat;         // How far the flow carries the ripple pattern along with it. 0 keeps the pattern on its own drift, higher values make the ripples stream with the current.
-       fWaterDetailFlowReference:TpvFloat;         // Flow magnitude that counts as full strength for the two above, so the coupling does not depend on the absolute scale of the solver's outflow values.
+       fWaterDetailFlowFactor:TpvFloat;            // How much the simulated flow drives the ripple amplitude. 0 ignores the flow and the detail keeps its base strength everywhere; 1 means a still surface stays smooth and only moving water gets its structure.
+       fWaterDetailFlowAdvection:TpvFloat;         // How fast the ripple pattern travels with the current, as a factor on the speed of the water. 0 keeps the pattern on its own drift, 1 carries it at the speed of the water. Together with the flow factor and the flow foam it gates the flow downsample pass.
+       fWaterDetailFlowReference:TpvFloat;         // Speed of the water in metres per second that counts as full strength for the flow factor.
+       fWaterDetailFlowPeriod:TpvFloat;            // Seconds one of the two pattern layers travels with the current before it fades and starts again where it began. Longer periods stretch the pattern further, shorter ones pulse.
+       fWaterFlowFoamSpeedLow:TpvFloat;            // Speed of the water in metres per second at which it begins to turn white.
+       fWaterFlowFoamSpeedHigh:TpvFloat;           // Speed at which it is fully white where the foam pattern is. 0 switches the foam of fast water off.
        fWaterSurfaceLevelAmount:TpvFloat;          // Blends the RENDERED water surface from the raw simulated column (0) toward a levelled one (1). Still water is an equipotential surface, but the pipe solver's equilibrium on the distorted octahedral grid is not, which leaves standing bumps following the terrain. The simulation itself is untouched, only what is drawn.
        fWaterSurfaceLevelStep:TpvFloat;            // Stencil width in height map texels over which the rendered surface is averaged. 0 disables the levelling. Too wide and the level runs over shallow banks, so this is the counterpart of the bump removal.
        fWaterSurfaceLevelActivityGating:Boolean;   // Lets the level bake skip regions whose water did not move, see TWaterSimulation.LevelBakeActivityThreshold. Runtime switch, on by default.
@@ -4907,6 +4919,9 @@ type TpvScene3DPlanets=class;
        property WaterDetailFlowFactor:TpvFloat read fWaterDetailFlowFactor write fWaterDetailFlowFactor;
        property WaterDetailFlowAdvection:TpvFloat read fWaterDetailFlowAdvection write fWaterDetailFlowAdvection;
        property WaterDetailFlowReference:TpvFloat read fWaterDetailFlowReference write fWaterDetailFlowReference;
+       property WaterDetailFlowPeriod:TpvFloat read fWaterDetailFlowPeriod write fWaterDetailFlowPeriod;
+       property WaterFlowFoamSpeedLow:TpvFloat read fWaterFlowFoamSpeedLow write fWaterFlowFoamSpeedLow;
+       property WaterFlowFoamSpeedHigh:TpvFloat read fWaterFlowFoamSpeedHigh write fWaterFlowFoamSpeedHigh;
        property WaterSurfaceLevelAmount:TpvFloat read fWaterSurfaceLevelAmount write fWaterSurfaceLevelAmount;
        property WaterSurfaceLevelStep:TpvFloat read fWaterSurfaceLevelStep write fWaterSurfaceLevelStep;
        property WaterSurfaceLevelActivityGating:Boolean read fWaterSurfaceLevelActivityGating write fWaterSurfaceLevelActivityGating;
@@ -22292,6 +22307,18 @@ begin
                                                 TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                                 [],
                                                 0);
+  fFlowDownsampleDescriptorSetLayout.AddBinding(3, // uTextureWaterMap, the columns, for the velocity
+                                                TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                                1,
+                                                TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                                [],
+                                                0);
+  fFlowDownsampleDescriptorSetLayout.AddBinding(4, // WaterTileStates, whether a tile is computed (only read in the tiled mode)
+                                                TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                1,
+                                                TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                                [],
+                                                0);
   fFlowDownsampleDescriptorSetLayout.Initialize;
   fVulkanDevice.DebugUtils.SetObjectName(fFlowDownsampleDescriptorSetLayout.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.TWaterSimulation.fFlowDownsampleDescriptorSetLayout');
 
@@ -22304,8 +22331,9 @@ begin
   fFlowDownsampleDescriptorPool:=TpvVulkanDescriptorPool.Create(fVulkanDevice,
                                                                 TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                                 1);
-  fFlowDownsampleDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),2);
+  fFlowDownsampleDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),3);
   fFlowDownsampleDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),1);
+  fFlowDownsampleDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1);
   fFlowDownsampleDescriptorPool.Initialize;
   fVulkanDevice.DebugUtils.SetObjectName(fFlowDownsampleDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TWaterSimulation.fFlowDownsampleDescriptorPool');
 
@@ -22334,6 +22362,24 @@ begin
                                                     TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                                                     [],
                                                     [fPlanet.fData.fWaterFlowMagnitudeBuffer.DescriptorBufferInfo],
+                                                    [],
+                                                    false);
+  fFlowDownsampleDescriptorSet.WriteToDescriptorSet(3, // uTextureWaterMap, as PLANET_TEXTURE_WATERMAP and like the level bake
+                                                    0,
+                                                    1,
+                                                    TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                                    [TVkDescriptorImageInfo.Create(TpvScene3D(fPlanet.fScene3D).GeneralComputeSampler.Handle,
+                                                                                   fPlanet.fData.fWaterHeightMapImage.VulkanImageView.Handle,
+                                                                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                                    [],
+                                                    [],
+                                                    false);
+  fFlowDownsampleDescriptorSet.WriteToDescriptorSet(4, // WaterTileStates
+                                                    0,
+                                                    1,
+                                                    TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                    [],
+                                                    [fWaterTiles.StateBuffer.DescriptorBufferInfo],
                                                     [],
                                                     false);
   fFlowDownsampleDescriptorSet.Flush;
@@ -22638,6 +22684,10 @@ begin
  fFlowReadbackTimeAccumulator:=0.0;
 
  fFlowMagnitudeCleared:=false;
+
+ fFlowImageInitialized:=false;
+
+ fFlowFadeTime:=0.0;
 
  fFlowZeroed:=true;
 
@@ -24081,9 +24131,15 @@ begin
                                     0,nil);
  end;
 
- // The flow pass serves two readers: the flow driven ripple detail of the rendering, and the flow readback for
- // the CPU side, which is throttled to its own interval. Both only want it on frames where the simulation ran.
- DoFlowForRendering:=(fPlanet.fWaterDetailStrength>0.0) and (fPlanet.fWaterDetailFlowFactor>0.0);
+ // The flow pass serves two readers: the rendering of moving water (the ripple detail drifting with it, the foam of
+ // fast water), and the flow readback for the CPU side, which is throttled to its own interval.
+ DoFlowForRendering:=((fPlanet.fWaterDetailStrength>0.0) and ((fPlanet.fWaterDetailFlowFactor>0.0) or (fPlanet.fWaterDetailFlowAdvection>0.0))) or
+                     (fPlanet.fWaterFlowFoamSpeedHigh>0.0);
+ if DoDownsample then begin
+  fFlowFadeTime:=0.0;
+ end else begin
+  fFlowFadeTime:=Min(fFlowFadeTime+aDeltaTime,3600.0);
+ end;
  DoFlowReadback:=false;
  if fPlanet.fWaterFlowReadback and ValidSlot and assigned(fPlanet.fData.fWaterFlowMagnitudeHostBuffers[aInFlightFrameIndex]) then begin
   fFlowReadbackTimeAccumulator:=Min(fFlowReadbackTimeAccumulator+aDeltaTime,Max(fPlanet.fWaterFlowReadbackInterval,0.0));
@@ -24093,10 +24149,12 @@ begin
   end;
  end;
 
- // Update the water flow map for the flow driven ripple detail, when the detail asks for it and the simulation
- // actually ran this frame. A frozen simulation keeps its last flow, which is the settled (near zero) one, so a
- // still body of water keeps its mirror surface without any further update.
- if (DoFlowForRendering or DoFlowReadback) and DoDownsample then begin
+ // Update the water flow map, when the rendering asks for it and the simulation ran this frame. A frame between two
+ // steps keeps the image as it is, the flows have not changed. Once the simulation has not stepped for a moment it
+ // sleeps, and then the image fades out over the next seconds instead of keeping the flows it fell asleep with, and
+ // after that there is nothing left to do. The very first pass runs in any case, so the image never holds garbage.
+ if (DoFlowForRendering and (DoDownsample or (not fFlowImageInitialized) or ((fFlowFadeTime>0.1) and (fFlowFadeTime<3.0)))) or
+    (DoFlowReadback and DoDownsample) then begin
 
   fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterFlowDownsample',[0.5,0.5,0.5,1.0]);
 
@@ -24110,7 +24168,7 @@ begin
                                                          0,
                                                          VK_WHOLE_SIZE);
   ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
-                                                   TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                   TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                                    VK_IMAGE_LAYOUT_GENERAL,
                                                    VK_IMAGE_LAYOUT_GENERAL,
                                                    VK_QUEUE_FAMILY_IGNORED,
@@ -24136,6 +24194,43 @@ begin
   fFlowDownsamplePushConstants.WaterHeightMapBorder:=fPlanet.fWaterMapBorder;
   fFlowDownsamplePushConstants.FlowMapResolution:=fPlanet.fWaterMiniMapResolution;
   fFlowDownsamplePushConstants.FlowMapShift:=fPlanet.fWaterMiniMapResolutionShift;
+  // The flows are current where the simulation computed them in this frame: everywhere without tiles, in the
+  // computed tiles with them, and nowhere in a frame without a step, which only ever fades the image out
+  if DoDownsample then begin
+   if TilesActive then begin
+    if TilesReady then begin
+     fFlowDownsamplePushConstants.LiveMode:=2;
+    end else begin
+     fFlowDownsamplePushConstants.LiveMode:=0;
+    end;
+   end else begin
+    fFlowDownsamplePushConstants.LiveMode:=1;
+   end;
+  end else begin
+   fFlowDownsamplePushConstants.LiveMode:=0;
+  end;
+  if DoFlowReadback and DoDownsample then begin
+   fFlowDownsamplePushConstants.WriteMagnitude:=1;
+  end else begin
+   fFlowDownsamplePushConstants.WriteMagnitude:=0;
+  end;
+  if TilesActive then begin
+   fFlowDownsamplePushConstants.TileResolution:=fWaterTiles.fTileResolution;
+  end else begin
+   fFlowDownsamplePushConstants.TileResolution:=1;
+  end;
+  if fFlowImageInitialized then begin
+   fFlowDownsamplePushConstants.IgnorePrevious:=0;
+  end else begin
+   fFlowDownsamplePushConstants.IgnorePrevious:=1;
+   fFlowImageInitialized:=true;
+  end;
+  // The cell edge of the equal area map, sqrt(4 pi) r / N, at the middle of the terrain height range, which is where
+  // the water lies; off by a few percent at the lowest and highest ground
+  fFlowDownsamplePushConstants.FluxScale:=((3.5449077018*(fPlanet.fBottomRadius+fPlanet.fTopRadius)*0.5)/Max(1,fPlanet.fWaterMapResolution))/Max(1e-12,fPushConstants.PipeLengthSquared);
+  // Follows the current within about a tenth of a second, fades out within about a second
+  fFlowDownsamplePushConstants.LiveBlend:=1.0-Exp(-Max(aDeltaTime,0.0)/0.1);
+  fFlowDownsamplePushConstants.FadeBlend:=1.0-Exp(-Max(aDeltaTime,0.0)/0.3);
 
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fFlowDownsamplePipeline.Handle);
 
@@ -40569,7 +40664,10 @@ begin
  fWaterDetailDepthThresholdHigh:=0.4;
  fWaterDetailFlowFactor:=0.0; // off by default, so the detail behaves exactly as before the flow map existed
  fWaterDetailFlowAdvection:=1.0;
- fWaterDetailFlowReference:=0.05;
+ fWaterDetailFlowReference:=1.0;
+ fWaterDetailFlowPeriod:=2.0;
+ fWaterFlowFoamSpeedLow:=1.5;
+ fWaterFlowFoamSpeedHigh:=0.0; // off by default, so water stays as it was unless a planet asks for foam
  fWaterSurfaceLevelAmount:=0.0; // off by default, so the rendered surface stays the raw simulated one
  fWaterSurfaceLevelStep:=8.0;
  fWaterSurfaceLevelActivityGating:=true;
@@ -44823,9 +44921,9 @@ begin
    fPlanetData.WaterDetailParams2.z:=fWaterDetailFlowReference;
    fPlanetData.WaterDetailParams2.w:=fWaterSurfaceLevelAmount;
    fPlanetData.WaterDetailParams3.x:=fWaterSurfaceLevelStep;
-   fPlanetData.WaterDetailParams3.y:=0.0;
-   fPlanetData.WaterDetailParams3.z:=0.0;
-   fPlanetData.WaterDetailParams3.w:=0.0;
+   fPlanetData.WaterDetailParams3.y:=fWaterFlowFoamSpeedLow;
+   fPlanetData.WaterDetailParams3.z:=fWaterFlowFoamSpeedHigh;
+   fPlanetData.WaterDetailParams3.w:=fWaterDetailFlowPeriod;
    fPlanetData.GrassColorParams0.x:=fGrassBaseColor.x;
    fPlanetData.GrassColorParams0.y:=fGrassBaseColor.y;
    fPlanetData.GrassColorParams0.z:=fGrassBaseColor.z;
@@ -46222,6 +46320,9 @@ begin
    fWaterDetailFlowFactor:=TPasJSON.GetNumber(JSONDetailObject.Properties['flowfactor'],fWaterDetailFlowFactor);
    fWaterDetailFlowAdvection:=TPasJSON.GetNumber(JSONDetailObject.Properties['flowadvection'],fWaterDetailFlowAdvection);
    fWaterDetailFlowReference:=TPasJSON.GetNumber(JSONDetailObject.Properties['flowreference'],fWaterDetailFlowReference);
+   fWaterDetailFlowPeriod:=TPasJSON.GetNumber(JSONDetailObject.Properties['flowperiod'],fWaterDetailFlowPeriod);
+   fWaterFlowFoamSpeedLow:=TPasJSON.GetNumber(JSONDetailObject.Properties['flowfoamspeedlow'],fWaterFlowFoamSpeedLow);
+   fWaterFlowFoamSpeedHigh:=TPasJSON.GetNumber(JSONDetailObject.Properties['flowfoamspeedhigh'],fWaterFlowFoamSpeedHigh);
   end;
   fWaterNormalizedDownwelling:=TPasJSON.GetBoolean(JSONWaterObject.Properties['normalizeddownwelling'],fWaterNormalizedDownwelling);
   JSONItem:=JSONWaterObject.Properties['shore'];

@@ -443,10 +443,49 @@ vec2 getWaterDetailSlope(vec3 position, vec3 tangent, vec3 bitangent, float scal
   return vec2(hu - h0, hv - h0) * (1.0 / eps);
 }
 
+#ifdef PLANET_DATA_GLSL
+// The velocity of the water at a point in metres per second, along the two axes of the octahedral map, see
+// planet_water_flow_downsample.comp. Zero where the flow image holds no number.
+vec2 getWaterFlowVelocity(vec2 euv){
+  vec2 velocity = textureLod(uPlanetTextures[PLANET_TEXTURE_WATERFLOWMAP], euv, 0.0).xy;
+  // A NaN fails the comparison
+  return all(lessThan(abs(velocity), vec2(1e3))) ? velocity : vec2(0.0);
+}
+
+// The sphere-tangent directions of the two axes of the octahedral map at the sphere direction n, from neighbouring
+// map positions, so that they follow the planet curvature. The flow velocity is given along exactly these.
+void getWaterMapTangents(vec3 n, vec2 euv, out vec3 tangent, out vec3 bitangent){
+  vec2 duv = vec2(1.0) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], 0).xy);
+  vec3 pu = octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv + vec2(duv.x, 0.0))) -
+            octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv - vec2(duv.x, 0.0)));
+  vec3 pv = octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv + vec2(0.0, duv.y))) -
+            octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv - vec2(0.0, duv.y)));
+  tangent = normalize(pu - (n * dot(n, pu)));
+  bitangent = normalize(pv - (n * dot(n, pv)) - (tangent * dot(tangent, pv)));
+}
+
+// A pattern carried along with the current. Carried by a plain offset of velocity times time it would smear further
+// and further wherever the speed differs from place to place, so it is carried as two layers instead, each one
+// travelling with the water for one period and then starting again where it began, the one fading in while the
+// other fades out, half a period apart. Gives the phases of both layers and their weights, normalized so that the
+// overlap of two layers does not look flatter than one.
+void getWaterFlowLayers(float period, out float phase0, out float phase1, out float weight0, out float weight1){
+  phase0 = fract(pushConstants.time / period);
+  phase1 = fract(phase0 + 0.5);
+  weight1 = abs((2.0 * phase0) - 1.0);
+  weight0 = 1.0 - weight1;
+  float normalization = inversesqrt(max((weight0 * weight0) + (weight1 * weight1), 1e-6));
+  weight0 *= normalization;
+  weight1 *= normalization;
+}
+#endif
+
 // Adds the procedural ripple detail on top of an already computed water normal. Mirrors
 // applyWaterRainSplashNormal: same sphere-tangent basis, same tangent-space perturbation, masked by the
 // local water depth so shores and puddles stay calm, and additionally faded out with camera distance so
-// the detail does not turn into shimmer where a pixel covers many ripples.
+// the detail does not turn into shimmer where a pixel covers many ripples. On moving water the pattern travels
+// with the current, and there it shows however thin the water is: a strong stream down a slope is only a
+// millimetre thick.
 vec3 applyWaterDetailNormal(vec3 n, vec3 baseNormal, vec3 position){
 #ifdef PLANET_DATA_GLSL
   vec4 detail0 = vec4(unpackHalf2x16(planetData.waterDetailParams.x), unpackHalf2x16(planetData.waterDetailParams.y));
@@ -463,40 +502,44 @@ vec3 applyWaterDetailNormal(vec3 n, vec3 baseNormal, vec3 position){
     return baseNormal;
   }
   vec2 euv = octPlanetUnsignedEncode(n);
+  // Same sphere-tangent basis as applyWaterRainSplashNormal, so both perturbations live in one frame and follow
+  // the planet curvature instead of assuming a flat world.
+  vec3 tangent, bitangent;
+  getWaterMapTangents(n, euv, tangent, bitangent);
+  // Flow coupling. The flow velocity is given along the two axes of this very octahedral UV frame, so its two
+  // components map straight onto the tangent and the bitangent, with no conversion.
+  vec4 detail2 = vec4(unpackHalf2x16(planetData.waterDetailParams2.x), unpackHalf2x16(planetData.waterDetailParams2.y));
+  vec4 detail3 = vec4(unpackHalf2x16(planetData.waterDetailParams2.z), unpackHalf2x16(planetData.waterDetailParams2.w));
+  float flowFactor = detail2.x;
+  float flowAdvection = detail2.y;
+  float flowAmount = 0.0;
+  vec3 flowVelocity = vec3(0.0);
+  if((flowFactor > 0.0) || (flowAdvection > 0.0)){
+    vec2 flow = getWaterFlowVelocity(euv);
+    flowAmount = clamp(length(flow) / max(detail2.z, 1e-6), 0.0, 1.0);
+    flowVelocity = ((tangent * flow.x) + (bitangent * flow.y)) * flowAdvection;
+  }
   float waterDepth = getSphereHeightData(euv).y;
-  float depthFade = smoothstep(detail1.y, max(detail1.z, detail1.y + 1e-6), waterDepth);
+  float depthFade = max(smoothstep(detail1.y, max(detail1.z, detail1.y + 1e-6), waterDepth), flowAmount);
   if(depthFade <= 0.0){
     return baseNormal;
-  }
-  // Same sphere-tangent basis construction as applyWaterRainSplashNormal, so both perturbations live in
-  // one frame and follow the planet curvature instead of assuming a flat world.
-  vec2 duv = vec2(1.0) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], 0).xy);
-  vec3 pu = octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv + vec2(duv.x, 0.0))) -
-            octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv - vec2(duv.x, 0.0)));
-  vec3 pv = octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv + vec2(0.0, duv.y))) -
-            octPlanetUnsignedDecode(wrapOctahedralCoordinates(euv - vec2(0.0, duv.y)));
-  vec3 tangent = normalize(pu - (n * dot(n, pu)));
-  vec3 bitangent = normalize(pv - (n * dot(n, pv)) - (tangent * dot(tangent, pv)));
-  // Flow coupling. The simulated flow is a two channel velocity in this very octahedral UV frame, so its two
-  // components map straight onto the tangent and the bitangent built above, with no conversion.
-  vec4 detail2 = vec4(unpackHalf2x16(planetData.waterDetailParams2.x), unpackHalf2x16(planetData.waterDetailParams2.y));
-  float flowFactor = detail2.x;
-  float flowAmount = 0.0;
-  vec3 flowOffset = vec3(0.0);
-  if(flowFactor > 0.0){
-    vec2 flow = textureLod(uPlanetTextures[PLANET_TEXTURE_WATERFLOWMAP], euv, 0.0).xy;
-    // Normalized against a reference magnitude, so the coupling does not depend on the absolute scale of the
-    // solver's outflow values, which carry the time step and the pipe area in them.
-    flowAmount = clamp(length(flow) / max(detail2.z, 1e-6), 0.0, 1.0);
-    // Carry the noise domain along with the current. One directional offset is enough here because the pattern
-    // keeps its own drift as well, so it never degenerates into a frozen smear the way a pure advection would.
-    flowOffset = ((tangent * flow.x) + (bitangent * flow.y)) * (detail2.y * pushConstants.time);
   }
   // A still surface keeps the base strength, moving water gets more of it. With flowFactor at 1 the ripples are
   // purely flow driven, which leaves a settled lake as the smooth mirror it should be.
   float flowStrength = mix(1.0, flowAmount, clamp(flowFactor, 0.0, 1.0));
-  vec2 slope = getWaterDetailSlope(position + flowOffset, tangent, bitangent, scale, pushConstants.time * detail0.z) *
-               (strength * flowStrength * distanceFade * depthFade);
+  float patternTime = pushConstants.time * detail0.z;
+  vec2 slope;
+  if(dot(flowVelocity, flowVelocity) > 1e-8){
+    float period = max(detail3.w, 0.1);
+    float phase0, phase1, weight0, weight1;
+    getWaterFlowLayers(period, phase0, phase1, weight0, weight1);
+    // The second layer sits elsewhere in the noise, so that the two do not show the same pattern twice
+    slope = (getWaterDetailSlope(position - (flowVelocity * (phase0 * period)), tangent, bitangent, scale, patternTime) * weight0) +
+            (getWaterDetailSlope(position - (flowVelocity * (phase1 * period)) + (vec3(0.43, 0.29, 0.61) / scale), tangent, bitangent, scale, patternTime) * weight1);
+  }else{
+    slope = getWaterDetailSlope(position, tangent, bitangent, scale, patternTime);
+  }
+  slope *= strength * flowStrength * distanceFade * depthFade;
   if(dot(slope, slope) <= 1e-12){
     return baseNormal;
   }
@@ -912,6 +955,47 @@ vec3 applyWhitecaps(vec3 aBaseColor, vec3 aPlanetSpacePos){
   return mix(aBaseColor, foamLit, mask);
 }
 
+// Fast water turns white: from the low foam speed on a foam pattern travelling with the current comes in, and towards
+// the high one and beyond it covers more and more of the water. Lit like the whitecaps. Only where the simulation
+// computes the water, since the flow image fades out where it sleeps.
+vec3 applyFlowFoam(vec3 aBaseColor, vec3 aPlanetSpacePos){
+#ifdef PLANET_DATA_GLSL
+  vec4 detail3 = vec4(unpackHalf2x16(planetData.waterDetailParams2.z), unpackHalf2x16(planetData.waterDetailParams2.w));
+  float speedLow = detail3.y;
+  float speedHigh = detail3.z;
+  if(speedHigh <= 0.0){
+    return aBaseColor;
+  }
+  vec3 n = normalize(aPlanetSpacePos);
+  vec2 euv = octPlanetUnsignedEncode(n);
+  vec2 flow = getWaterFlowVelocity(euv);
+  float amount = smoothstep(speedLow, max(speedHigh, speedLow + 1e-3), length(flow));
+  if(amount <= 0.0){
+    return aBaseColor;
+  }
+  vec3 tangent, bitangent;
+  getWaterMapTangents(n, euv, tangent, bitangent);
+  vec3 velocity = (tangent * flow.x) + (bitangent * flow.y);
+  float period = max(detail3.w, 0.1);
+  float phase0, phase1, weight0, weight1;
+  getWaterFlowLayers(period, phase0, phase1, weight0, weight1);
+  // About 40 cm large flecks, in planet space so that they stay on the surface
+  const float foamScale = 2.5;
+  float foam0 = planetNoiseFBM((aPlanetSpacePos - (velocity * (phase0 * period))) * foamScale);
+  float foam1 = planetNoiseFBM(((aPlanetSpacePos - (velocity * (phase1 * period))) * foamScale) + vec3(0.37, 0.71, 0.19));
+  float pattern = clamp(((foam0 * weight0) + (foam1 * weight1)) / max(weight0 + weight1, 1e-6), 0.0, 1.0);
+  // The faster, the more of the water the flecks cover, until it is white throughout (the pattern lies around 0.5)
+  float mask = amount * smoothstep(0.6 - (0.6 * amount), 0.7 - (0.3 * amount), pattern);
+  if(mask <= 0.0){
+    return aBaseColor;
+  }
+  vec3 foamIrradiance = waterDiffuseAmbient((planetModelMatrix * vec4(aPlanetSpacePos, 1.0)).xyz, workNormal) + waterDownwellingIrradiance;
+  return mix(aBaseColor, whitecapColor * foamIrradiance, mask);
+#else
+  return aBaseColor;
+#endif
+}
+
 vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 
   waterDepth = opaqueDepth - surfaceDepth;
@@ -1216,6 +1300,8 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
     waterShade = applyShoreFoam(waterShade, inBlock.position, waterDepth);
     // Whitecap foam on wave crests, driven by waveAmplitude*waveSteepness threshold.
     waterShade = applyWhitecaps(waterShade, inBlock.position);
+    // Foam on fast water, travelling with the current
+    waterShade = applyFlowFoam(waterShade, inBlock.position);
     // Foam is lit by sky and sun and is therefore own light as well. Rather than running both of the foam
     // patterns a second time on the own sum, which would mean evaluating their noise twice, whatever the
     // foam added is credited to the own side. That is exact where the foam only brightens, and slightly
