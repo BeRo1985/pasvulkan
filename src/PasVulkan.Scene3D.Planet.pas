@@ -2474,6 +2474,7 @@ type TpvScene3DPlanets=class;
                            Radius:TpvFloat; // Horizontal radius in metres
                            HalfHeight:TpvFloat; // Vertical half extent in metres
                            Standing:Boolean; // An upright cylinder from its feet up to its head, otherwise an ellipsoid
+                           MaxDraught:TpvFloat; // Standing bodies: metres below the water level beside the body down to which it displaces, 0 = down to its feet
                           end;
                           PBody=^TBody;
                           TBodies=array[0..MaxBodies-1] of TBody;
@@ -4872,7 +4873,7 @@ type TpvScene3DPlanets=class;
        procedure EnqueueWaterModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar);
        procedure EnqueueWaterRipple(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aStrength:TpvScalar;const aVelocityStrength:TpvScalar=0.0);
        procedure WakeWaterAt(const aDirection:TpvVector3;const aRadius:TpvScalar);
-       procedure EnqueueWaterBody(const aInFlightFrameIndex:TpvSizeInt;const aKey:TpvPtrUInt;const aPosition:TpvVector3;const aRadius,aHalfHeight:TpvScalar;const aStanding:Boolean);
+       procedure EnqueueWaterBody(const aInFlightFrameIndex:TpvSizeInt;const aKey:TpvPtrUInt;const aPosition:TpvVector3;const aRadius,aHalfHeight:TpvScalar;const aStanding:Boolean;const aMaxDraught:TpvScalar=0.0);
        procedure LoadWaterSettings(const aJSONItem:TPasJSONItem);
        procedure LoadWaterSettingsFromStream(const aStream:TStream);
        procedure LoadWaterSettingsFromFile(const aFileName:TpvUTF8String);
@@ -22661,12 +22662,21 @@ begin
 
   for Index:=0 to TpvScene3D(fPlanet.fScene3D).CountInFlightFrames-1 do begin
    fLevelBakeDescriptorSets[Index]:=TpvVulkanDescriptorSet.Create(fLevelBakeDescriptorPool,fLevelBakeDescriptorSetLayout);
-   fLevelBakeDescriptorSets[Index].WriteToDescriptorSet(0, // uTextureHeightMap, the same image slot PLANET_TEXTURE_HEIGHTMAP points at for this in flight frame
+   // The ground the bake puts the columns on has to be the ground the simulation computed them on, which is the
+   // smoothed height map where smoothing is on (see fWaterDescriptorSets above). On the raw one the drawn level is
+   // off by raw minus smoothed at every point: nothing on even land, decimetres on a steep brushed wall, where the
+   // surface then stands in teeth along the shore.
+   if (not fPlanet.fUsePlanetHeightMapBuffer) and fPlanet.fUseHeightMapSmoothing and assigned(fPlanet.fData.fHeightMapSmoothedImage) then begin
+    HeightMapImageView:=fPlanet.fData.fHeightMapSmoothedImage.VulkanImageView.Handle;
+   end else begin
+    HeightMapImageView:=fPlanet.fInFlightFrameDataList[Index].fHeightMapImage.VulkanImageView.Handle;
+   end;
+   fLevelBakeDescriptorSets[Index].WriteToDescriptorSet(0, // uTextureHeightMap: the simulation's ground, else the image slot PLANET_TEXTURE_HEIGHTMAP points at for this in flight frame
                                                         0,
                                                         1,
                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                                                         [TVkDescriptorImageInfo.Create(TpvScene3D(fPlanet.fScene3D).GeneralComputeSampler.Handle,
-                                                                                       fPlanet.fInFlightFrameDataList[Index].fHeightMapImage.VulkanImageView.Handle,
+                                                                                       HeightMapImageView,
                                                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
                                                         [],
                                                         [],
@@ -27235,7 +27245,8 @@ begin
   Slot:=@fSlots[SlotIndex];
   if Slot^.Used then begin
    if Slot^.Body.Standing then begin
-    StandingValue:=1.0;
+    // 1 = standing, and what lies above 1 is the draught limit in metres, see getWaterBodyObstacle
+    StandingValue:=1.0+Max(Slot^.Body.MaxDraught,TpvFloat(0.0));
    end else begin
     StandingValue:=0.0;
    end;
@@ -46882,7 +46893,7 @@ end;
 // its feet up to its head, any other body is an ellipsoid. Enqueue a body every frame while it is in the water or
 // about to get into it, and not while it is far from any water, since a moving body keeps the water simulation
 // awake around it. A body that is not enqueued again fades out of the water. Callable from any thread.
-procedure TpvScene3DPlanet.EnqueueWaterBody(const aInFlightFrameIndex:TpvSizeInt;const aKey:TpvPtrUInt;const aPosition:TpvVector3;const aRadius,aHalfHeight:TpvScalar;const aStanding:Boolean);
+procedure TpvScene3DPlanet.EnqueueWaterBody(const aInFlightFrameIndex:TpvSizeInt;const aKey:TpvPtrUInt;const aPosition:TpvVector3;const aRadius,aHalfHeight:TpvScalar;const aStanding:Boolean;const aMaxDraught:TpvScalar=0.0);
 var Body:TWaterSimulation.TWaterBodies.TBody;
 begin
  if fWaterBodiesEnabled and assigned(fWaterSimulation) and assigned(fWaterSimulation.fWaterBodies) then begin
@@ -46891,6 +46902,7 @@ begin
   Body.Radius:=aRadius;
   Body.HalfHeight:=aHalfHeight;
   Body.Standing:=aStanding;
+  Body.MaxDraught:=aMaxDraught;
   fWaterSimulation.fWaterBodies.Enqueue(aInFlightFrameIndex,Body);
  end;
 end;

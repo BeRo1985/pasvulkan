@@ -24,7 +24,8 @@ layout(set = 0, binding = 9, std430) buffer WaterBodies {
   // xyz = centre in planet space (metres), w = horizontal radius in metres, 0 = slot unused
   vec4 bodyPositionRadius[WATER_BODIES_MAX];
   // x = vertical half extent in metres, y = 1 for a standing figure (an upright cylinder from its feet up to its
-  // head), 0 for an ellipsoid, z = 1 starts the slot's state afresh (a new body in it), w = 1 while the body fades out
+  // head) plus its draught limit in metres (1 = none), 0 for an ellipsoid, z = 1 starts the slot's state afresh (a
+  // new body in it), w = 1 while the body fades out
   vec4 bodyShape[WATER_BODIES_MAX];
   // Written by the body pass only: x = water level beside the body (radius in metres, 0 = no water seen yet),
   // y = displacement weight from 0 to 1
@@ -53,6 +54,13 @@ float getWaterBodyObstacle(const in uint bodyIndex, const in vec3 direction, con
   float bottom, top, rim;
   if(shape.y > 0.5){
     bottom = max(along - shape.x, groundRadius);
+    // The draught limit, what shape.y carries above 1: the figure displaces only down to that many metres below the
+    // water level beside it, which the body pass measures exactly. A wading figure is no boat; as a pillar over the
+    // whole depth it pushed the water up in front of it as high as itself. Taken from the level here and not from
+    // the coarse water map on the CPU side, which lies decimetres off near a bank and in a bend of a channel.
+    if(shape.y > 1.0){
+      bottom = max(bottom, state.x - (shape.y - 1.0));
+    }
     top = along + shape.x;
     rim = 1.0 - smoothstep(radius * 0.7, radius, distanceToAxis);
   }else{
