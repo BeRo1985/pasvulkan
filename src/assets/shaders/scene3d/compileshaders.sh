@@ -2122,8 +2122,15 @@ else
   # This is the default case now, for all the platforms, not only for Windows. Since Free Pascal does support the resource files on all
   # unix-like platforms as well, it is better to use this method for all platforms for to reduce the disk space usage of unnecessary .o files.
 
-  # Compiling .res file
-  windres -J rc -O res scene3dshaders.rc scene3dshaders.res
+  # Compiling .res file. Without GNU windres the one of LLVM writes the same resource; without either the .res is left
+  # stale while the .spk is new, and builds that embed the shaders from the .res miss every shader added since.
+  if command -v windres >/dev/null 2>&1; then
+    windres -J rc -O res scene3dshaders.rc scene3dshaders.res
+  elif command -v llvm-windres >/dev/null 2>&1; then
+    llvm-windres -J rc -O res scene3dshaders.rc scene3dshaders.res
+  else
+    echo "ERROR: neither windres nor llvm-windres found, scene3dshaders.res is NOT updated and is now older than scene3dshaders.spk" >&2
+  fi
 
 fi
 
