@@ -47,6 +47,12 @@
 // refracts through it, which is what shallow water should show.
 #define PLANET_WATER_FLAG_DEBUG_OWN_RADIANCE_WEIGHT (1u << 9u)
 
+// The rendered surface comes from the level of the wet neighbours (getWaterNeighbourLevelColumn) instead of the
+// levelling over a wide stencil (getWaterLevelledColumn): a wet point shows its own level, a dry point beside water
+// takes the level of its wet neighbours but never more than its own ground, so the surface runs level into a spike of
+// the ground instead of climbing it.
+#define PLANET_WATER_FLAG_NEIGHBOUR_LEVEL (1u << 10u)
+
 // Stencil widening factor for the coarse simulated-normal step (tuning knob, overridable at compile time).
 #ifndef PLANET_WATER_COARSE_SIM_NORMAL_STEP
 #define PLANET_WATER_COARSE_SIM_NORMAL_STEP 4.0
@@ -357,14 +363,11 @@ vec2 getWaterRainSplashSlope(vec2 uv, float time){
 #endif
 }
 
-float getWaterHeightData(vec2 uv){
-#if PLANET_WATER_BILINEAR_WATERMAP
-  float h = texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_WATERMAP], uv).x; // Linear, matching the terrain height reconstruction basis
-#else
-  float h = textureBicubicPlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_WATERMAP], uv).x; // Bicubic, for smoother water surface reconstruction
-#endif
+// The procedural part of the water height at a point with the water column h: GPU ripples and rain splashes,
+// faded out on shallow water via the JSON depth thresholds
+float getWaterProceduralHeight(vec2 uv, float h){
 #if PLANET_WATER_DISABLE_PROCEDURAL_HEIGHT
-  return h; // DEBUG: no ripple / rain splash height additions
+  return 0.0; // DEBUG: no ripple / rain splash height additions
 #else
 #ifdef PLANET_DATA_GLSL
   vec2 splashDepthThresh = unpackHalf2x16(planetData.waterRainSplashParams2.y); // depthThresholdLow, depthThresholdHigh
@@ -372,8 +375,17 @@ float getWaterHeightData(vec2 uv){
 #else
   float splashFade = smoothstep(1e-4, 1e-3, h); // Fallback: fade out ripple/splash contribution on shallow water based on fixed depth thresholds when planet data is not available (e.g. in prepass shaders that don't bind the planet data SSBO)
 #endif
-  return h + ((splashFade > 1e-5) ? ((getWaterRippleHeight(uv) + (getWaterRainSplashHeight(uv, pushConstants.time) * splashFade))) : 0.0); // Additive GPU ripple + rain splash contribution, faded out on shallow water via JSON depth thresholds
+  return (splashFade > 1e-5) ? ((getWaterRippleHeight(uv) + (getWaterRainSplashHeight(uv, pushConstants.time) * splashFade))) : 0.0;
 #endif
+}
+
+float getWaterHeightData(vec2 uv){
+#if PLANET_WATER_BILINEAR_WATERMAP
+  float h = texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_WATERMAP], uv).x; // Linear, matching the terrain height reconstruction basis
+#else
+  float h = textureBicubicPlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_WATERMAP], uv).x; // Bicubic, for smoother water surface reconstruction
+#endif
+  return h + getWaterProceduralHeight(uv, h);
 }
 
 float getWaterHeightData(vec3 n){
@@ -410,8 +422,76 @@ const vec2 waterLevelStencilOffsets[8] = vec2[8](
 // it and the water would visibly sink away from its own bank. The result is clamped against the terrain, so
 // where the levelled surface would fall below the ground the column simply goes to zero and the existing shore
 // handling takes over from there.
+// The rendered surface radius of one texel of the water map, by the rule of PLANET_WATER_FLAG_NEIGHBOUR_LEVEL:
+//
+// - A wet texel, with more than 5 mm of water, shows its own level, ground plus column.
+// - A dry texel beside water takes the mean level of its wet neighbours, but never more than its own ground, and
+//   a millimetre below that, so that where the level lies below the ground the surface goes into the ground.
+// - A film thinner than 5 mm is not a body of water: the simulation step leaves such residue on the walls of spikes,
+//   and counted as wet it would pull a triangle of the surface up the wall. Without wet neighbours it is drawn
+//   where it is, and so is nothing: a dry texel without wet neighbours lies 25 cm below its ground.
+//
+// The interpolation pass writes -1 for dry cells, so a column is never mistaken for water there.
+float getWaterTexelSurfaceRadius(ivec2 texel, ivec2 size){
+  texel = wrapOctahedralTexelCoordinates(texel, size);
+  float column = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], texel, 0).x;
+  float ground = mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], texel, 0).x);
+  if(column > 0.005){
+    return ground + column;
+  }
+  float levelSum = 0.0;
+  float levelCount = 0.0;
+  for(int index = 0; index < 8; index++){
+    ivec2 neighbour = wrapOctahedralTexelCoordinates(texel + ivec2(waterLevelStencilOffsets[index]), size);
+    float neighbourColumn = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], neighbour, 0).x;
+    if(neighbourColumn > 0.005){
+      levelSum += mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], neighbour, 0).x) + neighbourColumn;
+      levelCount += 1.0;
+    }
+  }
+  if(levelCount > 0.0){
+    return min(ground, levelSum / levelCount) - 1e-3;
+  }
+  return (column > 1e-7) ? (ground + column) : (ground - 0.25);
+}
+
+// The rendered water column at a point, by the rule of PLANET_WATER_FLAG_NEIGHBOUR_LEVEL: the surface radii of the
+// four texels around the point, bilinearly, minus the ground there. Negative where the surface lies below the
+// ground, which hides it there, as it should be beside a spike. Ripples and rain splashes come on top where there is
+// water.
+float getWaterNeighbourLevelColumn(vec2 uv, float terrainRadius){
+#ifdef PLANET_DATA_GLSL
+  if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL) != 0u){
+    // The surface radii of the texels are baked (planet_water_level_bake.comp), from the simulated columns alone,
+    // so one bilinear sample replaces the four texels below. The bake also knows the flows and draws a running
+    // thin film where it is, which this inline path cannot; it only stands in until the first bake has run.
+    float bakedColumn = texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_WATERLEVELMAP], uv).x - terrainRadius;
+    if(bakedColumn > 0.0){
+      bakedColumn += getWaterProceduralHeight(uv, bakedColumn);
+    }
+    return bakedColumn;
+  }
+#endif
+  ivec2 size = textureSize(uPlanetTextures[PLANET_TEXTURE_WATERMAP], 0).xy;
+  vec2 texelPosition = (uv * vec2(size)) - vec2(0.5);
+  vec2 baseTexel = floor(texelPosition);
+  vec2 fraction = texelPosition - baseTexel;
+  ivec2 base = ivec2(baseTexel);
+  float surface = mix(mix(getWaterTexelSurfaceRadius(base, size), getWaterTexelSurfaceRadius(base + ivec2(1, 0), size), fraction.x),
+                      mix(getWaterTexelSurfaceRadius(base + ivec2(0, 1), size), getWaterTexelSurfaceRadius(base + ivec2(1, 1), size), fraction.x),
+                      fraction.y);
+  float column = surface - terrainRadius;
+  if(column > 0.0){
+    column += getWaterProceduralHeight(uv, column);
+  }
+  return column;
+}
+
 float getWaterLevelledColumn(vec2 uv, float terrainRadius, float rawColumn){
 #ifdef PLANET_DATA_GLSL
+  if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_NEIGHBOUR_LEVEL) != 0u){
+    return getWaterNeighbourLevelColumn(uv, terrainRadius);
+  }
   vec4 detail3 = vec4(unpackHalf2x16(planetData.waterDetailParams2.z), unpackHalf2x16(planetData.waterDetailParams2.w));
   float levelAmount = clamp(unpackHalf2x16(planetData.waterDetailParams2.y).y, 0.0, 1.0);
   if((levelAmount <= 0.0) || (rawColumn <= 1e-7)){
@@ -452,6 +532,11 @@ float getWaterLevelledColumn(vec2 uv, float terrainRadius, float rawColumn){
 
 vec2 getSphereHeightData(vec2 uv){
   float terrainRadius = getTerrainRadius(uv);
+#ifdef PLANET_DATA_GLSL
+  if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_NEIGHBOUR_LEVEL) != 0u){
+    return vec2(terrainRadius, getWaterNeighbourLevelColumn(uv, terrainRadius));
+  }
+#endif
   return vec2(
     terrainRadius,
     getWaterLevelledColumn(uv, terrainRadius, getWaterHeightData(uv)) // Bicubic water height plus the ripple contribution, levelled for the rendered surface
@@ -459,12 +544,7 @@ vec2 getSphereHeightData(vec2 uv){
 }
 
 vec2 getSphereHeightData(vec3 n){
-  vec2 uv = octPlanetUnsignedEncode(n) + (vec2(0.5) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], 0).xy));
-  float terrainRadius = getTerrainRadius(uv);
-  return vec2(
-    terrainRadius,
-    getWaterLevelledColumn(uv, terrainRadius, getWaterHeightData(uv))
-  );
+  return getSphereHeightData(octPlanetUnsignedEncode(n) + (vec2(0.5) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], 0).xy)));
 }
 
 float getSphereHeight(vec3 n, int i){
@@ -482,6 +562,14 @@ float getSphereHeight(vec3 n){
 }
 
 float getSphereHeightEx(vec2 uv){
+#ifdef PLANET_DATA_GLSL
+  if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_NEIGHBOUR_LEVEL) != 0u){
+    // Where the surface lies below the ground there is no surface, as for a dry cell otherwise
+    float neighbourTerrainRadius = getTerrainRadius(uv);
+    float neighbourColumn = getWaterNeighbourLevelColumn(uv, neighbourTerrainRadius);
+    return (neighbourColumn > 1e-7) ? (neighbourTerrainRadius + neighbourColumn) : -1.0;
+  }
+#endif
   float h = getWaterHeightData(uv); // Bicubic water height + additive GPU ripple contribution
   if(h <= 1e-7){
     return -1.0; // The gate stays on the RAW column, so whether a cell counts as wet is unaffected by the levelling

@@ -2197,6 +2197,10 @@ type TpvScene3DPlanets=class;
                     RefreshPhase:TpvUInt32;
                     TileMode:TpvUInt32; // 0 = whole map, 1 = the blocks of the tiles in the update list (indirect dispatch)
                     TileResolution:TpvUInt32;
+                    NeighbourLevel:TpvUInt32; // 1 = bake the surface from the level of the wet neighbours (PLANET_WATER_FLAG_NEIGHBOUR_LEVEL) instead of the average
+                    WaterHeightMapBorder:TpvUInt32; // Border cells the flow buffer carries on each side
+                    FlowLiveMode:TpvUInt32; // Where the flows are current: 0 = nowhere (the simulation sleeps), 1 = everywhere, 2 = in the computed tiles
+                    FlowStepTime:TpvFloat; // Simulation step over the squared pipe length
                    end;
                    PLevelBakePushConstants=^TLevelBakePushConstants;
                    { TWaterRipplesSimulation (nested) }
@@ -2560,6 +2564,7 @@ type TpvScene3DPlanets=class;
               fLevelBakeFullBakes:TpvSizeInt; // Remaining ungated full bakes, see LevelBakeFullBakesAfterChange
               fLevelBakeHeightMapGeneration:TpvUInt64; // Height map generation the standing bake was made against
               fLevelBakeLevelStep:TpvInt32; // Stencil width the standing bake was made with
+              fLevelBakeNeighbourLevel:LongBool; // Whether the standing bake holds the surface from the level of the wet neighbours
               fLevelBakeRefreshPhase:TpvUInt32;
               fDownsampleProcessedGeneration:TpvUInt64;
               fDownsampleDownloadedGeneration:TpvUInt64;
@@ -4208,6 +4213,10 @@ type TpvScene3DPlanets=class;
        // Water grid (planet_water_grid.glsl): a level of detail is used up to this many of its node sizes away from
        // the camera. Larger means finer cells farther away, at the cost of more nodes.
        fWaterGridLODFactor:TpvFloat;
+       // The rendered water surface from the level of the wet neighbours instead of the levelling over a wide stencil
+       // (PLANET_WATER_FLAG_NEIGHBOUR_LEVEL in planet_water.glsl): a dry point beside water takes the level of its wet
+       // neighbours but never more than its own ground, so the surface runs level into a spike instead of climbing it
+       fWaterNeighbourLevel:LongBool;
        // Render-side water surface normal toggle: sample the simulated water height with a wider normal stencil so
        // the static octahedral wobble on still water averages out of the specular normal. Live switchable.
        fWaterCoarseSimNormal:LongBool;
@@ -4820,6 +4829,7 @@ type TpvScene3DPlanets=class;
        property WaterSimulationTileFlowActivity:TpvFloat read fWaterSimulationTileFlowActivity write fWaterSimulationTileFlowActivity;
        property WaterSimulation:TWaterSimulation read fWaterSimulation;
        property WaterGridLODFactor:TpvFloat read fWaterGridLODFactor write fWaterGridLODFactor;
+       property WaterNeighbourLevel:LongBool read fWaterNeighbourLevel write fWaterNeighbourLevel;
        property WaterBodiesEnabled:LongBool read fWaterBodiesEnabled write fWaterBodiesEnabled;
        property WaterBodyRampInTime:TpvFloat read fWaterBodyRampInTime write fWaterBodyRampInTime;
        property WaterBodyRampOutTime:TpvFloat read fWaterBodyRampOutTime write fWaterBodyRampOutTime;
@@ -22215,7 +22225,12 @@ begin
   // eight extra samples per height lookup, nine times per fragment. It deliberately binds the very same images
   // the fragment shader samples through the planet texture array, not the simulation's own height map variants,
   // because reading identical inputs is what makes the one sample exact rather than merely close.
-  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_level_bake_comp.spv');
+  // The variant has to match the storage type of the flow buffer it reads for running films, see fUse16Bit
+  if fPlanet.fUse16Bit then begin
+   Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_level_bake_fp16_comp.spv');
+  end else begin
+   Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_water_level_bake_comp.spv');
+  end;
   try
    fLevelBakeComputeShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
   finally
@@ -22261,6 +22276,18 @@ begin
                                            TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                            [],
                                            0);
+  fLevelBakeDescriptorSetLayout.AddBinding(6, // InWaterFlowMap, for telling running films from standing ones
+                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                           1,
+                                           TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                           [],
+                                           0);
+  fLevelBakeDescriptorSetLayout.AddBinding(7, // WaterTileStates, whether a tile is computed (only read in the tiled mode)
+                                           TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                           1,
+                                           TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                           [],
+                                           0);
   fLevelBakeDescriptorSetLayout.Initialize;
   fVulkanDevice.DebugUtils.SetObjectName(fLevelBakeDescriptorSetLayout.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.TWaterSimulation.fLevelBakeDescriptorSetLayout');
 
@@ -22275,7 +22302,7 @@ begin
                                                            TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
   fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),4*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
   fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),2*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
-  fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),1*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
+  fLevelBakeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),3*TpvScene3D(fPlanet.fScene3D).CountInFlightFrames);
   fLevelBakeDescriptorPool.Initialize;
   fVulkanDevice.DebugUtils.SetObjectName(fLevelBakeDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TWaterSimulation.fLevelBakeDescriptorPool');
 
@@ -22340,6 +22367,22 @@ begin
                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                                                         [],
                                                         [fWaterTiles.ListBuffer.DescriptorBufferInfo],
+                                                        [],
+                                                        false);
+   fLevelBakeDescriptorSets[Index].WriteToDescriptorSet(6, // InWaterFlowMap
+                                                        0,
+                                                        1,
+                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                        [],
+                                                        [fPlanet.fData.fWaterFlowMapBuffer.DescriptorBufferInfo],
+                                                        [],
+                                                        false);
+   fLevelBakeDescriptorSets[Index].WriteToDescriptorSet(7, // WaterTileStates
+                                                        0,
+                                                        1,
+                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                        [],
+                                                        [fWaterTiles.StateBuffer.DescriptorBufferInfo],
                                                         [],
                                                         false);
    fLevelBakeDescriptorSets[Index].Flush;
@@ -22485,6 +22528,8 @@ begin
  fLevelBakeFullBakes:=LevelBakeFullBakesAfterChange;
  fLevelBakeHeightMapGeneration:=High(TpvUInt64);
  fLevelBakeLevelStep:=0;
+
+ fLevelBakeNeighbourLevel:=false;
  fLevelBakeRefreshPhase:=0;
 
  fWaterRipplesSimulation:=TWaterRipplesSimulation.Create(self);
@@ -24061,16 +24106,27 @@ begin
  // Most of the map does not change between two steps, so the bake is gated per workgroup on the water activity
  // map, see LevelBakeActivityThreshold. Whatever invalidates the image without showing up as water activity
  // forces a few ungated full bakes instead, and those run even while the simulation is frozen.
- if (fPlanet.fWaterSurfaceLevelAmount>0.0) and
-    (fPlanet.fWaterSurfaceLevelStep>0.0) and
-    (abs(fPlanet.fWaterRainSplashAmplitude)<=1e-6) then begin
-  LevelBakeLevelStep:=Max(1,Round(fPlanet.fWaterSurfaceLevelStep));
+ // The surface from the level of the wet neighbours goes through the same image, with a reach of one texel. It is
+ // baked from the simulated columns alone, the fragment shader adds ripples and rain splashes on top, so the rain
+ // precondition does not apply to it.
+ if fPlanet.fWaterNeighbourLevel or
+    ((fPlanet.fWaterSurfaceLevelAmount>0.0) and
+     (fPlanet.fWaterSurfaceLevelStep>0.0) and
+     (abs(fPlanet.fWaterRainSplashAmplitude)<=1e-6)) then begin
+  if fPlanet.fWaterNeighbourLevel then begin
+   LevelBakeLevelStep:=1;
+  end else begin
+   LevelBakeLevelStep:=Max(1,Round(fPlanet.fWaterSurfaceLevelStep));
+  end;
   if (not fPlanet.fWaterSurfaceLevelBaked) or
      (fLevelBakeHeightMapGeneration<>fPlanet.fData.fHeightMapGeneration) or
-     (fLevelBakeLevelStep<>LevelBakeLevelStep) then begin
-   // Terrain edits change the terrain radius the average is formed from, but not the water activity
+     (fLevelBakeLevelStep<>LevelBakeLevelStep) or
+     (fLevelBakeNeighbourLevel<>fPlanet.fWaterNeighbourLevel) then begin
+   // Terrain edits change the terrain radius the average is formed from, but not the water activity, and the
+   // other rule changes every texel at once
    fLevelBakeHeightMapGeneration:=fPlanet.fData.fHeightMapGeneration;
    fLevelBakeLevelStep:=LevelBakeLevelStep;
+   fLevelBakeNeighbourLevel:=fPlanet.fWaterNeighbourLevel;
    fLevelBakeFullBakes:=LevelBakeFullBakesAfterChange;
   end;
  end else begin
@@ -24118,11 +24174,19 @@ begin
                                                                 VK_QUEUE_FAMILY_IGNORED,
                                                                 fPlanet.fData.fWaterActivityMapImage.VulkanImage.Handle,
                                                                 TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  // The flows the outflow pass wrote, for running films
+  BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT),
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         VK_QUEUE_FAMILY_IGNORED,
+                                                         fPlanet.fData.fWaterFlowMapBuffer.Handle,
+                                                         0,
+                                                         VK_WHOLE_SIZE);
   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                     0,
                                     0,nil,
-                                    0,nil,
+                                    1,@BufferMemoryBarriers[0],
                                     2,@LevelBakeImageMemoryBarriers[0]);
 
   fLevelBakePushConstants.BottomRadius:=fPlanet.fBottomRadius;
@@ -24151,6 +24215,24 @@ begin
    fLevelBakePushConstants.TileMode:=0;
    fLevelBakePushConstants.TileResolution:=1;
   end;
+  if fPlanet.fWaterNeighbourLevel then begin
+   fLevelBakePushConstants.NeighbourLevel:=1;
+  end else begin
+   fLevelBakePushConstants.NeighbourLevel:=0;
+  end;
+  // Running films are told by the flows of the last step. In the tiled mode they are only current in the tiles
+  // computed then, the others keep the flows they froze with.
+  fLevelBakePushConstants.WaterHeightMapBorder:=fPlanet.fWaterMapBorder;
+  if TilesActive then begin
+   if TilesReady then begin
+    fLevelBakePushConstants.FlowLiveMode:=2;
+   end else begin
+    fLevelBakePushConstants.FlowLiveMode:=0;
+   end;
+  end else begin
+   fLevelBakePushConstants.FlowLiveMode:=1;
+  end;
+  fLevelBakePushConstants.FlowStepTime:=fTimeStep/Max(1e-12,fPushConstants.PipeLengthSquared);
 
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fLevelBakePipeline.Handle);
 
@@ -39727,6 +39809,7 @@ begin
 
  fWaterCalmSurfaceNormal:=false; // Render-side normal toggle, default off, switched live or via JSON "water"."calmsurfacenormal"
  fWaterGridLODFactor:=8.0; // See planet_water_grid.glsl; at least about 6, so that neighbouring nodes differ by one level at most
+ fWaterNeighbourLevel:=false; // The levelling stays the default of the engine, switched via JSON "water"."neighbourlevel"
  fWaterWaveDisplaceAmplitude:=0.0; // disabled by default; enable via JSON "waves"."displace"
  fWaterDisplaceHeightLowThreshold:=0.0;  // fade starts at water depth 0 m
  fWaterDisplaceHeightHighThreshold:=0.5; // full displacement at 0.5 m depth
@@ -43780,6 +43863,9 @@ begin
    if fWaterDebugOwnRadianceWeight then begin
     fPlanetData.Flags:=fPlanetData.Flags or (1 shl 9); // PLANET_WATER_FLAG_DEBUG_OWN_RADIANCE_WEIGHT
    end;
+   if fWaterNeighbourLevel then begin
+    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 10); // PLANET_WATER_FLAG_NEIGHBOUR_LEVEL
+   end;
    fPlanetData.Resolutions:=((fTileMapResolution and $ffff) shl 16) or (fVisualTileResolution and $ffff);
    fPlanetData.WaterMapResolution:=fWaterMapResolution;
    fPlanetData.DecalGroupMask:=fDecalGroupMask;
@@ -45278,6 +45364,7 @@ begin
    fWaterBodyLevelProbeDistance:=TPasJSON.GetNumber(JSONSimulationObject.Properties['bodylevelprobedistance'],fWaterBodyLevelProbeDistance);
   end;
   fWaterGridLODFactor:=Max(TPasJSON.GetNumber(JSONWaterObject.Properties['gridlodfactor'],fWaterGridLODFactor),1.0);
+  fWaterNeighbourLevel:=TPasJSON.GetBoolean(JSONWaterObject.Properties['neighbourlevel'],fWaterNeighbourLevel);
   fWaterCoarseSimNormal:=TPasJSON.GetBoolean(JSONWaterObject.Properties['coarsesimnormal'],fWaterCoarseSimNormal);
   fWaterCoarseSimNormalStep:=TPasJSON.GetNumber(JSONWaterObject.Properties['coarsesimnormalstep'],fWaterCoarseSimNormalStep);
   fWaterSurfaceLevelAmount:=TPasJSON.GetNumber(JSONWaterObject.Properties['surfacelevelamount'],fWaterSurfaceLevelAmount);

@@ -42,6 +42,16 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_GOOGLE_include_directive : enable
 
+#ifdef USE_FP16
+// 16-bit floats, matching the storage type the simulation writes the flow buffer with on devices with 16-bit storage support
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#define _vec4 f16vec4
+#else
+#define _vec4 vec4
+#endif
+
 /* clang-format off */
 
 #define WORKGROUP_SIZE 16
@@ -61,6 +71,10 @@ layout(push_constant) uniform PushConstants {
   uint refreshPhase; // ... namely the band this selects, which advances by one per bake
   uint tileMode; // 0 = whole map, 1 = the blocks of the tiles in the update list (indirect dispatch), see planet_water_tiles.glsl
   uint tileResolution; // Tiles per axis
+  uint neighbourLevel; // 1 = the surface from the level of the wet neighbours instead of the average, see planet_water.glsl
+  uint waterHeightMapBorder; // Border cells the flow buffer carries on each side
+  uint flowLiveMode; // Where the flows of the flow buffer are current: 0 = nowhere (the simulation sleeps), 1 = everywhere, 2 = in the computed tiles
+  float flowStepTime; // Simulation step over the squared pipe length: outflow times this is the column a cell gives away per step
 } pushConstants;
 
 layout(set = 0, binding = 0) uniform sampler2D uTextureHeightMap;
@@ -73,6 +87,17 @@ layout(set = 0, binding = 4, r32f) uniform readonly image2D uImageWaterActivityM
 layout(set = 0, binding = 5, std430) readonly buffer WaterTileLists {
   uint values[];
 } waterTileLists;
+
+// The outflow of every cell of the simulation towards its four neighbours (x = east, y = south, z = west, w = north),
+// with the border cells, for telling a running film from a standing one
+layout(set = 0, binding = 6, std430) readonly buffer InWaterFlowMap {
+  _vec4 values[];
+} inWaterFlowMap;
+
+// The tile states of the tiled mode: behind the first countTiles words, whether a tile is computed in this frame
+layout(set = 0, binding = 7, std430) readonly buffer WaterTileStates {
+  uint values[];
+} waterTileStates;
 
 /* clang-format on */
 
@@ -100,6 +125,31 @@ float getColumnAt(ivec2 texel){
 
 float getTerrainRadiusAt(ivec2 texel){
   return mix(pushConstants.bottomRadius, pushConstants.topRadius, texelFetch(uTextureHeightMap, texel, 0).x);
+}
+
+// Same indexing as getFlowMapIndex in planet_water_simulation.glsl: shift by the border, then wrap inside the
+// bordered grid
+uint getFlowMapIndex(ivec2 position){
+  const int resolutionWithBorder = int(pushConstants.resolution + (pushConstants.waterHeightMapBorder * 2u));
+  position = (((position + ivec2(int(pushConstants.waterHeightMapBorder))) % ivec2(resolutionWithBorder)) + ivec2(resolutionWithBorder)) % ivec2(resolutionWithBorder);
+  return uint((position.y * resolutionWithBorder) + position.x);
+}
+
+// Whether a thin film runs, as water coming down a slope or the top of a fall does: it gives away more than a fifth
+// of its water per simulation step. Only where the water is being computed, since frozen water keeps its last flows,
+// and read as running they would make thin residue on a wall count as a current.
+bool isFilmRunning(const in ivec2 texel, const in float column){
+  if(pushConstants.flowLiveMode == 0u){
+    return false;
+  }
+  if(pushConstants.flowLiveMode == 2u){
+    const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+    if(waterTileStates.values[countTiles + waterTileIndexOfTexel(texel, int(pushConstants.resolution), pushConstants.tileResolution)] == 0u){
+      return false;
+    }
+  }
+  const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
+  return (dot(outFlow, vec4(1.0)) * pushConstants.flowStepTime) > (0.2 * column);
 }
 
 // Whether this workgroup's region may have changed since its last bake. The water activity map holds the
@@ -166,6 +216,41 @@ void main(){
   const ivec2 texSize = ivec2(int(pushConstants.resolution));
 
   if(any(greaterThanEqual(texel, texSize))){
+    return;
+  }
+
+  // The surface from the level of the wet neighbours, as getWaterTexelSurfaceRadius in planet_water.glsl computes it
+  // inline: a wet texel shows its own level, a dry texel beside water the mean level of its wet neighbours but never
+  // more than its own ground, a dry texel without wet neighbours lies 25 cm below its ground. A thin film that runs is
+  // drawn where it is, only a standing one is residue: otherwise a sheet coming down a slope took the level of the
+  // wet points further down, dived into the ground at the top and came out again lower down. The fragment shader
+  // reads this image bilinearly then, so the immediate neighbours are all the reach there is. It is made from the
+  // simulated columns alone; ripples and rain splashes come on top in the fragment shader, as on the inline path,
+  // so neither of them keeps this bake from running.
+  if(pushConstants.neighbourLevel != 0u){
+    const float centerColumn = texelFetch(uTextureWaterMap, texel, 0).x;
+    const float ground = getTerrainRadiusAt(texel);
+    float surface;
+    if((centerColumn > 0.005) || ((centerColumn > 1e-7) && isFilmRunning(texel, centerColumn))){
+      surface = ground + centerColumn;
+    }else{
+      float levelSum = 0.0;
+      float levelCount = 0.0;
+      for(int index = 0; index < 8; index++){
+        const ivec2 neighbourTexel = wrapOctahedralTexelCoordinates(texel + waterLevelStencilOffsets[index], texSize);
+        const float neighbourColumn = texelFetch(uTextureWaterMap, neighbourTexel, 0).x;
+        if(neighbourColumn > 0.005){
+          levelSum += getTerrainRadiusAt(neighbourTexel) + neighbourColumn;
+          levelCount += 1.0;
+        }
+      }
+      if(levelCount > 0.0){
+        surface = min(ground, levelSum / levelCount) - 1e-3;
+      }else{
+        surface = (centerColumn > 1e-7) ? (ground + centerColumn) : (ground - 0.25);
+      }
+    }
+    imageStore(uImageWaterLevelMap, texel, vec4(surface, 0.0, 0.0, 0.0));
     return;
   }
 
