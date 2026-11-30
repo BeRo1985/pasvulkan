@@ -8,7 +8,8 @@
 //   intake really took in the previous step, spread by the outlet's own profile, so no water is made or lost: the
 //   intake sums what it took and the outlet sums its profile weights, both in fixed point with integer atomics, and
 //   the next step divides the one by the other. The two halves of those sums alternate with the step.
-// - A driven wheel pulls the flows under it to the flux of water of its speed in the outflow pass, before the K
+//   A pump only runs while there are more than 3 cm of water at the centre of its intake.
+// - A driven wheel adds the flux of water of its speed to the flows under it in the outflow pass, before the K
 //   factor, which keeps it from moving more than there is.
 // - A probe sums the velocity of the water under it, weighted by the water there, in the water height pass. The CPU
 //   reads the sums back to turn a free wheel or to measure a current.
@@ -85,10 +86,10 @@ void getWaterDriverMapAxes(const in ivec2 p, out vec3 axisX, out vec3 axisY){
 }
 
 // The four outflows (east, south, west, north) of the cell at p, which holds the given column, as the driven wheels
-// over it make them: the paddles carry the water at the wheel's speed, so within the footprint the flows are pulled
-// to the flux of water of that speed, v times the column per cell width in the units of the flow map (where a flow f
-// lowers the column by f dt / pipeLengthSquared), fully at the centre and less towards the rim. Adding that flux
-// every step instead would pile up on the flow kept from the step before.
+// over it make them: every step the flux of water of the wheel's speed is added along its direction, v times the
+// column per cell width in the units of the flow map (where a flow f lowers the column by f dt / pipeLengthSquared),
+// fully at the centre and less towards the rim. Added to the flow kept from the step before, it builds up until the
+// K factor of the outflow pass limits it.
 vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow){
   const uint countPushes = min(waterDrivers.header.y, uint(WATER_PUSHES_MAX));
   if((countPushes == 0u) || (column <= 0.0)){
@@ -109,7 +110,7 @@ vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow
       }
       const vec3 velocity = waterDrivers.pushVelocity[index].xyz;
       const vec2 mapFlux = vec2(dot(axisX, velocity), dot(axisY, velocity)) * (column * pushConstants.pipeLengthSquared / getWaterDriverCellSize(centerRadius.xyz));
-      outFlow = mix(outFlow, max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)), profile);
+      outFlow += max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)) * profile;
     }
   }
   return outFlow;
@@ -131,7 +132,15 @@ float applyWaterDriversPumps(const in uvec2 p, float column){
       continue;
     }
     const float intakeProfile = getWaterDriverProfile(intake, direction);
+    // A pump whose intake runs dry stops taking: it needs more than 3 cm of water at the centre of its intake. Its
+    // outlet still gives out what it took in the step before.
+    bool running = false;
     if(intakeProfile > 0.0){
+      const int resolution = int(pushConstants.waterHeightMapResolution);
+      const ivec2 intakeTexel = clamp(ivec2(octPlanetUnsignedEncode(normalize(intake.xyz)) * float(resolution)), ivec2(0), ivec2(resolution - 1));
+      running = float(inWaterHeightMap.values[(uint(intakeTexel.y) * uint(resolution)) + uint(intakeTexel.x)]) > 0.03;
+    }
+    if(running){
       const uint taken = uint(min(column, waterDrivers.pumpRate[index].x * pushConstants.deltaTime * intakeProfile) * WATER_DRIVERS_TAKEN_SCALE);
       if(taken > 0u){
         // Taken by the rounded amount, so that the outlet gives out exactly that

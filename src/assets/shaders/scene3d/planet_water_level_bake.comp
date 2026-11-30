@@ -75,6 +75,7 @@ layout(push_constant) uniform PushConstants {
   uint waterHeightMapBorder; // Border cells the flow buffer carries on each side
   uint flowLiveMode; // Where the flows of the flow buffer are current: 0 = nowhere (the simulation sleeps), 1 = everywhere, 2 = in the computed tiles
   float flowStepTime; // Simulation step over the squared pipe length: outflow times this is the column a cell gives away per step
+  float flowSpeedScale; // Cell size over the squared pipe length: net outflow times this over the column is a speed
 } pushConstants;
 
 layout(set = 0, binding = 0) uniform sampler2D uTextureHeightMap;
@@ -150,6 +151,26 @@ bool isFilmRunning(const in ivec2 texel, const in float column){
   }
   const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
   return (dot(outFlow, vec4(1.0)) * pushConstants.flowStepTime) > (0.2 * column);
+}
+
+// Whether a film is shown at all: water thinner than 2 mm is not drawn, unless it runs faster than 0.4 m/s. On a
+// steep slope a strong current is only a millimetre thick, and hidden the water vanished at the rim of a crater and
+// came back at its foot. The speed is that of the current flows, only where they are computed.
+bool isFilmShown(const in ivec2 texel, const in float column){
+  if(column >= 0.002){
+    return true;
+  }
+  if(pushConstants.flowLiveMode == 0u){
+    return false;
+  }
+  if(pushConstants.flowLiveMode == 2u){
+    const uint countTiles = pushConstants.tileResolution * pushConstants.tileResolution;
+    if(waterTileStates.values[countTiles + waterTileIndexOfTexel(texel, int(pushConstants.resolution), pushConstants.tileResolution)] == 0u){
+      return false;
+    }
+  }
+  const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
+  return ((length(vec2(outFlow.x - outFlow.z, outFlow.y - outFlow.w)) * pushConstants.flowSpeedScale) / max(column, 0.004)) >= 0.4;
 }
 
 // Whether this workgroup's region may have changed since its last bake. The water activity map holds the
@@ -231,8 +252,11 @@ void main(){
     const float centerColumn = texelFetch(uTextureWaterMap, texel, 0).x;
     const float ground = getTerrainRadiusAt(texel);
     float surface;
-    if((centerColumn > 0.005) || ((centerColumn > 1e-7) && isFilmRunning(texel, centerColumn))){
+    if(centerColumn > 0.005){
       surface = ground + centerColumn;
+    }else if((centerColumn > 1e-7) && isFilmRunning(texel, centerColumn)){
+      // A running film where it is, as long as it is shown at all, otherwise below the ground
+      surface = isFilmShown(texel, centerColumn) ? (ground + centerColumn) : (ground - 0.25);
     }else{
       float levelSum = 0.0;
       float levelCount = 0.0;
@@ -247,7 +271,8 @@ void main(){
       if(levelCount > 0.0){
         surface = min(ground, levelSum / levelCount) - 1e-3;
       }else{
-        surface = (centerColumn > 1e-7) ? (ground + centerColumn) : (ground - 0.25);
+        // A standing film without wet neighbours where it is, as long as it is shown at all, otherwise below the ground
+        surface = ((centerColumn > 1e-7) && isFilmShown(texel, centerColumn)) ? (ground + centerColumn) : (ground - 0.25);
       }
     }
     imageStore(uImageWaterLevelMap, texel, vec4(surface, 0.0, 0.0, 0.0));

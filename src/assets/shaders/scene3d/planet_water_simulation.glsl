@@ -41,6 +41,8 @@ layout(push_constant) uniform PushConstants {
   float tileFlowActivity; // Weight of the net flow in the activity measure of the tiled mode, 0 = the height change alone
   uint countBodies; // Body slots in use, 0 = no bodies in the water, see planet_water_bodies.glsl
   uint levelStage; // Stage of the levelling of standing water, see planet_water_simulation_level.comp
+  float flowActivity; // Activity given to visibly running water, so that it keeps its tile awake, 0 = off (water height pass)
+  float cellSize; // Mean edge length of a cell in metres
 
 } pushConstants;
 

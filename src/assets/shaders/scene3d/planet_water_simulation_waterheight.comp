@@ -222,6 +222,18 @@ void main(){
         sharedHeightDifferences[gl_LocalInvocationIndex] = max(sharedHeightDifferences[gl_LocalInvocationIndex],
                                                                (((abs(ownOutFlow.x - ownOutFlow.z) + abs(ownOutFlow.y - ownOutFlow.w)) * pushConstants.deltaTime) / pushConstants.pipeLengthSquared) * pushConstants.tileFlowActivity);
       }
+      // Water that still visibly runs counts as movement, however little its height changes: a fall that is running
+      // dry changes almost no height, and judged by height alone it froze in mid-flow. Only water that is drawn keeps
+      // the step going: thicker than 2 mm and faster than 5 cm/s, or a thin sheet faster than 0.4 m/s. And it has to
+      // carry at least a twentieth of a millimetre per step: the trembling of the waterline at a shore is fast for its
+      // thickness but moves next to nothing, and alone it kept a still pond awake.
+      if((pushConstants.flowActivity > 0.0) && (waterOutHeight > 0.0005)){
+        const float netFlow = length(vec2(ownOutFlow.x - ownOutFlow.z, ownOutFlow.y - ownOutFlow.w));
+        const float speed = (netFlow * pushConstants.cellSize) / max(waterOutHeight, 0.001);
+        if(((netFlow * pushConstants.deltaTime) > 5e-5) && (((waterOutHeight > 0.002) && (speed > 0.05)) || (speed > 0.4))){
+          sharedHeightDifferences[gl_LocalInvocationIndex] = max(sharedHeightDifferences[gl_LocalInvocationIndex], pushConstants.flowActivity);
+        }
+      }
 #endif
 
     }

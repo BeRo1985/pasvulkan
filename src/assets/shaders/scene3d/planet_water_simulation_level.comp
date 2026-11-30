@@ -19,14 +19,14 @@
 //    the pull towards an outlet) and belongs to no body either.
 //  - Two neighbours belong to the same body only when their levels lie less than the steep limit apart, otherwise a
 //    waterfall would join its upper and its lower basin, and the upper one would be drawn empty.
-//  - The water on which or right beside which a body in the water stands (planet_water_bodies.glsl) belongs to no
-//    body either: for the water the body is raised ground, which the levelling does not know.
-//  - A body that is still more uneven in itself than the uneven limit is still flowing and is left alone, as is a
-//    body whose water moves faster on average than the speed limit.
+//  - A body of fewer cells than the minimum is left alone, as is one that is still more uneven in itself than the
+//    uneven limit (it is still flowing) and one that is level to a fiftieth of a millimetre already.
 //
-// A body is taken a part of the way towards its level per frame, after the levelling time as a time constant, so that
-// small waves fade out over it instead of vanishing from one frame to the next, and all the way once it is less
-// uneven than the snap limit, so that nothing is left over when the water falls asleep.
+// By default every levelled body is taken all the way to its level in every frame with steps. Optional, all off by
+// default: a body whose water moves faster on average than a speed limit is left alone; the water on which or
+// right beside which a body in the water stands (planet_water_bodies.glsl) belongs to no body of water; and a body
+// is taken only a part of the way per frame, after a levelling time as a time constant, and all the way once it is
+// less uneven than the snap limit.
 //
 // The flows are not touched, neither reset nor slowed, otherwise the water never comes to rest.
 //
@@ -106,6 +106,8 @@ layout(set = 0, binding = 11, std430) coherent buffer WaterLevelling {
 #define WATER_LEVEL_HEADER_FLUX_SCALE 9u // float: cell size over squared pipe length, net outflow times this over column is a speed
 #define WATER_LEVEL_HEADER_PART 10u // float: part of the way towards its level a cell is taken in this frame, 1 = all the way
 #define WATER_LEVEL_HEADER_SNAP 11u // float, metres: a body less uneven than this is taken all the way at once
+#define WATER_LEVEL_HEADER_MIN_CELLS 12u // Smaller bodies are left alone
+#define WATER_LEVEL_HEADER_AVOID_BODIES 13u // Non-zero: the water on or beside a body in the water belongs to no body of water
 #define WATER_LEVEL_HEADER_SIZE 16u
 
 // One body slot
@@ -290,7 +292,7 @@ float levelGround(const in ivec2 position, const in uint index){
 // body is raised ground, which the levelling does not know, so the water there belongs to no body of water: levelled,
 // it would flow back under the body every frame.
 bool levelNearWaterBody(const in ivec2 position){
-  if(pushConstants.countBodies == 0u){
+  if((pushConstants.countBodies == 0u) || (waterLevelling.values[WATER_LEVEL_HEADER_AVOID_BODIES] == 0u)){
     return false;
   }
   const vec3 direction = octPlanetUnsignedDecode((vec2(position) + vec2(0.5)) / vec2(pushConstants.waterHeightMapResolution));
@@ -332,8 +334,10 @@ void main(){
         const float high = uintBitsToFloat(waterLevelling.values[body + WATER_LEVEL_BODY_HIGH]);
         const float speed = readFixed(body + WATER_LEVEL_BODY_MOMENTUM) / max(readFixed(body + WATER_LEVEL_BODY_WATER), 1e-6);
         const float maxSpeed = levelHeaderFloat(WATER_LEVEL_HEADER_MAX_SPEED);
-        const bool valid = (count >= 2u) &&
+        // Too small, still flowing, already level to a fiftieth of a millimetre, or still moving: left alone
+        const bool valid = (count >= max(waterLevelling.values[WATER_LEVEL_HEADER_MIN_CELLS], 2u)) &&
                            ((high - low) <= levelHeaderFloat(WATER_LEVEL_HEADER_UNEVEN)) &&
+                           ((high - low) >= 2e-5) &&
                            ((maxSpeed <= 0.0) || (speed <= maxSpeed));
         waterLevelling.values[body + WATER_LEVEL_BODY_VALID] = valid ? 1u : 0u;
         waterLevelling.values[body + WATER_LEVEL_BODY_SPEED] = floatBitsToUint(speed);
