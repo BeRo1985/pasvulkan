@@ -221,6 +221,8 @@ type EpvScene3D=class(Exception);
      TpvScene3D=class(TpvResource)
       public
        const MaxRendererInstances=32;
+             // Expensive leaf instances started ahead as jobs of their own per graph step, see ProcessDirectedAcyclicGraph
+             DirectedAcyclicGraphMaxHeavyInstances=256;
              MaxVisibleLights=65536;
              MaxVisibleDecals=2048;  // Maximum number of decals in frustum cluster grid
              MaximumVerticesPerMeshlet=64;
@@ -3733,6 +3735,12 @@ type EpvScene3D=class(Exception);
                      fDirectedAcyclicGraphOutputDependencies:TInstances;
                      fDirectedAcyclicGraphPasMPJobs:TPPasMPJobs;
                      fRemainingDirectedAcyclicGraphInputDependencies:TPasMPInt32;
+                     // Scheduling of the graph step, see ProcessDirectedAcyclicGraph: whether the instance is in the
+                     // leaf list of the current graph, the step frame in which it is started ahead as an expensive
+                     // one, and the step frame in which its update was claimed, so that it runs only once
+                     fDirectedAcyclicGraphIsLeaf:boolean;
+                     fDirectedAcyclicGraphHeavyFrame:TpvUInt32;
+                     fDirectedAcyclicGraphClaimFrame:TPasMPUInt32;
                      fProvidedDependencies:TInstances;
                      fRequiredDependencies:TInstances;
                      fAttachmentAppendageLock:TPasMPSpinLock;
@@ -4961,6 +4969,18 @@ type EpvScene3D=class(Exception);
        // The members of the graph with at least one input or output dependency, the only ones whose process state
        // and remaining input count are read at all, see ProcessDirectedAcyclicGraph
        fDirectedAcyclicGraphConnectedInstances:TGroup.TInstances;
+       // Leaf instances that took the full update, collected during one graph step and started ahead as jobs of
+       // their own in the next one, most expensive first, see ProcessDirectedAcyclicGraph
+       fDirectedAcyclicGraphFrame:TpvUInt32;
+       fDirectedAcyclicGraphProcessing:boolean;
+       fDirectedAcyclicGraphRebuilt:boolean;
+       fDirectedAcyclicGraphHeavyNextCount:TPasMPInt32;
+       fDirectedAcyclicGraphHeavyNextInstances:array[0..DirectedAcyclicGraphMaxHeavyInstances-1] of TGroup.TInstance;
+       fDirectedAcyclicGraphHeavyNextTicks:array[0..DirectedAcyclicGraphMaxHeavyInstances-1] of TpvInt64;
+       fDirectedAcyclicGraphHeavyCount:TpvSizeInt;
+       fDirectedAcyclicGraphHeavySlots:TpvSizeInt;
+       fDirectedAcyclicGraphHeavyInstances:array[0..DirectedAcyclicGraphMaxHeavyInstances-1] of TGroup.TInstance;
+       fDirectedAcyclicGraphHeavyTicks:array[0..DirectedAcyclicGraphMaxHeavyInstances-1] of TpvInt64;
        fVirtualInstanceManagerGroupListLock:TPasMPCriticalSection;
        fVirtualInstanceManagerGroups:TGroups;
        fLightAABBTree:TpvBVHDynamicAABBTree;
@@ -5311,9 +5331,11 @@ type EpvScene3D=class(Exception);
        function CreateDirectedAcyclicGraphInstanceLeafsToRootJob(const aParentJob:PPasMPJob;const aInstance:TpvScene3D.TGroup.TInstance):PPasMPJob;
        procedure ProcessDirectedAcyclicGraphRealInstance(const aInstance:TpvScene3D.TGroup.TInstance);
        procedure ProcessDirectedAcyclicGraphInstanceRecursive(const aInstance:TpvScene3D.TGroup.TInstance);
-       procedure ProcessDirectedAcyclicGraphInstance(const aInstance:TpvScene3D.TGroup.TInstance;const aJob:PPasMPJob);
+       procedure ProcessDirectedAcyclicGraphInstance(const aInstance:TpvScene3D.TGroup.TInstance;const aJob:PPasMPJob;const aDeferredJobs:pointer=nil);
        procedure ProcessDirectedAcyclicGraphInstanceLeafsToRootJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32);
        procedure ProcessDirectedAcyclicGraphInstanceParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
+       procedure ProcessDirectedAcyclicGraphHeavyInstanceParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
+       function ClaimDirectedAcyclicGraphInstance(const aInstance:TpvScene3D.TGroup.TInstance):boolean;
        procedure ProcessDirectedAcyclicGraph(const aInFlightFrameIndex:TpvSizeInt);
 {$ifdef DeferredLightAABBTreeUpdates}
        procedure ProcessDeferredLightOperations;
@@ -5942,6 +5964,15 @@ begin
 {$endif}
 end;
 {$endif}
+
+// The dependents a leaf range job of the graph step has started: they run on their own while the range goes on
+// with its next leaf, and the range waits for them only at its end, see ProcessDirectedAcyclicGraphInstance
+const DirectedAcyclicGraphMaxDeferredJobs=64;
+type TDirectedAcyclicGraphDeferredJobs=record
+      Jobs:array[0..DirectedAcyclicGraphMaxDeferredJobs-1] of PPasMPJob;
+      Count:TpvSizeInt;
+     end;
+     PDirectedAcyclicGraphDeferredJobs=^TDirectedAcyclicGraphDeferredJobs;
 
 {$ifdef DAGScheduleTrace}
 // The timeline of one frame of the directed acyclic graph step, see the define. A diagnostic only: one scene at a
@@ -34191,6 +34222,7 @@ var Index,MeshNodeArrayIndex,NodeIndex:TpvSizeInt;
     ProfileStartCPUTime,ProfileEndCPUTime:TpvHighResolutionTime;
 {$endif}
     KeepPose:boolean;
+    HeavyIndex:TPasMPInt32;
 begin
 
 {$ifdef InstanceUpdateDirtySkip}
@@ -34370,6 +34402,20 @@ begin
    DAGTraceAdd(self,DAGTraceFromIndex,-1,DAGTraceThreadIndex,ProfileStartCPUTime,ProfileEndCPUTime);
 {$endif}
 {$endif}
+
+   // A leaf of the graph that took the full update is started ahead as a job of its own in the next graph step,
+   // see ProcessDirectedAcyclicGraph, with its measured time as the cost, or its node count without the timing
+   if fSceneInstance.fDirectedAcyclicGraphProcessing and fDirectedAcyclicGraphIsLeaf then begin
+    HeavyIndex:=TPasMPInterlocked.Increment(fSceneInstance.fDirectedAcyclicGraphHeavyNextCount)-1;
+    if (HeavyIndex>=0) and (HeavyIndex<TpvScene3D.DirectedAcyclicGraphMaxHeavyInstances) then begin
+     fSceneInstance.fDirectedAcyclicGraphHeavyNextInstances[HeavyIndex]:=self;
+{$ifdef UpdateProfilingTimes}
+     fSceneInstance.fDirectedAcyclicGraphHeavyNextTicks[HeavyIndex]:=ProfileEndCPUTime-ProfileStartCPUTime;
+{$else}
+     fSceneInstance.fDirectedAcyclicGraphHeavyNextTicks[HeavyIndex]:=fNodes.Count;
+{$endif}
+    end;
+   end;
 
 {$ifdef InstanceUpdateDirtySkip}
   end; // if not InstanceUpdateDirtySkipped
@@ -41552,11 +41598,18 @@ begin
    fDirectedAcyclicGraphConnectedInstances.ClearNoFree;
    for GroupInstanceIndex:=0 to fGroupInstances.Count-1 do begin
     GroupInstance:=fGroupInstances.RawItems[GroupInstanceIndex];
+    GroupInstance.fDirectedAcyclicGraphIsLeaf:=false;
     if (GroupInstance.fDirectedAcyclicGraphInputDependencies.Count>0) or
        (GroupInstance.fDirectedAcyclicGraphOutputDependencies.Count>0) then begin
      fDirectedAcyclicGraphConnectedInstances.Add(GroupInstance);
     end;
    end;
+   for GroupInstanceIndex:=0 to fDirectedAcyclicGraphLeafInstances.Count-1 do begin
+    fDirectedAcyclicGraphLeafInstances.RawItems[GroupInstanceIndex].fDirectedAcyclicGraphIsLeaf:=true;
+   end;
+
+   // The expensive instances collected in the step before refer to the old graph, see ProcessDirectedAcyclicGraph
+   fDirectedAcyclicGraphRebuilt:=true;
 
   finally
    GroupInstanceStack.Finalize;
@@ -41635,7 +41688,7 @@ begin
  end;
 end;
 
-procedure TpvScene3D.ProcessDirectedAcyclicGraphInstance(const aInstance:TpvScene3D.TGroup.TInstance;const aJob:PPasMPJob);
+procedure TpvScene3D.ProcessDirectedAcyclicGraphInstance(const aInstance:TpvScene3D.TGroup.TInstance;const aJob:PPasMPJob;const aDeferredJobs:pointer);
 type TNextAction=
       (
        Wait,
@@ -41646,6 +41699,8 @@ var InstanceIndex,CountInstanceJobs:TpvSizeInt;
     CurrentInstance,OtherInstance:TpvScene3D.TGroup.TInstance;
     OtherInstanceProcessState:TpvUInt32;
     NextActions:TNextActions;
+    DeferredJobs:PDirectedAcyclicGraphDeferredJobs;
+    Job:PPasMPJob;
 begin
 
  CurrentInstance:=aInstance;
@@ -41707,7 +41762,28 @@ begin
        end;
       end;
       if CountInstanceJobs>0 then begin
-       fPasMPInstance.Invoke(CurrentInstance.fDirectedAcyclicGraphPasMPJobs);
+       if assigned(aDeferredJobs) then begin
+        // Started from a leaf range job: the dependents run on their own, and the range goes on with its next
+        // leaf instead of waiting for them here, which chained every leaf of a range to its dependents one after
+        // another (the ten virtual zippys of a range and their non-virtual instances took 2.5 ms in a row). The
+        // range waits for them at its end, so all of them are still done before the graph step is.
+        DeferredJobs:=aDeferredJobs;
+        fPasMPInstance.Run(CurrentInstance.fDirectedAcyclicGraphPasMPJobs);
+        for InstanceIndex:=0 to length(CurrentInstance.fDirectedAcyclicGraphPasMPJobs)-1 do begin
+         Job:=CurrentInstance.fDirectedAcyclicGraphPasMPJobs[InstanceIndex];
+         if assigned(Job) then begin
+          if DeferredJobs^.Count>=DirectedAcyclicGraphMaxDeferredJobs then begin
+           fPasMPInstance.Wait(Slice(DeferredJobs^.Jobs,DeferredJobs^.Count));
+           fPasMPInstance.Release(Slice(DeferredJobs^.Jobs,DeferredJobs^.Count));
+           DeferredJobs^.Count:=0;
+          end;
+          DeferredJobs^.Jobs[DeferredJobs^.Count]:=Job;
+          inc(DeferredJobs^.Count);
+         end;
+        end;
+       end else begin
+        fPasMPInstance.Invoke(CurrentInstance.fDirectedAcyclicGraphPasMPJobs);
+       end;
       end;
      end;
      break;
@@ -41740,8 +41816,54 @@ begin
 {$endif}
 end;
 
+// Whether this caller gets to update the instance in this graph step: an expensive leaf is started ahead as a job of
+// its own and is in its leaf range as well, and whichever of both comes first updates it, see
+// ProcessDirectedAcyclicGraph
+function TpvScene3D.ClaimDirectedAcyclicGraphInstance(const aInstance:TpvScene3D.TGroup.TInstance):boolean;
+var OldFrame:TPasMPUInt32;
+begin
+ OldFrame:=aInstance.fDirectedAcyclicGraphClaimFrame;
+ result:=(OldFrame<>fDirectedAcyclicGraphFrame) and
+         (TPasMPInterlocked.CompareExchange(aInstance.fDirectedAcyclicGraphClaimFrame,fDirectedAcyclicGraphFrame,OldFrame)=OldFrame);
+end;
+
+procedure TpvScene3D.ProcessDirectedAcyclicGraphHeavyInstanceParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
+var Index,HeavyIndex:TPasMPNativeInt;
+    Instance:TpvScene3D.TGroup.TInstance;
+{$ifdef DAGScheduleTrace}
+    OldThreadIndex,OldFromIndex:TpvInt32;
+{$endif}
+begin
+{$ifdef DAGScheduleTrace}
+ OldThreadIndex:=DAGTraceThreadIndex;
+ OldFromIndex:=DAGTraceFromIndex;
+ DAGTraceThreadIndex:=aThreadIndex;
+ DAGTraceFromIndex:=-2; // started ahead
+{$endif}
+ // The indices are slots, and slot j takes the instances j, j+slots, and so on of the list sorted by cost, so that
+ // the most expensive ones each start in a job of their own instead of the first two sharing one
+ for Index:=aFromIndex to aToIndex do begin
+  HeavyIndex:=Index;
+  while HeavyIndex<fDirectedAcyclicGraphHeavyCount do begin
+   Instance:=fDirectedAcyclicGraphHeavyInstances[HeavyIndex];
+   if ClaimDirectedAcyclicGraphInstance(Instance) then begin
+    // Its dependents synchronously in here, so that a chain like a virtual instance and its non-virtual one runs
+    // in one go on this thread
+    ProcessDirectedAcyclicGraphInstance(Instance,aJob,nil);
+   end;
+   inc(HeavyIndex,fDirectedAcyclicGraphHeavySlots);
+  end;
+ end;
+{$ifdef DAGScheduleTrace}
+ DAGTraceThreadIndex:=OldThreadIndex;
+ DAGTraceFromIndex:=OldFromIndex;
+{$endif}
+end;
+
 procedure TpvScene3D.ProcessDirectedAcyclicGraphInstanceParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
 var Index:TPasMPNativeInt;
+    Instance:TpvScene3D.TGroup.TInstance;
+    DeferredJobs:TDirectedAcyclicGraphDeferredJobs;
 {$ifdef DAGScheduleTrace}
     StartTime:TpvHighResolutionTime;
     OldThreadIndex,OldFromIndex:TpvInt32;
@@ -41755,8 +41877,17 @@ begin
  DAGTraceFromIndex:=aFromIndex;
  StartTime:=pvApplication.HighResolutionTimer.GetTime;
 {$endif}
+ DeferredJobs.Count:=0;
  for Index:=aFromIndex to aToIndex do begin
-  ProcessDirectedAcyclicGraphInstance(fDirectedAcyclicGraphLeafInstances.RawItems[Index],aJob);
+  Instance:=fDirectedAcyclicGraphLeafInstances.RawItems[Index];
+  // An expensive leaf started ahead runs once, wherever it is claimed first
+  if (Instance.fDirectedAcyclicGraphHeavyFrame<>fDirectedAcyclicGraphFrame) or ClaimDirectedAcyclicGraphInstance(Instance) then begin
+   ProcessDirectedAcyclicGraphInstance(Instance,aJob,@DeferredJobs);
+  end;
+ end;
+ if DeferredJobs.Count>0 then begin
+  fPasMPInstance.Wait(Slice(DeferredJobs.Jobs,DeferredJobs.Count));
+  fPasMPInstance.Release(Slice(DeferredJobs.Jobs,DeferredJobs.Count));
  end;
 {$ifdef DAGScheduleTrace}
  DAGTraceAdd(nil,aFromIndex,aToIndex,aThreadIndex,StartTime,pvApplication.HighResolutionTimer.GetTime);
@@ -41769,8 +41900,11 @@ procedure TpvScene3D.ProcessDirectedAcyclicGraph(const aInFlightFrameIndex:TpvSi
 var Index,GroupInstanceIndex:TpvSizeInt;
     GroupInstance:TpvScene3D.TGroup.TInstance;
     Group:TpvScene3D.TGroup;
-    DirectedAcyclicGraphInstanceParallelForJob:PPasMPJob;
+    DirectedAcyclicGraphInstanceParallelForJob,HeavyInstancesParallelForJob:PPasMPJob;
     Update_Groups_Data:TpvScene3D_Update_Groups_Data;
+    HeavyIndex,HeavyOtherIndex:TpvSizeInt;
+    HeavyInstance:TpvScene3D.TGroup.TInstance;
+    HeavyTicks:TpvInt64;
 {$ifdef DAGScheduleTrace}
     TracePhaseStartTime,TraceResetEndTime,TracePhaseEndTime:TpvHighResolutionTime;
     TraceCount,TraceIndex,TraceOtherIndex:TpvSizeInt;
@@ -41806,6 +41940,65 @@ begin
   TraceResetEndTime:=pvApplication.HighResolutionTimer.GetTime;
 {$endif}
 
+  // The leaf instances that took the full update in the step before are started ahead, most expensive first, as
+  // jobs of their own, while the leaf ranges handle the rest. In a range they ran wherever creation order had put
+  // them, so that one range held the ten zippys and another naxiah and robo one after another, and the step lasted
+  // as long as the slowest range instead of its longest chain. Each of them is still updated exactly once, see
+  // ClaimDirectedAcyclicGraphInstance, with the same dependencies; only the moment changes, not the result. After a
+  // rebuild of the graph the collected instances belong to the old one and are dropped.
+  inc(fDirectedAcyclicGraphFrame);
+  if fDirectedAcyclicGraphFrame=0 then begin
+   fDirectedAcyclicGraphFrame:=1; // 0 is the initial claim frame of every instance
+  end;
+  if fDirectedAcyclicGraphRebuilt then begin
+   fDirectedAcyclicGraphRebuilt:=false;
+   fDirectedAcyclicGraphHeavyCount:=0;
+  end else begin
+   fDirectedAcyclicGraphHeavyCount:=Min(TpvSizeInt(fDirectedAcyclicGraphHeavyNextCount),TpvSizeInt(DirectedAcyclicGraphMaxHeavyInstances));
+   for HeavyIndex:=0 to fDirectedAcyclicGraphHeavyCount-1 do begin
+    fDirectedAcyclicGraphHeavyInstances[HeavyIndex]:=fDirectedAcyclicGraphHeavyNextInstances[HeavyIndex];
+    fDirectedAcyclicGraphHeavyTicks[HeavyIndex]:=fDirectedAcyclicGraphHeavyNextTicks[HeavyIndex];
+   end;
+  end;
+  fDirectedAcyclicGraphHeavyNextCount:=0;
+  // Most expensive first, a few dozen entries, so a simple insertion sort
+  for HeavyIndex:=1 to fDirectedAcyclicGraphHeavyCount-1 do begin
+   HeavyInstance:=fDirectedAcyclicGraphHeavyInstances[HeavyIndex];
+   HeavyTicks:=fDirectedAcyclicGraphHeavyTicks[HeavyIndex];
+   HeavyOtherIndex:=HeavyIndex-1;
+   while (HeavyOtherIndex>=0) and (fDirectedAcyclicGraphHeavyTicks[HeavyOtherIndex]<HeavyTicks) do begin
+    fDirectedAcyclicGraphHeavyInstances[HeavyOtherIndex+1]:=fDirectedAcyclicGraphHeavyInstances[HeavyOtherIndex];
+    fDirectedAcyclicGraphHeavyTicks[HeavyOtherIndex+1]:=fDirectedAcyclicGraphHeavyTicks[HeavyOtherIndex];
+    dec(HeavyOtherIndex);
+   end;
+   fDirectedAcyclicGraphHeavyInstances[HeavyOtherIndex+1]:=HeavyInstance;
+   fDirectedAcyclicGraphHeavyTicks[HeavyOtherIndex+1]:=HeavyTicks;
+  end;
+  for HeavyIndex:=0 to fDirectedAcyclicGraphHeavyCount-1 do begin
+   fDirectedAcyclicGraphHeavyInstances[HeavyIndex].fDirectedAcyclicGraphHeavyFrame:=fDirectedAcyclicGraphFrame;
+  end;
+  if fDirectedAcyclicGraphHeavyCount>0 then begin
+   // One job per slot: PasMP splits a non-recursive parallel for into at most 32 jobs
+   fDirectedAcyclicGraphHeavySlots:=Min(fDirectedAcyclicGraphHeavyCount,32);
+   HeavyInstancesParallelForJob:=fPasMPInstance.ParallelFor(
+    nil,
+    0,
+    fDirectedAcyclicGraphHeavySlots-1,
+    ProcessDirectedAcyclicGraphHeavyInstanceParallelForJob,
+    1,
+    PasMPDefaultDepth,
+    nil,
+    0,
+    PasMPAreaMaskUpdate,
+    PasMPAreaMaskRender,
+    false
+   );
+  end else begin
+   HeavyInstancesParallelForJob:=nil;
+  end;
+
+  fDirectedAcyclicGraphProcessing:=true;
+
   DirectedAcyclicGraphInstanceParallelForJob:=fPasMPInstance.ParallelFor(
    nil,
    0,
@@ -41825,6 +42018,7 @@ begin
    Update_Groups_Data.InFlightFrameIndex:=aInFlightFrameIndex;
    fPasMPInstance.Invoke(
     [
+     HeavyInstancesParallelForJob, // first, so that other workers steal it first
      fPasMPInstance.ParallelFor(
       @Update_Groups_Data,
       0,
@@ -41844,8 +42038,10 @@ begin
     ]
    );
   end else begin
-   fPasMPInstance.Invoke(DirectedAcyclicGraphInstanceParallelForJob);
+   fPasMPInstance.Invoke([HeavyInstancesParallelForJob,DirectedAcyclicGraphInstanceParallelForJob]);
   end;
+
+  fDirectedAcyclicGraphProcessing:=false;
 
 {$ifdef DAGScheduleTrace}
   if DAGTraceActive then begin
