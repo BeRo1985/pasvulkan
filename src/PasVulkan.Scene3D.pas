@@ -105,6 +105,10 @@ unit PasVulkan.Scene3D;
 // rotation channels, bit-identical to TpvQuaternion.Slerp.
 {$define Scene3DPrecomputedRotationSlerp}
 
+// Diagnostics: TInstance.UpdateNodeBounds additionally runs the full node traversal after the precomputed bounding box
+// lists and logs every instance whose node boxes or filled flags differ in any byte. Off by default.
+{-$define BoundingBoxListsVerify}
+
 {$undef SubTreeInFlightFramesUpdates}
 
 // Decouple per-render-instance DrawInfo writes from the matrix/generation bump: when a render instance only moves
@@ -3026,6 +3030,17 @@ type EpvScene3D=class(Exception);
                           end;
                           PSkipListItem=^TSkipListItem;
                           TSkipList=array of TSkipListItem;
+                          // A parent node whose bounding box gets the boxes of some of its children combined into it
+                          TBoundingBoxCombineItem=record
+                           public
+                            NodeIndex:TpvSizeInt;
+                            FirstChild:TpvSizeInt;
+                            CountChildren:TpvSizeInt;
+                          end;
+                          PBoundingBoxCombineItem=^TBoundingBoxCombineItem;
+                          TBoundingBoxCombineItems=array of TBoundingBoxCombineItem;
+                          TBoundingBoxNodeIndices=array of TpvSizeInt;
+                          TBoundingBoxNodeArray=array of TpvScene3D.TGroup.TNode;
                     private
                      fIndex:TpvSizeInt;
                      fNodes:TpvScene3D.TGroup.TNodes;
@@ -3036,7 +3051,14 @@ type EpvScene3D=class(Exception);
                      fDrawChoreographyBatchItems:TDrawChoreographyBatchItems;
                      fDrawChoreographyBatchUniqueItems:TDrawChoreographyBatchItems;
                      fSkipList:TSkipList;
+                     // Precomputed per-frame bounding box work, see CollectBoundingBoxNodeLists
+                     fBoundingBoxMeshNodes:TBoundingBoxNodeArray;
+                     fBoundingBoxMeshNodesValid:Boolean;
+                     fBoundingBoxCombineItems:TBoundingBoxCombineItems;
+                     fBoundingBoxCombineChildren:TBoundingBoxNodeIndices;
+                     fBoundingBoxCombineValid:Boolean;
                      procedure ConstructSkipList;
+                     procedure CollectBoundingBoxNodeLists;
                     public
                      constructor Create(const aGroup:TGroup;const aIndex:TpvSizeInt=-1); reintroduce;
                      destructor Destroy; override;
@@ -4277,6 +4299,7 @@ type EpvScene3D=class(Exception);
               procedure CalculateBoundingBox;
               procedure CollectUsedVisibleDrawNodes;
               procedure CollectMeshNodeIndices;
+              procedure CollectSceneBoundingBoxNodeLists;
               procedure CollectMaterials;
               procedure CollectNodeUsedJoints;
               procedure ConstructDrawChoreographyBatchItems;
@@ -20004,6 +20027,153 @@ begin
 
 end;
 
+// Precomputes the per-frame bounding box work of the instances of this scene, see TInstance.UpdateNodeBounds and
+// TInstance.UpdateInstanceBounds: the mesh nodes in the order of fAllNodes, and, in the post order of the node
+// hierarchy, every parent node together with those of its children, in their original order, that can have a
+// filled bounding box at all, which are the ones with a mesh node in their subtree. All other children are never
+// filled when their parent combines them, so leaving them out gives exactly the same boxes. The combine list is
+// only used when the hierarchy is a strict forest, where every node is reached exactly once from the scene roots,
+// otherwise the instances keep the full traversal.
+procedure TpvScene3D.TGroup.TScene.CollectBoundingBoxNodeLists;
+type TStackItem=record
+      NodeIndex:TpvSizeInt;
+      Pass:TpvSizeInt;
+     end;
+     TStack=TpvDynamicStack<TStackItem>;
+     TFlags=array of Boolean;
+var Index,ChildIndex,ChildNodeIndex,CountNodes,CountMeshNodes,CountItems,CountChildren,FirstChild:TpvSizeInt;
+    Stack:TStack;
+    StackItem,NewStackItem:TStackItem;
+    Node:TpvScene3D.TGroup.TNode;
+    HasMesh,Filled,Visited:TFlags;
+    Item:TpvScene3D.TGroup.TScene.PBoundingBoxCombineItem;
+    Valid:Boolean;
+begin
+
+ fBoundingBoxMeshNodes:=nil;
+ fBoundingBoxMeshNodesValid:=false;
+ fBoundingBoxCombineItems:=nil;
+ fBoundingBoxCombineChildren:=nil;
+ fBoundingBoxCombineValid:=false;
+
+ CountNodes:=fGroup.fNodes.Count;
+
+ HasMesh:=nil;
+ Filled:=nil;
+ Visited:=nil;
+ try
+
+  SetLength(HasMesh,CountNodes);
+  SetLength(Filled,CountNodes);
+  SetLength(Visited,CountNodes);
+  if CountNodes>0 then begin
+   FillChar(HasMesh[0],CountNodes*SizeOf(Boolean),#0);
+   FillChar(Filled[0],CountNodes*SizeOf(Boolean),#0);
+   FillChar(Visited[0],CountNodes*SizeOf(Boolean),#0);
+  end;
+
+  CountMeshNodes:=0;
+  SetLength(fBoundingBoxMeshNodes,fAllNodes.Count);
+  for Index:=0 to fAllNodes.Count-1 do begin
+   Node:=fAllNodes[Index];
+   if assigned(Node.fMesh) then begin
+    fBoundingBoxMeshNodes[CountMeshNodes]:=Node;
+    inc(CountMeshNodes);
+    if (Node.fIndex>=0) and (Node.fIndex<CountNodes) then begin
+     HasMesh[Node.fIndex]:=true;
+    end;
+   end;
+  end;
+  SetLength(fBoundingBoxMeshNodes,CountMeshNodes);
+  fBoundingBoxMeshNodesValid:=true;
+
+  Valid:=true;
+  CountItems:=0;
+  CountChildren:=0;
+  SetLength(fBoundingBoxCombineItems,CountNodes);
+  SetLength(fBoundingBoxCombineChildren,CountNodes);
+
+  Stack.Initialize;
+  try
+
+   // Same visiting order as TInstance.ProcessBoundingSceneBoxNodesWithManualStack
+   for Index:=fNodes.Count-1 downto 0 do begin
+    NewStackItem.NodeIndex:=fNodes[Index].fIndex;
+    NewStackItem.Pass:=0;
+    Stack.Push(NewStackItem);
+   end;
+
+   while Valid and Stack.Pop(StackItem) do begin
+    if (StackItem.NodeIndex<0) or (StackItem.NodeIndex>=CountNodes) then begin
+     Valid:=false;
+     break;
+    end;
+    Node:=fGroup.fNodes[StackItem.NodeIndex];
+    case StackItem.Pass of
+     0:begin
+      if Visited[StackItem.NodeIndex] then begin
+       // Reached a second time, so not a strict forest
+       Valid:=false;
+       break;
+      end;
+      Visited[StackItem.NodeIndex]:=true;
+      NewStackItem.NodeIndex:=StackItem.NodeIndex;
+      NewStackItem.Pass:=1;
+      Stack.Push(NewStackItem);
+      for ChildIndex:=Node.Children.Count-1 downto 0 do begin
+       NewStackItem.NodeIndex:=Node.Children[ChildIndex].fIndex;
+       NewStackItem.Pass:=0;
+       Stack.Push(NewStackItem);
+      end;
+     end;
+     else begin
+      FirstChild:=CountChildren;
+      for ChildIndex:=0 to Node.Children.Count-1 do begin
+       ChildNodeIndex:=Node.Children[ChildIndex].fIndex;
+       if (ChildNodeIndex>=0) and (ChildNodeIndex<CountNodes) and Filled[ChildNodeIndex] then begin
+        if CountChildren>=length(fBoundingBoxCombineChildren) then begin
+         SetLength(fBoundingBoxCombineChildren,(CountChildren+1)*2);
+        end;
+        fBoundingBoxCombineChildren[CountChildren]:=ChildNodeIndex;
+        inc(CountChildren);
+       end;
+      end;
+      if CountChildren>FirstChild then begin
+       if CountItems>=length(fBoundingBoxCombineItems) then begin
+        SetLength(fBoundingBoxCombineItems,(CountItems+1)*2);
+       end;
+       Item:=@fBoundingBoxCombineItems[CountItems];
+       Item^.NodeIndex:=StackItem.NodeIndex;
+       Item^.FirstChild:=FirstChild;
+       Item^.CountChildren:=CountChildren-FirstChild;
+       inc(CountItems);
+      end;
+      Filled[StackItem.NodeIndex]:=HasMesh[StackItem.NodeIndex] or (CountChildren>FirstChild);
+     end;
+    end;
+   end;
+
+  finally
+   Stack.Finalize;
+  end;
+
+  if Valid then begin
+   SetLength(fBoundingBoxCombineItems,CountItems);
+   SetLength(fBoundingBoxCombineChildren,CountChildren);
+   fBoundingBoxCombineValid:=true;
+  end else begin
+   fBoundingBoxCombineItems:=nil;
+   fBoundingBoxCombineChildren:=nil;
+  end;
+
+ finally
+  HasMesh:=nil;
+  Filled:=nil;
+  Visited:=nil;
+ end;
+
+end;
+
 procedure TpvScene3D.TGroup.TScene.LoadFromStream(const aStream:TStream;const aMaterials:TpvObjectList);
 var StreamIO:TpvStreamIO;
     Index,Count,NodeIndex:TpvSizeInt;
@@ -21515,6 +21685,14 @@ begin
  end;
 end;
 
+procedure TpvScene3D.TGroup.CollectSceneBoundingBoxNodeLists;
+var Scene:TpvScene3D.TGroup.TScene;
+begin
+ for Scene in fScenes do begin
+  Scene.CollectBoundingBoxNodeLists;
+ end;
+end;
+
 procedure TpvScene3D.TGroup.CollectUsedVisibleDrawNodes;
 type TNodeStack=TpvDynamicStack<TpvScene3D.TGroup.TNode>;
      TNodeHashMap=TpvHashMap<TpvScene3D.TGroup.TNode,boolean>;
@@ -22672,6 +22850,8 @@ begin
 
   CollectMeshNodeIndices;
 
+  CollectSceneBoundingBoxNodeLists;
+
   CollectMaterials;
 
   CollectNodeUsedJoints;
@@ -23771,6 +23951,8 @@ begin
 {CollectUsedVisibleDrawNodes;}
 
  CollectMeshNodeIndices;
+
+ CollectSceneBoundingBoxNodeLists;
 
 {CollectMaterials;
 
@@ -33919,10 +34101,24 @@ begin
 {$endif}
 end;
 
+{$ifdef BoundingBoxListsVerify}
+var BoundingBoxListsVerifyChecks:TPasMPInt32=0;
+    BoundingBoxListsVerifyMismatches:TPasMPInt32=0;
+{$endif}
+
 procedure TpvScene3D.TGroup.TInstance.UpdateNodeBounds(const aInFlightFrameIndex:TpvSizeInt;const aScene:TpvScene3D.TGroup.TScene;const aInstanceUpdateDirtySkipped:Boolean);
-var Index,WorkInFlightFrameIndex:TpvSizeInt;
+var Index,ChildIndex,WorkInFlightFrameIndex:TpvSizeInt;
     Node:TpvScene3D.TGroup.TNode;
-    InstanceNode:TpvScene3D.TGroup.TInstance.TNode;
+    InstanceNode,OtherInstanceNode:TpvScene3D.TGroup.TInstance.TNode;
+    CombineItem:TpvScene3D.TGroup.TScene.PBoundingBoxCombineItem;
+    AABB:PpvAABB;
+    Filled:PBoolean;
+{$ifdef BoundingBoxListsVerify}
+    VerifyBoxes:array of TpvAABB;
+    VerifyFilled:array of Boolean;
+    VerifyMismatch:Boolean;
+    VerifyChecks,VerifyMismatches:TPasMPInt32;
+{$endif}
 {$ifdef UpdateProfilingTimes}
     StartCPUTime,EndCPUTime:TpvHighResolutionTime;
 {$endif}
@@ -33944,10 +34140,12 @@ begin
     InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=false;
    end;
 
-   for Index:=0 to aScene.fAllNodes.Count-1 do begin
-    Node:=aScene.fAllNodes[Index];
-    InstanceNode:=fNodes.RawItems[Node.Index];
-    if assigned(Node.fMesh) then begin
+   if aScene.fBoundingBoxMeshNodesValid then begin
+    // Only the mesh nodes, the meshless ones were already cleared above, which is all the full loop below
+    // would write to them
+    for Index:=0 to length(aScene.fBoundingBoxMeshNodes)-1 do begin
+     Node:=aScene.fBoundingBoxMeshNodes[Index];
+     InstanceNode:=fNodes.RawItems[Node.Index];
      if assigned(Node.fSkin) then begin
       // Skinned nodes: use cheap static approximation for CPU-side bounds (instance-level BB combining).
       // Exact per-node bounding sphere is computed by mesh_bounds.comp on GPU.
@@ -33957,9 +34155,25 @@ begin
       InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=Node.fMesh.fBoundingBox.HomogenTransform(InstanceNode.fWorkMatrix*fNodeMatricesArray[WorkInFlightFrameIndex][0]);
       InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=true;
      end;
-    end else begin
-     InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=TpvAABB.Create(TpvVector3.Origin,TpvVector3.Origin);
-     InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=false;
+    end;
+   end else begin
+    for Index:=0 to aScene.fAllNodes.Count-1 do begin
+     Node:=aScene.fAllNodes[Index];
+     InstanceNode:=fNodes.RawItems[Node.Index];
+     if assigned(Node.fMesh) then begin
+      if assigned(Node.fSkin) then begin
+       // Skinned nodes: use cheap static approximation for CPU-side bounds (instance-level BB combining).
+       // Exact per-node bounding sphere is computed by mesh_bounds.comp on GPU.
+       InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=Node.fMesh.fBoundingBox.HomogenTransform(InstanceNode.fWorkMatrix*fWorkModelMatrix);
+       InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=true;
+      end else begin
+       InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=Node.fMesh.fBoundingBox.HomogenTransform(InstanceNode.fWorkMatrix*fNodeMatricesArray[WorkInFlightFrameIndex][0]);
+       InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=true;
+      end;
+     end else begin
+      InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=TpvAABB.Create(TpvVector3.Origin,TpvVector3.Origin);
+      InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=false;
+     end;
     end;
    end;
 {$ifdef UpdateProfilingTimes}
@@ -33970,7 +34184,86 @@ begin
 {$ifdef UpdateProfilingTimes}
    StartCPUTime:=pvApplication.HighResolutionTimer.GetTime;
 {$endif}
-   ProcessBoundingSceneBoxNodes(aInFlightFrameIndex,aScene);
+   if aScene.fBoundingBoxCombineValid then begin
+    // The precomputed post order of the parents with children that can be filled, with the same combine
+    // operations in the same order as the full traversal, see TScene.CollectBoundingBoxNodeLists
+    for Index:=0 to length(aScene.fBoundingBoxCombineItems)-1 do begin
+     CombineItem:=@aScene.fBoundingBoxCombineItems[Index];
+     InstanceNode:=fNodes.RawItems[CombineItem^.NodeIndex];
+     AABB:=@InstanceNode.fBoundingBoxes[aInFlightFrameIndex];
+     Filled:=@InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex];
+     for ChildIndex:=CombineItem^.FirstChild to (CombineItem^.FirstChild+CombineItem^.CountChildren)-1 do begin
+      OtherInstanceNode:=fNodes.RawItems[aScene.fBoundingBoxCombineChildren[ChildIndex]];
+      if OtherInstanceNode.fBoundingBoxFilled[aInFlightFrameIndex] then begin
+       if Filled^ then begin
+        AABB^:=AABB^.Combine(OtherInstanceNode.fBoundingBoxes[aInFlightFrameIndex]);
+       end else begin
+        Filled^:=true;
+        AABB^:=OtherInstanceNode.fBoundingBoxes[aInFlightFrameIndex];
+       end;
+      end;
+     end;
+    end;
+   end else begin
+    ProcessBoundingSceneBoxNodes(aInFlightFrameIndex,aScene);
+   end;
+{$ifdef BoundingBoxListsVerify}
+   if aScene.fBoundingBoxMeshNodesValid or aScene.fBoundingBoxCombineValid then begin
+    VerifyBoxes:=nil;
+    VerifyFilled:=nil;
+    SetLength(VerifyBoxes,fNodes.Count);
+    SetLength(VerifyFilled,fNodes.Count);
+    for Index:=0 to fNodes.Count-1 do begin
+     VerifyBoxes[Index]:=fNodes.RawItems[Index].fBoundingBoxes[aInFlightFrameIndex];
+     VerifyFilled[Index]:=fNodes.RawItems[Index].fBoundingBoxFilled[aInFlightFrameIndex];
+    end;
+    for Index:=0 to fGroup.fNodes.Count-1 do begin
+     Node:=fGroup.fNodes[Index];
+     InstanceNode:=fNodes.RawItems[Node.Index];
+     InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=TpvAABB.Create(TpvVector3.Origin,TpvVector3.Origin);
+     InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=false;
+    end;
+    for Index:=0 to aScene.fAllNodes.Count-1 do begin
+     Node:=aScene.fAllNodes[Index];
+     InstanceNode:=fNodes.RawItems[Node.Index];
+     if assigned(Node.fMesh) then begin
+      if assigned(Node.fSkin) then begin
+       InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=Node.fMesh.fBoundingBox.HomogenTransform(InstanceNode.fWorkMatrix*fWorkModelMatrix);
+       InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=true;
+      end else begin
+       InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=Node.fMesh.fBoundingBox.HomogenTransform(InstanceNode.fWorkMatrix*fNodeMatricesArray[WorkInFlightFrameIndex][0]);
+       InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=true;
+      end;
+     end else begin
+      InstanceNode.fBoundingBoxes[aInFlightFrameIndex]:=TpvAABB.Create(TpvVector3.Origin,TpvVector3.Origin);
+      InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex]:=false;
+     end;
+    end;
+    ProcessBoundingSceneBoxNodes(aInFlightFrameIndex,aScene);
+    VerifyMismatch:=false;
+    for Index:=0 to fNodes.Count-1 do begin
+     if (VerifyFilled[Index]<>fNodes.RawItems[Index].fBoundingBoxFilled[aInFlightFrameIndex]) or
+        not CompareMem(@VerifyBoxes[Index],@fNodes.RawItems[Index].fBoundingBoxes[aInFlightFrameIndex],SizeOf(TpvAABB)) then begin
+      VerifyMismatch:=true;
+      break;
+     end;
+    end;
+    VerifyChecks:=TPasMPInterlocked.Increment(BoundingBoxListsVerifyChecks);
+    if VerifyMismatch then begin
+     VerifyMismatches:=TPasMPInterlocked.Increment(BoundingBoxListsVerifyMismatches);
+     if VerifyMismatches<=20 then begin
+      pvApplication.Log(LOG_INFO,'TpvScene3D.TGroup.TInstance.UpdateNodeBounds','Bounding box lists mismatch in "'+fGroup.FileName+'" at node '+IntToStr(Index));
+     end;
+    end else begin
+     VerifyMismatches:=TPasMPInterlocked.Read(BoundingBoxListsVerifyMismatches);
+    end;
+    if (VerifyChecks mod 100000)=0 then begin
+     pvApplication.Log(LOG_INFO,'TpvScene3D.TGroup.TInstance.UpdateNodeBounds','Bounding box lists verified: '+IntToStr(VerifyChecks)+' checks, '+IntToStr(VerifyMismatches)+' mismatches');
+    end;
+    VerifyBoxes:=nil;
+    VerifyFilled:=nil;
+   end;
+{$endif}
 {$ifdef UpdateProfilingTimes}
    EndCPUTime:=pvApplication.HighResolutionTimer.GetTime;
    TPasMPInterlocked.Add(fSceneInstance.fInstanceTimeBoundingTicks,EndCPUTime-StartCPUTime);
@@ -34022,7 +34315,7 @@ begin
 end;
 
 procedure TpvScene3D.TGroup.TInstance.UpdateInstanceBounds(const aInFlightFrameIndex:TpvSizeInt;const aScene:TpvScene3D.TGroup.TScene;const aInstanceUpdateDirtySkipped:Boolean);
-var Index,WorkInFlightFrameIndex:TpvSizeInt;
+var Index,CountNodes,WorkInFlightFrameIndex:TpvSizeInt;
     Node:TpvScene3D.TGroup.TNode;
     InstanceNode:TpvScene3D.TGroup.TInstance.TNode;
 {$ifdef UpdateProfilingTimes}
@@ -34051,8 +34344,18 @@ begin
  end;
 
  if assigned(aScene) and (aInFlightFrameIndex>=0) then begin
-  for Index:=0 to aScene.fAllNodes.Count-1 do begin
-   Node:=aScene.fAllNodes.RawItems[Index];
+  if aScene.fBoundingBoxMeshNodesValid then begin
+   // The meshless nodes of fAllNodes are skipped by the condition below anyway
+   CountNodes:=length(aScene.fBoundingBoxMeshNodes);
+  end else begin
+   CountNodes:=aScene.fAllNodes.Count;
+  end;
+  for Index:=0 to CountNodes-1 do begin
+   if aScene.fBoundingBoxMeshNodesValid then begin
+    Node:=aScene.fBoundingBoxMeshNodes[Index];
+   end else begin
+    Node:=aScene.fAllNodes.RawItems[Index];
+   end;
    InstanceNode:=fNodes.RawItems[Node.Index];
    if InstanceNode.fBoundingBoxFilled[aInFlightFrameIndex] and assigned(Node.Mesh) then begin
     if assigned(Node.fSkin) and fSceneInstance.fUseConservativeSkinnedBounds then begin
