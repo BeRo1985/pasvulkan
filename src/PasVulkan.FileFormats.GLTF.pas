@@ -3667,7 +3667,9 @@ var CullFace,Blend:TPasGLTFInt32;
 
      KeyDelta:=AnimationChannel^.InputTimeArray[TimeIndices[1]]-AnimationChannel^.InputTimeArray[TimeIndices[0]];
 
-     if SameValue(TimeIndices[0],TimeIndices[1]) then begin
+     // Plain integer comparison, a SameValue on the indices would go through Single with a relative tolerance and
+     // become true for neighbouring keys from about index 10000 on, dropping the interpolation there
+     if TimeIndices[0]=TimeIndices[1] then begin
       Factor:=0.0;
      end else begin
       Factor:=(Time-AnimationChannel^.InputTimeArray[TimeIndices[0]])/KeyDelta;

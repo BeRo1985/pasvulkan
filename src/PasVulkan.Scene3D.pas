@@ -2695,6 +2695,7 @@ type EpvScene3D=class(Exception);
                      destructor Destroy; override;
                      function CreateChannel(const aName:TpvUTF8String=''):TpvScene3D.TGroup.TAnimation.TChannel;
                      procedure Finish;
+                     procedure ShareInputTimeArrays;
                      procedure LoadFromStream(const aStream:TStream);
                      procedure SaveToStream(const aStream:TStream);
                      procedure AssignFromGLTF(const aSourceDocument:TPasGLTF.TDocument;const aSourceAnimation:TPasGLTF.TAnimation);
@@ -6243,6 +6244,10 @@ begin
       end;
      end;
     end;
+   end else begin
+    // The time array may be shared with other channels after loading, see TAnimation.ShareInputTimeArrays,
+    // SetLength makes it unique again before it is written in place
+    SetLength(Channel.fInputTimeArray,length(Channel.fInputTimeArray));
    end;
    Channel.fInputTimeArray[Index]:=Time;
    if Channel.fInterpolation=TpvScene3D.TGroup.TAnimation.TChannel.TInterpolation.CubicSpline then begin
@@ -15843,6 +15848,60 @@ begin
 
 end;
 
+// Lets channels with byte-identical key time arrays share one array. Exporters usually key all channels of a clip
+// on the same few time grids, but the importers give every channel its own copy, so the per-frame key search walks
+// through as many separate arrays as there are channels, which makes it bound by cache misses. A shared array has
+// exactly the same values, so the animation result stays bit-identical. Code that writes key times in place after
+// loading must make the array unique first with SetLength, as dynamic arrays are not copy-on-write for elements.
+procedure TpvScene3D.TGroup.TAnimation.ShareInputTimeArrays;
+type TUniqueArray=record
+      Hash:TpvUInt64;
+      Count:TpvSizeInt;
+      ChannelIndex:TpvSizeInt;
+     end;
+     TUniqueArrays=array of TUniqueArray;
+var ChannelIndex,UniqueIndex,CountUniqueArrays,Count:TpvSizeInt;
+    Channel,OtherChannel:TpvScene3D.TGroup.TAnimation.TChannel;
+    UniqueArrays:TUniqueArrays;
+    Hash:TpvUInt64;
+    Found:Boolean;
+begin
+ UniqueArrays:=nil;
+ CountUniqueArrays:=0;
+ try
+  for ChannelIndex:=0 to fChannels.Count-1 do begin
+   Channel:=fChannels[ChannelIndex];
+   Count:=length(Channel.fInputTimeArray);
+   if Count>0 then begin
+    Hash:=TpvScene3D.TDataHashClass.Process(@Channel.fInputTimeArray[0],Count*SizeOf(TpvDouble));
+    Found:=false;
+    for UniqueIndex:=0 to CountUniqueArrays-1 do begin
+     if (UniqueArrays[UniqueIndex].Hash=Hash) and (UniqueArrays[UniqueIndex].Count=Count) then begin
+      OtherChannel:=fChannels[UniqueArrays[UniqueIndex].ChannelIndex];
+      if (pointer(OtherChannel.fInputTimeArray)=pointer(Channel.fInputTimeArray)) or
+         CompareMem(@OtherChannel.fInputTimeArray[0],@Channel.fInputTimeArray[0],Count*SizeOf(TpvDouble)) then begin
+       Channel.fInputTimeArray:=OtherChannel.fInputTimeArray;
+       Found:=true;
+       break;
+      end;
+     end;
+    end;
+    if not Found then begin
+     if length(UniqueArrays)<=CountUniqueArrays then begin
+      SetLength(UniqueArrays,(CountUniqueArrays+1)*2);
+     end;
+     UniqueArrays[CountUniqueArrays].Hash:=Hash;
+     UniqueArrays[CountUniqueArrays].Count:=Count;
+     UniqueArrays[CountUniqueArrays].ChannelIndex:=ChannelIndex;
+     inc(CountUniqueArrays);
+    end;
+   end;
+  end;
+ finally
+  UniqueArrays:=nil;
+ end;
+end;
+
 procedure TpvScene3D.TGroup.TAnimation.LoadFromStream(const aStream:TStream);
 var StreamIO:TpvStreamIO;
     Index,Count:TpvSizeInt;
@@ -15891,6 +15950,8 @@ begin
 
   // Older POCA-generated caches can contain keyframes but uninitialized animation bounds.
   Finish;
+
+  ShareInputTimeArrays;
 
  finally
   FreeAndNil(StreamIO);
@@ -21023,6 +21084,7 @@ begin
      try
       for Index:=0 to fAnimations.Count-1 do begin
        Animation:=fAnimations[Index];
+       Animation.ShareInputTimeArrays;
        for ChannelIndex:=0 to Animation.fChannels.Count-1 do begin
         Channel:=Animation.fChannels[ChannelIndex];
 {$ifdef Scene3DPrecomputedRotationSlerp}
@@ -31181,7 +31243,9 @@ begin
 
     KeyDelta:=AnimationChannel.fInputTimeArray[TimeIndices[1]]-AnimationChannel.fInputTimeArray[TimeIndices[0]];
 
-    if SameValue(TimeIndices[0],TimeIndices[1]) then begin
+    // Plain integer comparison, a SameValue on the indices would go through Single with a relative tolerance and
+    // become true for neighbouring keys from about index 10000 on, dropping the interpolation there
+    if TimeIndices[0]=TimeIndices[1] then begin
      Factor:=0.0;
     end else begin
      Factor:=(Time-AnimationChannel.fInputTimeArray[TimeIndices[0]])/KeyDelta;
