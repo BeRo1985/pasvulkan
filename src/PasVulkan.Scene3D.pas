@@ -105,6 +105,21 @@ unit PasVulkan.Scene3D;
 // rotation channels, bit-identical to TpvQuaternion.Slerp.
 {$define Scene3DPrecomputedRotationSlerp}
 
+// The animations of an instance with many animated channels are evaluated in parallel jobs, after their node overwrite
+// slots were taken one after another in the same order as before, see TInstance.UpdateAnimationAndOverwrites. Exact,
+// but off by default: inside the directed acyclic graph step the workers are mostly busy with other instances, so the
+// jobs start late, and the node pass afterwards reads the overwrites from the caches of other cores. Measured in Seeds
+// with the player character (one animation, 1539 channels in five jobs) only 0.04 ms less on its instance update.
+{-$define Scene3DParallelAnimations}
+
+// Diagnostics: after the parallel evaluation of the animations of an instance, its node overwrites are evaluated once
+// more one animation after another as without Scene3DParallelAnimations and every difference is logged. Off by default.
+{-$define ParallelAnimationsVerify}
+
+// Diagnostics: logs per instance with at least 256 nodes every 600th update the active animations, whether they have
+// slot targets and their channel counts. Off by default.
+{-$define ParallelAnimationsStats}
+
 // Diagnostics: TInstance.UpdateNodeBounds additionally runs the full node traversal after the precomputed bounding box
 // lists and logs every instance whose node boxes or filled flags differ in any byte. Off by default.
 {-$define BoundingBoxListsVerify}
@@ -432,6 +447,23 @@ type EpvScene3D=class(Exception);
             end;
             PNodeProcessInfo=^TNodeProcessInfo;
             TNodeProcessInfos=array of TNodeProcessInfo;
+            // A node overwrite slot that an animation takes in an update, see TGroup.TAnimation.CollectSlotTargets
+            TAnimationSlotTarget=record
+             InstanceChannelIndex:TpvSizeInt;
+             NodeIndex:TpvSizeInt;
+             Properties:TpvUInt32; // the overwrite flags its channels set, see AnimationSlotTargetProperty*
+            end;
+            PAnimationSlotTarget=^TAnimationSlotTarget;
+            TAnimationSlotTargets=array of TAnimationSlotTarget;
+            // A range of channels of an animation, evaluated by one parallel job, see
+            // TGroup.TInstance.UpdateAnimationAndOverwrites
+            TAnimationWorkItem=record
+             AnimationIndex:TpvSizeInt;
+             FirstChannelIndex:TpvSizeInt;
+             LastChannelIndex:TpvSizeInt;
+            end;
+            PAnimationWorkItem=^TAnimationWorkItem;
+            TAnimationWorkItems=array of TAnimationWorkItem;
             TUInt32DynamicArray=TpvDynamicArray<TpvUInt32>;
             PUInt32DynamicArray=^TUInt32DynamicArray;
             TInt64DynamicArray=TpvDynamicArray<TpvInt64>;
@@ -2703,12 +2735,23 @@ type EpvScene3D=class(Exception);
                      // Created by a POCA script of the model (Group.createAnimation), so that a hot reload of the
                      // scripts may replace its channels, see TpvScene3D.TGroup.RequestPOCAScriptsReload
                      fCreatedByScript:Boolean;
+{$ifdef Scene3DParallelAnimations}
+                     // The node overwrite slots the channels of this animation take in an update, in the order they
+                     // take them, see CollectSlotTargets
+                     fSlotTargets:TpvScene3D.TAnimationSlotTargets;
+                     fSlotTargetsCountChannels:TpvSizeInt;
+                     fSlotTargetsValid:Boolean;
+                     fSlotTargetsRangeSplittable:Boolean;
+{$endif}
                     public
                      constructor Create(const aGroup:TGroup;const aIndex:TpvSizeInt=-1); reintroduce;
                      destructor Destroy; override;
                      function CreateChannel(const aName:TpvUTF8String=''):TpvScene3D.TGroup.TAnimation.TChannel;
                      procedure Finish;
                      procedure ShareInputTimeArrays;
+{$ifdef Scene3DParallelAnimations}
+                     procedure CollectSlotTargets(const aCountNodes:TpvSizeInt);
+{$endif}
                      procedure LoadFromStream(const aStream:TStream);
                      procedure SaveToStream(const aStream:TStream);
                      procedure AssignFromGLTF(const aSourceDocument:TPasGLTF.TDocument;const aSourceAnimation:TPasGLTF.TAnimation);
@@ -3766,6 +3809,14 @@ type EpvScene3D=class(Exception);
                      fDirectedAcyclicGraphInputDependencies:TInstances;
                      fDirectedAcyclicGraphOutputDependencies:TInstances;
                      fDirectedAcyclicGraphPasMPJobs:TPPasMPJobs;
+{$ifdef Scene3DParallelAnimations}
+                     // The channel ranges of the animations, whose node overwrite slots are taken already and which
+                     // are evaluated in parallel, see UpdateAnimationAndOverwrites
+                     fParallelAnimationWorkItems:TpvScene3D.TAnimationWorkItems;
+{$ifdef ParallelAnimationsStats}
+                     fParallelAnimationsStatsCounter:TpvSizeInt;
+{$endif}
+{$endif}
                      fRemainingDirectedAcyclicGraphInputDependencies:TPasMPInt32;
                      // Scheduling of the graph step, see ProcessDirectedAcyclicGraph: whether the instance is in the
                      // leaf list of the current graph, the step frame in which it is started ahead as an expensive
@@ -3974,7 +4025,14 @@ type EpvScene3D=class(Exception);
                      procedure ResetMaterials(const aResetOverwrites:Boolean);
                      procedure ResetNodes(const aResetOverwrites:Boolean);
                      procedure ProcessBaseOverwrite(const aFactor:TPasGLTFFloat);
-                     procedure ProcessAnimation(const aAnimationIndex:TpvSizeInt;const aAnimationTime:TpvDouble;const aFactor:TpvFloat);
+                     procedure ProcessAnimation(const aAnimationIndex:TpvSizeInt;const aAnimationTime:TpvDouble;const aFactor:TpvFloat;const aSlotsReserved:Boolean=false;const aFirstChannelIndex:TpvSizeInt=0;const aLastChannelIndex:TpvSizeInt=High(TpvSizeInt);const aDefaultChannels:Boolean=true);
+{$ifdef Scene3DParallelAnimations}
+                     function ReserveAnimationSlots(const aAnimationIndex:TpvSizeInt;const aFactor:TpvFloat):Boolean;
+                     procedure ProcessParallelAnimationsParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
+{$ifdef ParallelAnimationsVerify}
+                     procedure VerifyParallelAnimations(const aWeightOverFactor:TpvDouble);
+{$endif}
+{$endif}
                      procedure ProcessNode(const aInFlightFrameIndex:TpvSizeInt;const aNodeIndex:TpvSizeInt;const aMatrix:TpvMatrix4x4;aDirty,aMatrixDirty:boolean;const aParentVisible:boolean);
                      function SelectNodeLODLevel(const aNode:TpvScene3D.TGroup.TNode;const aBoundingSphere:TpvSphere;out aScreenCoverage:TpvFloat):TpvInt32;
                      procedure ProcessSkins(const aInFlightFrameIndex:TpvSizeInt);
@@ -4311,6 +4369,9 @@ type EpvScene3D=class(Exception);
               procedure CollectUsedVisibleDrawNodes;
               procedure CollectMeshNodeIndices;
               procedure CollectNodeProcessInfos;
+{$ifdef Scene3DParallelAnimations}
+              procedure CollectAnimationSlotTargets;
+{$endif}
               procedure CollectSceneBoundingBoxNodeLists;
               procedure CollectMaterials;
               procedure CollectNodeUsedJoints;
@@ -15937,6 +15998,138 @@ begin
  end;
 end;
 
+{$ifdef Scene3DParallelAnimations}
+// The node overwrite properties, which the channels of an animation set in a slot, see
+// TpvScene3D.TAnimationSlotTarget.Properties
+const AnimationSlotTargetPropertyTranslation=TpvUInt32(1) shl 0;
+      AnimationSlotTargetPropertyScale=TpvUInt32(1) shl 1;
+      AnimationSlotTargetPropertyRotation=TpvUInt32(1) shl 2;
+      AnimationSlotTargetPropertyWeights=TpvUInt32(1) shl 3;
+      AnimationSlotTargetPropertyVisibility=TpvUInt32(1) shl 4;
+
+procedure TpvScene3D.TGroup.TAnimation.CollectSlotTargets(const aCountNodes:TpvSizeInt);
+const NodeTargets:TpvScene3D.TGroup.TAnimation.TChannel.TTargetSet=
+       [
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Translation,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Rotation,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Scale,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Weights,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeTranslation,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeRotation,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeScale,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeWeights,
+        TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeExtensionsKHRNodeVisibilityVisible
+       ];
+var ChannelIndex,MaxInstanceChannelIndex,Count,SlotTargetIndex:TpvSizeInt;
+    Channel:TpvScene3D.TGroup.TAnimation.TChannel;
+    SlotTargetIndices:array of TpvSizeInt;
+    Valid:Boolean;
+    Properties:TpvUInt32;
+begin
+
+ // The node overwrite slots, which the channel loop of TInstance.ProcessAnimation takes for this animation, in the
+ // order it takes them: a slot per instance channel index at the first channel that reaches the slot allocation
+ // there. With these, the slots of all animations of an instance can be taken beforehand in the same order, after
+ // which the channels can be evaluated independently from each other, see TInstance.UpdateAnimationAndOverwrites.
+ // Per slot also the overwrite flags, which its channels set (see AnimationSlotTargetProperty*), and whether no
+ // property of a slot is set by more than one channel, as only then the channels can be split into ranges, which
+ // are evaluated in parallel. Only for animations, whose channels target nothing but nodes, and not for those of
+ // scripts, whose channels and keys can change at any time.
+
+ fSlotTargets:=nil;
+ fSlotTargetsCountChannels:=fChannels.Count;
+ fSlotTargetsValid:=false;
+ fSlotTargetsRangeSplittable:=false;
+
+ Valid:=not fCreatedByScript;
+
+ MaxInstanceChannelIndex:=-1;
+ if Valid then begin
+  for ChannelIndex:=0 to fChannels.Count-1 do begin
+   Channel:=fChannels.RawItems[ChannelIndex];
+   // The same conditions, under which ProcessAnimation gets to the slot allocation
+   if (Channel.fTargetInstanceIndex>=0) and
+      (Channel.fTargetIndex>=0) and
+      (length(Channel.fInputTimeArray)>0) then begin
+    if Channel.fTarget in NodeTargets then begin
+     MaxInstanceChannelIndex:=Max(MaxInstanceChannelIndex,Channel.fTargetInstanceIndex);
+    end else begin
+{$ifdef ParallelAnimationsStats}
+     pvApplication.Log(LOG_INFO,'TpvScene3D.TGroup.TAnimation.CollectSlotTargets','"'+fGroup.FileName+'" animation "'+fName+'": channel '+IntToStr(ChannelIndex)+' of '+IntToStr(fChannels.Count)+' has target '+IntToStr(ord(Channel.fTarget))+' (index '+IntToStr(Channel.fTargetIndex)+')');
+{$endif}
+     Valid:=false;
+     break;
+    end;
+   end;
+  end;
+ end;
+
+ if Valid then begin
+  SlotTargetIndices:=nil;
+  try
+   SetLength(SlotTargetIndices,MaxInstanceChannelIndex+1);
+   for ChannelIndex:=0 to length(SlotTargetIndices)-1 do begin
+    SlotTargetIndices[ChannelIndex]:=-1;
+   end;
+   fSlotTargetsRangeSplittable:=true;
+   Count:=0;
+   for ChannelIndex:=0 to fChannels.Count-1 do begin
+    Channel:=fChannels.RawItems[ChannelIndex];
+    if (Channel.fTargetInstanceIndex>=0) and
+       (Channel.fTargetIndex>=0) and
+       (length(Channel.fInputTimeArray)>0) and
+       (Channel.fTargetIndex<aCountNodes) then begin
+     SlotTargetIndex:=SlotTargetIndices[Channel.fTargetInstanceIndex];
+     if SlotTargetIndex<0 then begin
+      SlotTargetIndex:=Count;
+      inc(Count);
+      SlotTargetIndices[Channel.fTargetInstanceIndex]:=SlotTargetIndex;
+      if SlotTargetIndex>=length(fSlotTargets) then begin
+       SetLength(fSlotTargets,(SlotTargetIndex+1)*2);
+      end;
+      fSlotTargets[SlotTargetIndex].InstanceChannelIndex:=Channel.fTargetInstanceIndex;
+      fSlotTargets[SlotTargetIndex].NodeIndex:=Channel.fTargetIndex;
+      fSlotTargets[SlotTargetIndex].Properties:=0;
+     end;
+     case Channel.fTarget of
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Translation,
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeTranslation:begin
+       Properties:=AnimationSlotTargetPropertyTranslation;
+      end;
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Scale,
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeScale:begin
+       Properties:=AnimationSlotTargetPropertyScale;
+      end;
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Rotation,
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeRotation:begin
+       Properties:=AnimationSlotTargetPropertyRotation;
+      end;
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Weights,
+      TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeWeights:begin
+       Properties:=AnimationSlotTargetPropertyWeights;
+      end;
+      else begin
+       // PointerNodeExtensionsKHRNodeVisibilityVisible, the only other target in NodeTargets
+       Properties:=AnimationSlotTargetPropertyVisibility;
+      end;
+     end;
+     if (fSlotTargets[SlotTargetIndex].Properties and Properties)<>0 then begin
+      // Two channels for the same property of a slot, the later one wins, so their order has to stay
+      fSlotTargetsRangeSplittable:=false;
+     end;
+     fSlotTargets[SlotTargetIndex].Properties:=fSlotTargets[SlotTargetIndex].Properties or Properties;
+    end;
+   end;
+   SetLength(fSlotTargets,Count);
+   fSlotTargetsValid:=true;
+  finally
+   SlotTargetIndices:=nil;
+  end;
+ end;
+
+end;
+{$endif}
+
 procedure TpvScene3D.TGroup.TAnimation.LoadFromStream(const aStream:TStream);
 var StreamIO:TpvStreamIO;
     Index,Count:TpvSizeInt;
@@ -21506,6 +21699,9 @@ begin
  if MaterialChannelsNeedModelReload then begin
   pvApplication.Log(LOG_INFO,'TpvScene3D.TGroup.PostProcessAnimations','Warning: "'+FileName+'": animation channels of reloaded POCA scripts that target materials which weren''t animated at loading stay inactive until the model is loaded again');
  end;
+{$ifdef Scene3DParallelAnimations}
+ CollectAnimationSlotTargets;
+{$endif}
 end;
 
 procedure TpvScene3D.TGroup.MarkAnimatedElements;
@@ -21723,6 +21919,16 @@ begin
   end;
  end;
 end;
+
+{$ifdef Scene3DParallelAnimations}
+procedure TpvScene3D.TGroup.CollectAnimationSlotTargets;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to fAnimations.Count-1 do begin
+  fAnimations.RawItems[Index].CollectSlotTargets(fNodes.Count);
+ end;
+end;
+{$endif}
 
 procedure TpvScene3D.TGroup.CollectSceneBoundingBoxNodeLists;
 var Scene:TpvScene3D.TGroup.TScene;
@@ -31003,7 +31209,7 @@ begin
  end;
 end;
 
-procedure TpvScene3D.TGroup.TInstance.ProcessAnimation(const aAnimationIndex:TpvSizeInt;const aAnimationTime:TpvDouble;const aFactor:TpvFloat);
+procedure TpvScene3D.TGroup.TInstance.ProcessAnimation(const aAnimationIndex:TpvSizeInt;const aAnimationTime:TpvDouble;const aFactor:TpvFloat;const aSlotsReserved:Boolean;const aFirstChannelIndex:TpvSizeInt;const aLastChannelIndex:TpvSizeInt;const aDefaultChannels:Boolean);
  procedure ProcessScalar(out aScalar:TpvFloat;
                          const aAnimationChannel:TpvScene3D.TGroup.TAnimation.TChannel;
                          const aTimeIndex0:TpvSizeInt;
@@ -31183,7 +31389,10 @@ procedure TpvScene3D.TGroup.TInstance.ProcessAnimation(const aAnimationIndex:Tpv
      InvFactor,SqrFactor,CubeFactor:TpvDouble;
  begin
   CountWeights:=length(aNode.fWorkWeights);
-  Include(aNodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Weights);
+  // With reserved slots the flags are set already, see the node channel targets below
+  if not aSlotsReserved then begin
+   Include(aNodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Weights);
+  end;
   case aAnimationChannel.fInterpolation of
    TpvScene3D.TGroup.TAnimation.TChannel.TInterpolation.Linear:begin
     InvFactor:=1.0-aFactor;
@@ -31279,13 +31488,16 @@ begin
  end else begin
   CountInstanceChannels:=Animation.fChannels.Count;
  end;
- if length(InstanceAnimation.fChannelOverwrites)>0 then begin
+ // With aSlotsReserved, ReserveAnimationSlots has taken all node overwrite slots of this animation already and
+ // filled in their indices, so that the slot allocations below find them taken and only use them
+ if (not aSlotsReserved) and (length(InstanceAnimation.fChannelOverwrites)>0) then begin
   FillChar(InstanceAnimation.fChannelOverwrites[0],length(InstanceAnimation.fChannelOverwrites)*SizeOf(TpvScene3D.TGroup.TInstance.TAnimation.TChannelOverwrite),$ff);
  end;
 
  CountInstanceChannels:=0;
 
- for ChannelIndex:=0 to Animation.fChannels.Count-1 do begin
+ // A range of the channels (see ProcessParallelAnimationsParallelForJob), all of them by default
+ for ChannelIndex:=Max(aFirstChannelIndex,0) to Min(aLastChannelIndex,Animation.fChannels.Count-1) do begin
 
 {$ifdef Scene3DAnimationPrefetch}
   // Staged prefetching for the channels ahead, as profiling showed this loop to be bound by cache misses on
@@ -31541,12 +31753,18 @@ begin
             case AnimationChannel.fTarget of
              TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Translation,
              TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeTranslation:begin
-              Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Translation);
+              // With reserved slots ReserveAnimationSlots has set the flags already, so that channel ranges of the
+              // same slot in different jobs don't modify the same flags at the same time
+              if not aSlotsReserved then begin
+               Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Translation);
+              end;
               NodeOverwrite^.Translation:=Vector3;
              end;
              TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Scale,
              TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeScale:begin
-              Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Scale);
+              if not aSlotsReserved then begin
+               Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Scale);
+              end;
               NodeOverwrite^.Scale:=Vector3;
              end;
              else begin
@@ -31559,7 +31777,9 @@ begin
             case AnimationChannel.fTarget of
              TpvScene3D.TGroup.TAnimation.TChannel.TTarget.Rotation,
              TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeRotation:begin
-              Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Rotation);
+              if not aSlotsReserved then begin
+               Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Rotation);
+              end;
               NodeOverwrite^.Rotation.Vector:=Vector4;
              end;
              else begin
@@ -31572,7 +31792,9 @@ begin
            end;
            TpvScene3D.TGroup.TAnimation.TChannel.TTarget.PointerNodeExtensionsKHRNodeVisibilityVisible:begin
             ProcessScalar(Scalar,AnimationChannel,TimeIndices[0],TimeIndices[1],KeyDelta,Factor);
-            Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Visibility);
+            if not aSlotsReserved then begin
+             Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Visibility);
+            end;
             NodeOverwrite^.Visible:=Scalar>=0.5;
            end;
            else begin
@@ -32221,7 +32443,7 @@ begin
 
  end;
 
- if InstanceAnimation.fComplete then begin
+ if aDefaultChannels and InstanceAnimation.fComplete then begin
 
   for ChannelIndex:=0 to Animation.fDefaultChannels.Count-1 do begin
 
@@ -32768,6 +32990,173 @@ begin
  end;
 
 end;
+
+{$ifdef Scene3DParallelAnimations}
+function TpvScene3D.TGroup.TInstance.ReserveAnimationSlots(const aAnimationIndex:TpvSizeInt;const aFactor:TpvFloat):Boolean;
+var Index,Count:TpvSizeInt;
+    Animation:TpvScene3D.TGroup.TAnimation;
+    InstanceAnimation:TpvScene3D.TGroup.TInstance.TAnimation;
+    SlotTarget:TpvScene3D.PAnimationSlotTarget;
+    InstanceAnimationChannelOverwrite:TpvScene3D.TGroup.TInstance.TAnimation.PChannelOverwrite;
+    Node:TpvScene3D.TGroup.TInstance.TNode;
+    NodeOverwrite:TpvScene3D.TGroup.TInstance.TNode.PNodeOverwrite;
+begin
+ // Takes the node overwrite slots of an animation exactly as ProcessAnimation would take them, in the same order and
+ // with the same initialization, see TGroup.TAnimation.CollectSlotTargets. Afterwards ProcessAnimation with
+ // aSlotsReserved only writes into these slots, which no other animation touches, so that the animations of an
+ // instance can be evaluated in parallel then.
+ Animation:=fGroup.fAnimations.RawItems[aAnimationIndex];
+ result:=Animation.fSlotTargetsValid and
+         (Animation.fSlotTargetsCountChannels=Animation.fChannels.Count) and
+         (aFactor>=-0.5);
+ if result then begin
+  InstanceAnimation:=fAnimations[aAnimationIndex+1];
+  if length(InstanceAnimation.fChannelOverwrites)>0 then begin
+   FillChar(InstanceAnimation.fChannelOverwrites[0],length(InstanceAnimation.fChannelOverwrites)*SizeOf(TpvScene3D.TGroup.TInstance.TAnimation.TChannelOverwrite),$ff);
+  end;
+  Count:=length(Animation.fSlotTargets);
+  for Index:=0 to Count-1 do begin
+   SlotTarget:=@Animation.fSlotTargets[Index];
+   if SlotTarget^.InstanceChannelIndex<length(InstanceAnimation.fChannelOverwrites) then begin
+    InstanceAnimationChannelOverwrite:=@InstanceAnimation.fChannelOverwrites[SlotTarget^.InstanceChannelIndex];
+    if InstanceAnimationChannelOverwrite^<0 then begin
+     Node:=fNodes.RawItems[SlotTarget^.NodeIndex];
+     if Node.fCountOverwrites<length(Node.fOverwrites) then begin
+      InstanceAnimationChannelOverwrite^:=Node.fCountOverwrites;
+      inc(Node.fCountOverwrites);
+      NodeOverwrite:=@Node.fOverwrites[InstanceAnimationChannelOverwrite^];
+      NodeOverwrite^.Flags:=[];
+      if InstanceAnimation.fAdditive then begin
+       Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Additive);
+      end;
+      // The flags, which the channels of this slot would add one after another, all at once now, so that
+      // ProcessAnimation with aSlotsReserved doesn't need to touch them
+      if (SlotTarget^.Properties and AnimationSlotTargetPropertyTranslation)<>0 then begin
+       Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Translation);
+      end;
+      if (SlotTarget^.Properties and AnimationSlotTargetPropertyScale)<>0 then begin
+       Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Scale);
+      end;
+      if (SlotTarget^.Properties and AnimationSlotTargetPropertyRotation)<>0 then begin
+       Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Rotation);
+      end;
+      if (SlotTarget^.Properties and AnimationSlotTargetPropertyWeights)<>0 then begin
+       Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Weights);
+      end;
+      if (SlotTarget^.Properties and AnimationSlotTargetPropertyVisibility)<>0 then begin
+       Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Visibility);
+      end;
+      NodeOverwrite^.Factor:=Max(aFactor,0.0);
+     end;
+    end;
+   end;
+  end;
+ end;
+end;
+
+procedure TpvScene3D.TGroup.TInstance.ProcessParallelAnimationsParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
+var Index:TpvSizeInt;
+    WorkItem:TpvScene3D.PAnimationWorkItem;
+    InstanceAnimation:TpvScene3D.TGroup.TInstance.TAnimation;
+begin
+ for Index:=aFromIndex to aToIndex do begin
+  WorkItem:=@fParallelAnimationWorkItems[Index];
+  InstanceAnimation:=fAnimations[WorkItem^.AnimationIndex+1];
+  ProcessAnimation(WorkItem^.AnimationIndex,
+                   InstanceAnimation.fTime,
+                   InstanceAnimation.fFactor,
+                   true,
+                   WorkItem^.FirstChannelIndex,
+                   WorkItem^.LastChannelIndex,
+                   false);
+ end;
+end;
+
+{$ifdef ParallelAnimationsVerify}
+var ParallelAnimationsVerifyChecks:TPasMPInt32=0;
+    ParallelAnimationsVerifyMismatches:TPasMPInt32=0;
+
+procedure TpvScene3D.TGroup.TInstance.VerifyParallelAnimations(const aWeightOverFactor:TpvDouble);
+type TSnapshotItem=record
+      Count:TpvSizeInt;
+      Overwrites:TpvScene3D.TGroup.TInstance.TNode.TNodeOverwrites;
+     end;
+var NodeIndex,SlotIndex,Index,Checks,Mismatches:TpvSizeInt;
+    Snapshot:array of TSnapshotItem;
+    InstanceNode:TpvScene3D.TGroup.TInstance.TNode;
+    Animation:TpvScene3D.TGroup.TInstance.TAnimation;
+    A,B:TpvScene3D.TGroup.TInstance.TNode.PNodeOverwrite;
+    Mismatch:Boolean;
+begin
+ Snapshot:=nil;
+ try
+  SetLength(Snapshot,fNodes.Count);
+  for NodeIndex:=0 to fNodes.Count-1 do begin
+   InstanceNode:=fNodes.RawItems[NodeIndex];
+   Snapshot[NodeIndex].Count:=InstanceNode.fCountOverwrites;
+   SetLength(Snapshot[NodeIndex].Overwrites,InstanceNode.fCountOverwrites);
+   for SlotIndex:=0 to InstanceNode.fCountOverwrites-1 do begin
+    Snapshot[NodeIndex].Overwrites[SlotIndex]:=InstanceNode.fOverwrites[SlotIndex];
+    Snapshot[NodeIndex].Overwrites[SlotIndex].Weights:=Copy(InstanceNode.fOverwrites[SlotIndex].Weights);
+   end;
+  end;
+  // The reference, the same steps as in UpdateAnimationAndOverwrites without Scene3DParallelAnimations
+  ResetLights(true);
+  ResetCameras(true);
+  ResetMaterials(true);
+  ResetNodes(true);
+  if length(fAnimations)>0 then begin
+   Animation:=fAnimations[0];
+   if Animation.fFactor>0.0 then begin
+    ProcessBaseOverwrite(Animation.fFactor);
+   end;
+  end;
+  for Index:=0 to length(fAnimations)-2 do begin
+   Animation:=fAnimations[Index+1];
+   if (Animation.fFactor>0.0) and ((Animation.fFactor*aWeightOverFactor)>1e-3) then begin
+    ProcessAnimation(Index,Animation.fTime,Animation.fFactor);
+   end;
+  end;
+  Mismatch:=false;
+  for NodeIndex:=0 to fNodes.Count-1 do begin
+   InstanceNode:=fNodes.RawItems[NodeIndex];
+   if InstanceNode.fCountOverwrites<>Snapshot[NodeIndex].Count then begin
+    Mismatch:=true;
+   end else begin
+    for SlotIndex:=0 to InstanceNode.fCountOverwrites-1 do begin
+     A:=@Snapshot[NodeIndex].Overwrites[SlotIndex];
+     B:=@InstanceNode.fOverwrites[SlotIndex];
+     if (not CompareMem(@A^.Flags,@B^.Flags,SizeOf(A^.Flags))) or
+        (not CompareMem(@A^.Translation,@B^.Translation,SizeOf(A^.Translation))) or
+        (not CompareMem(@A^.Rotation,@B^.Rotation,SizeOf(A^.Rotation))) or
+        (not CompareMem(@A^.Scale,@B^.Scale,SizeOf(A^.Scale))) or
+        (A^.Visible<>B^.Visible) or
+        (not CompareMem(@A^.Factor,@B^.Factor,SizeOf(A^.Factor))) or
+        (length(A^.Weights)<>length(B^.Weights)) or
+        ((length(A^.Weights)>0) and not CompareMem(@A^.Weights[0],@B^.Weights[0],length(A^.Weights)*SizeOf(TpvFloat))) then begin
+      Mismatch:=true;
+      break;
+     end;
+    end;
+   end;
+   if Mismatch then begin
+    Mismatches:=TPasMPInterlocked.Increment(ParallelAnimationsVerifyMismatches);
+    if Mismatches<=20 then begin
+     pvApplication.Log(LOG_INFO,'TpvScene3D.TGroup.TInstance.VerifyParallelAnimations','Mismatch in "'+fGroup.FileName+'" at node '+IntToStr(NodeIndex));
+    end;
+    break;
+   end;
+  end;
+  Checks:=TPasMPInterlocked.Increment(ParallelAnimationsVerifyChecks);
+  if (Checks mod 1000)=0 then begin
+   pvApplication.Log(LOG_INFO,'TpvScene3D.TGroup.TInstance.VerifyParallelAnimations',IntToStr(Checks)+' checks, '+IntToStr(TPasMPInterlocked.Read(ParallelAnimationsVerifyMismatches))+' mismatches');
+  end;
+ finally
+  Snapshot:=nil;
+ end;
+end;
+{$endif}
+{$endif}
 
 procedure TpvScene3D.TGroup.TInstance.ProcessNode(const aInFlightFrameIndex:TpvSizeInt;const aNodeIndex:TpvSizeInt;const aMatrix:TpvMatrix4x4;aDirty,aMatrixDirty:boolean;const aParentVisible:boolean);
 var Index,OtherIndex,RotationCounter:TpvSizeInt;
@@ -33826,10 +34215,21 @@ end;
 {$ifdef SplitInstanceUpdate}
 
 procedure TpvScene3D.TGroup.TInstance.UpdateAnimationAndOverwrites(const aInFlightFrameIndex:TpvSizeInt;const aScene:TpvScene3D.TGroup.TScene;const aInstanceUpdateDirtySkipped:Boolean);
+{$ifdef Scene3DParallelAnimations}
+const ParallelAnimationsMinimumChannels=512; // below this, the jobs cost more than they save
+      ParallelAnimationsRangeChannels=384; // channels per job
+{$endif}
 var Index:TpvSizeInt;
     WeightSum,WeightOverFactor:TpvDouble;
     Animation:TpvScene3D.TGroup.TInstance.TAnimation;
     ActiveAnimationProcessing:boolean;
+{$ifdef Scene3DParallelAnimations}
+    CountParallelAnimations,CountParallelChannels,CountWorkItems,CountRangeChannels,FirstChannelIndex:TpvSizeInt;
+    GroupAnimation:TpvScene3D.TGroup.TAnimation;
+{$ifdef ParallelAnimationsStats}
+    StatsText:TpvUTF8String;
+{$endif}
+{$endif}
 {$ifdef UpdateProfilingTimes}
     StartCPUTime,EndCPUTime:TpvHighResolutionTime;
 {$endif}
@@ -33908,12 +34308,116 @@ begin
    TPasMPInterlocked.Add(fSceneInstance.fInstanceTimeBaseOverwriteTicks,EndCPUTime-StartCPUTime);
    StartCPUTime:=EndCPUTime;
 {$endif}
+{$ifdef Scene3DParallelAnimations}
+   // Many animated channels in animations with precomputed slot targets: the node overwrite slots of their channels
+   // are taken first, one animation after another in the same order as without this, each followed by its default
+   // channels, which only take slots and set flags. The channels of these animations are evaluated in parallel jobs
+   // afterwards, in ranges where no property of a slot is set by more than one channel, so that every job writes only
+   // its own values. The other animations are evaluated completely right at their place in that order. So every slot
+   // gets the same index and content as one animation after another.
+   CountParallelAnimations:=0;
+   CountParallelChannels:=0;
+   CountWorkItems:=0;
+   for Index:=0 to Min(length(fAnimations)-1,fGroup.fAnimations.Count)-1 do begin
+    Animation:=fAnimations[Index+1];
+    if (Animation.fFactor>0.0) and ((Animation.fFactor*WeightOverFactor)>1e-3) then begin
+     GroupAnimation:=fGroup.fAnimations.RawItems[Index];
+     if GroupAnimation.fSlotTargetsValid then begin
+      inc(CountParallelAnimations);
+      inc(CountParallelChannels,GroupAnimation.fChannels.Count);
+      if GroupAnimation.fSlotTargetsRangeSplittable then begin
+       inc(CountWorkItems,Max(1,(GroupAnimation.fChannels.Count+(ParallelAnimationsRangeChannels-1)) div ParallelAnimationsRangeChannels));
+      end else begin
+       inc(CountWorkItems);
+      end;
+     end;
+    end;
+   end;
+{$ifdef ParallelAnimationsStats}
+   if fNodes.Count>=256 then begin
+    inc(fParallelAnimationsStatsCounter);
+    if (fParallelAnimationsStatsCounter mod 600)=1 then begin
+     StatsText:='';
+     for Index:=0 to Min(length(fAnimations)-1,fGroup.fAnimations.Count)-1 do begin
+      Animation:=fAnimations[Index+1];
+      if (Animation.fFactor>0.0) and ((Animation.fFactor*WeightOverFactor)>1e-3) then begin
+       GroupAnimation:=fGroup.fAnimations.RawItems[Index];
+       StatsText:=StatsText+' '+IntToStr(Index)+':'+GroupAnimation.fName+'(f='+FloatToStrF(Animation.fFactor,ffFixed,6,3)+',ch='+IntToStr(GroupAnimation.fChannels.Count)+',def='+IntToStr(GroupAnimation.fDefaultChannels.Count)+',slots='+IntToStr(length(GroupAnimation.fSlotTargets))+',valid='+IntToStr(ord(GroupAnimation.fSlotTargetsValid))+',script='+IntToStr(ord(GroupAnimation.fCreatedByScript))+')';
+      end;
+     end;
+     pvApplication.Log(LOG_INFO,'TpvScene3D.TGroup.TInstance.UpdateAnimationAndOverwrites','"'+fGroup.FileName+'" parallel='+IntToStr(CountParallelAnimations)+' channels='+IntToStr(CountParallelChannels)+' workitems='+IntToStr(CountWorkItems)+StatsText);
+    end;
+   end;
+{$endif}
+   if (CountWorkItems>=2) and (CountParallelChannels>=ParallelAnimationsMinimumChannels) then begin
+    if length(fParallelAnimationWorkItems)<CountWorkItems then begin
+     SetLength(fParallelAnimationWorkItems,CountWorkItems*2);
+    end;
+    CountWorkItems:=0;
+    for Index:=0 to length(fAnimations)-2 do begin
+     Animation:=fAnimations[Index+1];
+     if (Animation.fFactor>0.0) and ((Animation.fFactor*WeightOverFactor)>1e-3) then begin
+      if ReserveAnimationSlots(Index,Animation.fFactor) then begin
+       // Only the default channels now, the channels follow in the jobs
+       ProcessAnimation(Index,Animation.fTime,Animation.fFactor,true,0,-1,true);
+       GroupAnimation:=fGroup.fAnimations.RawItems[Index];
+       if GroupAnimation.fSlotTargetsRangeSplittable then begin
+        CountRangeChannels:=ParallelAnimationsRangeChannels;
+       end else begin
+        CountRangeChannels:=Max(1,GroupAnimation.fChannels.Count);
+       end;
+       FirstChannelIndex:=0;
+       repeat
+        if CountWorkItems>=length(fParallelAnimationWorkItems) then begin
+         SetLength(fParallelAnimationWorkItems,(CountWorkItems+1)*2);
+        end;
+        fParallelAnimationWorkItems[CountWorkItems].AnimationIndex:=Index;
+        fParallelAnimationWorkItems[CountWorkItems].FirstChannelIndex:=FirstChannelIndex;
+        fParallelAnimationWorkItems[CountWorkItems].LastChannelIndex:=Min(FirstChannelIndex+CountRangeChannels,GroupAnimation.fChannels.Count)-1;
+        inc(CountWorkItems);
+        inc(FirstChannelIndex,CountRangeChannels);
+       until FirstChannelIndex>=GroupAnimation.fChannels.Count;
+      end else begin
+       ProcessAnimation(Index,Animation.fTime,Animation.fFactor);
+      end;
+     end;
+    end;
+    if CountWorkItems=1 then begin
+     ProcessParallelAnimationsParallelForJob(nil,0,nil,0,0);
+    end else if CountWorkItems>1 then begin
+     fSceneInstance.fPasMPInstance.Invoke(fSceneInstance.fPasMPInstance.ParallelFor(nil,
+                                                                                    0,
+                                                                                    CountWorkItems-1,
+                                                                                    ProcessParallelAnimationsParallelForJob,
+                                                                                    1,
+                                                                                    PasMPDefaultDepth,
+                                                                                    nil,
+                                                                                    0,
+                                                                                    PasMPAreaMaskUpdate,
+                                                                                    PasMPAreaMaskRender,
+                                                                                    false));
+    end;
+{$ifdef ParallelAnimationsVerify}
+    if CountWorkItems>0 then begin
+     VerifyParallelAnimations(WeightOverFactor);
+    end;
+{$endif}
+   end else begin
+    for Index:=0 to length(fAnimations)-2 do begin
+     Animation:=fAnimations[Index+1];
+     if (Animation.fFactor>0.0) and ((Animation.fFactor*WeightOverFactor)>1e-3) then begin
+      ProcessAnimation(Index,Animation.fTime,Animation.fFactor);
+     end;
+    end;
+   end;
+{$else}
    for Index:=0 to length(fAnimations)-2 do begin
     Animation:=fAnimations[Index+1];
     if (Animation.fFactor>0.0) and ((Animation.fFactor*WeightOverFactor)>1e-3) then begin
      ProcessAnimation(Index,Animation.fTime,Animation.fFactor);
     end;
    end;
+{$endif}
 {$ifdef UpdateProfilingTimes}
    EndCPUTime:=pvApplication.HighResolutionTimer.GetTime;
    TPasMPInterlocked.Add(fSceneInstance.fInstanceTimeAnimationTicks,EndCPUTime-StartCPUTime);
