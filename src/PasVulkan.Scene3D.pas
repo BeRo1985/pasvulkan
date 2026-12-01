@@ -423,6 +423,15 @@ type EpvScene3D=class(Exception);
             PSizeIntDynamicArray=^TSizeIntDynamicArray;
             TSizeIntDynamicArrayList=TpvDynamicArrayList<TpvSizeInt>;
             TSizeIntDynamicArrayEx=array of TpvSizeInt;
+            // Per group node data, which ProcessNode needs for every node in every update, in one contiguous array
+            // instead of spread over the node object, its children list, the child node objects and its weights list
+            TNodeProcessInfo=record
+             FirstChild:TpvSizeInt;
+             CountChildren:TpvSizeInt;
+             CountWeights:TpvSizeInt;
+            end;
+            PNodeProcessInfo=^TNodeProcessInfo;
+            TNodeProcessInfos=array of TNodeProcessInfo;
             TUInt32DynamicArray=TpvDynamicArray<TpvUInt32>;
             PUInt32DynamicArray=^TUInt32DynamicArray;
             TInt64DynamicArray=TpvDynamicArray<TpvInt64>;
@@ -4229,6 +4238,8 @@ type EpvScene3D=class(Exception);
               fLightNameIndexHashMapLowerCase:TpvScene3D.TGroup.TNameIndexHashMap;
               fNodes:TpvScene3D.TGroup.TNodes;
               fMeshNodeIndices:TSizeIntDynamicArrayEx;
+              fNodeProcessInfos:TNodeProcessInfos;
+              fNodeProcessChildIndices:TSizeIntDynamicArrayEx;
               fNodeNameIndexHashMap:TpvScene3D.TGroup.TNameIndexHashMap;
               fNodeNameIndexHashMapLowerCase:TpvScene3D.TGroup.TNameIndexHashMap;
               fScenes:TpvScene3D.TGroup.TScenes;
@@ -4299,6 +4310,7 @@ type EpvScene3D=class(Exception);
               procedure CalculateBoundingBox;
               procedure CollectUsedVisibleDrawNodes;
               procedure CollectMeshNodeIndices;
+              procedure CollectNodeProcessInfos;
               procedure CollectSceneBoundingBoxNodeLists;
               procedure CollectMaterials;
               procedure CollectNodeUsedJoints;
@@ -21685,6 +21697,33 @@ begin
  end;
 end;
 
+procedure TpvScene3D.TGroup.CollectNodeProcessInfos;
+var Index,ChildIndex,Count:TpvSizeInt;
+    Node:TpvScene3D.TGroup.TNode;
+    Info:TpvScene3D.PNodeProcessInfo;
+begin
+ // Like the mesh node indices, this is built once the node hierarchy is final, the children and the morph target
+ // weights of the nodes don't change afterwards
+ Count:=0;
+ for Index:=0 to fNodes.Count-1 do begin
+  inc(Count,fNodes.RawItems[Index].fChildren.Count);
+ end;
+ SetLength(fNodeProcessInfos,fNodes.Count);
+ SetLength(fNodeProcessChildIndices,Count);
+ Count:=0;
+ for Index:=0 to fNodes.Count-1 do begin
+  Node:=fNodes.RawItems[Index];
+  Info:=@fNodeProcessInfos[Index];
+  Info^.FirstChild:=Count;
+  Info^.CountChildren:=Node.fChildren.Count;
+  Info^.CountWeights:=Node.fWeights.Count;
+  for ChildIndex:=0 to Node.fChildren.Count-1 do begin
+   fNodeProcessChildIndices[Count]:=Node.fChildren.RawItems[ChildIndex].fIndex;
+   inc(Count);
+  end;
+ end;
+end;
+
 procedure TpvScene3D.TGroup.CollectSceneBoundingBoxNodeLists;
 var Scene:TpvScene3D.TGroup.TScene;
 begin
@@ -22850,6 +22889,8 @@ begin
 
   CollectMeshNodeIndices;
 
+  CollectNodeProcessInfos;
+
   CollectSceneBoundingBoxNodeLists;
 
   CollectMaterials;
@@ -23951,6 +23992,8 @@ begin
 {CollectUsedVisibleDrawNodes;}
 
  CollectMeshNodeIndices;
+
+ CollectNodeProcessInfos;
 
  CollectSceneBoundingBoxNodeLists;
 
@@ -31227,7 +31270,7 @@ const NodeChannelTargets:TpvScene3D.TGroup.TAnimation.TChannel.TTargetSet=
 {$endif}
 begin
 
- Animation:=fGroup.fAnimations[aAnimationIndex];
+ Animation:=fGroup.fAnimations.RawItems[aAnimationIndex];
 
  InstanceAnimation:=fAnimations[aAnimationIndex+1];
 
@@ -31280,7 +31323,7 @@ begin
   end;
 {$endif}
 
-  AnimationChannel:=Animation.fChannels[ChannelIndex];
+  AnimationChannel:=Animation.fChannels.RawItems[ChannelIndex];
 
   if (AnimationChannel.fTargetInstanceIndex>=0) and
      (AnimationChannel.fTargetIndex>=0) and
@@ -32746,6 +32789,8 @@ var Index,OtherIndex,RotationCounter:TpvSizeInt;
     LODLevel:TpvInt32;
     LODNodeIndex:TpvSizeInt;
     PrevFrameIndex:TpvSizeInt;
+    NodeProcessInfo:TpvScene3D.PNodeProcessInfo;
+    CountWeights,FirstChild,CountChildren:TpvSizeInt;
  procedure AddRotation(const aRotation:TpvQuaternion;const aFactor:TpvDouble;const aAdditive:Boolean);
  begin
   if not IsZero(aFactor) then begin
@@ -32787,7 +32832,16 @@ var Index,OtherIndex,RotationCounter:TpvSizeInt;
 begin
  //SkinUsed:=false;
  InstanceNode:=fNodes.RawItems[aNodeIndex];
- Node:=fGroup.fNodes[aNodeIndex];
+ Node:=fGroup.fNodes.RawItems[aNodeIndex];
+ // The children and the weight count from the contiguous per group array (see CollectNodeProcessInfos), which
+ // saves the cache misses on the children list, the child node objects and the weights list of every node
+ if aNodeIndex<length(fGroup.fNodeProcessInfos) then begin
+  NodeProcessInfo:=@fGroup.fNodeProcessInfos[aNodeIndex];
+  CountWeights:=NodeProcessInfo^.CountWeights;
+ end else begin
+  NodeProcessInfo:=nil;
+  CountWeights:=Node.fWeights.Count;
+ end;
 {$ifdef Scene3DAnimationPrefetch}
  // Profiling showed this to be bound by cache misses on the per node objects, so the group nodes of the
  // children are already requested now, while this node is being worked on, and their instance nodes right
@@ -32938,16 +32992,16 @@ begin
    end;
    if WeightsFactorSum>0.0 then begin
     Factor:=1.0/WeightsFactorSum;
-    for Index:=0 to Min(length(InstanceNode.fWorkWeights),Node.fWeights.Count)-1 do begin
+    for Index:=0 to Min(length(InstanceNode.fWorkWeights),CountWeights)-1 do begin
      InstanceNode.fWorkWeights[Index]:=(InstanceNode.fOverwriteWeightsSum[Index]*Factor)+InstanceNode.fOverwriteWeightsAdditiveSum[Index];
     end;
    end else begin
     if FirstWeights then begin
-     for Index:=0 to Min(length(InstanceNode.fWorkWeights),Node.fWeights.Count)-1 do begin
+     for Index:=0 to Min(length(InstanceNode.fWorkWeights),CountWeights)-1 do begin
       InstanceNode.fWorkWeights[Index]:=Node.fWeights.Items[Index];
      end;
     end else begin
-     for Index:=0 to Min(length(InstanceNode.fWorkWeights),Node.fWeights.Count)-1 do begin
+     for Index:=0 to Min(length(InstanceNode.fWorkWeights),CountWeights)-1 do begin
       InstanceNode.fWorkWeights[Index]:=Node.fWeights.Items[Index]+InstanceNode.fOverwriteWeightsAdditiveSum[Index];
      end;
     end;
@@ -32970,7 +33024,7 @@ begin
    Matrix.RawComponents[3,1]:=Translation.y;
    Matrix.RawComponents[3,2]:=Translation.z;
   end else begin
-   for Index:=0 to Min(length(InstanceNode.fWorkWeights),Node.fWeights.Count)-1 do begin
+   for Index:=0 to Min(length(InstanceNode.fWorkWeights),CountWeights)-1 do begin
     InstanceNode.fWorkWeights[Index]:=Node.fWeights.Items[Index];
    end;
    Matrix:=Node.fDefaultTRSMatrix;
@@ -33000,7 +33054,7 @@ begin
   // Default transform: only the parent matrix can make a difference here, or a work matrix which wasn't
   // built from the current default local matrix (initial state, previously overwritten or modified by
   // OnNodeMatrixPre/Post callbacks, or changed node defaults)
-  for Index:=0 to Min(length(InstanceNode.fWorkWeights),Node.fWeights.Count)-1 do begin
+  for Index:=0 to Min(length(InstanceNode.fWorkWeights),CountWeights)-1 do begin
    InstanceNode.fWorkWeights[Index]:=Node.fWeights.Items[Index];
   end;
   Matrix:=Node.fDefaultLocalMatrix*aMatrix;
@@ -33014,7 +33068,7 @@ begin
   // Fast path: parent matrix unchanged and work matrix already built from the current default local
   // matrix => reuse cached fWorkMatrix
   Matrix:=InstanceNode.fWorkMatrix;
-  for Index:=0 to Min(length(InstanceNode.fWorkWeights),Node.fWeights.Count)-1 do begin
+  for Index:=0 to Min(length(InstanceNode.fWorkWeights),CountWeights)-1 do begin
    InstanceNode.fWorkWeights[Index]:=Node.fWeights.Items[Index];
   end;
  end;
@@ -33039,7 +33093,7 @@ begin
    fSkins[Node.fSkin.Index].Used:=true;
   end;
  end;
- Dirty:=fUpdateDynamic and (Dirty or (assigned(Node.fSkin) or (Node.fWeights.Count>0)));
+ Dirty:=fUpdateDynamic and (Dirty or (assigned(Node.fSkin) or (CountWeights>0)));
  OwnVisible:=Node.fVisible;
  if (InstanceNode.fCountOverwrites>0) then begin
   for OtherIndex:=0 to InstanceNode.fCountOverwrites-1 do begin
@@ -33160,8 +33214,16 @@ begin
   PrefetchMemory(Pointer(fNodes.RawItems[Node.fChildren.RawItems[Index].fIndex]));
  end;
 {$endif}
- for Index:=0 to Node.Children.Count-1 do begin
-  ProcessNode(aInFlightFrameIndex,Node.Children[Index].Index,Matrix,Dirty,MatrixDirty,EffectiveVisible);
+ if assigned(NodeProcessInfo) then begin
+  FirstChild:=NodeProcessInfo^.FirstChild;
+  CountChildren:=NodeProcessInfo^.CountChildren;
+  for Index:=FirstChild to (FirstChild+CountChildren)-1 do begin
+   ProcessNode(aInFlightFrameIndex,fGroup.fNodeProcessChildIndices[Index],Matrix,Dirty,MatrixDirty,EffectiveVisible);
+  end;
+ end else begin
+  for Index:=0 to Node.Children.Count-1 do begin
+   ProcessNode(aInFlightFrameIndex,Node.Children[Index].Index,Matrix,Dirty,MatrixDirty,EffectiveVisible);
+  end;
  end;
 {$ifdef SubTreeInFlightFramesUpdates}
  if (aInFlightFrameIndex>=0) and (not Dirty) and (not MatrixDirty) and
@@ -33248,7 +33310,7 @@ begin
   if InstanceSkin^.Used and (Skin.fJoints.Count>0) then begin
    for Index:=0 to Skin.fJoints.Count-1 do begin
     Assert(fGroup.fNodes[Skin.fJoints.ItemArray[Index]].Index=Skin.fJoints.ItemArray[Index]);
-    fNodeMatricesArray[WorkInFlightFrameIndex][Skin.fJointMatrixOffset+Index]:=Skin.fInverseBindMatrices.ItemArray[Index]*fNodes[Skin.fJoints.ItemArray[Index]].fWorkMatrix;
+    fNodeMatricesArray[WorkInFlightFrameIndex][Skin.fJointMatrixOffset+Index]:=Skin.fInverseBindMatrices.ItemArray[Index]*fNodes.RawItems[Skin.fJoints.ItemArray[Index]].fWorkMatrix;
    end;
   end;
  end;
@@ -33953,7 +34015,7 @@ begin
   StartCPUTime:=pvApplication.HighResolutionTimer.GetTime;
 {$endif}
   for Index:=0 to aScene.fNodes.Count-1 do begin
-   ProcessNode(aInFlightFrameIndex,aScene.fNodes[Index].Index,TpvMatrix4x4.Identity,Dirty,Dirty,true);
+   ProcessNode(aInFlightFrameIndex,aScene.fNodes.RawItems[Index].Index,TpvMatrix4x4.Identity,Dirty,Dirty,true);
   end;
 {$ifdef UpdateProfilingTimes}
   EndCPUTime:=pvApplication.HighResolutionTimer.GetTime;
@@ -33977,7 +34039,7 @@ begin
   fNodeMatricesArray[WorkInFlightFrameIndex][0]:=fWorkModelMatrix;
 
   for Index:=0 to fGroup.fNodes.Count-1 do begin
-   Node:=fGroup.fNodes[Index];
+   Node:=fGroup.fNodes.RawItems[Index];
    InstanceNode:=fNodes.RawItems[Index];
    fNodeMatricesArray[WorkInFlightFrameIndex][Node.Index+1]:=InstanceNode.fWorkMatrix;
    if length(InstanceNode.fWorkWeights)>0 then begin
