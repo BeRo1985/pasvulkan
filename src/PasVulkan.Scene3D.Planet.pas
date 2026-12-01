@@ -5727,11 +5727,16 @@ begin
 end;
 
 function WrapOctahedralCoordinates(const aUV:TpvVector2):TpvVector2;
+var FracX,FracY:TpvScalar;
 begin
+ // x-Trunc(x) is Frac(x), exactly so for any coordinate of this range, but without the call into the x87 extended
+ // precision Frac of the RTL, which made this one of the hot spots of every per point map lookup on the CPU
+ FracX:=aUV.x-Trunc(aUV.x);
+ FracY:=aUV.y-Trunc(aUV.y);
  if ((((Trunc(Abs(aUV.x))+(Ord(aUV.x<0.0) and 1)) xor (Trunc(Abs(aUV.y))+(Ord(aUV.y<0.0) and 1))) and 1)<>0) then begin
-  result:=TpvVector2.InlineableCreate(1.0-Frac(aUV.x),1.0-Frac(aUV.y));
+  result:=TpvVector2.InlineableCreate(1.0-FracX,1.0-FracY);
  end else begin
-  result:=TpvVector2.InlineableCreate(Frac(aUV.x),Frac(aUV.y));
+  result:=TpvVector2.InlineableCreate(FracX,FracY);
  end;
 end;
 
@@ -47660,8 +47665,16 @@ begin
  x:=aUV.x*fPhysicsResolution;
  y:=aUV.y*fPhysicsResolution;
 
- ix:=Floor(x);
- iy:=Floor(y);
+ // Floor by way of Trunc, the same for any texel coordinate, without the call into the x87 extended precision
+ // Floor of the RTL
+ ix:=Trunc(x);
+ if ix>x then begin
+  dec(ix);
+ end;
+ iy:=Trunc(y);
+ if iy>y then begin
+  dec(iy);
+ end;
 
  fx:=x-ix;
  fy:=y-iy;
@@ -47753,8 +47766,16 @@ begin
  x:=aUV.x*fPhysicsResolution;
  y:=aUV.y*fPhysicsResolution;
 
- ix:=Floor(x);
- iy:=Floor(y);
+ // Floor by way of Trunc, the same for any texel coordinate, without the call into the x87 extended precision
+ // Floor of the RTL
+ ix:=Trunc(x);
+ if ix>x then begin
+  dec(ix);
+ end;
+ iy:=Trunc(y);
+ if iy>y then begin
+  dec(iy);
+ end;
 
  fx:=x-ix;
  fy:=y-iy;
@@ -47838,8 +47859,16 @@ begin
  x:=aUV.x*fPhysicsResolution;
  y:=aUV.y*fPhysicsResolution;
 
- ix:=Floor(x);
- iy:=Floor(y);
+ // Floor by way of Trunc, the same for any texel coordinate, without the call into the x87 extended precision
+ // Floor of the RTL
+ ix:=Trunc(x);
+ if ix>x then begin
+  dec(ix);
+ end;
+ iy:=Trunc(y);
+ if iy>y then begin
+  dec(iy);
+ end;
 
  fx:=x-ix;
  fy:=y-iy;
@@ -47869,8 +47898,16 @@ begin
  x:=aUV.x*fPhysicsResolution;
  y:=aUV.y*fPhysicsResolution;
 
- ix:=Floor(x);
- iy:=Floor(y);
+ // Floor by way of Trunc, the same for any texel coordinate, without the call into the x87 extended precision
+ // Floor of the RTL
+ ix:=Trunc(x);
+ if ix>x then begin
+  dec(ix);
+ end;
+ iy:=Trunc(y);
+ if iy>y then begin
+  dec(iy);
+ end;
 
  fx:=x-ix;
  fy:=y-iy;
