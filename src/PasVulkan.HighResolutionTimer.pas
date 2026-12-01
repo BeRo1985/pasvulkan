@@ -167,6 +167,13 @@ type PPpvHighResolutionTime=^PpvHighResolutionTime;
 
 implementation
 
+{$if defined(fpc) and (defined(linux) or defined(android)) and not defined(FPC_USE_LIBC)}
+// The clock_gettime of the FPC RTL is a real system call without libc, while the one of libc goes through the
+// vDSO and stays in user space. Same clock, same values, but a fraction of the cost, which matters for the
+// per-frame profiling timers that are read many times per frame from many threads.
+function LibCClockGetTime(aClockID:clockid_t;aTimeSpec:ptimespec):cint; cdecl; external 'c' name 'clock_gettime';
+{$ifend}
+
 type TUInt128=packed record
 {$ifdef BIG_ENDIAN}
       case byte of
@@ -411,7 +418,11 @@ begin
   result:=timeGetTime;
  end;
 {$elseif defined(linux) or defined(android)}
+{$if defined(fpc) and not defined(FPC_USE_LIBC)}
+ LibCClockGetTime(CLOCK_MONOTONIC,@NowTimeSpec);
+{$else}
  clock_gettime(CLOCK_MONOTONIC,@NowTimeSpec);
+{$ifend}
  ia:=TpvInt64(NowTimeSpec.tv_sec)*TpvInt64(1000000000);
  ib:=NowTimeSpec.tv_nsec;
  result:=ia+ib;
