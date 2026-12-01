@@ -4340,6 +4340,7 @@ type TpvScene3DPlanets=class;
        fWaterPuddleFoamMinHeight:TpvFloat;         // Puddle suppression: foam fully off below this regional water height, default 0.0005.
        fWaterPuddleFoamMaxHeight:TpvFloat;         // Puddle suppression: foam fully on above this regional water height, default 0.005.
        fWaterWindDirection:TpvVector3;             // Global wind direction in planet-local space (drives Gerstner wave direction).
+       fWaterWindStrength:TpvFloat;                // Scales both wave amplitudes at upload, 1 = as configured, 0 = calm, see WaterWindStrength.
        fWaterWaveAmplitude:TpvFloat;               // Normal perturbation visual strength (0 = disabled, 0.3 = moderate).
        fWaterWaveFrequency:TpvFloat;               // Spatial wavenumber (rad/m); wavelength = 2*pi/frequency in meters.
        fWaterWaveSteepness:TpvFloat;               // Gerstner steepness (0 = pure sine, 1 = peaked crests).
@@ -5011,6 +5012,11 @@ type TpvScene3DPlanets=class;
        property WaterShoreFoamBreakupHigh:TpvFloat read fWaterShoreFoamBreakupHigh write fWaterShoreFoamBreakupHigh;
        property WaterPuddleFoamMinHeight:TpvFloat read fWaterPuddleFoamMinHeight write fWaterPuddleFoamMinHeight;
        property WaterPuddleFoamMaxHeight:TpvFloat read fWaterPuddleFoamMaxHeight write fWaterPuddleFoamMaxHeight;
+       // The current strength of the wind over the water, for an application that drives the waves from its own wind
+       // each frame: the Gerstner and the displacement amplitudes go to the GPU multiplied by it (negative counts as
+       // 0). 1 shows the waves as configured, 0 is calm water, in which the shaders skip the wave terms entirely, so
+       // calm water costs nothing. It is read once per frame at upload, so setting it every frame is free.
+       property WaterWindStrength:TpvFloat read fWaterWindStrength write fWaterWindStrength;
        property WaterWaveAmplitude:TpvFloat read fWaterWaveAmplitude write fWaterWaveAmplitude;
        property WaterWaveFrequency:TpvFloat read fWaterWaveFrequency write fWaterWaveFrequency;
        property WaterWaveSteepness:TpvFloat read fWaterWaveSteepness write fWaterWaveSteepness;
@@ -41343,6 +41349,7 @@ begin
  fWaterPuddleFoamMinHeight:=0.0005;
  fWaterPuddleFoamMaxHeight:=0.005;
  fWaterWindDirection:=TpvVector3.InlineableCreate(1.0,0.0,0.0); // blows along planet X axis
+ fWaterWindStrength:=1.0; // waves as configured until the application drives them
  fWaterWaveAmplitude:=0.3; // moderate directional wave detail
  fWaterWaveFrequency:=0.05; // 0.05 rad/m ~ 125 m wavelength
  fWaterWaveSteepness:=0.5; // moderate steepness
@@ -45379,6 +45386,7 @@ var MaterialIndex,OverlayIndex,UploadSize:TpvSizeInt;
     InFlightFrameData:TData;
     Material:TpvScene3DPlanet.PMaterial;
     RenderModelMatrix:TpvMatrix4x4D;
+    WindStrength:TpvFloat;
 begin
 
  if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) then begin
@@ -45506,7 +45514,12 @@ begin
    fPlanetData.WaterWaveParams0.x:=fWaterWindDirection.x;
    fPlanetData.WaterWaveParams0.y:=fWaterWindDirection.y;
    fPlanetData.WaterWaveParams0.z:=fWaterWindDirection.z;
-   fPlanetData.WaterWaveParams0.w:=fWaterWaveAmplitude;
+   // Read once, as an application may set it from another thread while this runs
+   WindStrength:=fWaterWindStrength;
+   if not (WindStrength>0.0) then begin
+    WindStrength:=0.0;
+   end;
+   fPlanetData.WaterWaveParams0.w:=fWaterWaveAmplitude*WindStrength;
    fPlanetData.WaterWaveParams1.x:=fWaterWaveFrequency;
    fPlanetData.WaterWaveParams1.y:=fWaterWaveSteepness;
    fPlanetData.WaterWaveParams1.z:=fWaterWaveSpeed;
@@ -45519,7 +45532,7 @@ begin
    fPlanetData.WaterUVWaveParams1.y:=fWaterWaveWindFactor;
    fPlanetData.WaterUVWaveParams1.z:=fWaterUVWaveScale;
    fPlanetData.WaterUVWaveParams1.w:=0.0;
-   fPlanetData.WaterDisplaceParams0.x:=fWaterWaveDisplaceAmplitude;
+   fPlanetData.WaterDisplaceParams0.x:=fWaterWaveDisplaceAmplitude*WindStrength;
    fPlanetData.WaterDisplaceParams0.y:=fWaterDisplaceHeightLowThreshold;
    fPlanetData.WaterDisplaceParams0.z:=fWaterDisplaceHeightHighThreshold;
    fPlanetData.WaterDisplaceParams0.w:=fWaterDisplaceHeightFactor;
