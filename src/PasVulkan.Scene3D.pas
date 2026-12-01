@@ -78,6 +78,11 @@ unit PasVulkan.Scene3D;
 // instance update and the skip counters stay, only the maximum instance and its name go away.
 {-$define UpdateProfilingTimesPerInstance}
 
+// Timeline of the directed acyclic graph step, for finding what bounds its wall time: every 600 frames one frame
+// is written to the log, with the start and end of every leaf range job (thread, index range) and of every
+// instance that takes the full update (those are timed by UpdateProfilingTimes anyway). Needs UpdateProfilingTimes.
+{-$define DAGScheduleTrace}
+
 {$define SplitInstanceUpdate}
 
 {-$define FrameTextFileDebug}
@@ -4953,6 +4958,9 @@ type EpvScene3D=class(Exception);
        fDirectedAcyclicGraphLeafInstances:TGroup.TInstances;
        fDirectedAcyclicGraphLeafInstancePasMPJobs:TPPasMPJobs;
        fDirectedAcyclicGraphLinearInstanceChoreography:TGroup.TInstances;
+       // The members of the graph with at least one input or output dependency, the only ones whose process state
+       // and remaining input count are read at all, see ProcessDirectedAcyclicGraph
+       fDirectedAcyclicGraphConnectedInstances:TGroup.TInstances;
        fVirtualInstanceManagerGroupListLock:TPasMPCriticalSection;
        fVirtualInstanceManagerGroups:TGroups;
        fLightAABBTree:TpvBVHDynamicAABBTree;
@@ -5932,6 +5940,44 @@ begin
   prefetch(PByte(aPointer)^);
  end;
 {$endif}
+end;
+{$endif}
+
+{$ifdef DAGScheduleTrace}
+// The timeline of one frame of the directed acyclic graph step, see the define. A diagnostic only: one scene at a
+// time records into it, entries are taken by an atomic index, which is cheap enough for the about 32 range jobs
+// and 50 fully updated instances of a frame, and the range a job runs is kept per thread.
+const DAGTraceMaxEntries=4096;
+      DAGTraceInterval=600;
+type TDAGTraceEntry=record
+      Instance:TObject; // nil for a leaf range job
+      FromIndex:TpvInt32;
+      ToIndex:TpvInt32;
+      ThreadIndex:TpvInt32;
+      StartTime:TpvHighResolutionTime;
+      EndTime:TpvHighResolutionTime;
+     end;
+var DAGTraceEntries:array[0..DAGTraceMaxEntries-1] of TDAGTraceEntry;
+    DAGTraceCount:TPasMPInt32=0;
+    DAGTraceActive:Boolean=false;
+    DAGTraceFrameCounter:TpvUInt64=0;
+threadvar DAGTraceThreadIndex:TpvInt32;
+          DAGTraceFromIndex:TpvInt32;
+
+procedure DAGTraceAdd(const aInstance:TObject;const aFromIndex,aToIndex,aThreadIndex:TpvInt32;const aStartTime,aEndTime:TpvHighResolutionTime);
+var Index:TPasMPInt32;
+begin
+ if DAGTraceActive then begin
+  Index:=TPasMPInterlocked.Increment(DAGTraceCount)-1;
+  if (Index>=0) and (Index<DAGTraceMaxEntries) then begin
+   DAGTraceEntries[Index].Instance:=aInstance;
+   DAGTraceEntries[Index].FromIndex:=aFromIndex;
+   DAGTraceEntries[Index].ToIndex:=aToIndex;
+   DAGTraceEntries[Index].ThreadIndex:=aThreadIndex;
+   DAGTraceEntries[Index].StartTime:=aStartTime;
+   DAGTraceEntries[Index].EndTime:=aEndTime;
+  end;
+ end;
 end;
 {$endif}
 
@@ -34049,7 +34095,8 @@ begin
     fSceneInstance.fGlobalBoundingSphereDynamicArrays[aInFlightFrameIndex][InstanceNode.fBoundingSphereIndex]:=InstanceNode.fBoundingSpheres[aInFlightFrameIndex].Vector4;
    end;
   end;
-  InstanceNode.Update(aInFlightFrameIndex);
+  // No InstanceNode.Update here: UpdateInstanceNodes runs right after this fast path in Update anyway, with the
+  // same inputs, and nothing in between reads the per in-flight frame masks it writes
  end;
 
  RenderInstanceDirty:=fSceneInstance.fUpdatedOriginTransform;
@@ -34319,6 +34366,9 @@ begin
    ProfileEndCPUTime:=pvApplication.HighResolutionTimer.GetTime;
    TPasMPInterlocked.Add(fGroup.fProfileUpdateTicks,ProfileEndCPUTime-ProfileStartCPUTime);
    TPasMPInterlocked.Increment(fGroup.fProfileCountUpdates);
+{$ifdef DAGScheduleTrace}
+   DAGTraceAdd(self,DAGTraceFromIndex,-1,DAGTraceThreadIndex,ProfileStartCPUTime,ProfileEndCPUTime);
+{$endif}
 {$endif}
 
 {$ifdef InstanceUpdateDirtySkip}
@@ -36919,6 +36969,8 @@ begin
 
   fDirectedAcyclicGraphLinearInstanceChoreography:=TGroup.TInstances.Create(false);
 
+  fDirectedAcyclicGraphConnectedInstances:=TGroup.TInstances.Create(false);
+
   fVirtualInstanceManagerGroupListLock:=TPasMPCriticalSection.Create;
   fVirtualInstanceManagerGroups:=TGroups.Create;
   fVirtualInstanceManagerGroups.OwnsObjects:=false;
@@ -38000,6 +38052,8 @@ begin
  fDirectedAcyclicGraphLeafInstancePasMPJobs:=nil;
 
  FreeAndNil(fDirectedAcyclicGraphLinearInstanceChoreography);
+
+ FreeAndNil(fDirectedAcyclicGraphConnectedInstances);
 
  FreeAndNil(fNewInstances);
  FreeAndNil(fNewInstanceListLock);
@@ -41492,6 +41546,18 @@ begin
     pvApplication.Log(LOG_DEBUG,'Scene3D','Dependency cycles detected and broken. Some instances may not render in the correct order.');
    end;
 
+   // Only now, with all edges in place: an output dependency of an instance is added when its dependent is
+   // visited, which can be after the instance itself. Over all instances and not only the members, as an edge
+   // can lead to an instance left out of the graph, whose state its dependent still reads.
+   fDirectedAcyclicGraphConnectedInstances.ClearNoFree;
+   for GroupInstanceIndex:=0 to fGroupInstances.Count-1 do begin
+    GroupInstance:=fGroupInstances.RawItems[GroupInstanceIndex];
+    if (GroupInstance.fDirectedAcyclicGraphInputDependencies.Count>0) or
+       (GroupInstance.fDirectedAcyclicGraphOutputDependencies.Count>0) then begin
+     fDirectedAcyclicGraphConnectedInstances.Add(GroupInstance);
+    end;
+   end;
+
   finally
    GroupInstanceStack.Finalize;
   end;
@@ -41531,11 +41597,11 @@ begin
   end;
  until false;
 {$else}
- // Without the per instance timing the counter is still wanted, it is one atomic increment and says how many
- // instances the step walked at all, which is the number the skip ratio is read against.
-{$ifdef UpdateProfilingTimes}
- TPasMPInterlocked.Increment(fCountUpdatedInstances);
-{$endif}
+ // Without the per instance timing the counter is still wanted, it says how many instances the step walked at
+ // all, which is the number the skip ratio is read against. It is not counted here: one atomic increment of
+ // the same shared counter by every instance on every thread was a measurable hot spot of the step, and the
+ // number is known beforehand, every member of the graph is updated exactly once, see the end of
+ // ProcessDirectedAcyclicGraph.
 {$endif}
 end;
 
@@ -41585,6 +41651,14 @@ begin
  CurrentInstance:=aInstance;
 
  if assigned(CurrentInstance) then begin
+
+  // Without any dependency nothing else ever reads or waits on the state of this instance, and it stands in the
+  // leaf list exactly once, so it is updated right away, without the three atomic state transitions
+  if (CurrentInstance.fDirectedAcyclicGraphInputDependencies.Count=0) and
+     (CurrentInstance.fDirectedAcyclicGraphOutputDependencies.Count=0) then begin
+   ProcessDirectedAcyclicGraphRealInstance(CurrentInstance);
+   exit;
+  end;
 
   if CurrentInstance.ProcessStateTestAndSetBitMask(TpvScene3D.TGroup.TInstance.ProcessStateJobPreprocessing) then begin
 
@@ -41648,16 +41722,47 @@ begin
 end;
 
 procedure TpvScene3D.ProcessDirectedAcyclicGraphInstanceLeafsToRootJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32);
+{$ifdef DAGScheduleTrace}
+var OldThreadIndex,OldFromIndex:TpvInt32;
+{$endif}
 begin
+{$ifdef DAGScheduleTrace}
+ // A dependent started as a job of its own: no leaf range, -1, until it returns to the range it may run inside
+ OldThreadIndex:=DAGTraceThreadIndex;
+ OldFromIndex:=DAGTraceFromIndex;
+ DAGTraceThreadIndex:=aThreadIndex;
+ DAGTraceFromIndex:=-1;
+{$endif}
  ProcessDirectedAcyclicGraphInstance(aJob^.Data,aJob);
+{$ifdef DAGScheduleTrace}
+ DAGTraceThreadIndex:=OldThreadIndex;
+ DAGTraceFromIndex:=OldFromIndex;
+{$endif}
 end;
 
 procedure TpvScene3D.ProcessDirectedAcyclicGraphInstanceParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
 var Index:TPasMPNativeInt;
+{$ifdef DAGScheduleTrace}
+    StartTime:TpvHighResolutionTime;
+    OldThreadIndex,OldFromIndex:TpvInt32;
+{$endif}
 begin
+{$ifdef DAGScheduleTrace}
+ // Saved and restored, as a thread waiting inside another job can pick up this range
+ OldThreadIndex:=DAGTraceThreadIndex;
+ OldFromIndex:=DAGTraceFromIndex;
+ DAGTraceThreadIndex:=aThreadIndex;
+ DAGTraceFromIndex:=aFromIndex;
+ StartTime:=pvApplication.HighResolutionTimer.GetTime;
+{$endif}
  for Index:=aFromIndex to aToIndex do begin
   ProcessDirectedAcyclicGraphInstance(fDirectedAcyclicGraphLeafInstances.RawItems[Index],aJob);
  end;
+{$ifdef DAGScheduleTrace}
+ DAGTraceAdd(nil,aFromIndex,aToIndex,aThreadIndex,StartTime,pvApplication.HighResolutionTimer.GetTime);
+ DAGTraceThreadIndex:=OldThreadIndex;
+ DAGTraceFromIndex:=OldFromIndex;
+{$endif}
 end;
 
 procedure TpvScene3D.ProcessDirectedAcyclicGraph(const aInFlightFrameIndex:TpvSizeInt);
@@ -41666,17 +41771,40 @@ var Index,GroupInstanceIndex:TpvSizeInt;
     Group:TpvScene3D.TGroup;
     DirectedAcyclicGraphInstanceParallelForJob:PPasMPJob;
     Update_Groups_Data:TpvScene3D_Update_Groups_Data;
+{$ifdef DAGScheduleTrace}
+    TracePhaseStartTime,TraceResetEndTime,TracePhaseEndTime:TpvHighResolutionTime;
+    TraceCount,TraceIndex,TraceOtherIndex:TpvSizeInt;
+    TraceEntry:TDAGTraceEntry;
+    TraceName:TpvUTF8String;
+ function TraceMicroseconds(const aTime:TpvHighResolutionTime):TpvDouble;
+ begin
+  result:=pvApplication.HighResolutionTimer.ToFloatSeconds(aTime-TracePhaseStartTime)*1000000.0;
+ end;
+{$endif}
 begin
 
  fDirectedAcyclicGraphInFlightFrameIndex:=aInFlightFrameIndex;
 
  if assigned(fPasMPInstance) and (fPasMPInstance.CountJobWorkerThreads>1) and (fDirectedAcyclicGraphLeafInstances.Count>1) then begin
 
-  for GroupInstanceIndex:=0 to fGroupInstances.Count-1 do begin
-   GroupInstance:=fGroupInstances.RawItems[GroupInstanceIndex];
+{$ifdef DAGScheduleTrace}
+  inc(DAGTraceFrameCounter);
+  DAGTraceCount:=0;
+  DAGTraceActive:=(DAGTraceFrameCounter mod DAGTraceInterval)=0;
+  TracePhaseStartTime:=pvApplication.HighResolutionTimer.GetTime;
+{$endif}
+
+  // The state of an instance without any dependency is never read, see ProcessDirectedAcyclicGraphInstance, so
+  // only the connected ones need it reset, instead of a sequential pass over all few thousand instances
+  for GroupInstanceIndex:=0 to fDirectedAcyclicGraphConnectedInstances.Count-1 do begin
+   GroupInstance:=fDirectedAcyclicGraphConnectedInstances.RawItems[GroupInstanceIndex];
    GroupInstance.fProcessState:=0;
    GroupInstance.fRemainingDirectedAcyclicGraphInputDependencies:=GroupInstance.fDirectedAcyclicGraphInputDependencies.Count;
   end;
+
+{$ifdef DAGScheduleTrace}
+  TraceResetEndTime:=pvApplication.HighResolutionTimer.GetTime;
+{$endif}
 
   DirectedAcyclicGraphInstanceParallelForJob:=fPasMPInstance.ParallelFor(
    nil,
@@ -41719,6 +41847,59 @@ begin
    fPasMPInstance.Invoke(DirectedAcyclicGraphInstanceParallelForJob);
   end;
 
+{$ifdef DAGScheduleTrace}
+  if DAGTraceActive then begin
+   TracePhaseEndTime:=pvApplication.HighResolutionTimer.GetTime;
+   DAGTraceActive:=false;
+   TraceCount:=Min(DAGTraceCount,DAGTraceMaxEntries);
+   // By start time, a handful of entries, so a simple insertion sort
+   for TraceIndex:=1 to TraceCount-1 do begin
+    TraceEntry:=DAGTraceEntries[TraceIndex];
+    TraceOtherIndex:=TraceIndex-1;
+    while (TraceOtherIndex>=0) and (DAGTraceEntries[TraceOtherIndex].StartTime>TraceEntry.StartTime) do begin
+     DAGTraceEntries[TraceOtherIndex+1]:=DAGTraceEntries[TraceOtherIndex];
+     dec(TraceOtherIndex);
+    end;
+    DAGTraceEntries[TraceOtherIndex+1]:=TraceEntry;
+   end;
+   pvApplication.Log(LOG_INFO,'DAGTrace','frame '+IntToStr(DAGTraceFrameCounter)+
+                              ': phase '+FloatToStrF(TraceMicroseconds(TracePhaseEndTime),ffFixed,8,1)+' us'+
+                              ', reset sweep '+FloatToStrF(TraceMicroseconds(TraceResetEndTime),ffFixed,8,1)+' us'+
+                              ', instances '+IntToStr(fGroupInstances.Count)+
+                              ', leafs '+IntToStr(fDirectedAcyclicGraphLeafInstances.Count)+
+                              ', entries '+IntToStr(TraceCount));
+   for TraceIndex:=0 to TraceCount-1 do begin
+    TraceEntry:=DAGTraceEntries[TraceIndex];
+    if assigned(TraceEntry.Instance) then begin
+     GroupInstance:=TpvScene3D.TGroup.TInstance(TraceEntry.Instance);
+     TraceName:=ExtractFileName(GroupInstance.Group.Name)+
+                ' in '+IntToStr(GroupInstance.fDirectedAcyclicGraphInputDependencies.Count)+
+                ' out '+IntToStr(GroupInstance.fDirectedAcyclicGraphOutputDependencies.Count)+
+                ' attach '+IntToStr(GroupInstance.fAttachments.Count)+
+                ' '+TpvUTF8String(IntToHex(TpvPtrUInt(GroupInstance),8));
+     if GroupInstance.fVirtual then begin
+      TraceName:=TraceName+' virtual';
+     end;
+     if assigned(GroupInstance.fAppendageInstance) then begin
+      TraceName:=TraceName+' appendage-of '+TpvUTF8String(IntToHex(TpvPtrUInt(GroupInstance.fAppendageInstance),8));
+     end;
+     pvApplication.Log(LOG_INFO,'DAGTrace','  instance t'+IntToStr(TraceEntry.ThreadIndex)+
+                                ' range '+IntToStr(TraceEntry.FromIndex)+
+                                ' '+FloatToStrF(TraceMicroseconds(TraceEntry.StartTime),ffFixed,8,1)+
+                                '..'+FloatToStrF(TraceMicroseconds(TraceEntry.EndTime),ffFixed,8,1)+
+                                ' ('+FloatToStrF(TraceMicroseconds(TraceEntry.EndTime)-TraceMicroseconds(TraceEntry.StartTime),ffFixed,8,1)+') '+
+                                TraceName);
+    end else begin
+     pvApplication.Log(LOG_INFO,'DAGTrace','  RANGE    t'+IntToStr(TraceEntry.ThreadIndex)+
+                                ' '+IntToStr(TraceEntry.FromIndex)+'-'+IntToStr(TraceEntry.ToIndex)+
+                                ' '+FloatToStrF(TraceMicroseconds(TraceEntry.StartTime),ffFixed,8,1)+
+                                '..'+FloatToStrF(TraceMicroseconds(TraceEntry.EndTime),ffFixed,8,1)+
+                                ' ('+FloatToStrF(TraceMicroseconds(TraceEntry.EndTime)-TraceMicroseconds(TraceEntry.StartTime),ffFixed,8,1)+')');
+    end;
+   end;
+  end;
+{$endif}
+
  end else begin
 
   for Group in fGroups do begin
@@ -41732,6 +41913,13 @@ begin
   end;
 
  end;
+
+{$ifdef UpdateProfilingTimes}
+{$ifndef UpdateProfilingTimesPerInstance}
+ // Both paths update every member of the graph exactly once, see ProcessDirectedAcyclicGraphRealInstance
+ fCountUpdatedInstances:=fDirectedAcyclicGraphLinearInstanceChoreography.Count;
+{$endif}
+{$endif}
 
 end;
 
