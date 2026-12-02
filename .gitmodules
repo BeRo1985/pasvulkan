@@ -43,3 +43,6 @@
 [submodule "externals/pasmultilang"]
 	path = externals/pasmultilang
 	url = https://git.rosseaux.net/BeRo1985/pasmultilang.git
+[submodule "externals/gusl"]
+	path = externals/gusl
+	url = https://github.com/BeRo1985/gusl
