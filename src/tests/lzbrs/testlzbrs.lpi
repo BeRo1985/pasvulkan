@@ -49,7 +49,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
-      <OtherUnitFiles Value="../..;../../../externals/pasmp/src;../../../externals/pucu/src"/>
+      <OtherUnitFiles Value="../..;../../../externals/pasmp/src;../../../externals/gusl/src;../../../externals/pucu/src"/>
       <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>

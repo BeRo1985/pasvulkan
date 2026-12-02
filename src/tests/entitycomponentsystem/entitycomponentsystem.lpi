@@ -40,7 +40,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="..\..;..\..\..\externals\pasmp\src;..\..\..\externals\pucu\src;..\..\..\externals\pasdblstrutils\src;..\..\..\externals\pasjson\src;..\..\..\externals\pasgltf\src;..\..\..\externals\kraft\src;$(ProjOutDir)"/>
-      <OtherUnitFiles Value="..\..;..\..\..\externals\pasmp\src;..\..\..\externals\pucu\src;..\..\..\externals\pasdblstrutils\src;..\..\..\externals\pasjson\src;..\..\..\externals\pasgltf\src;..\..\..\externals\kraft\src"/>
+      <OtherUnitFiles Value="..\..;..\..\..\externals\pasmp\src;..\..\..\externals\gusl\src;..\..\..\externals\pucu\src;..\..\..\externals\pasdblstrutils\src;..\..\..\externals\pasjson\src;..\..\..\externals\pasgltf\src;..\..\..\externals\kraft\src"/>
       <UnitOutputDirectory Value="lib\$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>
