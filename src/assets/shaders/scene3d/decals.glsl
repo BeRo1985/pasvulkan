@@ -125,7 +125,11 @@ void applyDecals(
             vec2 decalUV = fma(decalSpacePos.xz + vec2(0.5), decal.uvScaleOffset.xy, decal.uvScaleOffset.zw);
             
             // Edge fade (soft edges at decal boundaries)
-            vec2 edgeDist = min(decalUV, vec2(1.0) - decalUV) * 2.0;
+            // Measured in the decal box, not in the texture coordinates: with uvScaleOffset.xy > 1 the texture
+            // repeats inside the decal (the samplers repeat), and fading by decalUV made everything outside the
+            // first repetition invisible.
+            vec2 decalEdgeUV = decalSpacePos.xz + vec2(0.5);
+            vec2 edgeDist = min(decalEdgeUV, vec2(1.0) - decalEdgeUV) * 2.0;
             float edgeFade = smoothstep(0.0, uintBitsToFloat(decal.blendParams.z), min(edgeDist.x, edgeDist.y));
             
             // Angle fade (fade based on surface orientation vs decal up)
@@ -322,7 +326,11 @@ void applyDecalsUnlit(
             vec2 decalUV = fma(decalSpacePos.xz + vec2(0.5), decal.uvScaleOffset.xy, decal.uvScaleOffset.zw);
             
             // Edge fade (soft edges at decal boundaries)
-            vec2 edgeDist = min(decalUV, vec2(1.0) - decalUV) * 2.0;
+            // Measured in the decal box, not in the texture coordinates: with uvScaleOffset.xy > 1 the texture
+            // repeats inside the decal (the samplers repeat), and fading by decalUV made everything outside the
+            // first repetition invisible.
+            vec2 decalEdgeUV = decalSpacePos.xz + vec2(0.5);
+            vec2 edgeDist = min(decalEdgeUV, vec2(1.0) - decalEdgeUV) * 2.0;
             float edgeFade = smoothstep(0.0, uintBitsToFloat(decal.blendParams.z), min(edgeDist.x, edgeDist.y));
             
             // Angle fade (fade based on surface orientation vs decal up)
