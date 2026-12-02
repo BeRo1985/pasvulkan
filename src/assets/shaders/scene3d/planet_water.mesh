@@ -138,7 +138,8 @@ void main() {
     WaterGridVertex gridVertex = waterGridGetVertex(node, uvec2((meshletX * MESHLET_K) + localX, (meshletY * MESHLET_K) + localY));
 
     vec3 sphereNormal;
-    vec2 surface = waterGridVertexSurface(gridVertex, sphereNormal);
+    vec2 drawData;
+    vec2 surface = waterGridVertexSurface(gridVertex, sphereNormal, drawData);
     float sphereHeight = surface.x;
 
     vec3 localPosition = sphereNormal * ((sphereHeight > 1e-6) ? clamp(sphereHeight, planetBottomRadius * 0.5, planetTopRadius) : 1e-6);
@@ -157,7 +158,6 @@ void main() {
     outBlock[threadIdx].cameraRelativePosition = position - cameraPosition;
     outBlock[threadIdx].mapValue = mapHeight(localPosition, sphereHeight);
     outBlock[threadIdx].waterOverSurface = (surface.y > 1e-6) ? 1.0 : 0.0;
-    const vec2 drawData = getWaterDrawData(sphereNormal, surface.y);
     outBlock[threadIdx].drawnColumn = drawData.x;
     outBlock[threadIdx].runSpeed = drawData.y;
     outBlock[threadIdx].pointNormal = getWaterPointNormal(gridVertex.uv, int(gridVertex.cellStep));

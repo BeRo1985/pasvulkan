@@ -180,14 +180,63 @@ vec2 waterGridSurfaceRadius(const in vec3 sphereNormal){
 
 }
 
-// Where a grid point ends up: its direction from the planet centre and its surface radius, with the blended height
-// of a point on a fold. x = surface radius, y = water column (0 = dry).
-vec2 waterGridVertexSurface(const in WaterGridVertex vertex, out vec3 sphereNormal){
-  sphereNormal = octPlanetUnsignedDecode(vertex.uv);
+// The search radius in texels of the water map for the shore rule of waterGridPointSurface. It grows with the glide,
+// so that a finer node, where it has glided fully onto the coarser grid, searches as far as the coarser node beside it
+// where that one begins: cellStep * 2 - 1 on both sides, and the two give the same heights for the points they share.
+// Zero at the finest level without glide, which then keeps the plain values of its texels.
+float waterGridSearchRadius(const in WaterGridVertex vertex){
+  return (float(vertex.cellStep) * (1.0 + vertex.morph)) - 1.0;
+}
+
+// The surface and the drawing values (see getWaterDrawData in planet_water.glsl) of the point at uv. x = surface
+// radius, y = water column (0 = dry).
+//
+// The bake gives a dry texel beside water the shore value and a dry texel without wet neighbours the value that hides
+// every triangle it belongs to, which is right for triangles of one texel. A cell of a coarser level spans several
+// texels, its points mostly miss the shore band of one texel, and so a coarse triangle that lay half in a lake was
+// hidden as a whole, which tore triangle holes into the shore from some distance on. A dry point without wet
+// neighbours therefore looks around within the search radius, and where there is water there, it becomes a shore
+// point by the rule of the bake, only over its cell instead of over the eight neighbours of a texel: the shore value,
+// and the mean level of the wet texels found, but never above its own ground, so that the surface runs on level
+// under the shore, where the ground hides it.
+vec2 waterGridPointSurface(const in vec2 uv, const in float searchRadius, out vec2 drawData){
+  vec3 sphereNormal = octPlanetUnsignedDecode(uv);
   vec2 surface = waterGridSurfaceRadius(sphereNormal);
+  drawData = getWaterDrawData(sphereNormal, surface.y);
+  const uint flags = PLANET_WATER_FLAG_NEIGHBOUR_LEVEL | PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL;
+  if((searchRadius >= 0.5) && (drawData.x < 0.0) && ((planetData.flagsResolutions.x & flags) == flags)){
+    const ivec2 size = textureSize(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], 0).xy;
+    const ivec2 centerTexel = ivec2(floor((uv * vec2(size)) + vec2(0.5)));
+    const float sampleSpacing = searchRadius * 0.5; // 5 x 5 samples over -searchRadius .. +searchRadius
+    float levelSum = 0.0;
+    float levelCount = 0.0;
+    [[unroll]] for(int sampleY = -2; sampleY <= 2; sampleY++){
+      [[unroll]] for(int sampleX = -2; sampleX <= 2; sampleX++){
+        const ivec2 texel = wrapOctahedralTexelCoordinates(clamp(centerTexel + ivec2(round(vec2(sampleX, sampleY) * sampleSpacing)), ivec2(0), size), size);
+        if(texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], texel, 0).x > 0.005){ // Wet, as the bake counts it
+          levelSum += texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERLEVELMAP], texel, 0).x;
+          levelCount += 1.0;
+        }
+      }
+    }
+    if(levelCount > 0.0){
+      surface.x = min(surface.x, levelSum / levelCount);
+      drawData = vec2(0.004, 0.0);
+    }
+  }
+  return surface;
+}
+
+// Where a grid point ends up: its direction from the planet centre, its surface radius, with the blended height of a
+// point on a fold, and its drawing values. x = surface radius, y = water column (0 = dry).
+vec2 waterGridVertexSurface(const in WaterGridVertex vertex, out vec3 sphereNormal, out vec2 drawData){
+  sphereNormal = octPlanetUnsignedDecode(vertex.uv);
+  const float searchRadius = waterGridSearchRadius(vertex);
+  vec2 surface = waterGridPointSurface(vertex.uv, searchRadius, drawData);
   if(vertex.heightMorph){
-    float coarseRadius = (waterGridSurfaceRadius(octPlanetUnsignedDecode(vertex.neighbourUV0)).x +
-                          waterGridSurfaceRadius(octPlanetUnsignedDecode(vertex.neighbourUV1)).x) * 0.5;
+    vec2 neighbourDrawData;
+    float coarseRadius = (waterGridPointSurface(vertex.neighbourUV0, searchRadius, neighbourDrawData).x +
+                          waterGridPointSurface(vertex.neighbourUV1, searchRadius, neighbourDrawData).x) * 0.5;
     surface.x = mix(surface.x, coarseRadius, vertex.morph);
   }
   return surface;
