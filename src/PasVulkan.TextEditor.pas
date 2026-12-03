@@ -1455,6 +1455,16 @@ type TpvTextEditor=class
               class function GetName:TpvUTF8String; override;
               class function GetFileExtensions:TSyntaxHighlighting.TFileExtensions; override;
             end;
+            // GUSL, with the words of GUSL.SyntaxHighlighting
+            TGUSLSyntaxHighlighting=class(TDFASyntaxHighlighting)
+             protected
+              procedure Setup; override;
+             public
+              constructor Create(const aParent:TpvTextEditor); override;
+              destructor Destroy; override;
+              class function GetName:TpvUTF8String; override;
+              class function GetFileExtensions:TSyntaxHighlighting.TFileExtensions; override;
+            end;
             ERegularExpression=class(Exception);
             TRegularExpressionCharClass=TpvTextEditor.TCodePointSet;
             TPRegularExpressionCharClasses=array of TRegularExpressionCharClass;
@@ -1859,9 +1869,8 @@ type TpvTextEditor=class
 
 implementation
 
-{$ifdef TpvTextEditorUsePUCU}
-uses PUCU;
-{$endif}
+uses {$ifdef TpvTextEditorUsePUCU}PUCU,{$endif}
+     GUSL.SyntaxHighlighting;
 
 function PopFirstOneBit(var Value:TpvUInt32):TpvUInt32;{$ifdef cpu386}assembler; register; {$ifdef fpc}nostackframe;{$endif}
 asm
@@ -5328,14 +5337,15 @@ begin
 end;
 
 class function TpvTextEditor.TSyntaxHighlighting.GetSyntaxHighlightingClassByFileExtension(const aFileExtension:TpvUTF8String):TSyntaxHighlightingClass;
-const SyntaxHighlightingClasses:array[0..5] of TSyntaxHighlightingClass=
+const SyntaxHighlightingClasses:array[0..6] of TSyntaxHighlightingClass=
        (
         TPascalSyntaxHighlighting,
         TCSyntaxHighlighting,
         TCPPSyntaxHighlighting,
         TJavaSyntaxHighlighting,
         TGLSLSyntaxHighlighting,
-        TAulanSyntaxHighlighting
+        TAulanSyntaxHighlighting,
+        TGUSLSyntaxHighlighting
        );
 var SyntaxHighlightingClass:TSyntaxHighlightingClass;
     FileExtension:TpvUTF8String;
@@ -6946,6 +6956,79 @@ begin
  AddRule('\,|\.|\:|\;',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.Delimiter);
  AddRule('\[|\(',[TpvTextEditor.TDFASyntaxHighlighting.TAccept.TFlag.IncreaseLevel],TpvTextEditor.TSyntaxHighlighting.TAttributes.Delimiter);
  AddRule('\]|\)',[TpvTextEditor.TDFASyntaxHighlighting.TAccept.TFlag.DecreaseLevel],TpvTextEditor.TSyntaxHighlighting.TAttributes.Delimiter);
+end;
+
+constructor TpvTextEditor.TGUSLSyntaxHighlighting.Create(const aParent:TpvTextEditor);
+begin
+ inherited Create(aParent);
+end;
+
+destructor TpvTextEditor.TGUSLSyntaxHighlighting.Destroy;
+begin
+ inherited Destroy;
+end;
+
+class function TpvTextEditor.TGUSLSyntaxHighlighting.GetName:TpvUTF8String;
+begin
+ result:='GUSL';
+end;
+
+class function TpvTextEditor.TGUSLSyntaxHighlighting.GetFileExtensions:TpvTextEditor.TSyntaxHighlighting.TFileExtensions;
+begin
+ result:=nil;
+ SetLength(result,1);
+ result[0]:='.gusl';
+end;
+
+// The words of GUSL as they stand, for GUSL tells capitals from small letters; comments as in C, quoted strings,
+// numbers with the suffixes of GUSL (u, l, f and lf), no preprocessor, and blocks in braces
+procedure TpvTextEditor.TGUSLSyntaxHighlighting.Setup;
+ // The words of aWords with aAttribute, each turned into the strings of the editor, whatever those are
+ procedure AddWords(const aWords:array of TGUSLSyntaxHighlightingWord;const aAttribute:TpvUInt32);
+ var Index:TpvSizeInt;
+ begin
+  for Index:=0 to length(aWords)-1 do begin
+   AddKeyword(TpvUTF8String(aWords[Index]),[],aAttribute);
+  end;
+ end;
+begin
+ // Names of letters, digits and underscores, not beginning with a digit
+ fCaseInsensitive:=false;
+ fKeywordBeginCodePointSet:=(TpvTextEditor.TCodePointSet.Create(TpvTextEditor.TCodePointSet.WordClassCodeRanges)+
+                             TpvTextEditor.TCodePointSet.Create([TpvUInt32(ord('_'))]))-
+                            TpvTextEditor.TCodePointSet.Create(TpvTextEditor.TCodePointSet.DigitClassCodeRanges);
+ fKeywordPartCodePointSet:=TpvTextEditor.TCodePointSet.Create(TpvTextEditor.TCodePointSet.WordClassCodeRanges)+
+                           TpvTextEditor.TCodePointSet.Create(TpvTextEditor.TCodePointSet.DigitClassCodeRanges)+
+                           TpvTextEditor.TCodePointSet.Create([TpvUInt32(ord('_'))]);
+
+ // The words: those of the language, the types, and the built-in functions, variables and constants alike
+ AddWords(GUSLSyntaxHighlightingKeywords,TpvTextEditor.TSyntaxHighlighting.TAttributes.Keyword);
+ AddWords(GUSLSyntaxHighlightingTypes,TpvTextEditor.TSyntaxHighlighting.TAttributes.Type_);
+ AddWords(GUSLSyntaxHighlightingFunctions,TpvTextEditor.TSyntaxHighlighting.TAttributes.Builtin);
+ AddWords(GUSLSyntaxHighlightingVariables,TpvTextEditor.TSyntaxHighlighting.TAttributes.Builtin);
+ AddWords(GUSLSyntaxHighlightingConstants,TpvTextEditor.TSyntaxHighlighting.TAttributes.Builtin);
+
+ // Spaces, the comments, and the names, which the words above color
+ AddRule('[\x09\x20'+WhiteSpaceCodePointSetExcludingNewLineCodePointSetMetaCodeUnit+']+',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.WhiteSpace);
+ AddRule('\/\*.*\*\/',[TpvTextEditor.TDFASyntaxHighlighting.TAccept.TFlag.IsQuick],TpvTextEditor.TSyntaxHighlighting.TAttributes.Comment);
+ AddRule('\/\*.*',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.Comment);
+ AddRule('//[^\x0a\x0b\x0c\x0d'+NewLineCodePointSetMetaCodeUnit+']*(\x0a(\x0d)?|\x0d(\x0a)?|[\x0b\x0c'+NewLineCodePointSetMetaCodeUnit+'])?',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.Comment);
+ AddRule('[A-Za-z\_'+KeywordBeginCodePointSetMetaCodeUnitRegEx+'][A-Za-z0-9\_'+KeywordBeginCodePointSetMetaCodeUnitRegEx+KeywordPartCodePointSetExcludingBeginCodePointSetMetaCodeUnitRegEx+']*',[TpvTextEditor.TDFASyntaxHighlighting.TAccept.TFlag.IsKeyword],TpvTextEditor.TSyntaxHighlighting.TAttributes.Identifier);
+
+ // Numbers: hexadecimal, and decimal with fraction and exponent, each with its suffix; a point only with digits after
+ // it, so that a range such as 0..4 stays two numbers
+ AddRule('0[xX][0-9A-Fa-f]+([Uu][Ll]?|[Ll][Uu]?)?',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.Number);
+ AddRule('[0-9]+(\.[0-9]+)?([Ee][\+\-]?[0-9]+)?([Ll]?[Ff]|[Uu][Ll]?|[Ll][Uu]?)?',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.Number);
+
+ // Quoted strings, also one not closed before the end of its line
+ AddRule('\"([^\"\\]|\\.)*\"',[TpvTextEditor.TDFASyntaxHighlighting.TAccept.TFlag.IsQuick],TpvTextEditor.TSyntaxHighlighting.TAttributes.String_);
+ AddRule('\"([^\"\\]|\\.)*\\?$',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.String_);
+
+ // Operators, delimiters, and the brackets and braces, which open and close a level
+ AddRule('[\%\-\+\/\&\*\=\<\>\|\!\~\^]',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.Operator);
+ AddRule('[\,\;\.\?\:\\]',[],TpvTextEditor.TSyntaxHighlighting.TAttributes.Delimiter);
+ AddRule('\[|\(|\{',[TpvTextEditor.TDFASyntaxHighlighting.TAccept.TFlag.IncreaseLevel],TpvTextEditor.TSyntaxHighlighting.TAttributes.Delimiter);
+ AddRule('\]|\)|\}',[TpvTextEditor.TDFASyntaxHighlighting.TAccept.TFlag.DecreaseLevel],TpvTextEditor.TSyntaxHighlighting.TAttributes.Delimiter);
 end;
 
 function TpvTextEditor.TRegularExpression.TCodePointWindow.GetCodePoint(const aOffset:TpvSizeInt):TpvUInt32;
