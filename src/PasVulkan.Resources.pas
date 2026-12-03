@@ -342,6 +342,7 @@ type EpvResource=class(Exception);
        fQueueItemResourceMapLock:TPasMPMultipleReaderSingleWriterSpinLock;
        fToProcessQueueItems:TQueueItems;
        fRootJob:PPasMPJob;
+       fRootJobLock:TPasMPCriticalSection; // PasMPProcess runs on the main thread, and on a thread which waits with TpvResourceWaitForMode.Process
        fDependencyGraph:TpvResourceDependencyDirectedAcyclicGraph;
       private
        procedure HandleLoadDependencyBatchMethod(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
@@ -1637,6 +1638,8 @@ begin
 
  fRootJob:=nil;
 
+ fRootJobLock:=TPasMPCriticalSection.Create;
+
  inherited Create;
 
 end;
@@ -1675,6 +1678,8 @@ begin
  FreeAndNil(fEvent);
 
  FreeAndNil(fLock);
+
+ FreeAndNil(fRootJobLock);
 
  FreeAndNil(fPasMPInstance);
 
@@ -1831,25 +1836,32 @@ end;
 procedure TpvResourceBackgroundLoader.PasMPProcess;
 begin
 
- if assigned(fRootJob) then begin
+ fRootJobLock.Acquire;
+ try
 
-  if fPasMPInstance.IsJobValid(fRootJob) then begin
-   exit;
+  if assigned(fRootJob) then begin
+
+   if fPasMPInstance.IsJobValid(fRootJob) then begin
+    exit;
+   end;
+
+   try
+    fPasMPInstance.WaitRelease(fRootJob);
+   finally
+    fRootJob:=nil;
+   end;
+
   end;
 
-  try
-   fPasMPInstance.WaitRelease(fRootJob);
-  finally
-   fRootJob:=nil;
+  if fDependencyGraph.HasPendingNodes or (TPasMPInterlocked.Read(fCountQueueItems)>0) then begin
+
+   fRootJob:=fPasMPInstance.Acquire(ProcessLoadingWithDirectedAcyclicGraphJobMethod,nil,nil,0,PasMPAreaMaskBackgroundLoading,PasMPAreaMaskUpdate or PasMPAreaMaskRender,PasMPAffinityMaskBackgroundLoadingAllowMask,PasMPAffinityMaskBackgroundLoadingAvoidMask);
+   fPasMPInstance.Run(fRootJob,true);
+
   end;
 
- end;
-
- if fDependencyGraph.HasPendingNodes or (TPasMPInterlocked.Read(fCountQueueItems)>0) then begin
-
-  fRootJob:=fPasMPInstance.Acquire(ProcessLoadingWithDirectedAcyclicGraphJobMethod,nil,nil,0,PasMPAreaMaskBackgroundLoading,PasMPAreaMaskUpdate or PasMPAreaMaskRender,PasMPAffinityMaskBackgroundLoadingAllowMask,PasMPAffinityMaskBackgroundLoadingAvoidMask);
-  fPasMPInstance.Run(fRootJob,true);
-
+ finally
+  fRootJobLock.Release;
  end;
 
 end;
@@ -1984,6 +1996,12 @@ begin
   while not (aResource.fAsyncLoadState in [TpvResource.TAsyncLoadState.Success,
                                            TpvResource.TAsyncLoadState.Fail,
                                            TpvResource.TAsyncLoadState.Done]) do begin
+   // A thread which processes on its own starts the loading jobs itself as well, which otherwise only the main thread
+   // does at its synchronization points: from a thread which the main thread waits for, the queued resource would never
+   // even begin to load
+   if aWaitForMode=TpvResourceWaitForMode.Process then begin
+    PasMPProcess;
+   end;
    if not fPasMPInstance.StealAndExecuteJob then begin
     TPasMP.Yield;
     Sleep(1);

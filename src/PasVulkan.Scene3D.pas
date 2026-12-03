@@ -200,6 +200,7 @@ uses {$ifdef Windows}
      PasVulkan.Scene3D.Meshlets,
      PasVulkan.SimpleParallelJobExecutor,
      PasVulkan.HierarchicalGenerationArray,
+     PasVulkan.ProceduralTexture,
      POCA,
      PasVulkan.POCA;
 
@@ -1232,6 +1233,10 @@ type EpvScene3D=class(Exception);
               fHashData:THashData;
               fTexture:TpvVulkanTexture;
               fLock:TPasMPSpinLock;
+              // An image named proctex:... shows a procedural texture (PasVulkan.ProceduralTexture), see
+              // TpvScene3D.AssignProceduralTextureImage, of which it holds a reference
+              fProceduralTexture:TpvProceduralTexture;
+              fProceduralTextureAssigned:boolean;
              public
               constructor Create(const aResourceManager:TpvResourceManager;const aParent:TpvResource=nil;const aMetaResource:TpvMetaResource=nil;const aParallelLoadable:TpvResource.TParallelLoadable=TpvResource.TParallelLoadable.None); override;
               destructor Destroy; override;
@@ -1832,6 +1837,10 @@ type EpvScene3D=class(Exception);
               fGeneration:TpvUInt64;
               fVisible:boolean;
               fLODMaterialIndices:TpvScene3D.TSizeIntDynamicArray;
+              // The procedural textures (PasVulkan.ProceduralTexture) its texture slots show, gathered by FillShaderData,
+              // for OnlyWhenVisible, see TpvScene3D.MarkShownProceduralTextures
+              fProceduralTextures:array of TpvProceduralTexture;
+              procedure GatherProceduralTextures;
              public
               constructor Create(const aResourceManager:TpvResourceManager;const aParent:TpvResource=nil;const aMetaResource:TpvMetaResource=nil;const aParallelLoadable:TpvResource.TParallelLoadable=TpvResource.TParallelLoadable.None); override;
               destructor Destroy; override;
@@ -4353,6 +4362,11 @@ type EpvScene3D=class(Exception);
               fNewImageMap:TpvScene3D.TImages;
               fNewSamplerMap:TpvScene3D.TSamplers;
               fNewTextureMap:TpvScene3D.TTextures;
+              fProceduralTextures:array of TpvProceduralTexture; // Acquired from the manager of the scene for the glTF of the group, released with it
+              // The procedural textures which the materials of the group show, gathered anew whenever
+              // TpvScene3D.fProceduralTextureMaterialGeneration has changed, see TpvScene3D.MarkShownProceduralTextures
+              fShownProceduralTextures:array of TpvProceduralTexture;
+              fShownProceduralTexturesGeneration:TpvUInt32;
               fNewImages:TpvScene3D.TImages;
               fNewSamplers:TpvScene3D.TSamplers;
               fNewTextures:TpvScene3D.TTextures;
@@ -5034,6 +5048,10 @@ type EpvScene3D=class(Exception);
        fImageHashMap:TImageHashMap;
        fImageExistHashMap:TImageExistHashMap;
        fProceduralTextureImageHookStringHashMap:TProceduralTextureImageHookStringHashMap;
+       fProceduralTextureManager:TpvProceduralTextureManager;
+       fProceduralTextureManagerLock:TPasMPCriticalSection;
+       // Counts the changes of the procedural textures of any material, see TMaterial.GatherProceduralTextures
+       fProceduralTextureMaterialGeneration:TpvUInt32;
        fSamplerListLock:TPasMPCriticalSection;
        fSamplers:TSamplers;
        fSamplerIDManager:TIDManager;
@@ -5472,6 +5490,19 @@ type EpvScene3D=class(Exception);
        procedure DumpDedupStats(const aStringList:TStringList);
        procedure AddProceduralTextureImageHook(const aName:TpvUTF8String;const aHook:TImage.THook;const aAllocateTexture:Boolean);
        procedure RemoveProceduralTextureImageHook(const aName:TpvUTF8String);
+       // The manager of the GUSL procedural textures (PasVulkan.ProceduralTexture), created on first use; nil without a
+       // device
+       function GetProceduralTextureManager:TpvProceduralTextureManager;
+       // Marks the procedural textures as used whose materials belong to a group with an active instance, once a frame
+       // before the manager updates them; it only walks through the groups which show procedural textures
+       procedure MarkShownProceduralTextures(const aInFlightFrameIndex:TpvSizeInt);
+       // Gives an image named proctex:<name> or proctex:<name>#<output> the output (the first one without #) of the
+       // procedural texture registered under <name>, or else of the one its data describes (see
+       // CreateProceduralTextureTexture); false where there is neither
+       function AssignProceduralTextureImage(const aImage:TImage):boolean;
+       // A texture of the scene for an output of a procedural texture, whose image carries the description of the
+       // procedural texture, so that it also survives a cached model; the caller owns a reference of the returned texture
+       function CreateProceduralTextureTexture(const aProceduralTexture:TpvProceduralTexture;const aOutputName:TpvUTF8String):TTexture;
        function AcquireGPUInstanceDataIndex:TpvUInt32;
        procedure ReleaseGPUInstanceDataIndex(const aIndex:TpvUInt32);
        function AcquireInstanceData:TpvScene3D.TInstanceData;
@@ -6034,6 +6065,7 @@ type EpvScene3D=class(Exception);
        property CountDirectedAcyclicGraphLeafInstances:TpvSizeInt read fCountDirectedAcyclicGraphLeafInstances;
        property CountGroupInstancesTotal:TpvSizeInt read fCountGroupInstancesTotal;
        property ProceduralTextureImageHookStringHashMap:TProceduralTextureImageHookStringHashMap read fProceduralTextureImageHookStringHashMap;
+       property ProceduralTextureManager:TpvProceduralTextureManager read GetProceduralTextureManager;
        property GPULODEnabled:boolean read fGPULODEnabled write fGPULODEnabled;
        property LODTransformAllLevels:boolean read fLODTransformAllLevels write fLODTransformAllLevels;
        property LODFrameCounter:TpvSizeInt read fLODFrameCounter;
@@ -8577,6 +8609,8 @@ begin
  fTexture:=nil;
  fIESTexture.Data:=nil;
  fExtendedIESTexture:=false;
+ fProceduralTexture:=nil;
+ fProceduralTextureAssigned:=false;
 end;
 
 destructor TpvScene3D.TImage.Destroy;
@@ -8584,6 +8618,10 @@ begin
  Unload;
  fIESTexture.Data:=nil;
  TpvReferenceCountedObject.DecRefOrFreeAndNil(fTexture);
+ if assigned(fProceduralTexture) and assigned(fSceneInstance) and assigned(fSceneInstance.fProceduralTextureManager) then begin
+  fSceneInstance.fProceduralTextureManager.Release(fProceduralTexture);
+ end;
+ fProceduralTexture:=nil;
  FreeAndNil(fLock);
  FreeAndNil(fResourceDataStream);
  inherited Destroy;
@@ -8675,7 +8713,10 @@ begin
     try
      if (fReferenceCounter>0) and not fDataLoaded then begin
       try
-       if fKind<>TKind.ExternalTexture then begin
+       // Images named proctex:... show a GUSL procedural texture, by a registered name or by the description they carry,
+       // in place of their own data, whatever their kind
+       if (copy(fName,1,8)='proctex:') and fSceneInstance.AssignProceduralTextureImage(self) then begin
+       end else if fKind<>TKind.ExternalTexture then begin
         TpvReferenceCountedObject.DecRefOrFreeAndNil(fTexture); // to avoid memory leaks already beforehand
         if assigned(fSceneInstance.fVulkanDevice) then begin
          HasProceduralTextureImageHook:=(length(fName)>0) and fSceneInstance.fProceduralTextureImageHookStringHashMap.TryGet(fName,ProceduralTextureImageHook);
@@ -8874,7 +8915,7 @@ begin
      if (fReferenceCounter>0) and not fUploaded then begin
       if assigned(fTexture) and assigned(fSceneInstance.fVulkanDevice) then begin
        try
-        if fKind<>TKind.ExternalTexture then begin
+        if (fKind<>TKind.ExternalTexture) and not fProceduralTextureAssigned then begin
          UniversalQueue:=fSceneInstance.fVulkanDevice.UniversalQueue;
          try
           UniversalCommandPool:=TpvVulkanCommandPool.Create(fSceneInstance.fVulkanDevice,
@@ -8933,7 +8974,7 @@ begin
   try
    if fUploaded then begin
     try
-     if (fKind<>TKind.ExternalTexture) and assigned(fTexture) then begin
+     if (fKind<>TKind.ExternalTexture) and (not fProceduralTextureAssigned) and assigned(fTexture) then begin
       fTexture.Unload;
      end;
     finally
@@ -8981,6 +9022,11 @@ begin
  end else if length(fIESTexture.Data)>0 then begin
   result.MessageDigest:=TDataHashClass.Process(@fIESTexture.Data[0],Length(fIESTexture.Data)*SizeOf(fIESTexture.Data[0]),0);
   Move(fIESTexture.Data[0],result.FirstBytes,Min(SizeOf(result.FirstBytes),Length(fIESTexture.Data)*SizeOf(fIESTexture.Data[0])));
+ end;
+ // An image named proctex:... is what its name says, a procedural texture, whatever data it carries besides, so that
+ // it is never merged with an image of the same data but another name, which would lose the name
+ if (copy(fName,1,8)='proctex:') and (length(fName)>0) then begin
+  result.MessageDigest:=result.MessageDigest xor TDataHashClass.Process(@fName[1],length(fName),0);
  end;
 end;
 
@@ -12713,6 +12759,61 @@ begin
   end;
  end;
 
+ GatherProceduralTextures;
+
+end;
+
+procedure TpvScene3D.TMaterial.GatherProceduralTextures;
+var Count,OldCount:TpvSizeInt;
+ procedure Gather(const aTextureReference:TTextureReference);
+ var Index:TpvSizeInt;
+     ProceduralTexture:TpvProceduralTexture;
+ begin
+  if assigned(aTextureReference.Texture) and
+     assigned(aTextureReference.Texture.fImage) and
+     assigned(aTextureReference.Texture.fImage.fProceduralTexture) then begin
+   ProceduralTexture:=aTextureReference.Texture.fImage.fProceduralTexture;
+   for Index:=0 to Count-1 do begin
+    if fProceduralTextures[Index]=ProceduralTexture then begin
+     exit;
+    end;
+   end;
+   if Count>=length(fProceduralTextures) then begin
+    SetLength(fProceduralTextures,(Count+1)*2);
+   end;
+   fProceduralTextures[Count]:=ProceduralTexture;
+   inc(Count);
+  end;
+ end;
+begin
+ OldCount:=length(fProceduralTextures);
+ Count:=0;
+ Gather(fData.PBRMetallicRoughness.BaseColorTexture);
+ Gather(fData.PBRMetallicRoughness.MetallicRoughnessTexture);
+ Gather(fData.PBRMetallicRoughness.SpecularTexture);
+ Gather(fData.PBRMetallicRoughness.SpecularColorTexture);
+ Gather(fData.PBRSpecularGlossiness.DiffuseTexture);
+ Gather(fData.PBRSpecularGlossiness.SpecularGlossinessTexture);
+ Gather(fData.PBRSheen.ColorTexture);
+ Gather(fData.PBRSheen.RoughnessTexture);
+ Gather(fData.PBRClearCoat.Texture);
+ Gather(fData.PBRClearCoat.RoughnessTexture);
+ Gather(fData.PBRClearCoat.NormalTexture);
+ Gather(fData.Iridescence.Texture);
+ Gather(fData.Iridescence.ThicknessTexture);
+ Gather(fData.Transmission.Texture);
+ Gather(fData.DiffuseTransmission.Texture);
+ Gather(fData.DiffuseTransmission.ColorTexture);
+ Gather(fData.Volume.ThicknessTexture);
+ Gather(fData.Anisotropy.AnisotropyTexture);
+ Gather(fData.NormalTexture);
+ Gather(fData.OcclusionTexture);
+ Gather(fData.EmissiveTexture);
+ SetLength(fProceduralTextures,Count);
+ // The groups gather the procedural textures of their materials anew
+ if ((Count>0) or (OldCount>0)) and assigned(fSceneInstance) then begin
+  TPasMPInterlocked.Increment(fSceneInstance.fProceduralTextureMaterialGeneration);
+ end;
 end;
 
 { TpvScene3D.TLight }
@@ -20778,6 +20879,11 @@ begin
  fNewTextureMap:=TpvScene3D.TTextures.Create;
  fNewTextureMap.OwnsObjects:=false;
 
+ fProceduralTextures:=nil;
+
+ fShownProceduralTextures:=nil;
+ fShownProceduralTexturesGeneration:=High(TpvUInt32);
+
  fNewTextures:=TpvScene3D.TTextures.Create;
  fNewTextures.OwnsObjects:=false;
 
@@ -20794,9 +20900,17 @@ end;
 destructor TpvScene3D.TGroup.Destroy;
 var InFlightFrameIndex,DrawChoreographyBatchItemIndex:TpvInt32;
     Material:TpvScene3D.TMaterial;
+    ProceduralTextureIndex:TpvSizeInt;
 begin
 
  Unload;
+
+ if assigned(fSceneInstance) and assigned(fSceneInstance.fProceduralTextureManager) then begin
+  for ProceduralTextureIndex:=0 to length(fProceduralTextures)-1 do begin
+   fSceneInstance.fProceduralTextureManager.Release(fProceduralTextures[ProceduralTextureIndex]);
+  end;
+ end;
+ fProceduralTextures:=nil;
 
  FreeAndNil(fNewLightMap);
 
@@ -24710,17 +24824,165 @@ procedure TpvScene3D.TGroup.AssignFromGLTF(const aSourceDocument:TPasGLTF.TDocum
    end;
   end;
  end;
+ // A procedural texture (PasVulkan.ProceduralTexture) of a description as glTF spells it, held by the group until it goes
+ function AcquireProceduralTexture(const aJSON:TPasJSONItem;const aDefaultName:TpvUTF8String):TpvProceduralTexture;
+ var Description:TpvProceduralTextureDescription;
+     Manager:TpvProceduralTextureManager;
+ begin
+  result:=nil;
+  Manager:=fSceneInstance.GetProceduralTextureManager;
+  if assigned(Manager) and assigned(aJSON) and (aJSON is TPasJSONItemObject) then begin
+   Description:=TpvProceduralTextureDescription.CreateDefault(aDefaultName,'');
+   Description.LoadFromJSON(aJSON);
+   if length(Description.Source)>0 then begin
+    result:=Manager.Acquire(Description);
+    SetLength(fProceduralTextures,length(fProceduralTextures)+1);
+    fProceduralTextures[length(fProceduralTextures)-1]:=result;
+   end;
+  end;
+ end;
  procedure ProcessTextures;
  var Index:TpvSizeInt;
      Texture:TTexture;
+     ExtensionItem:TPasJSONItem;
+     ProceduralTexture:TpvProceduralTexture;
  begin
   for Index:=0 to aSourceDocument.Textures.Count-1 do begin
-   Texture:=TTexture.Create(ResourceManager,fSceneInstance);
-   try
-    Texture.AssignFromGLTF(aSourceDocument,aSourceDocument.Textures[Index],fNewImageMap,fNewSamplerMap);
-   finally
-    AddTexture(Texture,false);
+   // A texture with the PASVULKAN_texture_procedural extension takes the output (the first one where none is named) of
+   // the procedural texture it describes, in place of its source image, which other viewers may still show
+   ProceduralTexture:=nil;
+   if assigned(aSourceDocument.Textures[Index].Extensions) then begin
+    ExtensionItem:=aSourceDocument.Textures[Index].Extensions.Properties['PASVULKAN_texture_procedural'];
+    if assigned(ExtensionItem) then begin
+     ProceduralTexture:=AcquireProceduralTexture(ExtensionItem,aSourceDocument.Textures[Index].Name);
+    end;
+   end else begin
+    ExtensionItem:=nil;
    end;
+   if assigned(ProceduralTexture) and (ProceduralTexture.CountOutputs>0) then begin
+    Texture:=fSceneInstance.CreateProceduralTextureTexture(ProceduralTexture,TPasJSON.GetString(TPasJSONItemObject(ExtensionItem).Properties['output'],ProceduralTexture.Description.Outputs[0].Name));
+    try
+     AddTexture(Texture,true);
+    finally
+     Texture.DecRef;
+    end;
+   end else begin
+    Texture:=TTexture.Create(ResourceManager,fSceneInstance);
+    try
+     Texture.AssignFromGLTF(aSourceDocument,aSourceDocument.Textures[Index],fNewImageMap,fNewSamplerMap);
+    finally
+     AddTexture(Texture,false);
+    end;
+   end;
+  end;
+ end;
+ // The proceduralTextures of the extras of a material: names to descriptions of procedural textures, whose outputs go
+ // to the texture slots of the material named by "outputs" ("albedo": "baseColorTexture" and so on, or an array of
+ // objects with name, format, normal and slot)
+ procedure ApplyProceduralTextures(const aMaterial:TpvScene3D.TMaterial;const aSourceMaterial:TPasGLTF.TMaterial);
+ var EntryIndex,OutputIndex,SlotIndex:TpvSizeInt;
+     ProceduralTexturesObject,EntryObject,OutputsObject:TPasJSONItemObject;
+     OutputsItem,OutputItem:TPasJSONItem;
+     ProceduralTexture:TpvProceduralTexture;
+     SlotName,OutputName:TpvUTF8String;
+     Texture:TTexture;
+     TextureReference:TpvScene3D.TMaterial.PTextureReference;
+     Applied:boolean;
+ begin
+  Applied:=false;
+  if not (assigned(aSourceMaterial.Extras) and (aSourceMaterial.Extras is TPasJSONItemObject)) then begin
+   exit;
+  end;
+  if not (TPasJSONItemObject(aSourceMaterial.Extras).Properties['proceduralTextures'] is TPasJSONItemObject) then begin
+   exit;
+  end;
+  ProceduralTexturesObject:=TPasJSONItemObject(TPasJSONItemObject(aSourceMaterial.Extras).Properties['proceduralTextures']);
+  for EntryIndex:=0 to ProceduralTexturesObject.Count-1 do begin
+   if not (ProceduralTexturesObject.Values[EntryIndex] is TPasJSONItemObject) then begin
+    continue;
+   end;
+   EntryObject:=TPasJSONItemObject(ProceduralTexturesObject.Values[EntryIndex]);
+   ProceduralTexture:=AcquireProceduralTexture(EntryObject,ProceduralTexturesObject.Keys[EntryIndex]);
+   if not assigned(ProceduralTexture) then begin
+    continue;
+   end;
+   OutputsItem:=EntryObject.Properties['outputs'];
+   for OutputIndex:=0 to ProceduralTexture.CountOutputs-1 do begin
+    OutputName:=ProceduralTexture.Description.Outputs[OutputIndex].Name;
+    SlotName:='';
+    if OutputsItem is TPasJSONItemObject then begin
+     OutputsObject:=TPasJSONItemObject(OutputsItem);
+     OutputItem:=OutputsObject.Properties[OutputName];
+     if OutputItem is TPasJSONItemObject then begin
+      SlotName:=TPasJSON.GetString(TPasJSONItemObject(OutputItem).Properties['slot'],'');
+     end else begin
+      SlotName:=TPasJSON.GetString(OutputItem,'');
+     end;
+    end else if OutputsItem is TPasJSONItemArray then begin
+     for SlotIndex:=0 to TPasJSONItemArray(OutputsItem).Count-1 do begin
+      OutputItem:=TPasJSONItemArray(OutputsItem).Items[SlotIndex];
+      if (OutputItem is TPasJSONItemObject) and (TPasJSON.GetString(TPasJSONItemObject(OutputItem).Properties['name'],'')=OutputName) then begin
+       SlotName:=TPasJSON.GetString(TPasJSONItemObject(OutputItem).Properties['slot'],'');
+       break;
+      end;
+     end;
+    end;
+    // A value which names no slot is a format (see TpvProceduralTextureDescription.LoadFromJSON), and without a slot
+    // the outputs called like a slot go there
+    if not ((SlotName='baseColorTexture') or (SlotName='metallicRoughnessTexture') or (SlotName='normalTexture') or
+            (SlotName='emissiveTexture') or (SlotName='occlusionTexture')) then begin
+     SlotName:='';
+    end;
+    if length(SlotName)=0 then begin
+     if (OutputName='color') or (OutputName='albedo') or (OutputName='baseColor') then begin
+      SlotName:='baseColorTexture';
+     end else if OutputName='normal' then begin
+      SlotName:='normalTexture';
+     end else if (OutputName='emissive') or (OutputName='emission') then begin
+      SlotName:='emissiveTexture';
+     end else if OutputName='occlusion' then begin
+      SlotName:='occlusionTexture';
+     end else if (OutputName='metallicRoughness') or (OutputName='orm') then begin
+      SlotName:='metallicRoughnessTexture';
+     end;
+    end;
+    if SlotName='baseColorTexture' then begin
+     TextureReference:=@aMaterial.fData.PBRMetallicRoughness.BaseColorTexture;
+    end else if SlotName='metallicRoughnessTexture' then begin
+     TextureReference:=@aMaterial.fData.PBRMetallicRoughness.MetallicRoughnessTexture;
+    end else if SlotName='normalTexture' then begin
+     TextureReference:=@aMaterial.fData.NormalTexture;
+    end else if SlotName='emissiveTexture' then begin
+     TextureReference:=@aMaterial.fData.EmissiveTexture;
+    end else if SlotName='occlusionTexture' then begin
+     TextureReference:=@aMaterial.fData.OcclusionTexture;
+    end else begin
+     TextureReference:=nil;
+    end;
+    if assigned(TextureReference) then begin
+     Texture:=fSceneInstance.CreateProceduralTextureTexture(ProceduralTexture,OutputName);
+     try
+      AddTexture(Texture,true);
+      if assigned(TextureReference^.Texture) then begin
+       TextureReference^.Texture.DecRef;
+      end;
+      TextureReference^.Texture:=Texture;
+      Texture.IncRef;
+      TextureReference^.TexCoord:=0;
+      TextureReference^.Transform.Active:=false;
+      TextureReference^.Transform.Offset:=TpvVector2.InlineableCreate(0.0,0.0);
+      TextureReference^.Transform.Rotation:=0.0;
+      TextureReference^.Transform.Scale:=TpvVector2.InlineableCreate(1.0,1.0);
+      Applied:=true;
+     finally
+      Texture.DecRef;
+     end;
+    end;
+   end;
+  end;
+  // The shader data of the material was filled at the end of its AssignFromGLTF, before the slots changed
+  if Applied then begin
+   aMaterial.FillShaderData;
   end;
  end;
  procedure ProcessMaterials;
@@ -24733,6 +24995,7 @@ procedure TpvScene3D.TGroup.AssignFromGLTF(const aSourceDocument:TPasGLTF.TDocum
     Material:=TpvScene3D.TMaterial.Create(ResourceManager,fSceneInstance);
     try
      Material.AssignFromGLTF(aSourceDocument,aSourceDocument.Materials[Index],fNewTextureMap);
+     ApplyProceduralTextures(Material,aSourceDocument.Materials[Index]);
     finally
      AddMaterial(Material,false,false);
     end;
@@ -37803,6 +38066,10 @@ begin
 
   fProceduralTextureImageHookStringHashMap:=TProceduralTextureImageHookStringHashMap.Create(ProceduralTextureImageHookDefault);
 
+  fProceduralTextureManager:=nil;
+  fProceduralTextureManagerLock:=TPasMPCriticalSection.Create;
+  fProceduralTextureMaterialGeneration:=0;
+
   fSamplerListLock:=TPasMPCriticalSection.Create;
 
   fSamplers:=TSamplers.Create;
@@ -39188,6 +39455,10 @@ begin
  FreeAndNil(fImageIDHashMap);
  FreeAndNil(fImageIDManager);
  FreeAndNil(fImageListLock);
+
+ // After the images, which refer to the textures of the procedural textures
+ FreeAndNil(fProceduralTextureManager);
+ FreeAndNil(fProceduralTextureManagerLock);
 
  FreeAndNil(fProceduralTextureImageHookStringHashMap);
 
@@ -40640,6 +40911,230 @@ begin
   fProceduralTextureImageHookStringHashMap.Delete(aName);
  finally
   fImageListLock.Release;
+ end;
+end;
+
+function TpvScene3D.GetProceduralTextureManager:TpvProceduralTextureManager;
+begin
+ result:=fProceduralTextureManager;
+ if (not assigned(result)) and assigned(fVulkanDevice) then begin
+  fProceduralTextureManagerLock.Acquire;
+  try
+   if not assigned(fProceduralTextureManager) then begin
+    fProceduralTextureManager:=TpvProceduralTextureManager.Create(fVulkanDevice);
+   end;
+   result:=fProceduralTextureManager;
+  finally
+   fProceduralTextureManagerLock.Release;
+  end;
+ end;
+end;
+
+procedure TpvScene3D.MarkShownProceduralTextures(const aInFlightFrameIndex:TpvSizeInt);
+var Generation:TpvUInt32;
+    FrameIndex:TpvInt64;
+    Group:TpvScene3D.TGroup;
+    GroupInstance:TpvScene3D.TGroup.TInstance;
+    Material:TpvScene3D.TMaterial;
+    Count,Index,OtherIndex:TpvSizeInt;
+    ProceduralTexture:TpvProceduralTexture;
+    Found,Active:boolean;
+begin
+ if not assigned(fProceduralTextureManager) then begin
+  exit;
+ end;
+ // The frame index Update gives this frame, as it counts the frames itself
+ FrameIndex:=fProceduralTextureManager.FrameCounter+1;
+ Generation:=TPasMPInterlocked.Read(fProceduralTextureMaterialGeneration);
+ for Group in fGroups do begin
+  if Group.Usable and not Group.fHeadless then begin
+   if Group.fShownProceduralTexturesGeneration<>Generation then begin
+    // The procedural textures of the materials of the group, each once
+    Group.fShownProceduralTexturesGeneration:=Generation;
+    Count:=0;
+    for Material in Group.fMaterials do begin
+     for Index:=0 to length(Material.fProceduralTextures)-1 do begin
+      ProceduralTexture:=Material.fProceduralTextures[Index];
+      Found:=false;
+      for OtherIndex:=0 to Count-1 do begin
+       if Group.fShownProceduralTextures[OtherIndex]=ProceduralTexture then begin
+        Found:=true;
+        break;
+       end;
+      end;
+      if not Found then begin
+       if Count>=length(Group.fShownProceduralTextures) then begin
+        SetLength(Group.fShownProceduralTextures,(Count+1)*2);
+       end;
+       Group.fShownProceduralTextures[Count]:=ProceduralTexture;
+       inc(Count);
+      end;
+     end;
+    end;
+    SetLength(Group.fShownProceduralTextures,Count);
+   end;
+   if length(Group.fShownProceduralTextures)>0 then begin
+    // Shown while any instance of the group is active, whose drawing culls on the GPU
+    Active:=false;
+    for GroupInstance in Group.fInstances do begin
+     if GroupInstance.fActives[aInFlightFrameIndex] and not (GroupInstance.fHeadless or GroupInstance.fVirtual) then begin
+      Active:=true;
+      break;
+     end;
+    end;
+    if Active then begin
+     for Index:=0 to length(Group.fShownProceduralTextures)-1 do begin
+      Group.fShownProceduralTextures[Index].MarkUsed(FrameIndex);
+     end;
+    end;
+   end;
+  end;
+ end;
+end;
+
+const ProceduralTextureImageMagic:TpvRawByteString='PASVULKAN_PROCEDURAL_TEXTURE'#10;
+
+function TpvScene3D.AssignProceduralTextureImage(const aImage:TImage):boolean;
+const Prefix='proctex:';
+var Name,OutputName,JSONText:TpvUTF8String;
+    SeparatorPosition:TpvSizeInt;
+    ProceduralTexture:TpvProceduralTexture;
+    OutputIndex:TpvSizeInt;
+    Texture:TpvVulkanTexture;
+    JSON:TPasJSONItem;
+    Description:TpvProceduralTextureDescription;
+    Magic:TpvRawByteString;
+begin
+ result:=false;
+ if (copy(aImage.fName,1,length(Prefix))<>Prefix) or not assigned(fVulkanDevice) then begin
+  exit;
+ end;
+ Name:=copy(aImage.fName,length(Prefix)+1,length(aImage.fName));
+ SeparatorPosition:=pos('#',String(Name));
+ if SeparatorPosition>0 then begin
+  OutputName:=copy(Name,SeparatorPosition+1,length(Name));
+  Name:=copy(Name,1,SeparatorPosition-1);
+ end else begin
+  OutputName:='';
+ end;
+ // A texture registered under the name, for instance by a script, comes first; the image holds a reference of it as
+ // well, so that it outlives a removal by its name while the image still shows it
+ if length(Name)>0 then begin
+  ProceduralTexture:=GetProceduralTextureManager.FindTexture(Name);
+  if assigned(ProceduralTexture) then begin
+   GetProceduralTextureManager.AddReference(ProceduralTexture);
+   if assigned(aImage.fProceduralTexture) then begin
+    GetProceduralTextureManager.Release(aImage.fProceduralTexture);
+   end;
+   aImage.fProceduralTexture:=ProceduralTexture;
+  end;
+ end else begin
+  ProceduralTexture:=nil;
+ end;
+ // Otherwise the description the image carries in its data, as CreateProceduralTextureTexture writes it, which also
+ // comes back with the image from a cached model; the image then holds the texture itself
+ if (not assigned(ProceduralTexture)) and (aImage.fResourceDataStream.Size>length(ProceduralTextureImageMagic)) then begin
+  SetLength(Magic,length(ProceduralTextureImageMagic));
+  Move(aImage.fResourceDataStream.Memory^,Magic[1],length(ProceduralTextureImageMagic));
+  if Magic=ProceduralTextureImageMagic then begin
+   SetLength(JSONText,aImage.fResourceDataStream.Size-length(ProceduralTextureImageMagic));
+   Move(PpvUInt8Array(aImage.fResourceDataStream.Memory)^[length(ProceduralTextureImageMagic)],JSONText[1],length(JSONText));
+   JSON:=TPasJSON.Parse(JSONText,[],TPasJSONEncoding.UTF8);
+   try
+    Description:=TpvProceduralTextureDescription.CreateDefault('','');
+    Description.LoadFromJSON(JSON);
+   finally
+    JSON.Free;
+   end;
+   if length(Description.Source)>0 then begin
+    if assigned(aImage.fProceduralTexture) then begin
+     GetProceduralTextureManager.Release(aImage.fProceduralTexture);
+    end;
+    aImage.fProceduralTexture:=GetProceduralTextureManager.Acquire(Description);
+    ProceduralTexture:=aImage.fProceduralTexture;
+   end;
+  end;
+ end;
+ if not assigned(ProceduralTexture) then begin
+  exit;
+ end;
+ if length(OutputName)>0 then begin
+  OutputIndex:=ProceduralTexture.IndexOfOutput(OutputName);
+ end else begin
+  OutputIndex:=0;
+ end;
+ Texture:=ProceduralTexture.OutputTextures[OutputIndex];
+ if not assigned(Texture) then begin
+  exit;
+ end;
+ // The image only refers to the texture, which the procedural texture owns, so that it is neither uploaded nor
+ // unloaded through the image; its kind and data stay, so that a cached model keeps the description
+ Texture.IncRef;
+ TpvReferenceCountedObject.DecRefOrFreeAndNil(aImage.fTexture);
+ aImage.fTexture:=Texture;
+ aImage.fProceduralTextureAssigned:=true;
+ // The materials which draw the image report its use (TMaterial.MarkProceduralTexturesUsed)
+ ProceduralTexture.EnableUsageTracking;
+ result:=true;
+end;
+
+function TpvScene3D.CreateProceduralTextureTexture(const aProceduralTexture:TpvProceduralTexture;const aOutputName:TpvUTF8String):TTexture;
+var Image:TImage;
+    Sampler:TSampler;
+    JSON:TPasJSONItemObject;
+    JSONText:TpvUTF8String;
+begin
+ result:=nil;
+ if not assigned(aProceduralTexture) then begin
+  exit;
+ end;
+ // The image carries the description of the procedural texture in its data, so that it finds the texture again by
+ // that description, also when it comes back from a cached model, where a name given at runtime would mean nothing
+ Image:=TImage.Create(ResourceManager,self);
+ try
+  Image.fName:='proctex:#'+aOutputName;
+  Image.fKind:=TImage.TKind.ResourceTexture;
+  JSON:=aProceduralTexture.Description.SaveToJSON;
+  try
+   JSONText:=TPasJSON.Stringify(JSON,false);
+  finally
+   JSON.Free;
+  end;
+  Image.fResourceDataStream.Clear;
+  Image.fResourceDataStream.WriteBuffer(ProceduralTextureImageMagic[1],length(ProceduralTextureImageMagic));
+  if length(JSONText)>0 then begin
+   Image.fResourceDataStream.WriteBuffer(JSONText[1],length(JSONText));
+  end;
+  Image.IncRef;
+  Image.LoadData;
+  result:=TTexture.Create(ResourceManager,self);
+  result.AssignForImage(Image.fName,Image);
+  if aProceduralTexture.Description.LinearFilter then begin
+   if aProceduralTexture.Description.RepeatMode then begin
+    Sampler:=fDefaultMipMapSampler;
+   end else begin
+    Sampler:=fDefaultMipMapNonRepeatSampler;
+   end;
+  end else begin
+   if aProceduralTexture.Description.RepeatMode then begin
+    Sampler:=fDefaultSampler;
+   end else begin
+    Sampler:=fDefaultNonRepeatSampler;
+   end;
+  end;
+  if result.fSampler<>Sampler then begin
+   fSamplerListLock.Acquire;
+   try
+    Sampler.IncRef;
+    result.fSampler.DecRef;
+    result.fSampler:=Sampler;
+   finally
+    fSamplerListLock.Release;
+   end;
+  end;
+  result.IncRef;
+ finally
+  Image.DecRef;
  end;
 end;
 
@@ -44982,6 +45477,12 @@ begin
    fVulkanDevice.DebugUtils.CmdBufLabelEnd(CommandBuffer);
    fLastProcessFrameCPUTimeValues[fProcessFrameTimerQueryUploadFrameDataIndex]:=pvApplication.HighResolutionTimer.GetTime-BeginTime;
    fProcessFrameTimerQueries[aInFlightFrameIndex].Stop(fVulkanProcessFrameQueue,CommandBuffer);
+
+   // The deferred and the animated procedural textures, in the same queue before everything which samples them
+   if assigned(fProceduralTextureManager) then begin
+    MarkShownProceduralTextures(aInFlightFrameIndex);
+    fProceduralTextureManager.Update(CommandBuffer,-1,-1.0);
+   end;
 
    // Start atmosphere simulation after frame data upload is complete
    if fEnableAtmosphere and fPlanetAtmospherePrecipitationSimulationUseParallelQueue then begin

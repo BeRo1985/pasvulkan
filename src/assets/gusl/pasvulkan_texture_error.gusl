@@ -1,0 +1,10 @@
+// pasvulkan_texture_error: what a procedural texture shows in place of a shader that could not be compiled, a magenta
+// and black checkerboard with a flat normal on a second output and nought elsewhere
+import pasvulkan_texture;
+
+void generate(const TextureContext ctx, inout TextureOutput result){
+  ivec2 cell = ctx.texel / max(ctx.size / 8, ivec2(1));
+  bool odd = ((cell.x + cell.y) & 1) != 0;
+  result.values[0] = odd ? vec4(1.0, 0.0, 1.0, 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+  result.values[1] = vec4(0.5, 0.5, 1.0, 1.0);
+}

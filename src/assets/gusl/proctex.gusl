@@ -1,0 +1,253 @@
+// proctex: building blocks for procedural textures. Every function gives the same result for the same arguments, the
+// noises lie between nought and one, and the variants with a period repeat after that many units, so that a texture
+// built from them tiles without a seam when its uv is scaled by a whole number of periods.
+
+// Hashes: numbers between nought and one made of a number or a place, far apart for nearby arguments
+float hash11(float p){
+  p = fract(p * 0.1031);
+  p *= p + 33.33;
+  p *= p + p;
+  return fract(p);
+}
+
+float hash12(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float hash13(vec3 p){
+  vec3 p3 = fract(p * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 hash22(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+vec3 hash33(vec3 p){
+  vec3 p3 = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+// A place moved by a seed, so that one shader gives other patterns for other seeds
+vec2 seeded(vec2 p, uint seed){
+  return p + (hash22(vec2(float(seed & 0xffffu), float(seed >> 16u))) * 1000.0);
+}
+
+vec3 seeded(vec3 p, uint seed){
+  return p + (hash33(vec3(float(seed & 0x3ffu), float((seed >> 10u) & 0x7ffu), float(seed >> 21u))) * 1000.0);
+}
+
+// Wraps a cell coordinate into a period; a period of nought or less does not wrap
+vec2 wrapCell(vec2 c, vec2 period){
+  return mix(c, c - (period * floor(c / max(period, vec2(1.0)))), step(vec2(0.5), period));
+}
+
+vec3 wrapCell(vec3 c, vec3 period){
+  return mix(c, c - (period * floor(c / max(period, vec3(1.0)))), step(vec3(0.5), period));
+}
+
+// Value noise
+float valueNoise(vec2 p, vec2 period = vec2(0.0)){
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - (2.0 * f));
+  float a = hash12(wrapCell(i, period));
+  float b = hash12(wrapCell(i + vec2(1.0, 0.0), period));
+  float c = hash12(wrapCell(i + vec2(0.0, 1.0), period));
+  float d = hash12(wrapCell(i + vec2(1.0, 1.0), period));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float valueNoise(vec3 p, vec3 period = vec3(0.0)){
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  vec3 u = f * f * (3.0 - (2.0 * f));
+  float n000 = hash13(wrapCell(i, period));
+  float n100 = hash13(wrapCell(i + vec3(1.0, 0.0, 0.0), period));
+  float n010 = hash13(wrapCell(i + vec3(0.0, 1.0, 0.0), period));
+  float n110 = hash13(wrapCell(i + vec3(1.0, 1.0, 0.0), period));
+  float n001 = hash13(wrapCell(i + vec3(0.0, 0.0, 1.0), period));
+  float n101 = hash13(wrapCell(i + vec3(1.0, 0.0, 1.0), period));
+  float n011 = hash13(wrapCell(i + vec3(0.0, 1.0, 1.0), period));
+  float n111 = hash13(wrapCell(i + vec3(1.0, 1.0, 1.0), period));
+  return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y), mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+}
+
+// Gradient noise
+float gradientNoise(vec2 p, vec2 period = vec2(0.0)){
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * f * (f * ((f * 6.0) - 15.0) + 10.0);
+  vec2 ga = (hash22(wrapCell(i, period)) * 2.0) - 1.0;
+  vec2 gb = (hash22(wrapCell(i + vec2(1.0, 0.0), period)) * 2.0) - 1.0;
+  vec2 gc = (hash22(wrapCell(i + vec2(0.0, 1.0), period)) * 2.0) - 1.0;
+  vec2 gd = (hash22(wrapCell(i + vec2(1.0, 1.0), period)) * 2.0) - 1.0;
+  float va = dot(ga, f);
+  float vb = dot(gb, f - vec2(1.0, 0.0));
+  float vc = dot(gc, f - vec2(0.0, 1.0));
+  float vd = dot(gd, f - vec2(1.0, 1.0));
+  return (mix(mix(va, vb, u.x), mix(vc, vd, u.x), u.y) * 0.7071) + 0.5;
+}
+
+float gradientNoise(vec3 p, vec3 period = vec3(0.0)){
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  vec3 u = f * f * f * (f * ((f * 6.0) - 15.0) + 10.0);
+  float n000 = dot((hash33(wrapCell(i, period)) * 2.0) - 1.0, f);
+  float n100 = dot((hash33(wrapCell(i + vec3(1.0, 0.0, 0.0), period)) * 2.0) - 1.0, f - vec3(1.0, 0.0, 0.0));
+  float n010 = dot((hash33(wrapCell(i + vec3(0.0, 1.0, 0.0), period)) * 2.0) - 1.0, f - vec3(0.0, 1.0, 0.0));
+  float n110 = dot((hash33(wrapCell(i + vec3(1.0, 1.0, 0.0), period)) * 2.0) - 1.0, f - vec3(1.0, 1.0, 0.0));
+  float n001 = dot((hash33(wrapCell(i + vec3(0.0, 0.0, 1.0), period)) * 2.0) - 1.0, f - vec3(0.0, 0.0, 1.0));
+  float n101 = dot((hash33(wrapCell(i + vec3(1.0, 0.0, 1.0), period)) * 2.0) - 1.0, f - vec3(1.0, 0.0, 1.0));
+  float n011 = dot((hash33(wrapCell(i + vec3(0.0, 1.0, 1.0), period)) * 2.0) - 1.0, f - vec3(0.0, 1.0, 1.0));
+  float n111 = dot((hash33(wrapCell(i + vec3(1.0, 1.0, 1.0), period)) * 2.0) - 1.0, f - vec3(1.0, 1.0, 1.0));
+  return (mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y), mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z) * 0.5774) + 0.5;
+}
+
+// Octaves of gradient noise, each lacunarity times as fine and gain times as strong as the one before; with a period
+// the lacunarity should be a whole number, so that every octave repeats as well
+float fbm(vec2 p, int octaves = 5, float lacunarity = 2.0, float gain = 0.5, vec2 period = vec2(0.0)){
+  float sum = 0.0;
+  float amplitude = 0.5;
+  float total = 0.0;
+  for(int index = 0; index < octaves; index++){
+    sum += gradientNoise(p, period) * amplitude;
+    total += amplitude;
+    p *= lacunarity;
+    period *= lacunarity;
+    amplitude *= gain;
+  }
+  return sum / max(total, 1e-6);
+}
+
+float fbm(vec3 p, int octaves = 5, float lacunarity = 2.0, float gain = 0.5, vec3 period = vec3(0.0)){
+  float sum = 0.0;
+  float amplitude = 0.5;
+  float total = 0.0;
+  for(int index = 0; index < octaves; index++){
+    sum += gradientNoise(p, period) * amplitude;
+    total += amplitude;
+    p *= lacunarity;
+    period *= lacunarity;
+    amplitude *= gain;
+  }
+  return sum / max(total, 1e-6);
+}
+
+// Ridged octaves: sharp crests where the noise crosses its middle
+float ridged(vec2 p, int octaves = 5, float lacunarity = 2.0, float gain = 0.5, vec2 period = vec2(0.0)){
+  float sum = 0.0;
+  float amplitude = 0.5;
+  float total = 0.0;
+  for(int index = 0; index < octaves; index++){
+    float n = 1.0 - abs((gradientNoise(p, period) * 2.0) - 1.0);
+    sum += n * n * amplitude;
+    total += amplitude;
+    p *= lacunarity;
+    period *= lacunarity;
+    amplitude *= gain;
+  }
+  return sum / max(total, 1e-6);
+}
+
+// Cells: the distance to the nearest (x) and the second nearest (y) of points scattered one in each cell, and a number
+// of the nearest cell between nought and one (z)
+vec3 cells(vec2 p, vec2 period = vec2(0.0)){
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  float nearest = 8.0;
+  float second = 8.0;
+  float id = 0.0;
+  for(int y = -1; y <= 1; y++){
+    for(int x = -1; x <= 1; x++){
+      vec2 offset = vec2(float(x), float(y));
+      vec2 cell = wrapCell(i + offset, period);
+      vec2 r = offset + hash22(cell) - f;
+      float d = dot(r, r);
+      if(d < nearest){
+        second = nearest;
+        nearest = d;
+        id = hash12(cell + vec2(17.0, 59.0));
+      }else if(d < second){
+        second = d;
+      }
+    }
+  }
+  return vec3(sqrt(nearest), sqrt(second), id);
+}
+
+vec3 cells(vec3 p, vec3 period = vec3(0.0)){
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  float nearest = 8.0;
+  float second = 8.0;
+  float id = 0.0;
+  for(int z = -1; z <= 1; z++){
+    for(int y = -1; y <= 1; y++){
+      for(int x = -1; x <= 1; x++){
+        vec3 offset = vec3(float(x), float(y), float(z));
+        vec3 cell = wrapCell(i + offset, period);
+        vec3 r = offset + hash33(cell) - f;
+        float d = dot(r, r);
+        if(d < nearest){
+          second = nearest;
+          nearest = d;
+          id = hash13(cell + vec3(17.0, 59.0, 23.0));
+        }else if(d < second){
+          second = d;
+        }
+      }
+    }
+  }
+  return vec3(sqrt(nearest), sqrt(second), id);
+}
+
+// A place pushed around by fractal noise of itself, for marbled and flowing patterns
+vec2 warp(vec2 p, float strength = 1.0, int octaves = 4, vec2 period = vec2(0.0)){
+  return p + (vec2(fbm(p, octaves, 2.0, 0.5, period), fbm(p + vec2(5.2, 1.3), octaves, 2.0, 0.5, period)) - vec2(0.5)) * (strength * 2.0);
+}
+
+vec3 warp(vec3 p, float strength = 1.0, int octaves = 4, vec3 period = vec3(0.0)){
+  return p + (vec3(fbm(p, octaves, 2.0, 0.5, period), fbm(p + vec3(5.2, 1.3, 2.8), octaves, 2.0, 0.5, period), fbm(p + vec3(1.7, 9.2, 4.1), octaves, 2.0, 0.5, period)) - vec3(0.5)) * (strength * 2.0);
+}
+
+// Colors
+vec3 hsv2rgb(vec3 c){
+  vec3 p = abs((fract(c.xxx + vec3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0) - vec3(3.0));
+  return c.z * mix(vec3(1.0), clamp(p - vec3(1.0), vec3(0.0), vec3(1.0)), c.y);
+}
+
+vec3 rgb2hsv(vec3 c){
+  vec4 k = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+  vec4 p = mix(vec4(c.bg, k.wz), vec4(c.gb, k.xy), step(c.b, c.g));
+  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+  float d = q.x - min(q.w, q.y);
+  return vec3(abs(q.z + ((q.w - q.y) / ((6.0 * d) + 1e-10))), d / (q.x + 1e-10), q.x);
+}
+
+float luminance(vec3 c){
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// A palette of cosines: a + b * cos(2 pi (c t + d))
+vec3 palette(float t, vec3 a = vec3(0.5), vec3 b = vec3(0.5), vec3 c = vec3(1.0), vec3 d = vec3(0.0, 0.33, 0.67)){
+  return a + (b * cos(6.28318530718 * ((c * t) + d)));
+}
+
+// A ramp through three colors at nought, at middle and at one
+vec3 ramp3(float t, vec3 low, vec3 mid, vec3 high, float middle = 0.5){
+  return (t < middle) ? mix(low, mid, clamp(t / max(middle, 1e-6), 0.0, 1.0)) : mix(mid, high, clamp((t - middle) / max(1.0 - middle, 1e-6), 0.0, 1.0));
+}
+
+// A normal of a tangent space normal map from the heights to the left, right, bottom and top of a texel, at a strength,
+// packed from minus one..one into nought..one
+vec4 packedNormal(float left, float right, float bottom, float top, float strength = 1.0){
+  vec3 n = normalize(vec3((left - right) * strength, (bottom - top) * strength, 1.0));
+  return vec4((n * 0.5) + vec3(0.5), 1.0);
+}

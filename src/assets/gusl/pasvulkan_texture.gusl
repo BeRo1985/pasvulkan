@@ -1,0 +1,32 @@
+// pasvulkan_texture: what a procedural texture shader of PasVulkan (PasVulkan.ProceduralTexture) is given and gives
+// back. The shader is a module with params and a function
+//
+//   import pasvulkan_texture;
+//   import proctex;
+//   param color vec3 tint = vec3(0.6, 0.5, 0.4);
+//   void generate(const TextureContext ctx, inout TextureOutput result){
+//     result.values[0] = vec4(tint * fbm(seeded(ctx.uv * 8.0, ctx.seed)), 1.0);
+//   }
+//
+// The engine writes the compute entry point around it: it calls generate once for every texel of every layer, cube face
+// or depth slice and stores result.values[i] into output i of the texture, in the format of that output. Colors are
+// given linear; the engine encodes them for an sRGB output itself. All values start at nought.
+
+const uint TEXTURE_MAX_OUTPUTS = 4u;
+
+struct TextureContext {
+  vec2 uv;          // The centre of the texel, from nought to one, from the first texel on
+  ivec2 texel;      // The texel in the texture
+  ivec2 size;       // The width and height of the texture in texels
+  vec2 texelSize;   // One over the width and the height
+  uint layer;       // The array layer, the cube face or the depth slice
+  uint layerCount;  // The array layers, six for a cube, the depth of a 3D texture
+  vec3 position;    // uv and the centre of the layer from nought to one; for a cube the direction of the texel instead
+  uint seed;        // The seed of the texture
+  float time;       // The seconds since the start, for animated textures
+  uint frame;       // The frames since the start, for animated textures
+};
+
+struct TextureOutput {
+  vec4 values[4];
+};
