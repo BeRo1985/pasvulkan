@@ -579,6 +579,8 @@ compileshaderarguments=(
   "-V framebuffer_blit.frag -o ${tempPath}/framebuffer_blit_frag.spv"
   "-V selection_outline_build.frag --target-env vulkan1.2 -o ${tempPath}/selection_outline_build_frag.spv" # object-selection outline BUILD (dilation edge -> isolated premultiplied outline buffer)
   "-V selection_outline_build.frag --target-env vulkan1.2 -DMULTIVIEW -o ${tempPath}/selection_outline_build_multiview_frag.spv"
+  "-V selection_outline_build.frag --target-env vulkan1.2 -DMSAA -o ${tempPath}/selection_outline_build_msaa_frag.spv" # the same with a multisampled scene depth
+  "-V selection_outline_build.frag --target-env vulkan1.2 -DMSAA -DMULTIVIEW -o ${tempPath}/selection_outline_build_msaa_multiview_frag.spv"
   "-V selection_outline_fxaa_compose.frag --target-env vulkan1.2 -o ${tempPath}/selection_outline_fxaa_compose_frag.spv" # object-selection outline FXAA the isolated outline buffer + composite over the scene
   "-V selection_outline_fxaa_compose.frag --target-env vulkan1.2 -DMULTIVIEW -o ${tempPath}/selection_outline_fxaa_compose_multiview_frag.spv"
 

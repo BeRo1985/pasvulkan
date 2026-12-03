@@ -26,10 +26,22 @@
 // sampler as 2D_ARRAY (layer 0 when single-view) so the OpTypeImage matches the view type (else VUID-vkCmdDraw-viewType-07752).
 layout(set = 0, binding = 0) uniform utexture2DArray uSelectionMask;
 
+// The scene depth, for the instances whose outline only shows where they are hidden (see isOutlineSource). The texelFetch
+// below reads sample 0 of the multisampled one and level 0 of the other with the same call.
+#ifdef MSAA
+layout(set = 0, binding = 1) uniform texture2DMSArray uSceneDepth;
+#else
+layout(set = 0, binding = 1) uniform texture2DArray uSceneDepth;
+#endif
+
 layout(push_constant) uniform PushConstants {
   vec4 outlineColor;   // xyz = fallback color, w = fallback intensity/strength (used when the object has no SelectedColorIntensity)
-  vec4 params;         // x = thickness (px), y/z/w = unused (kept for layout stability)
+  vec4 params;         // x = thickness (px), y = relative depth tolerance of the occlusion test, z/w = unused
+  vec4 depthParams;    // inverse projection terms: view distance of a depth value d = abs((x*d+y)/(z*d+w))
 } pushConstants;
+
+// Bit 2 of the instance flags (TpvScene3D.InstanceFlagSelectionOutlineOccludedOnly)
+#define INSTANCE_FLAG_SELECTION_OUTLINE_OCCLUDED_ONLY (1u << 2u)
 
 // Per-object outline color: mask.x IS the instance data index (instanceDataItems have their own IDs, NOT the object ID) ->
 // look up its SelectedColorIntensity. Same buffer as the engine's set 0 binding 6, but bound here as set 1 = the
@@ -46,10 +58,30 @@ uvec2 fetchMask(const in ivec2 p){
   return texelFetch(uSelectionMask, ivec3(p, VIEW_LAYER), 0).xy;
 }
 
+float viewDistance(const in float depth){
+  return abs(((pushConstants.depthParams.x * depth) + pushConstants.depthParams.y) / ((pushConstants.depthParams.z * depth) + pushConstants.depthParams.w));
+}
+
+// Whether a pixel of the mask gives the outline: every selected pixel does, except those of an instance flagged to be
+// outlined only where it is hidden, whose pixels only count where the scene lies in front of it. The mask holds the
+// frontmost surface of the selected instances themselves, so where such an instance is visible, the scene depth there is
+// its own and the pixel does not count. Compared as view distances, which holds for a normal and a reversed depth range.
+bool isOutlineSource(const in ivec2 q, const in uvec2 m){
+  if(m.x == 0u){
+    return false;
+  }
+  if((instanceDataItems[m.x & 0x7fffffffu].SelectedDissolveDitheredTransparencyFlags.w & INSTANCE_FLAG_SELECTION_OUTLINE_OCCLUDED_ONLY) == 0u){
+    return true;
+  }
+  float sceneDepth = texelFetch(uSceneDepth, ivec3(q, VIEW_LAYER), 0).x;
+  return viewDistance(sceneDepth) < (viewDistance(uintBitsToFloat(m.y)) * (1.0 - pushConstants.params.y));
+}
+
 void main(){
   ivec2 p = ivec2(gl_FragCoord.xy);
 
-  // Interior of a selected object -> no outline (empty; a fill tint could go here later).
+  // Interior of a selected object -> no outline (empty; a fill tint could go here later). This holds for the visible
+  // pixels of an instance outlined only where it is hidden as well, so that its outline never runs over itself.
   if(fetchMask(p).x != 0u){
     outFragColor = vec4(0.0);
     return;
@@ -71,7 +103,7 @@ void main(){
       uvec2 m = fetchMask(q);
       if(m.x != 0u){
         float d = length(vec2(dx, dy));
-        if(d < bestDist){
+        if((d < bestDist) && isOutlineSource(q, m)){
           bestDist = d;
           bestInstanceDataIndex = m.x; // nearest selected pixel's instance data index (mask.x)
           found = true;

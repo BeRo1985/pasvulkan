@@ -276,6 +276,7 @@ type EpvScene3D=class(Exception);
              DrawInfoFlagNodeCastsShadow=TpvUInt32(1) shl 7; // bit 7 in DrawInfo.Flags
              DrawCmdFlagMaterialCastsShadow=TpvUInt32(1) shl 2; // bit 2 in DrawCmd.Flags (bits 0-1 reserved for shader internal use)
              InstanceFlagEmissiveScale=TpvUInt32(1) shl 1; // bit 1 in TGPUInstanceData.Flags (bit 0 = color keys); enables the per-instance EmissiveScale multiplier
+             InstanceFlagSelectionOutlineOccludedOnly=TpvUInt32(1) shl 2; // bit 2 in TGPUInstanceData.Flags; the selection outline only where the instance is hidden, see TInstanceData.SelectionOutlineOccludedOnly
        type TPrimitiveTopology=
              (
               Points=0,
@@ -1063,6 +1064,8 @@ type EpvScene3D=class(Exception);
               procedure SetDissolveWidth(const aValue:TpvFloat);
               function GetColorKeysActive:Boolean;
               procedure SetColorKeysActive(const aValue:Boolean);
+              function GetSelectionOutlineOccludedOnly:Boolean;
+              procedure SetSelectionOutlineOccludedOnly(const aValue:Boolean);
               function GetColorKeyR:TpvVector4;
               procedure SetColorKeyR(const aValue:TpvVector4);
               function GetColorKeyG:TpvVector4;
@@ -1107,6 +1110,10 @@ type EpvScene3D=class(Exception);
               property DissolveWidth:TpvFloat read GetDissolveWidth write SetDissolveWidth;
              public
               property ColorKeysActive:Boolean read GetColorKeysActive write SetColorKeysActive;
+              // The selection outline of the instances using this instance data only where they are hidden behind
+              // something, like a figure that is still shown behind a wall. Takes effect while Selected>0; it costs the
+              // selection outline passes every frame for that time, like any other selection.
+              property SelectionOutlineOccludedOnly:Boolean read GetSelectionOutlineOccludedOnly write SetSelectionOutlineOccludedOnly;
               property ColorKeyR:TpvVector4 read GetColorKeyR write SetColorKeyR;
               property ColorKeyG:TpvVector4 read GetColorKeyG write SetColorKeyG;
               property ColorKeyB:TpvVector4 read GetColorKeyB write SetColorKeyB;
@@ -3846,6 +3853,7 @@ type EpvScene3D=class(Exception);
                      fStateHashMapNext:TInstance; // Single-linked list for state hash map
                      fPreviousActive:boolean;
                      fUseRenderInstances:boolean;
+                     fInstanceDataIndex:TpvUInt32;
                      fUseSortedRenderInstances:boolean;
                      fCountActiveVirtualRenderInstances:TpvSizeInt;
                      fInstanceUpdateDirtySkippable:Boolean;
@@ -3954,6 +3962,7 @@ type EpvScene3D=class(Exception);
                      // know they must re-run UpdateLights even when their own model matrix is unchanged.
                      fLightMatricesGeneration:TPasMPUInt64;
                      procedure SetActiveRenderPasses(const aActiveRenderPasses:TpvScene3DRendererRenderPasses);
+                     procedure SetInstanceDataIndex(const aInstanceDataIndex:TpvUInt32);
                      procedure ConstructData(const aLock:boolean);
                      procedure AllocateData;
                      procedure ReleaseData;
@@ -4110,6 +4119,10 @@ type EpvScene3D=class(Exception);
                      property UpdateDynamic:TPasMPBool32 read fUpdateDynamic write fUpdateDynamic;
                      property Order:TpvInt64 read fOrder write fOrder;
                      property UseRenderInstances:boolean read fUseRenderInstances write fUseRenderInstances;
+                     // The instance data (TInstanceData.GPUInstanceDataIndex, 0 = none) of the draws of the instance itself,
+                     // when it is drawn without render instances, which carry their own instead. Set it back to 0 before the
+                     // instance data is released, and release that through AddToFreeQueue, since frames in flight still use it.
+                     property InstanceDataIndex:TpvUInt32 read fInstanceDataIndex write SetInstanceDataIndex;
                      property UseSortedRenderInstances:boolean read fUseSortedRenderInstances write fUseSortedRenderInstances;
                      property InstanceUpdateDirtySkippable:boolean read fInstanceUpdateDirtySkippable write fInstanceUpdateDirtySkippable;
                      // Animation level of detail. With a value of N>1, the evaluation of the animations, the node hierarchy and
@@ -7381,6 +7394,23 @@ begin
    GPUInstanceData^.Flags:=GPUInstanceData^.Flags or TpvUInt32(TpvUInt32(1) shl 0);
   end else begin
    GPUInstanceData^.Flags:=GPUInstanceData^.Flags and not TpvUInt32(TpvUInt32(1) shl 0);
+  end;
+  inc(fSceneInstance.fGPUInstanceDataGeneration);
+ end;
+end;
+
+function TpvScene3D.TInstanceData.GetSelectionOutlineOccludedOnly:Boolean;
+begin
+ result:=(GPUInstanceData^.Flags and InstanceFlagSelectionOutlineOccludedOnly)<>0;
+end;
+
+procedure TpvScene3D.TInstanceData.SetSelectionOutlineOccludedOnly(const aValue:Boolean);
+begin
+ if ((GPUInstanceData^.Flags and InstanceFlagSelectionOutlineOccludedOnly)<>0)<>aValue then begin
+  if aValue then begin
+   GPUInstanceData^.Flags:=GPUInstanceData^.Flags or InstanceFlagSelectionOutlineOccludedOnly;
+  end else begin
+   GPUInstanceData^.Flags:=GPUInstanceData^.Flags and not InstanceFlagSelectionOutlineOccludedOnly;
   end;
   inc(fSceneInstance.fGPUInstanceDataGeneration);
  end;
@@ -29772,6 +29802,37 @@ begin
  if fActiveRenderPasses<>aActiveRenderPasses then begin
   fActiveRenderPasses:=aActiveRenderPasses;
   TPasMPInterlocked.Increment(fActiveRenderPassesGeneration);
+ end;
+end;
+
+procedure TpvScene3D.TGroup.TInstance.SetInstanceDataIndex(const aInstanceDataIndex:TpvUInt32);
+var Index:TpvSizeInt;
+    Node:TpvScene3D.TGroup.TNode;
+    InstanceNode:TpvScene3D.TGroup.TInstance.TNode;
+    MeshObjectID:TpvUInt32;
+    CurrentDrawInfo:PGPUDrawInfo;
+begin
+ if fInstanceDataIndex<>aInstanceDataIndex then begin
+  fInstanceDataIndex:=aInstanceDataIndex;
+  // The draw infos of the instance itself, as TInstance.Create has set them up for the path without render instances;
+  // writing them through AcquireDrawInfo/ReleaseDrawInfo marks them for the upload in every frame in flight
+  if assigned(fSceneInstance) and not fUseRenderInstances then begin
+   for Index:=0 to fGroup.fNodes.Count-1 do begin
+    Node:=fGroup.fNodes[Index];
+    if assigned(Node.Mesh) then begin
+     InstanceNode:=fNodes.RawItems[Index];
+     MeshObjectID:=InstanceNode.fMeshObjectID;
+     if MeshObjectID>0 then begin
+      CurrentDrawInfo:=fSceneInstance.AcquireDrawInfo(MeshObjectID,true);
+      try
+       CurrentDrawInfo^.InstanceDataIndex:=fInstanceDataIndex;
+      finally
+       fSceneInstance.ReleaseDrawInfo(MeshObjectID,true);
+      end;
+     end;
+    end;
+   end;
+  end;
  end;
 end;
 

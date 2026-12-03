@@ -41,16 +41,21 @@ type { TpvScene3DRendererPassesSelectionOutlineBuildRenderPass }
      // writes the border ring into an isolated premultiplied outline buffer (rgb = outlineColor*coverage, a = coverage); it does
      // NOT touch the scene color or LastOutputResource. The following SelectionOutlineFXAAComposeRenderPass anti-aliases this
      // buffer in isolation and composites it over the scene (so the already-AA'd scene never gets a second blur).
+     // It also reads the scene depth, for instances flagged with TpvScene3D.TInstanceData.SelectionOutlineOccludedOnly:
+     // their outline only comes from the pixels where the scene lies in front of them, so that it shows them where they are
+     // hidden behind something and nowhere else.
      TpvScene3DRendererPassesSelectionOutlineBuildRenderPass=class(TpvFrameGraph.TRenderPass)
       public
        type TPushConstants=record
              OutlineColor:TpvVector4; // xyz = color, w = strength
-             Params:TpvVector4;       // x = thickness(px), y/z/w = unused
+             Params:TpvVector4;       // x = thickness(px), y = relative depth tolerance of the occlusion test, z/w = unused
+             DepthParams:TpvVector4;  // The inverse projection terms which turn a depth value d into a view distance: abs((x*d+y)/(z*d+w))
             end;
             PPushConstants=^TPushConstants;
       private
        fInstance:TpvScene3DRendererInstance;
        fResourceMask:TpvFrameGraph.TPass.TUsedImageResource;
+       fResourceDepth:TpvFrameGraph.TPass.TUsedImageResource;
        fResourceSurface:TpvFrameGraph.TPass.TUsedImageResource;
        fVulkanRenderPass:TpvVulkanRenderPass;
        fVulkanVertexShaderModule:TpvVulkanShaderModule;
@@ -103,6 +108,19 @@ begin
                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               []);
 
+ // The scene depth, for the outlines which only show where their instance is hidden
+ if fInstance.Renderer.SurfaceSampleCountFlagBits=TVkSampleCountFlagBits(VK_SAMPLE_COUNT_1_BIT) then begin
+  fResourceDepth:=AddImageInput('resourcetype_depth',
+                                'resource_depth_data',
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                [TpvFrameGraph.TResourceTransition.TFlag.Attachment]);
+ end else begin
+  fResourceDepth:=AddImageInput('resourcetype_msaa_depth',
+                                'resource_msaa_depth_data',
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                [TpvFrameGraph.TResourceTransition.TFlag.Attachment]);
+ end;
+
  fResourceSurface:=AddImageOutput('resourcetype_selection_outline_buffer',
                                   'resource_selection_outline_buffer',
                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -130,10 +148,18 @@ begin
   Stream.Free;
  end;
 
- if fInstance.CountSurfaceViews>1 then begin
-  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('selection_outline_build_multiview_frag.spv');
+ if fInstance.Renderer.SurfaceSampleCountFlagBits=TVkSampleCountFlagBits(VK_SAMPLE_COUNT_1_BIT) then begin
+  if fInstance.CountSurfaceViews>1 then begin
+   Stream:=pvScene3DShaderVirtualFileSystem.GetFile('selection_outline_build_multiview_frag.spv');
+  end else begin
+   Stream:=pvScene3DShaderVirtualFileSystem.GetFile('selection_outline_build_frag.spv');
+  end;
  end else begin
-  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('selection_outline_build_frag.spv');
+  if fInstance.CountSurfaceViews>1 then begin
+   Stream:=pvScene3DShaderVirtualFileSystem.GetFile('selection_outline_build_msaa_multiview_frag.spv');
+  end else begin
+   Stream:=pvScene3DShaderVirtualFileSystem.GetFile('selection_outline_build_msaa_frag.spv');
+  end;
  end;
  try
   fVulkanFragmentShaderModule:=TpvVulkanShaderModule.Create(fInstance.Renderer.VulkanDevice,Stream);
@@ -166,11 +192,12 @@ begin
  fVulkanDescriptorPool:=TpvVulkanDescriptorPool.Create(fInstance.Renderer.VulkanDevice,
                                                        TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                        fInstance.Renderer.CountInFlightFrames);
- fVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,fInstance.Renderer.CountInFlightFrames*1);
+ fVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,fInstance.Renderer.CountInFlightFrames*2);
  fVulkanDescriptorPool.Initialize;
 
  fVulkanDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fInstance.Renderer.VulkanDevice);
  fVulkanDescriptorSetLayout.AddBinding(0,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT),[]); // selection mask (utexture)
+ fVulkanDescriptorSetLayout.AddBinding(1,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT),[]); // scene depth
  fVulkanDescriptorSetLayout.Initialize;
 
  fVulkanPipelineLayout:=TpvVulkanPipelineLayout.Create(fInstance.Renderer.VulkanDevice);
@@ -215,6 +242,8 @@ begin
   fVulkanDescriptorSets[InFlightFrameIndex]:=TpvVulkanDescriptorSet.Create(fVulkanDescriptorPool,fVulkanDescriptorSetLayout);
   fVulkanDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(0,0,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
    [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,fResourceMask.VulkanImageViews[InFlightFrameIndex].Handle,fResourceMask.ResourceTransition.Layout)],[],[],false);
+  fVulkanDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(1,0,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+   [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,fResourceDepth.VulkanImageViews[InFlightFrameIndex].Handle,fResourceDepth.ResourceTransition.Layout)],[],[],false);
   fVulkanDescriptorSets[InFlightFrameIndex].Flush;
  end;
 
@@ -243,9 +272,12 @@ procedure TpvScene3DRendererPassesSelectionOutlineBuildRenderPass.Execute(const 
 const ReferenceHeight=1080.0; // render-buffer height that SelectionOutlineThickness is tuned for
       MinThicknessPixels=3.0; // hard lower bound: below ~3 render px an outline aliases/disappears, so never thin past this
       MaxThicknessPixels=8.0; // the build-shader dilation is O(thickness^2) per pixel -> clamp to bound the cost (JFA path planned for genuinely thick outlines)
+      OcclusionRelativeTolerance=0.01; // the scene has to lie this share of the distance in front of an instance to hide it there
 var PushConstants:TPushConstants;
     DescriptorSets:array[0..1] of TVkDescriptorSet;
     Thickness:TpvScalar;
+    InFlightFrameState:TpvScene3DRendererInstance.PInFlightFrameState;
+    InverseProjectionMatrix:TpvMatrix4x4;
 begin
 
  inherited Execute(aCommandBuffer,aInFlightFrameIndex,aFrameIndex);
@@ -264,7 +296,18 @@ begin
 
  // Fallback color/strength used by the shader only when the selected object has no SelectedColorIntensity set.
  PushConstants.OutlineColor:=TpvVector4.InlineableCreate(1.0,0.55,0.1,1.0); // warm orange fallback
- PushConstants.Params:=TpvVector4.InlineableCreate(Thickness,0.0,0.0,0.0);  // thickness (render px), resolution-scaled + clamped
+ PushConstants.Params:=TpvVector4.InlineableCreate(Thickness,OcclusionRelativeTolerance,0.0,0.0);  // thickness (render px), resolution-scaled + clamped
+
+ // The view distance of a depth value from the inverse projection of the first view, which holds for a normal and for a
+ // reversed depth range and for a finite and an infinite far plane alike; the views of a multiview set share their depth
+ // mapping. A point (x, y, d, 1) of the clip space comes out of the inverse projection with z = m[2][2]*d+m[3][2] and
+ // w = m[2][3]*d+m[3][3], the x and y terms are zero for a perspective or orthographic projection.
+ InFlightFrameState:=@fInstance.InFlightFrameStates^[aInFlightFrameIndex];
+ InverseProjectionMatrix:=fInstance.Views[aInFlightFrameIndex].Items[InFlightFrameState^.FinalViewIndex].ProjectionMatrix.Inverse;
+ PushConstants.DepthParams:=TpvVector4.InlineableCreate(InverseProjectionMatrix.RawComponents[2,2],
+                                                        InverseProjectionMatrix.RawComponents[3,2],
+                                                        InverseProjectionMatrix.RawComponents[2,3],
+                                                        InverseProjectionMatrix.RawComponents[3,3]);
 
  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,fVulkanGraphicsPipeline.Handle);
  DescriptorSets[0]:=fVulkanDescriptorSets[aInFlightFrameIndex].Handle;                              // set 0: mask
