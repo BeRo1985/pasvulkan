@@ -5052,6 +5052,9 @@ type EpvScene3D=class(Exception);
        fProceduralTextureManagerLock:TPasMPCriticalSection;
        // Counts the changes of the procedural textures of any material, see TMaterial.GatherProceduralTextures
        fProceduralTextureMaterialGeneration:TpvUInt32;
+       // Taken by the manager of the procedural textures when it is created, on the first real use
+       fProceduralTextureQualityShift:TpvInt32;
+       fProceduralTextureMemoryBudget:TVkDeviceSize;
        fSamplerListLock:TPasMPCriticalSection;
        fSamplers:TSamplers;
        fSamplerIDManager:TIDManager;
@@ -5493,6 +5496,8 @@ type EpvScene3D=class(Exception);
        // The manager of the GUSL procedural textures (PasVulkan.ProceduralTexture), created on first use; nil without a
        // device
        function GetProceduralTextureManager:TpvProceduralTextureManager;
+       procedure SetProceduralTextureQualityShift(const aQualityShift:TpvInt32);
+       procedure SetProceduralTextureMemoryBudget(const aMemoryBudget:TVkDeviceSize);
        // Marks the procedural textures as used whose materials belong to a group with an active instance, once a frame
        // before the manager updates them; it only walks through the groups which show procedural textures
        procedure MarkShownProceduralTextures(const aInFlightFrameIndex:TpvSizeInt);
@@ -6066,6 +6071,12 @@ type EpvScene3D=class(Exception);
        property CountGroupInstancesTotal:TpvSizeInt read fCountGroupInstancesTotal;
        property ProceduralTextureImageHookStringHashMap:TProceduralTextureImageHookStringHashMap read fProceduralTextureImageHookStringHashMap;
        property ProceduralTextureManager:TpvProceduralTextureManager read GetProceduralTextureManager;
+       // The manager of the procedural textures if anything has used them so far, else nil, without creating it
+       property ExistingProceduralTextureManager:TpvProceduralTextureManager read fProceduralTextureManager;
+       // The quality shift and the memory budget of the procedural textures (see TpvProceduralTextureManager), which
+       // can be set before anything uses them, without creating the manager
+       property ProceduralTextureQualityShift:TpvInt32 read fProceduralTextureQualityShift write SetProceduralTextureQualityShift;
+       property ProceduralTextureMemoryBudget:TVkDeviceSize read fProceduralTextureMemoryBudget write SetProceduralTextureMemoryBudget;
        property GPULODEnabled:boolean read fGPULODEnabled write fGPULODEnabled;
        property LODTransformAllLevels:boolean read fLODTransformAllLevels write fLODTransformAllLevels;
        property LODFrameCounter:TpvSizeInt read fLODFrameCounter;
@@ -6093,6 +6104,22 @@ const FlushUpdateData=false;
 type TAnimationChannelTargetOverwriteGroupMap=array[TpvScene3D.TGroup.TAnimation.TChannel.TTarget] of TpvUInt64;
 
 var AnimationChannelTargetOverwriteGroupMap:TAnimationChannelTargetOverwriteGroupMap;
+
+// Whether an image name begins with proctex:, the names of the images of procedural textures, without a copy of the name
+function IsProceduralTextureImageName(const aName:TpvUTF8String):boolean;
+const Prefix:array[0..7] of AnsiChar=('p','r','o','c','t','e','x',':');
+var Index:TpvSizeInt;
+begin
+ result:=length(aName)>=8;
+ if result then begin
+  for Index:=0 to 7 do begin
+   if AnsiChar(aName[Index+1])<>Prefix[Index] then begin
+    result:=false;
+    exit;
+   end;
+  end;
+ end;
+end;
 
 {$ifdef Scene3DAnimationPrefetch}
 // Software prefetch hint for memory needed shortly, a no-op where the compiler has no prefetch intrinsic.
@@ -8715,7 +8742,7 @@ begin
       try
        // Images named proctex:... show a GUSL procedural texture, by a registered name or by the description they carry,
        // in place of their own data, whatever their kind
-       if (copy(fName,1,8)='proctex:') and fSceneInstance.AssignProceduralTextureImage(self) then begin
+       if IsProceduralTextureImageName(fName) and fSceneInstance.AssignProceduralTextureImage(self) then begin
        end else if fKind<>TKind.ExternalTexture then begin
         TpvReferenceCountedObject.DecRefOrFreeAndNil(fTexture); // to avoid memory leaks already beforehand
         if assigned(fSceneInstance.fVulkanDevice) then begin
@@ -9025,7 +9052,7 @@ begin
  end;
  // An image named proctex:... is what its name says, a procedural texture, whatever data it carries besides, so that
  // it is never merged with an image of the same data but another name, which would lose the name
- if (copy(fName,1,8)='proctex:') and (length(fName)>0) then begin
+ if IsProceduralTextureImageName(fName) then begin
   result.MessageDigest:=result.MessageDigest xor TDataHashClass.Process(@fName[1],length(fName),0);
  end;
 end;
@@ -12759,7 +12786,10 @@ begin
   end;
  end;
 
- GatherProceduralTextures;
+ // Without the manager there are no procedural textures, which a material could show
+ if (assigned(fSceneInstance) and assigned(fSceneInstance.fProceduralTextureManager)) or (length(fProceduralTextures)>0) then begin
+  GatherProceduralTextures;
+ end;
 
 end;
 
@@ -38069,6 +38099,8 @@ begin
   fProceduralTextureManager:=nil;
   fProceduralTextureManagerLock:=TPasMPCriticalSection.Create;
   fProceduralTextureMaterialGeneration:=0;
+  fProceduralTextureQualityShift:=0;
+  fProceduralTextureMemoryBudget:=0;
 
   fSamplerListLock:=TPasMPCriticalSection.Create;
 
@@ -40921,12 +40953,41 @@ begin
   fProceduralTextureManagerLock.Acquire;
   try
    if not assigned(fProceduralTextureManager) then begin
-    fProceduralTextureManager:=TpvProceduralTextureManager.Create(fVulkanDevice);
+    result:=TpvProceduralTextureManager.Create(fVulkanDevice);
+    result.QualityShift:=fProceduralTextureQualityShift;
+    result.MemoryBudget:=fProceduralTextureMemoryBudget;
+    fProceduralTextureManager:=result;
    end;
    result:=fProceduralTextureManager;
   finally
    fProceduralTextureManagerLock.Release;
   end;
+ end;
+end;
+
+procedure TpvScene3D.SetProceduralTextureQualityShift(const aQualityShift:TpvInt32);
+begin
+ fProceduralTextureManagerLock.Acquire;
+ try
+  fProceduralTextureQualityShift:=aQualityShift;
+  if assigned(fProceduralTextureManager) then begin
+   fProceduralTextureManager.QualityShift:=aQualityShift;
+  end;
+ finally
+  fProceduralTextureManagerLock.Release;
+ end;
+end;
+
+procedure TpvScene3D.SetProceduralTextureMemoryBudget(const aMemoryBudget:TVkDeviceSize);
+begin
+ fProceduralTextureManagerLock.Acquire;
+ try
+  fProceduralTextureMemoryBudget:=aMemoryBudget;
+  if assigned(fProceduralTextureManager) then begin
+   fProceduralTextureManager.MemoryBudget:=aMemoryBudget;
+  end;
+ finally
+  fProceduralTextureManagerLock.Release;
  end;
 end;
 
