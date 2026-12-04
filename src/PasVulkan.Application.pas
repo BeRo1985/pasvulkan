@@ -3341,6 +3341,9 @@ type EpvApplication=class(Exception)
 
        property FramesPerSecond:TpvDouble read fFramesPerSecond;
 
+       // The refresh rate of the display the window is on, in Hertz, asked anew on every read
+       property NativeRefreshRate:TpvDouble read GetNativeRefreshRate;
+
        // How many frames per second actually go to the screen: the rendered ones and with frame generation
        // the generated ones between them as well, measured over about half a second each.
        property PresentedFramesPerSecond:TpvDouble read fPresentedFramesPerSecond;
