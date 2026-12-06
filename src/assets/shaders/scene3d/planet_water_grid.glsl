@@ -138,6 +138,37 @@ WaterGridVertex waterGridGetVertex(const in uint node, const in uvec2 gridPoint)
 
 #ifdef PLANET_WATER_GLSL
 
+// The height of the procedural waves (the wind swell and the small chop) at a point with the surface radius
+// sphereHeight, faded in by the water column, which is the own column of a wet point and the mean column of the
+// wet points beside it for a shore point.
+float waterGridWaveHeight(const in vec3 sphereNormal, const in float sphereHeight, const in float column){
+  float waveHeight = 0.0;
+  vec4 dp0 = vec4(unpackHalf2x16(planetData.waterDisplaceParams.x), unpackHalf2x16(planetData.waterDisplaceParams.y));
+  float displaceAmplitude = dp0.x;
+  vec4 wvp0 = vec4(unpackHalf2x16(planetData.waterWaveParams.x), unpackHalf2x16(planetData.waterWaveParams.y));
+  vec4 wvp1 = vec4(unpackHalf2x16(planetData.waterWaveParams.z), unpackHalf2x16(planetData.waterWaveParams.w));
+  float gerstnerAmplitude = wvp0.w;
+  if((displaceAmplitude > 0.0) || (gerstnerAmplitude > 0.0)){
+    float displacementFactor = smoothstep(dp0.y, dp0.z, column) * dp0.w;
+    if(displacementFactor > 0.0){
+      if(displaceAmplitude > 0.0){
+        vec4 uvwp0 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.x), unpackHalf2x16(planetData.waterUVWaveParams.y));
+        vec4 uvwp1 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.z), unpackHalf2x16(planetData.waterUVWaveParams.w));
+        waveHeight += computeWaveDisplacement(octPlanetUnsignedEncode(sphereNormal), pushConstants.time, uvwp0.y, uvwp0.z, uvwp1.z) * displaceAmplitude * displacementFactor;
+      }
+      if(gerstnerAmplitude > 0.0){
+        vec3 windDirection = wvp0.xyz;
+        float windDirectionLength = length(windDirection);
+        if(windDirectionLength > 1e-3){
+          windDirection /= windDirectionLength;
+        }
+        waveHeight += computeGerstnerDisplacement(sphereNormal * sphereHeight, windDirection, wvp1.x, wvp1.z, wvp1.y, pushConstants.time) * gerstnerAmplitude * displacementFactor;
+      }
+    }
+  }
+  return waveHeight;
+}
+
 // The rendered surface radius in a direction: water level from the simulation plus the procedural waves, as the
 // tessellation evaluation shader computes it. x = surface radius, y = water column (0 = dry).
 vec2 waterGridSurfaceRadius(const in vec3 sphereNormal){
@@ -148,30 +179,9 @@ vec2 waterGridSurfaceRadius(const in vec3 sphereNormal){
 
 #if !PLANET_WATER_DISABLE_PROCEDURAL_HEIGHT
   if(sphereHeightData.y > 1e-6){
-    vec4 dp0 = vec4(unpackHalf2x16(planetData.waterDisplaceParams.x), unpackHalf2x16(planetData.waterDisplaceParams.y));
-    float displaceAmplitude = dp0.x;
-    vec4 wvp0 = vec4(unpackHalf2x16(planetData.waterWaveParams.x), unpackHalf2x16(planetData.waterWaveParams.y));
-    vec4 wvp1 = vec4(unpackHalf2x16(planetData.waterWaveParams.z), unpackHalf2x16(planetData.waterWaveParams.w));
-    float gerstnerAmplitude = wvp0.w;
-    if((displaceAmplitude > 0.0) || (gerstnerAmplitude > 0.0)){
-      float displacementFactor = smoothstep(dp0.y, dp0.z, sphereHeightData.y) * dp0.w;
-      if(displacementFactor > 0.0){
-        float waveHeight = 0.0;
-        if(displaceAmplitude > 0.0){
-          vec4 uvwp0 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.x), unpackHalf2x16(planetData.waterUVWaveParams.y));
-          vec4 uvwp1 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.z), unpackHalf2x16(planetData.waterUVWaveParams.w));
-          waveHeight += computeWaveDisplacement(octPlanetUnsignedEncode(sphereNormal), pushConstants.time, uvwp0.y, uvwp0.z, uvwp1.z) * displaceAmplitude * displacementFactor;
-        }
-        if(gerstnerAmplitude > 0.0){
-          vec3 windDirection = wvp0.xyz;
-          float windDirectionLength = length(windDirection);
-          if(windDirectionLength > 1e-3){
-            windDirection /= windDirectionLength;
-          }
-          waveHeight += computeGerstnerDisplacement(sphereNormal * sphereHeight, windDirection, wvp1.x, wvp1.z, wvp1.y, pushConstants.time) * gerstnerAmplitude * displacementFactor;
-        }
-        sphereHeight = clamp(sphereHeight + waveHeight, planetData.bottomRadiusTopRadiusHeightMapScale.x * 0.5, planetData.bottomRadiusTopRadiusHeightMapScale.y);
-      }
+    float waveHeight = waterGridWaveHeight(sphereNormal, sphereHeight, sphereHeightData.y);
+    if(waveHeight != 0.0){
+      sphereHeight = clamp(sphereHeight + waveHeight, planetData.bottomRadiusTopRadiusHeightMapScale.x * 0.5, planetData.bottomRadiusTopRadiusHeightMapScale.y);
     }
   }
 #endif
@@ -199,30 +209,69 @@ float waterGridSearchRadius(const in WaterGridVertex vertex){
 // point by the rule of the bake, only over its cell instead of over the eight neighbours of a texel: the shore value,
 // and the mean level of the wet texels found, but never above its own ground, so that the surface runs on level
 // under the shore, where the ground hides it.
+//
+// The procedural waves move the wet points, but a shore point is dry, and so it stayed at the level without waves.
+// Where the water is deep right up to the shore, the wet point sank or rose with the waves while the shore point
+// beside it did not, and every shore triangle became a wedge, which tore the shore into triangle teeth again. A shore
+// point, of the bake or of the search, therefore gets the waves as well, faded in by the mean column of the wet
+// points around it, so that it moves with its wet neighbours.
 vec2 waterGridPointSurface(const in vec2 uv, const in float searchRadius, out vec2 drawData){
   vec3 sphereNormal = octPlanetUnsignedDecode(uv);
   vec2 surface = waterGridSurfaceRadius(sphereNormal);
   drawData = getWaterDrawData(sphereNormal, surface.y);
   const uint flags = PLANET_WATER_FLAG_NEIGHBOUR_LEVEL | PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL;
-  if((searchRadius >= 0.5) && (drawData.x < 0.0) && ((planetData.flagsResolutions.x & flags) == flags)){
+  if((planetData.flagsResolutions.x & flags) == flags){
     const ivec2 size = textureSize(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], 0).xy;
     const ivec2 centerTexel = ivec2(floor((uv * vec2(size)) + vec2(0.5)));
-    const float sampleSpacing = searchRadius * 0.5; // 5 x 5 samples over -searchRadius .. +searchRadius
-    float levelSum = 0.0;
-    float levelCount = 0.0;
-    [[unroll]] for(int sampleY = -2; sampleY <= 2; sampleY++){
-      [[unroll]] for(int sampleX = -2; sampleX <= 2; sampleX++){
-        const ivec2 texel = wrapOctahedralTexelCoordinates(clamp(centerTexel + ivec2(round(vec2(sampleX, sampleY) * sampleSpacing)), ivec2(0), size), size);
-        if(texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], texel, 0).x > 0.005){ // Wet, as the bake counts it
-          levelSum += texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERLEVELMAP], texel, 0).x;
-          levelCount += 1.0;
+    float shoreColumn = 0.0; // The mean column of the wet points around a shore point, 0 for any other point
+    if((searchRadius >= 0.5) && (drawData.x < 0.0)){
+      const float sampleSpacing = searchRadius * 0.5; // 5 x 5 samples over -searchRadius .. +searchRadius
+      float levelSum = 0.0;
+      float columnSum = 0.0;
+      float levelCount = 0.0;
+      [[unroll]] for(int sampleY = -2; sampleY <= 2; sampleY++){
+        [[unroll]] for(int sampleX = -2; sampleX <= 2; sampleX++){
+          const ivec2 texel = wrapOctahedralTexelCoordinates(clamp(centerTexel + ivec2(round(vec2(sampleX, sampleY) * sampleSpacing)), ivec2(0), size), size);
+          const float sampleColumn = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], texel, 0).x;
+          if(sampleColumn > 0.005){ // Wet, as the bake counts it
+            levelSum += texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERLEVELMAP], texel, 0).x;
+            columnSum += sampleColumn;
+            levelCount += 1.0;
+          }
         }
       }
+      if(levelCount > 0.0){
+        surface.x = min(surface.x, levelSum / levelCount);
+        drawData = vec2(0.004, 0.0);
+        shoreColumn = columnSum / levelCount;
+      }
+    }else if((drawData.x >= 0.0) && (surface.y <= 1e-6)){
+      // A shore point of the bake: a dry texel beside water, whose drawing value is the shore value, and whose
+      // eight neighbours hold the wet points it takes its level from
+      float columnSum = 0.0;
+      float columnCount = 0.0;
+      [[unroll]] for(int sampleY = -1; sampleY <= 1; sampleY++){
+        [[unroll]] for(int sampleX = -1; sampleX <= 1; sampleX++){
+          const ivec2 texel = wrapOctahedralTexelCoordinates(clamp(centerTexel + ivec2(sampleX, sampleY), ivec2(0), size), size);
+          const float sampleColumn = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], texel, 0).x;
+          if(sampleColumn > 0.005){ // Wet, as the bake counts it
+            columnSum += sampleColumn;
+            columnCount += 1.0;
+          }
+        }
+      }
+      if(columnCount > 0.0){
+        shoreColumn = columnSum / columnCount;
+      }
     }
-    if(levelCount > 0.0){
-      surface.x = min(surface.x, levelSum / levelCount);
-      drawData = vec2(0.004, 0.0);
+#if !PLANET_WATER_DISABLE_PROCEDURAL_HEIGHT
+    if(shoreColumn > 0.0){
+      float waveHeight = waterGridWaveHeight(sphereNormal, surface.x, shoreColumn);
+      if(waveHeight != 0.0){
+        surface.x = clamp(surface.x + waveHeight, planetData.bottomRadiusTopRadiusHeightMapScale.x * 0.5, planetData.bottomRadiusTopRadiusHeightMapScale.y);
+      }
     }
+#endif
   }
   return surface;
 }
