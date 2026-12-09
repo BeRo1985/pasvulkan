@@ -8539,6 +8539,7 @@ end;
 
 function _book_unquantize(b:Pstatic_codebook;n:longint;sparsemap:PLongints;maxpoint:PLongint):PLongints;
 var j,k,count,quantvals,minpoint,delpoint,mindel,delta,last,lastpoint,indexdiv,index,point,val:longint;
+    Mantissa:ogg_int32_t;
     rp:PLongints;
 begin
  result:=nil;
@@ -8613,9 +8614,14 @@ begin
     end;
    end;
   end;
+
+  // With an in-place shift, FPC 3.3.1 on x86-64 can overwrite the shift count in CL with
+  // the low byte of the array address.
   for j:=0 to (n*b^.dim)-1 do begin
    if rp^[j]<maxpoint^ then begin
-    result^[j]:=SARLongint(result^[j],maxpoint^-rp^[j]);
+    // result^[j]:=SARLongint(result^[j],maxpoint^-rp^[j]);
+    Mantissa:=result^[j];
+    result^[j]:=SARLongint(Mantissa,maxpoint^-rp^[j]);
    end;
   end;
   FreeMem(rp);
