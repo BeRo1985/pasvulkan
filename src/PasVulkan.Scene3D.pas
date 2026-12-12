@@ -3179,21 +3179,34 @@ type EpvScene3D=class(Exception);
                             fAdditive:LongBool;
                             fComplete:LongBool;
                             fChannelOverwrites:TChannelOverwrites;
+                            // Optional weights per node (indexed by the group node index, empty = all 1.0), faded in
+                            // with fNodeMaskStrength, so that a clip can drive only a part of the skeleton, for example
+                            // only the upper body
+                            fNodeMask:TpvFloatDynamicArray;
+                            fNodeMaskStrength:TpvFloat;
 {$ifdef InstanceUpdateDirtySkip}
                             fPreviousUpdateFactor:TpvFloat;
                             fPreviousUpdateTime:TpvDouble;
+                            fPreviousUpdateNodeMaskStrength:TpvFloat;
 {$endif}
+                            procedure SetNodeMask(const aNodeMask:TpvFloatDynamicArray);
+                            procedure SetNodeMaskStrength(const aNodeMaskStrength:TpvFloat);
                            public
                             constructor Create; reintroduce;
                             destructor Destroy; override;
                             procedure Assign(const aFrom:TAnimation);
                             function GetSimilarityTo(const aOther:TAnimation):TpvDouble;
+                            function NodeFactor(const aFactor:TpvFloat;const aNodeIndex:TpvSizeInt):TpvFloat; inline;
+                            // A node's factor becomes Factor*(1-(NodeMaskStrength*(1-NodeMask[node]))), with mask
+                            // values and strength clamped to 0..1
+                            property NodeMask:TpvFloatDynamicArray read fNodeMask write SetNodeMask;
                            published
                             property Factor:TpvFloat read fFactor write fFactor;
                             property Time:TpvDouble read fTime write fTime;
                             property ShadowTime:TpvDouble read fShadowTime write fShadowTime;
                             property Additive:LongBool read fAdditive write fAdditive;
                             property Complete:LongBool read fComplete write fComplete;
+                            property NodeMaskStrength:TpvFloat read fNodeMaskStrength write SetNodeMaskStrength;
                           end;
                           TAnimations=array of TpvScene3D.TGroup.TInstance.TAnimation;
                           { TAnimationState }
@@ -29173,9 +29186,12 @@ begin
  fShadowTime:=0.0;
  fAdditive:=false;
  fComplete:=false;
+ fNodeMask:=nil;
+ fNodeMaskStrength:=0.0;
 {$ifdef InstanceUpdateDirtySkip}
  fPreviousUpdateFactor:=-1.0; // Force first update to be dirty
  fPreviousUpdateTime:=-1.0;
+ fPreviousUpdateNodeMaskStrength:=-1.0;
 {$endif}
 end;
 
@@ -29183,7 +29199,32 @@ destructor TpvScene3D.TGroup.TInstance.TAnimation.Destroy;
 begin
  fLastIndices:=nil;
  fChannelOverwrites:=nil;
+ fNodeMask:=nil;
  inherited Destroy;
+end;
+
+// Takes a new node mask, which updates the instance even at an unchanged strength
+procedure TpvScene3D.TGroup.TInstance.TAnimation.SetNodeMask(const aNodeMask:TpvFloatDynamicArray);
+begin
+ fNodeMask:=aNodeMask;
+{$ifdef InstanceUpdateDirtySkip}
+ fPreviousUpdateNodeMaskStrength:=-1.0; // A new mask with the same strength must still update the instance
+{$endif}
+end;
+
+// Takes a new strength of the node mask, clamped to 0..1
+procedure TpvScene3D.TGroup.TInstance.TAnimation.SetNodeMaskStrength(const aNodeMaskStrength:TpvFloat);
+begin
+ fNodeMaskStrength:=Min(Max(aNodeMaskStrength,0.0),1.0);
+end;
+
+// The factor of the animation for one node: aFactor, not below zero, weighted by the node mask where there is one
+function TpvScene3D.TGroup.TInstance.TAnimation.NodeFactor(const aFactor:TpvFloat;const aNodeIndex:TpvSizeInt):TpvFloat;
+begin
+ result:=Max(aFactor,0.0);
+ if (fNodeMaskStrength>0.0) and (aNodeIndex>=0) and (aNodeIndex<length(fNodeMask)) then begin
+  result:=result*(1.0-(fNodeMaskStrength*(1.0-Min(Max(fNodeMask[aNodeIndex],0.0),1.0))));
+ end;
 end;
 
 procedure TpvScene3D.TGroup.TInstance.TAnimation.Assign(const aFrom:TpvScene3D.TGroup.TInstance.TAnimation);
@@ -29193,9 +29234,12 @@ begin
  fFactor:=aFrom.fFactor;
  fAdditive:=aFrom.fAdditive;
  fComplete:=aFrom.fComplete;
+ fNodeMask:=aFrom.fNodeMask;
+ fNodeMaskStrength:=aFrom.fNodeMaskStrength;
 {$ifdef InstanceUpdateDirtySkip}
  fPreviousUpdateFactor:=-1.0; // Force dirty on next update
  fPreviousUpdateTime:=-1.0;
+ fPreviousUpdateNodeMaskStrength:=-1.0;
 {$endif}
 end;
 
@@ -32081,7 +32125,7 @@ begin
             if InstanceAnimation.fAdditive then begin
              Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Additive);
             end;
-            NodeOverwrite^.Factor:=Max(aFactor,0.0);
+            NodeOverwrite^.Factor:=InstanceAnimation.NodeFactor(aFactor,AnimationChannel.fTargetIndex);
            end else begin
             NodeOverwrite:=nil;
            end;
@@ -32196,7 +32240,7 @@ begin
               if InstanceAnimation.fAdditive then begin
                Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Additive);
               end;
-              NodeOverwrite^.Factor:=Max(aFactor,0.0);
+              NodeOverwrite^.Factor:=InstanceAnimation.NodeFactor(aFactor,NodeIndex);
              end else begin
               NodeOverwrite:=nil;
              end;
@@ -32833,7 +32877,7 @@ begin
             if InstanceAnimation.fAdditive then begin
              Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Additive);
             end;
-            NodeOverwrite^.Factor:=Max(aFactor,0.0);
+            NodeOverwrite^.Factor:=InstanceAnimation.NodeFactor(aFactor,AnimationDefaultChannel.fTargetIndex);
            end else begin
             NodeOverwrite:=nil;
            end;
@@ -33400,7 +33444,7 @@ begin
       if (SlotTarget^.Properties and AnimationSlotTargetPropertyVisibility)<>0 then begin
        Include(NodeOverwrite^.Flags,TpvScene3D.TGroup.TInstance.TNode.TNodeOverwriteFlag.Visibility);
       end;
-      NodeOverwrite^.Factor:=Max(aFactor,0.0);
+      NodeOverwrite^.Factor:=InstanceAnimation.NodeFactor(aFactor,SlotTarget^.NodeIndex);
      end;
     end;
    end;
@@ -35586,7 +35630,8 @@ begin
    for Index:=-1 to length(fAnimations)-2 do begin
     Animation:=fAnimations[Index+1];
     if (Animation.fFactor<>Animation.fPreviousUpdateFactor) or
-       (Animation.fTime<>Animation.fPreviousUpdateTime) then begin
+       (Animation.fTime<>Animation.fPreviousUpdateTime) or
+       (Animation.fNodeMaskStrength<>Animation.fPreviousUpdateNodeMaskStrength) then begin
      InstanceUpdateDirtySkipped:=false;
      break;
     end;
@@ -35619,6 +35664,7 @@ begin
      Animation:=fAnimations[Index+1];
      Animation.fPreviousUpdateFactor:=Animation.fFactor;
      Animation.fPreviousUpdateTime:=Animation.fTime;
+     Animation.fPreviousUpdateNodeMaskStrength:=Animation.fNodeMaskStrength;
     end;
    end;
 
@@ -35860,7 +35906,8 @@ begin
    for Index:=-1 to length(fAnimations)-2 do begin
     Animation:=fAnimations[Index+1];
     if (Animation.fFactor<>Animation.fPreviousUpdateFactor) or
-       (Animation.fTime<>Animation.fPreviousUpdateTime) then begin
+       (Animation.fTime<>Animation.fPreviousUpdateTime) or
+       (Animation.fNodeMaskStrength<>Animation.fPreviousUpdateNodeMaskStrength) then begin
      InstanceUpdateDirtySkipped:=false;
      break;
     end;
@@ -35975,6 +36022,7 @@ begin
      Animation:=fAnimations[Index+1];
      Animation.fPreviousUpdateFactor:=Animation.fFactor;
      Animation.fPreviousUpdateTime:=Animation.fTime;
+     Animation.fPreviousUpdateNodeMaskStrength:=Animation.fNodeMaskStrength;
     end;
    end;
 
