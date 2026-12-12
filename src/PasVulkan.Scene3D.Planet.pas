@@ -132,6 +132,11 @@ type TpvScene3DPlanets=class;
              // Four texels allow a bilinear lookup anywhere within one texel of the requested point, so the
              // answer still holds while the point moves on before the readback arrives.
              WaterProbeWindowSize=4;
+             // Most points the point probes (RequestWaterPointProbes) read back at once, one texel each.
+             WaterPointProbeMaxCount=64;
+             // Byte offset of the drawn surface (two floats per point, copied from the level map) in the point probe
+             // readback buffer, behind the raw water columns
+             WaterPointProbeLevelOffset=WaterPointProbeMaxCount*SizeOf(TpvFloat);
              // Largest edge length of the window of full resolution water columns that RequestWaterDebugWindow
              // reads back, for scripts and tests that want to see what the simulation does around a point.
              WaterDebugWindowMaxSize=512;
@@ -341,6 +346,16 @@ type TpvScene3DPlanets=class;
             end;
             PPlanetData=^TPlanetData;
             TPlanetDataVulkanBuffers=array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+            // The texels of the point probes, one per point, see RequestWaterPointProbes
+            TWaterPointProbeTexels=array[0..WaterPointProbeMaxCount-1] of TpvInt32;
+            // A value per point probe: a water depth or a drawn surface radius
+            TWaterPointProbeValues=array[0..WaterPointProbeMaxCount-1] of TpvFloat;
+            // Per in-flight frame slot: how many point probes were copied into it ...
+            TWaterPointProbeSlotCounts=array[0..MaxInFlightFrames-1] of TpvInt32;
+            // ... whether the drawn surface was copied along ...
+            TWaterPointProbeSlotLevels=array[0..MaxInFlightFrames-1] of Boolean;
+            // ... and their texels
+            TWaterPointProbeSlotTexels=array[0..MaxInFlightFrames-1] of TWaterPointProbeTexels;
             // A window of full resolution water columns read back from the GPU, see RequestWaterDebugWindow
             TWaterDebugWindow=record
              Serial:TpvUInt32; // The serial RequestWaterDebugWindow returned for it
@@ -719,6 +734,9 @@ type TpvScene3DPlanets=class;
               fWaterFlowMagnitudeBuffer:TpvVulkanBuffer; // DEVICE_LOCAL mean flow speed per mini map texel, written by the flow downsample pass
               fWaterFlowMagnitudeHostBuffers:TPlanetDataVulkanBuffers; // host-visible readback copies of fWaterFlowMagnitudeBuffer, one per in-flight frame
               fWaterProbeHostBuffers:TPlanetDataVulkanBuffers; // host-visible readback of a small window of the full resolution water height around one requested point, one per in-flight frame
+              // Host-visible readback of the water at up to WaterPointProbeMaxCount points, see
+              // RequestWaterPointProbes, one per in-flight frame, created on the first request
+              fWaterPointProbeHostBuffers:TPlanetDataVulkanBuffers;
               fWaterDebugWindowHostBuffers:TPlanetDataVulkanBuffers; // host-visible readback of a water debug window and of the bodies buffer, see RequestWaterDebugWindow, one per in-flight frame
               fWaterMiniMapImage:TpvScene3DRendererImage2D; // R32_SFLOAT downsampled watermap for foam suppression
               fWaterActivityMapImage:TpvScene3DRendererImage2D; // R32_SFLOAT downsampled water activity map (dH/dt), GENERAL layout, read-write by the activity pass, sampled for the calm-surface normal blend
@@ -2739,6 +2757,12 @@ type TpvScene3DPlanets=class;
               fFlowZeroed:Boolean; // the CPU flow field has been cleared for the sleeping simulation
               fProbeSlotTexels:array[0..MaxInFlightFrames-1] of TpvInt32; // requested texel whose window was copied in each slot, -1 for none
               fProbeLastTexel:TpvInt32;
+              // Point probes (see RequestWaterPointProbes) copied into each slot: how many (0 for none), whether the
+              // drawn surface was copied too, and their texels; and the serial of the request copied last
+              fPointProbeSlotCounts:TWaterPointProbeSlotCounts;
+              fPointProbeSlotLevels:TWaterPointProbeSlotLevels;
+              fPointProbeSlotTexels:TWaterPointProbeSlotTexels;
+              fPointProbeLastSerial:TpvUInt32;
               // Water debug window (see RequestWaterDebugWindow) copied into each slot: its serial (0 for none), its
               // centre texel and size, and the body counts of that frame
               fDebugWindowSlotSerials:array[0..MaxInFlightFrames-1] of TpvUInt32;
@@ -2783,6 +2807,8 @@ type TpvScene3DPlanets=class;
              public
               constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
               destructor Destroy; override;
+              procedure ExecutePointProbes(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;const aWaterChanged:Boolean;const aLevelBakeLevelStep:TpvInt32);
+              procedure PreparePointProbes(const aQueue:TpvVulkanQueue;const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aInFlightFrameIndex:TpvSizeInt);
               procedure ExecuteDebugWindow(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
               procedure PrepareDebugWindow(const aQueue:TpvVulkanQueue;const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aInFlightFrameIndex:TpvSizeInt);
               procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aDeltaTime:TpvDouble;const aInFlightFrameIndex:TpvSizeInt);
@@ -4528,6 +4554,15 @@ type TpvScene3DPlanets=class;
        fWaterDebugWindowResultValid:Boolean;
        fWaterDebugWindowResult:TWaterDebugWindow;
        fWaterProbeResultValues:array[0..(WaterProbeWindowSize*WaterProbeWindowSize)-1] of TpvFloat;
+       // Point probes, guarded by fWaterProbeLock: the texels asked for, their count and the serial of the request;
+       // and the texels, water depths and drawn surface radii (0 = none) of the last completed readback
+       fWaterPointProbeRequestTexels:TWaterPointProbeTexels;
+       fWaterPointProbeRequestCount:TpvInt32;
+       fWaterPointProbeRequestSerial:TpvUInt32;
+       fWaterPointProbeResultTexels:TWaterPointProbeTexels;
+       fWaterPointProbeResultValues:TWaterPointProbeValues;
+       fWaterPointProbeResultLevels:TWaterPointProbeValues;
+       fWaterPointProbeResultCount:TpvInt32;
        fBlendMiniMapResolutionShift:TpvSizeInt;
        fBlendMiniMapResolution:TpvSizeInt;
        fHeightMiniMapResolutionShift:TpvSizeInt;
@@ -4933,6 +4968,21 @@ type TpvScene3DPlanets=class;
        // resolution of the simulation. False when there is no probe result that covers the point, in which case
        // the caller falls back to GetWater.
        function GetWaterProbeDepth(const aNormal:TpvVector3;out aDepth:TpvScalar):Boolean;
+       // Asks for the full resolution water depth at up to WaterPointProbeMaxCount points at once (more are
+       // ignored), one texel each, for things lying on the water. Each request replaces the previous list; an
+       // empty one stops the copying. The answer arrives once the frame that copies it has completed, a few frames
+       // later, and is copied again whenever the water changes. Independent of RequestWaterProbe and of
+       // WaterProbeEnabled. Costs nothing until the first request.
+       procedure RequestWaterPointProbes(const aNormals:array of TpvVector3;const aCount:TpvSizeInt);
+       // The water depth at the texel of a point from the last completed point probe readback. False when that
+       // texel was not in it, in which case the caller falls back to GetWater.
+       function GetWaterPointProbeDepth(const aNormal:TpvVector3;out aDepth:TpvScalar):Boolean;
+       // The water surface (radius) and depth at the probed texel nearest to a point, within aMaxTexels texels in
+       // both directions: standing water is level, so a probe close by tells the height at a point that has just
+       // moved. aRadius is the drawn surface (the level map the water is rendered with, where it is baked),
+       // aRawRadius the ground plus the raw simulation column. False when no probed texel is that close.
+       function GetWaterPointProbeSurface(const aNormal:TpvVector3;const aMaxTexels:TpvInt32;out aRadius,aDepth:TpvScalar):Boolean; overload;
+       function GetWaterPointProbeSurface(const aNormal:TpvVector3;const aMaxTexels:TpvInt32;out aRadius,aRawRadius,aDepth:TpvScalar):Boolean; overload;
        // For scripts and tests: asks for a square window of aSize (up to WaterDebugWindowMaxSize) full resolution
        // water columns centred on a point, together with the bodies buffer of the water simulation, as the GPU
        // has them at the end of a frame. Returns the serial of the request; the answer arrives a few frames later
@@ -5992,6 +6042,7 @@ begin
   fWaterMiniMapHostBuffers[ReadbackIndex]:=nil;
   fWaterFlowMagnitudeHostBuffers[ReadbackIndex]:=nil;
   fWaterProbeHostBuffers[ReadbackIndex]:=nil;
+  fWaterPointProbeHostBuffers[ReadbackIndex]:=nil;
   fWaterDebugWindowHostBuffers[ReadbackIndex]:=nil;
  end;
 
@@ -7621,6 +7672,7 @@ begin
   FreeAndNil(fWaterMiniMapHostBuffers[ReadbackIndex]);
   FreeAndNil(fWaterFlowMagnitudeHostBuffers[ReadbackIndex]);
   FreeAndNil(fWaterProbeHostBuffers[ReadbackIndex]);
+  FreeAndNil(fWaterPointProbeHostBuffers[ReadbackIndex]);
   FreeAndNil(fWaterDebugWindowHostBuffers[ReadbackIndex]);
  end;
 
@@ -22876,6 +22928,8 @@ begin
   fDownsampleSlotGenerations[Index]:=0;
   fFlowSlotGenerations[Index]:=0;
   fProbeSlotTexels[Index]:=-1;
+  fPointProbeSlotCounts[Index]:=0;
+  fPointProbeSlotLevels[Index]:=false;
   fDebugWindowSlotSerials[Index]:=0;
   fDebugWindowSlotTexels[Index]:=-1;
   fDebugWindowSlotSizes[Index]:=0;
@@ -22912,6 +22966,8 @@ begin
  fFlowZeroed:=true;
 
  fProbeLastTexel:=-1;
+
+ fPointProbeLastSerial:=0;
 
  fDebugWindowLastSerial:=0;
 
@@ -23173,6 +23229,10 @@ begin
    end;
   end;
 
+  if fPointProbeSlotCounts[aInFlightFrameIndex]>0 then begin
+   PreparePointProbes(aQueue,aCommandBuffer,aFence,aInFlightFrameIndex);
+  end;
+
   if fDebugWindowSlotSerials[aInFlightFrameIndex]<>0 then begin
    PrepareDebugWindow(aQueue,aCommandBuffer,aFence,aInFlightFrameIndex);
   end;
@@ -23293,6 +23353,237 @@ begin
  finally
   fGPUTimingLock.Release;
  end;
+end;
+
+// Takes the point probes copied into the slot of aInFlightFrameIndex over, once its frame has completed
+procedure TpvScene3DPlanet.TWaterSimulation.PreparePointProbes(const aQueue:TpvVulkanQueue;const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aInFlightFrameIndex:TpvSizeInt);
+type // The drawn surface as copied from the level map, two floats per point
+     TLevelValues=array[0..(WaterPointProbeMaxCount*2)-1] of TpvFloat;
+var Index,Count:TpvInt32;
+    Levels:Boolean;
+    HostBuffer:TpvVulkanBuffer;
+    Values:TWaterPointProbeValues;
+    LevelValues:TLevelValues;
+begin
+
+ // What the slot holds, which it no longer does afterwards
+ Count:=fPointProbeSlotCounts[aInFlightFrameIndex];
+ Levels:=fPointProbeSlotLevels[aInFlightFrameIndex];
+ fPointProbeSlotCounts[aInFlightFrameIndex]:=0;
+ fPointProbeSlotLevels[aInFlightFrameIndex]:=false;
+ HostBuffer:=fPlanet.fData.fWaterPointProbeHostBuffers[aInFlightFrameIndex];
+ if (Count<=0) or not assigned(HostBuffer) then begin
+  exit;
+ end;
+
+ // The raw columns, and the drawn surface where it was copied along
+ fPlanet.fVulkanDevice.MemoryStaging.Download(aQueue,
+                                              aCommandBuffer,
+                                              aFence,
+                                              HostBuffer,
+                                              0,
+                                              Values[0],
+                                              Count*SizeOf(TpvFloat));
+ if Levels then begin
+  fPlanet.fVulkanDevice.MemoryStaging.Download(aQueue,
+                                               aCommandBuffer,
+                                               aFence,
+                                               HostBuffer,
+                                               WaterPointProbeLevelOffset,
+                                               LevelValues[0],
+                                               Count*2*SizeOf(TpvFloat));
+ end;
+
+ // The results for the getters
+ fPlanet.fWaterProbeLock.Acquire;
+ try
+  for Index:=0 to Count-1 do begin
+   fPlanet.fWaterPointProbeResultTexels[Index]:=fPointProbeSlotTexels[aInFlightFrameIndex,Index];
+   fPlanet.fWaterPointProbeResultValues[Index]:=Values[Index];
+   if Levels then begin
+    fPlanet.fWaterPointProbeResultLevels[Index]:=LevelValues[Index*2];
+   end else begin
+    fPlanet.fWaterPointProbeResultLevels[Index]:=0.0;
+   end;
+  end;
+  fPlanet.fWaterPointProbeResultCount:=Count;
+ finally
+  fPlanet.fWaterProbeLock.Release;
+ end;
+
+end;
+
+// Copies the water at the requested point probe texels into the slot of aInFlightFrameIndex, when the request has
+// changed or the water itself (aWaterChanged): the raw column of the simulation, and the drawn surface from the level
+// map where the level bake makes it (aLevelBakeLevelStep>0), since the rendered water is that level and not the
+// ground plus the raw column
+procedure TpvScene3DPlanet.TWaterSimulation.ExecutePointProbes(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;const aWaterChanged:Boolean;const aLevelBakeLevelStep:TpvInt32);
+type // A copy region per point
+     TBufferCopies=array[0..WaterPointProbeMaxCount-1] of TVkBufferCopy;
+     TImageCopies=array[0..WaterPointProbeMaxCount-1] of TVkBufferImageCopy;
+var Index,Count,Texel,Resolution:TpvInt32;
+    Serial:TpvUInt32;
+    Levels:Boolean;
+    Texels:TWaterPointProbeTexels;
+    BufferCopies:TBufferCopies;
+    ImageCopies:TImageCopies;
+    BufferMemoryBarrier:TVkBufferMemoryBarrier;
+    ImageMemoryBarrier:TVkImageMemoryBarrier;
+    SourceBuffer:TpvVulkanBuffer;
+    HostBuffer:TpvVulkanBuffer;
+begin
+
+ // The request as it stands
+ fPlanet.fWaterProbeLock.Acquire;
+ try
+  Count:=fPlanet.fWaterPointProbeRequestCount;
+  Serial:=fPlanet.fWaterPointProbeRequestSerial;
+  for Index:=0 to Count-1 do begin
+   Texels[Index]:=fPlanet.fWaterPointProbeRequestTexels[Index];
+  end;
+ finally
+  fPlanet.fWaterProbeLock.Release;
+ end;
+
+ // Nothing to copy without points, or while neither they nor the water have changed
+ Resolution:=fPlanet.fWaterMapResolution;
+ if (Count<=0) or
+    (Resolution<=0) or
+    ((Serial=fPointProbeLastSerial) and not aWaterChanged) then begin
+  exit;
+ end;
+
+ // The host buffer of this slot, on the first request only, since nothing else needs it
+ HostBuffer:=fPlanet.fData.fWaterPointProbeHostBuffers[aInFlightFrameIndex];
+ if not assigned(HostBuffer) then begin
+  HostBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                     WaterPointProbeLevelOffset+(WaterPointProbeMaxCount*2*SizeOf(TpvFloat)),
+                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                     fPlanet.fGlobalBufferSharingMode,
+                                     fPlanet.fGlobalBufferQueueFamilyIndices,
+                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                     0,
+                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                     0,
+                                     0,
+                                     0,
+                                     0,
+                                     [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                     0,
+                                     pvAllocationGroupIDScene3DPlanetStatic,
+                                     'TpvScene3DPlanet.TData.fWaterPointProbeHostBuffers['+IntToStr(aInFlightFrameIndex)+']'
+                                    );
+  fPlanet.fVulkanDevice.DebugUtils.SetObjectName(HostBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TData.fWaterPointProbeHostBuffers['+IntToStr(aInFlightFrameIndex)+']');
+  fPlanet.fData.fWaterPointProbeHostBuffers[aInFlightFrameIndex]:=HostBuffer;
+ end;
+
+ // The copy regions of the points, the raw column first and the drawn surface behind all of them
+ fPointProbeLastSerial:=Serial;
+ for Index:=0 to Count-1 do begin
+  Texel:=Min(Max(Texels[Index],0),(Resolution*Resolution)-1);
+  fPointProbeSlotTexels[aInFlightFrameIndex,Index]:=Texels[Index];
+  BufferCopies[Index]:=TVkBufferCopy.Create(Texel*SizeOf(TpvFloat),
+                                            Index*SizeOf(TpvFloat),
+                                            SizeOf(TpvFloat));
+  ImageCopies[Index]:=TVkBufferImageCopy.Create(WaterPointProbeLevelOffset+(Index*2*SizeOf(TpvFloat)),
+                                                0,
+                                                0,
+                                                TVkImageSubresourceLayers.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,0,1),
+                                                TVkOffset3D.Create(Texel mod Resolution,Texel div Resolution,0),
+                                                TVkExtent3D.Create(1,1,1));
+ end;
+
+ // The drawn surface as well, where the level bake makes it
+ Levels:=(aLevelBakeLevelStep>0) and assigned(fPlanet.fData.fWaterLevelMapImage);
+ if Levels then begin
+  ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                   TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                   VK_IMAGE_LAYOUT_GENERAL,
+                                                   VK_IMAGE_LAYOUT_GENERAL,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   fPlanet.fData.fWaterLevelMapImage.VulkanImage.Handle,
+                                                   TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    0,nil,
+                                    0,nil,
+                                    1,@ImageMemoryBarrier);
+  aCommandBuffer.CmdCopyImageToBuffer(fPlanet.fData.fWaterLevelMapImage.VulkanImage.Handle,
+                                      VK_IMAGE_LAYOUT_GENERAL,
+                                      HostBuffer.Handle,
+                                      Count,
+                                      @ImageCopies[0]);
+  ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                   TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                   VK_IMAGE_LAYOUT_GENERAL,
+                                                   VK_IMAGE_LAYOUT_GENERAL,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   VK_QUEUE_FAMILY_IGNORED,
+                                                   fPlanet.fData.fWaterLevelMapImage.VulkanImage.Handle,
+                                                   TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+                                    0,
+                                    0,nil,
+                                    0,nil,
+                                    1,@ImageMemoryBarrier);
+ end;
+
+ // The raw columns of the full resolution water height
+ SourceBuffer:=fPlanet.fData.fWaterHeightMapBuffers[fPlanet.fData.fWaterBufferIndex and 1];
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    SourceBuffer.Handle,
+                                                    0,
+                                                    SourceBuffer.Size);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+ aCommandBuffer.CmdCopyBuffer(SourceBuffer.Handle,
+                              HostBuffer.Handle,
+                              Count,
+                              @BufferCopies[0]);
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    SourceBuffer.Handle,
+                                                    0,
+                                                    SourceBuffer.Size);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ // Both copies into the host buffer have to be visible to the host
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    HostBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ // What the slot holds, for PreparePointProbes once its frame has completed
+ fPointProbeSlotCounts[aInFlightFrameIndex]:=Count;
+ fPointProbeSlotLevels[aInFlightFrameIndex]:=Levels;
+
 end;
 
 // Takes the water debug window copied into the slot of aInFlightFrameIndex over, once its frame has completed
@@ -25607,6 +25898,7 @@ begin
  end;
 
  if ValidSlot then begin
+  ExecutePointProbes(aCommandBuffer,aInFlightFrameIndex,DoDownsample,LevelBakeLevelStep);
   ExecuteDebugWindow(aCommandBuffer,aInFlightFrameIndex);
  end;
 
@@ -48251,6 +48543,138 @@ begin
  finally
   fWaterProbeLock.Release;
  end;
+end;
+
+// Takes a new list of point probes, a new serial only when it differs from the one before
+procedure TpvScene3DPlanet.RequestWaterPointProbes(const aNormals:array of TpvVector3;const aCount:TpvSizeInt);
+var Index,Count,TexelX,TexelY:TpvInt32;
+    Changed:Boolean;
+    Texels:TWaterPointProbeTexels;
+begin
+
+ // The texels of the points, at most WaterPointProbeMaxCount of them
+ Count:=0;
+ if fWaterMapResolution>0 then begin
+  for Index:=0 to Min(Min(aCount,length(aNormals)),WaterPointProbeMaxCount)-1 do begin
+   GetWaterMapTexel(aNormals[Index],TexelX,TexelY);
+   Texels[Count]:=(TexelY*fWaterMapResolution)+TexelX;
+   inc(Count);
+  end;
+ end;
+
+ // The request, which the simulation copies from the next frame on
+ fWaterProbeLock.Acquire;
+ try
+  Changed:=Count<>fWaterPointProbeRequestCount;
+  for Index:=0 to Count-1 do begin
+   if Changed or (fWaterPointProbeRequestTexels[Index]<>Texels[Index]) then begin
+    Changed:=true;
+    fWaterPointProbeRequestTexels[Index]:=Texels[Index];
+   end;
+  end;
+  if Changed then begin
+   fWaterPointProbeRequestCount:=Count;
+   inc(fWaterPointProbeRequestSerial);
+   if fWaterPointProbeRequestSerial=0 then begin
+    fWaterPointProbeRequestSerial:=1;
+   end;
+  end;
+ finally
+  fWaterProbeLock.Release;
+ end;
+
+end;
+
+// The water depth at exactly the texel of a point, from the last completed point probe readback
+function TpvScene3DPlanet.GetWaterPointProbeDepth(const aNormal:TpvVector3;out aDepth:TpvScalar):Boolean;
+var Index,Texel,TexelX,TexelY:TpvInt32;
+begin
+
+ // The texel of the point
+ result:=false;
+ aDepth:=0.0;
+ if fWaterMapResolution<=0 then begin
+  exit;
+ end;
+ GetWaterMapTexel(aNormal,TexelX,TexelY);
+ Texel:=(TexelY*fWaterMapResolution)+TexelX;
+
+ // Its result, if it was probed
+ fWaterProbeLock.Acquire;
+ try
+  for Index:=0 to fWaterPointProbeResultCount-1 do begin
+   if fWaterPointProbeResultTexels[Index]=Texel then begin
+    aDepth:=fWaterPointProbeResultValues[Index];
+    result:=true;
+    break;
+   end;
+  end;
+ finally
+  fWaterProbeLock.Release;
+ end;
+
+end;
+
+// The drawn water surface and the depth at the probed texel nearest to a point, without the raw surface
+function TpvScene3DPlanet.GetWaterPointProbeSurface(const aNormal:TpvVector3;const aMaxTexels:TpvInt32;out aRadius,aDepth:TpvScalar):Boolean;
+var RawRadius:TpvScalar;
+begin
+ result:=GetWaterPointProbeSurface(aNormal,aMaxTexels,aRadius,RawRadius,aDepth);
+end;
+
+// The drawn and the raw water surface and the depth at the probed texel nearest to a point
+function TpvScene3DPlanet.GetWaterPointProbeSurface(const aNormal:TpvVector3;const aMaxTexels:TpvInt32;out aRadius,aRawRadius,aDepth:TpvScalar):Boolean;
+var Index,TexelX,TexelY,ProbeTexel,ProbeX,ProbeY,Distance,BestDistance,BestTexel:TpvInt32;
+    BestDepth,BestLevel:TpvScalar;
+begin
+
+ // The texel of the point
+ result:=false;
+ aRadius:=0.0;
+ aRawRadius:=0.0;
+ aDepth:=0.0;
+ if fWaterMapResolution<=0 then begin
+  exit;
+ end;
+ GetWaterMapTexel(aNormal,TexelX,TexelY);
+
+ // The probed texel nearest to it, within aMaxTexels
+ BestDistance:=aMaxTexels+1;
+ BestTexel:=-1;
+ BestDepth:=0.0;
+ BestLevel:=0.0;
+ fWaterProbeLock.Acquire;
+ try
+  for Index:=0 to fWaterPointProbeResultCount-1 do begin
+   ProbeTexel:=fWaterPointProbeResultTexels[Index];
+   ProbeX:=ProbeTexel mod fWaterMapResolution;
+   ProbeY:=ProbeTexel div fWaterMapResolution;
+   Distance:=Max(abs(ProbeX-TexelX),abs(ProbeY-TexelY));
+   if Distance<BestDistance then begin
+    BestDistance:=Distance;
+    BestTexel:=ProbeTexel;
+    BestDepth:=fWaterPointProbeResultValues[Index];
+    BestLevel:=fWaterPointProbeResultLevels[Index];
+   end;
+  end;
+ finally
+  fWaterProbeLock.Release;
+ end;
+
+ // Its surfaces: the raw one from the ground and the column, the drawn one from the level map where it was copied
+ if BestTexel>=0 then begin
+  ProbeX:=BestTexel mod fWaterMapResolution;
+  ProbeY:=BestTexel div fWaterMapResolution;
+  aDepth:=BestDepth;
+  aRawRadius:=GetHeight(OctEqualAreaUnsignedDecode(TpvVector2.InlineableCreate((ProbeX+0.5)/fWaterMapResolution,(ProbeY+0.5)/fWaterMapResolution)),true)+BestDepth;
+  if BestLevel>0.0 then begin
+   aRadius:=BestLevel;
+  end else begin
+   aRadius:=aRawRadius;
+  end;
+  result:=true;
+ end;
+
 end;
 
 procedure TpvScene3DPlanet.GetWaterMapTexel(const aNormal:TpvVector3;out aX,aY:TpvInt32);
