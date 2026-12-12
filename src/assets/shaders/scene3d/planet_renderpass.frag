@@ -152,6 +152,7 @@ layout(set = 2, binding = 3) uniform usampler2D uPlanetMaskMap;
 #define globalRaytracingFlags pushConstants.flags
 
 #include "planet_textures.glsl"
+#include "planet_footprints.glsl"
 
 #define RainTexture uPlanetTextures[PLANET_TEXTURE_RAINTEXTURE]
 #define RainNormalTexture uPlanetTextures[PLANET_TEXTURE_RAINNORMALTEXTURE]
@@ -354,6 +355,84 @@ void main(){
   workNormal = normalize((planetData.normalMatrix * vec4(normalize(fma(texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_NORMALMAP], sphereNormal).xyz, vec3(2.0), vec3(-1.0))), 0.0)).xyz);
   vec3 triplanarNormal = normalize((planetData.triplanarNormalMatrix * vec4(normalize(fma(texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_NORMALMAP], sphereNormal).xyz, vec3(2.0), vec3(-1.0))), 0.0)).xyz);
 #endif
+#ifndef VOXELIZATION
+  // Footprints (planet_footprints.glsl): the ground textures are shifted along the view ray as if the print were
+  // really pressed in, the normal follows its walls, and pressed ground gets a bit darker. Only where the map holds
+  // a print made on this very ground, so that bridges, roofs and caves above or below do not show it. While the
+  // footprints are off the state texel is zero and nothing more is read.
+  vec3 footprintOffset = vec3(0.0); // planet-local
+  float footprintHeight = 0.0;
+  {
+    const vec4 footprintState = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(3, 0), 0);
+    if(footprintState.x > 0.5){
+      const vec4 footprintAnchor = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(0, 0), 0);
+      const vec4 footprintTangent = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(1, 0), 0);
+      const vec4 footprintBitangent = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(2, 0), 0);
+      const float footprintWindow = max(footprintTangent.w, 1e-3);
+      const vec2 footprintUV = footprintDirectionToUV(sphereNormal, footprintAnchor.xyz, footprintTangent.xyz, footprintBitangent.xyz, footprintAnchor.w / footprintWindow);
+      if(all(greaterThan(footprintUV, vec2(0.01))) && all(lessThan(footprintUV, vec2(0.99)))){
+        const vec4 footprintTexel = textureLod(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTMAP], footprintUV, 0.0);
+        if((footprintTexel.y > 0.0) && (abs(distance(inBlock.position, planetData.modelMatrix[3].xyz) - footprintTexel.w) < 0.35)){
+
+          // How soft the ground is here, blended like the ground textures: painted layers, the default ground under
+          // what they leave free, and the grass on top
+          float footprintSoftness;
+          {
+            const vec4 softness0 = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(4, 0), 0);
+            const vec4 softness1 = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(5, 0), 0);
+            const vec4 softness3 = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(7, 0), 0);
+            const float layerWeightSum = dot(layerMaterialWeights[0], vec4(1.0)) + dot(layerMaterialWeights[1], vec4(1.0));
+            const float defaultWeight = clamp(1.0 - layerWeightSum, 0.0, 1.0);
+            footprintSoftness = (dot(layerMaterialWeights[0], softness0) + dot(layerMaterialWeights[1], softness1) + (defaultWeight * softness3.w)) / max(layerWeightSum + defaultWeight, 1e-4);
+            footprintSoftness = mix(footprintSoftness, softness3.z, clamp(layerMaterialGrass, 0.0, 1.0));
+          }
+#define FOOTPRINT_HEIGHT(uv) (textureLod(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTMAP], (uv), 0.0).z * footprintSoftness)
+
+          // Camera to surface, planet-local, and how far the ray moves on the map per meter it sinks
+          const vec3 footprintRay = normalize(transpose(mat3(planetData.modelMatrix)) * normalize(inCameraRelativePosition));
+          const float footprintDown = max(-dot(footprintRay, sphereNormal), 0.2);
+          const vec2 footprintRayUV = (vec2(dot(footprintRay, footprintTangent.xyz), dot(footprintRay, footprintBitangent.xyz)) / footprintDown) / footprintWindow;
+
+          // March from above the highest rim down to below the deepest print, then refine linearly
+          const float topHeight = 0.04;
+          const float bottomHeight = -0.1;
+          const int countSteps = 14;
+          const float stepHeight = (topHeight - bottomHeight) / float(countSteps);
+          float lastHeight = topHeight;
+          float lastDifference = topHeight - FOOTPRINT_HEIGHT(footprintUV - (footprintRayUV * topHeight));
+          float hitHeight = bottomHeight;
+          for(int stepIndex = 1; stepIndex <= countSteps; stepIndex++){
+            const float rayHeight = topHeight - (stepHeight * float(stepIndex));
+            const float difference = rayHeight - FOOTPRINT_HEIGHT(footprintUV - (footprintRayUV * rayHeight));
+            if(difference <= 0.0){
+              hitHeight = mix(lastHeight, rayHeight, lastDifference / max(lastDifference - difference, 1e-6));
+              break;
+            }
+            lastHeight = rayHeight;
+            lastDifference = difference;
+          }
+          const vec2 hitUV = footprintUV - (footprintRayUV * hitHeight);
+
+          footprintHeight = FOOTPRINT_HEIGHT(hitUV);
+
+          // Slope of the print by central differences
+          const float texelUV = 1.0 / float(textureSize(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTMAP], 0).x);
+          const vec2 slope = clamp(vec2(FOOTPRINT_HEIGHT(hitUV + vec2(texelUV, 0.0)) - FOOTPRINT_HEIGHT(hitUV - vec2(texelUV, 0.0)),
+                                        FOOTPRINT_HEIGHT(hitUV + vec2(0.0, texelUV)) - FOOTPRINT_HEIGHT(hitUV - vec2(0.0, texelUV))) / (2.0 * texelUV * footprintWindow),
+                                   vec2(-3.0),
+                                   vec2(3.0));
+
+          footprintOffset = (((footprintTangent.xyz * (hitUV.x - footprintUV.x)) + (footprintBitangent.xyz * (hitUV.y - footprintUV.y))) * footprintWindow) + (sphereNormal * hitHeight);
+
+          workNormal = normalize(workNormal - (mat3(planetData.modelMatrix) * ((footprintTangent.xyz * slope.x) + (footprintBitangent.xyz * slope.y))));
+#undef FOOTPRINT_HEIGHT
+
+        }
+      }
+    }
+  }
+#endif
+
   vec3 workTangent = normalize(cross((abs(workNormal.y) < 0.999999) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0), workNormal));
   vec3 workBitangent = normalize(cross(workNormal, workTangent));
 
@@ -385,6 +464,10 @@ void main(){
   if((planetData.flagsResolutions.x & (1u << 2u)) != 0){
     parallaxMapping();
   }
+
+#ifndef VOXELIZATION
+  multiplanarP += mat3(planetData.triplanarMatrix) * footprintOffset;
+#endif
 
   vec4 albedo = vec4(0.0);
   vec4 normalHeight = vec4(0.0);
@@ -500,6 +583,11 @@ void main(){
   float surfaceHeight = texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], sphereNormal).x;
 
   albedo.xyz *= mix(planetData.minMaxHeightFactor.y, planetData.minMaxHeightFactor.w, pow(clamp((surfaceHeight - planetData.minMaxHeightFactor.x) / (planetData.minMaxHeightFactor.z - planetData.minMaxHeightFactor.x), 0.0, 1.0), planetData.heightFactorExponent));
+
+#ifndef VOXELIZATION
+  // Pressed ground is denser and a bit darker; the look of each sole comes from its decal
+  albedo.xyz *= 1.0 - (0.3 * clamp(-footprintHeight / 0.06, 0.0, 1.0));
+#endif
 
 #ifdef VOXELIZATION
   // Voxelization injects albedo + macro surface normal (no lighting; the voxel radiance transfer pass lights the voxels

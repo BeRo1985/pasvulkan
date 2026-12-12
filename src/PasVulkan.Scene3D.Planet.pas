@@ -125,9 +125,14 @@ type TpvScene3DPlanets=class;
              BrushSize=256;
              BrushSmoothLevels=16;
              // Descriptor count of binding 0 of the planet descriptor set layout: 11 planet textures +
-             // BrushSmoothLevels smoothed brush textures + 9 water and grass textures. Must match the
-             // array size in the shaders and the number of the actually written descriptor image infos.
-             CountPlanetTextureDescriptors=(11+BrushSmoothLevels)+9;
+             // BrushSmoothLevels smoothed brush textures + 9 water and grass textures + 2 footprint textures (map
+             // and parameters). Must match the array size in the shaders and the number of the actually written
+             // descriptor image infos.
+             CountPlanetTextureDescriptors=(11+BrushSmoothLevels)+11;
+             // Slots of the footprint map and its parameters in binding 0 (PLANET_TEXTURE_FOOTPRINTMAP and
+             // PLANET_TEXTURE_FOOTPRINTPARAMETERS in planet_textures.glsl)
+             PlanetTextureFootprintMap=36;
+             PlanetTextureFootprintParameters=37;
              // Edge length of the window of full resolution water height texels that a water probe reads back.
              // Four texels allow a bilinear lookup anywhere within one texel of the requested point, so the
              // answer still holds while the point moves on before the readback arrives.
@@ -1861,6 +1866,120 @@ type TpvScene3DPlanets=class;
               property Resolution:TpvInt32 read fResolution;
               property Images[const aInFlightFrameIndex:TpvSizeInt]:TpvScene3DRendererImage2D read GetImage;
               property InitialClearPending:Boolean read fInitialClearPending;
+            end;
+            { TFootprintMapUpdate }
+            // Footprints pressed into the ground (planet_footprints.glsl): a small map on the tangent plane at an
+            // anchor near the player, updated in place every frame, plus an 8x1 image with the anchor frame and the
+            // softness of the materials for the terrain fragment stage. When the center has moved too far from the
+            // anchor, the map is copied into a scratch image and resampled from there into a new tangent plane.
+            // Only the parameter image exists from the start (zero, so the terrain reads nothing more); the maps,
+            // buffers and the pipeline come with the first frame the footprints are switched on in, and the planet
+            // descriptor set of each in-flight frame is pointed at the map in its own upload (see PrepareFrame).
+            TFootprintMapUpdate=class
+             public
+              const MaxStampsLimit=64;
+              type TFootprintStamp=packed record
+                    DirectionRadius:TpvVector4; // xyz = planet-local direction of the foot center, w = planet radius of the ground there
+                    ForwardLength:TpvVector4; // xyz = planet-local forward direction, w = foot length in meters
+                    WidthDepthRimSide:TpvVector4; // x = width, y = depth, z = rim height (meters), w = +1 left, -1 right foot, 0 paw
+                   end;
+                   PFootprintStamp=^TFootprintStamp;
+                   TFootprintStamps=array[0..MaxStampsLimit-1] of TFootprintStamp;
+                   TMaterialSoftness=array[0..15] of TpvFloat;
+                   TFootprintStampBufferHeader=packed record
+                    Count:TpvUInt32;
+                    Pad0:TpvUInt32;
+                    Pad1:TpvUInt32;
+                    Pad2:TpvUInt32;
+                    Softness:TMaterialSoftness; // How deep prints go into each of the 16 planet materials, 0 = not at all, 1 = fully
+                   end;
+                   TFootprintStampBuffer=packed record
+                    Header:TFootprintStampBufferHeader;
+                    Items:TFootprintStamps;
+                   end;
+                   PFootprintStampBuffer=^TFootprintStampBuffer;
+                   // A tangent plane of the map
+                   TFrame=record
+                    Anchor:TpvVector3;
+                    Tangent:TpvVector3;
+                    Bitangent:TpvVector3;
+                    ReferenceRadius:TpvFloat;
+                    Valid:Boolean;
+                   end;
+                   TPushConstants=packed record
+                    SourceAnchor:TpvVector4;
+                    SourceTangent:TpvVector4;
+                    SourceBitangent:TpvVector4;
+                    TargetAnchor:TpvVector4;
+                    TargetTangent:TpvVector4;
+                    TargetBitangent:TpvVector4;
+                    Resolution:TpvUInt32;
+                    CountStamps:TpvUInt32;
+                    DeltaTime:TpvFloat;
+                    Pad0:TpvFloat;
+                   end;
+                   TMapImages=array[0..1] of TpvScene3DRendererImage2D;
+                   TInFlightFrameFlags=array[0..MaxInFlightFrames-1] of Boolean;
+                   TInFlightFrameStampCounts=array[0..MaxInFlightFrames-1] of TpvInt32;
+                   TInFlightFrameStamps=array[0..MaxInFlightFrames-1] of TFootprintStamps;
+                   TInFlightFrameBuffers=array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+                   TInFlightFrameDescriptorSets=array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
+                   TKindDescriptorSets=array[0..2] of TInFlightFrameDescriptorSets;
+             private
+              fPlanet:TpvScene3DPlanet;
+              fVulkanDevice:TpvVulkanDevice;
+              fResolution:TpvInt32;
+              fCountInFlightFrames:TpvSizeInt;
+              fParameterImage:TpvScene3DRendererImage2D; // RGBA32F 8x1, GENERAL layout throughout, from the start
+              fParameterClearPending:Boolean; // The parameter image is cleared once, also while the footprints are off
+              fImages:TMapImages; // 0 = state, 1 = scratch for moving the map, RGBA32F (half floats cannot count a minute down in frame steps), GENERAL layout throughout
+              fResourcesReady:Boolean; // The maps, buffers and the pipeline exist
+              fBoundToPlanet:TInFlightFrameFlags; // The planet descriptor set of the in-flight frame points at the map
+              fStateFrame:TFrame; // Tangent plane of the state image
+              fFrame:TFrame; // Tangent plane wanted now
+              fInitialClearPending:Boolean;
+              fDirty:Boolean; // The state image may hold anything else than the clean state
+              fActivityTimeRemaining:TpvDouble;
+              fActivityRefreshPending:Boolean;
+              fEnqueuedLock:TPasMPCriticalSection;
+              fCenter:TpvVector3; // planet-local, under fEnqueuedLock
+              fCenterValid:Boolean;
+              fEnqueuedStampCounts:TInFlightFrameStampCounts;
+              fEnqueuedStamps:TInFlightFrameStamps;
+              fStampBuffers:TInFlightFrameBuffers;
+              fComputeShaderModule:TpvVulkanShaderModule;
+              fComputeShaderStage:TpvVulkanPipelineShaderStage;
+              fDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
+              fPipelineLayout:TpvVulkanPipelineLayout;
+              fPipeline:TpvVulkanComputePipeline;
+              fDescriptorPool:TpvVulkanDescriptorPool;
+              fDescriptorSets:TKindDescriptorSets; // [kind (0 = in place, 1 = scratch into state, 2 = state into scratch),stamp buffer]
+              fPushConstants:TPushConstants;
+              function GetMapImageView:TVkImageView;
+              procedure CreateResources;
+              procedure ClearParameterImage(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure ClearImages(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure Dispatch(const aCommandBuffer:TpvVulkanCommandBuffer;const aKind,aStampSlot:TpvSizeInt);
+              procedure Barrier(const aCommandBuffer:TpvVulkanCommandBuffer;const aSourceStage,aDestinationStage:TVkPipelineStageFlags);
+              procedure UpdateFrame(const aCenter:TpvVector3);
+             public
+              constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
+              destructor Destroy; override;
+              procedure SetCenter(const aCenter:TpvVector3);
+              procedure EnqueueStamp(const aInFlightFrameIndex:TpvSizeInt;
+                                     const aPosition:TpvVector3;
+                                     const aForward:TpvVector3;
+                                     const aLength:TpvFloat;
+                                     const aWidth:TpvFloat;
+                                     const aDepth:TpvFloat;
+                                     const aRimHeight:TpvFloat;
+                                     const aSide:TpvFloat);
+              procedure PrepareFrame(const aInFlightFrameIndex:TpvSizeInt);
+              procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aDeltaTime:TpvFloat;const aInFlightFrameIndex:TpvSizeInt);
+             public
+              property Resolution:TpvInt32 read fResolution;
+              property MapImageView:TVkImageView read GetMapImageView;
+              property ParameterImage:TpvScene3DRendererImage2D read fParameterImage;
             end;
             { TPrecipitationMapInitialization }
             TPrecipitationMapInitialization=class
@@ -4597,6 +4716,7 @@ type TpvScene3DPlanets=class;
        fGrassFlagsMapModification:TGrassFlagsMapModification;
        fGrassFlagsMapFlagsUpdate:TGrassFlagsMapFlagsUpdate;
        fGrassTrampleMapUpdate:TGrassTrampleMapUpdate;
+       fFootprintMapUpdate:TFootprintMapUpdate;
        fGrassFlagsMapModificationPerInFlightFrameItems:TGrassFlagsMapModificationPerInFlightFrameItems;
        fMaskMapResolution:TpvInt32; // 0 = no mask map
        fMaskMapModification:TMaskMapModification;
@@ -4709,6 +4829,12 @@ type TpvScene3DPlanets=class;
        fGrassTrampleMaximumFactor:TpvFloat; // Target factor of a full press; the share above 1 is the hold time before the grass visibly stands up again
        fGrassTrampleVelocityDirectionWeight:TpvFloat; // How much the movement direction wins over the push away from the contact center
        fGrassTrampleInnerRadiusFactor:TpvFloat; // Fraction of a source radius that is pressed with full strength
+       fFootprintsActive:boolean; // Master switch of the footprints, off by default: off = no stamps, no pass, no maps
+       fFootprintMapResolution:TpvInt32; // Resolution of the footprint map, fixed once its maps exist
+       fFootprintWindowSize:TpvFloat; // Edge length of the footprint map in meters
+       fFootprintFadeTime:TpvFloat; // Seconds until a print has gone, it starts to fade after half of it
+       fFootprintReanchorDistance:TpvFloat; // How far the center may move away from the anchor before the map follows it
+       fFootprintSoftness:TFootprintMapUpdate.TMaterialSoftness; // How deep prints go into each planet material, 0 = not at all, 1 = fully
        fGrassGroundLayerUnderLayers:boolean; // Where the grass ground texture sits in the terrain layer order
        fPrecipitationMapModificationItems:TPrecipitationMapModificationItems;
        fAtmosphereMapModificationItems:TAtmosphereMapModificationItems;
@@ -4913,6 +5039,13 @@ type TpvScene3DPlanets=class;
        // aVelocity (planet-local, m/s) tips the blades along the movement, aStrength (0 .. 1) scales the press.
        procedure EnqueueGrassTrample(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius:TpvFloat;const aVelocity:TpvVector3;const aStrength:TpvFloat=1.0);
        procedure ProcessGrassTrampleMapUpdate(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+       // Footprints: the point the map follows (planet-local, usually the player's feet), how deep prints go into a
+       // planet material (0 .. 15), and one print of a foot or paw at aPosition (planet-local, on the ground), facing
+       // aForward, with its size in meters and aSide +1 for a left foot, -1 for a right one, 0 for a paw. All of them
+       // do nothing while FootprintsActive is off.
+       procedure SetFootprintCenter(const aPosition:TpvVector3);
+       procedure SetFootprintSoftness(const aMaterialIndex:TpvSizeInt;const aSoftness:TpvFloat);
+       procedure EnqueueFootprint(const aInFlightFrameIndex:TpvSizeInt;const aPosition,aForward:TpvVector3;const aLength,aWidth,aDepth,aRimHeight,aSide:TpvFloat);
        procedure EnqueuePrecipitationMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar);
        procedure EnqueueAtmosphereMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar);
        procedure EnqueueWaterModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar);
@@ -5178,6 +5311,11 @@ type TpvScene3DPlanets=class;
        property GrassTrampleMaximumFactor:TpvFloat read fGrassTrampleMaximumFactor write fGrassTrampleMaximumFactor;
        property GrassTrampleVelocityDirectionWeight:TpvFloat read fGrassTrampleVelocityDirectionWeight write fGrassTrampleVelocityDirectionWeight;
        property GrassTrampleInnerRadiusFactor:TpvFloat read fGrassTrampleInnerRadiusFactor write fGrassTrampleInnerRadiusFactor;
+       property FootprintsActive:boolean read fFootprintsActive write fFootprintsActive;
+       property FootprintMapResolution:TpvInt32 read fFootprintMapResolution write fFootprintMapResolution;
+       property FootprintWindowSize:TpvFloat read fFootprintWindowSize write fFootprintWindowSize;
+       property FootprintFadeTime:TpvFloat read fFootprintFadeTime write fFootprintFadeTime;
+       property FootprintReanchorDistance:TpvFloat read fFootprintReanchorDistance write fFootprintReanchorDistance;
        property GrassGroundLayerUnderLayers:boolean read fGrassGroundLayerUnderLayers write fGrassGroundLayerUnderLayers;
        property TileMapResolution:TpvInt32 read fTileMapResolution;
        property VisualTileResolution:TpvInt32 read fVisualTileResolution;
@@ -19756,6 +19894,739 @@ begin
   fDirtyImageMask:=fDirtyImageMask and not (TpvUInt32(1) shl TargetIndex);
 
   fLastWrittenIndex:=TargetIndex;
+
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+
+end;
+
+{ TpvScene3DPlanet.TFootprintMapUpdate }
+
+// Only the parameter image, which the planet descriptor sets need from the start; the rest waits for CreateResources
+constructor TpvScene3DPlanet.TFootprintMapUpdate.Create(const aPlanet:TpvScene3DPlanet);
+var Index:TpvSizeInt;
+begin
+
+ inherited Create;
+
+ fPlanet:=aPlanet;
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ fResolution:=Max(16,fPlanet.fFootprintMapResolution);
+ fCountInFlightFrames:=Min(Max(TpvScene3D(fPlanet.fScene3D).CountInFlightFrames,1),MaxInFlightFrames);
+
+ fParameterImage:=nil;
+ fParameterClearPending:=true;
+ fImages[0]:=nil;
+ fImages[1]:=nil;
+ fResourcesReady:=false;
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fBoundToPlanet[Index]:=false;
+  fEnqueuedStampCounts[Index]:=0;
+  FillChar(fEnqueuedStamps[Index],SizeOf(TFootprintStamps),#0);
+  fStampBuffers[Index]:=nil;
+  fDescriptorSets[0,Index]:=nil;
+  fDescriptorSets[1,Index]:=nil;
+  fDescriptorSets[2,Index]:=nil;
+ end;
+ fComputeShaderModule:=nil;
+ fComputeShaderStage:=nil;
+ fDescriptorSetLayout:=nil;
+ fPipelineLayout:=nil;
+ fPipeline:=nil;
+ fDescriptorPool:=nil;
+
+ FillChar(fStateFrame,SizeOf(TFrame),#0);
+ FillChar(fFrame,SizeOf(TFrame),#0);
+ FillChar(fPushConstants,SizeOf(TPushConstants),#0);
+ fInitialClearPending:=true;
+ fDirty:=false;
+ fActivityTimeRemaining:=0.0;
+ fActivityRefreshPending:=false;
+ fCenter:=TpvVector3.Null;
+ fCenterValid:=false;
+
+ fEnqueuedLock:=TPasMPCriticalSection.Create;
+
+ if assigned(fVulkanDevice) then begin
+  fParameterImage:=TpvScene3DRendererImage2D.Create(fVulkanDevice,
+                                                    8,
+                                                    1,
+                                                    VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                    true,
+                                                    VK_SAMPLE_COUNT_1_BIT,
+                                                    VK_IMAGE_LAYOUT_GENERAL,
+                                                    fPlanet.fInFlightFrameSharingMode,
+                                                    fPlanet.fInFlightFrameQueueFamilyIndices,
+                                                    pvAllocationGroupIDScene3DPlanetStatic,
+                                                    'TpvScene3DPlanet.TFootprintMapUpdate.fParameterImage');
+  fVulkanDevice.DebugUtils.SetObjectName(fParameterImage.VulkanImage.Handle,VK_OBJECT_TYPE_IMAGE,'TpvScene3DPlanet.TFootprintMapUpdate.fParameterImage.Image');
+  fVulkanDevice.DebugUtils.SetObjectName(fParameterImage.VulkanImageView.Handle,VK_OBJECT_TYPE_IMAGE_VIEW,'TpvScene3DPlanet.TFootprintMapUpdate.fParameterImage.ImageView');
+ end;
+
+end;
+
+// Frees everything, the lazily created part too
+destructor TpvScene3DPlanet.TFootprintMapUpdate.Destroy;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fDescriptorSets[0,Index]);
+  FreeAndNil(fDescriptorSets[1,Index]);
+  FreeAndNil(fDescriptorSets[2,Index]);
+ end;
+ FreeAndNil(fDescriptorPool);
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fStampBuffers[Index]);
+ end;
+ FreeAndNil(fPipeline);
+ FreeAndNil(fPipelineLayout);
+ FreeAndNil(fDescriptorSetLayout);
+ FreeAndNil(fComputeShaderStage);
+ FreeAndNil(fComputeShaderModule);
+ FreeAndNil(fImages[1]);
+ FreeAndNil(fImages[0]);
+ FreeAndNil(fParameterImage);
+ FreeAndNil(fEnqueuedLock);
+ inherited Destroy;
+end;
+
+// The view the planet descriptor sets read the map through: the state image once it exists, until then the parameter
+// image as a stand-in, which the terrain never samples as a map while its state texel is zero
+function TpvScene3DPlanet.TFootprintMapUpdate.GetMapImageView:TVkImageView;
+begin
+ if fResourcesReady and assigned(fImages[0]) then begin
+  result:=fImages[0].VulkanImageView.Handle;
+ end else if assigned(fParameterImage) then begin
+  result:=fParameterImage.VulkanImageView.Handle;
+ end else begin
+  result:=VK_NULL_HANDLE;
+ end;
+end;
+
+// The part that only the switched on footprints need: one state image that every pass updates in place, one scratch
+// image for moving the map after its anchor, the stamp buffers, the pipeline and its descriptor sets. Not one image
+// per in-flight frame as the trample map: alternating between two images lost all but the first print.
+procedure TpvScene3DPlanet.TFootprintMapUpdate.CreateResources;
+var Index,KindIndex,SlotIndex:TpvSizeInt;
+    Stream:TStream;
+    ReadImage,WriteImage:TpvScene3DRendererImage2D;
+begin
+
+ // The resolution as it is now, from here on fixed
+ fResolution:=Max(16,fPlanet.fFootprintMapResolution);
+
+ // The images
+ for Index:=0 to 1 do begin
+  fImages[Index]:=TpvScene3DRendererImage2D.Create(fVulkanDevice,
+                                                   fResolution,
+                                                   fResolution,
+                                                   VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                   true,
+                                                   VK_SAMPLE_COUNT_1_BIT,
+                                                   VK_IMAGE_LAYOUT_GENERAL,
+                                                   fPlanet.fInFlightFrameSharingMode,
+                                                   fPlanet.fInFlightFrameQueueFamilyIndices,
+                                                   pvAllocationGroupIDScene3DPlanetStatic,
+                                                   'TpvScene3DPlanet.TFootprintMapUpdate.fImages['+IntToStr(Index)+']');
+  fVulkanDevice.DebugUtils.SetObjectName(fImages[Index].VulkanImage.Handle,VK_OBJECT_TYPE_IMAGE,'TpvScene3DPlanet.TFootprintMapUpdate.fImages['+IntToStr(Index)+'].Image');
+  fVulkanDevice.DebugUtils.SetObjectName(fImages[Index].VulkanImageView.Handle,VK_OBJECT_TYPE_IMAGE_VIEW,'TpvScene3DPlanet.TFootprintMapUpdate.fImages['+IntToStr(Index)+'].ImageView');
+ end;
+
+ // The pipeline: binding 0 = stamps, 1 = source image, 2 = target image, 3 = parameters
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_footprints_update_comp.spv');
+ try
+  fComputeShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fComputeShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TFootprintMapUpdate.fComputeShaderModule');
+ fComputeShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fComputeShaderModule,'main');
+ fDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fVulkanDevice);
+ fDescriptorSetLayout.AddBinding(0,
+                                 TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                 1,
+                                 TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                 [],
+                                 0);
+ for Index:=1 to 3 do begin
+  fDescriptorSetLayout.AddBinding(Index,
+                                  TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                                  1,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  [],
+                                  0);
+ end;
+ fDescriptorSetLayout.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fDescriptorSetLayout.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.TFootprintMapUpdate.fDescriptorSetLayout');
+ fPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants));
+ fPipelineLayout.AddDescriptorSetLayout(fDescriptorSetLayout);
+ fPipelineLayout.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fPipelineLayout.Handle,VK_OBJECT_TYPE_PIPELINE_LAYOUT,'TpvScene3DPlanet.TFootprintMapUpdate.fPipelineLayout');
+ fPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                            pvApplication.VulkanPipelineCache,
+                                            TVkPipelineCreateFlags(0),
+                                            fComputeShaderStage,
+                                            fPipelineLayout,
+                                            nil,
+                                            0);
+ fVulkanDevice.DebugUtils.SetObjectName(fPipeline.Handle,VK_OBJECT_TYPE_PIPELINE,'TpvScene3DPlanet.TFootprintMapUpdate.fPipeline');
+
+ // The stamp buffers, one per in-flight frame
+ for Index:=0 to fCountInFlightFrames-1 do begin
+  fStampBuffers[Index]:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                               SizeOf(TFootprintStampBuffer),
+                                               TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                               fPlanet.fGlobalBufferSharingMode,
+                                               fPlanet.fGlobalBufferQueueFamilyIndices,
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                               0,
+                                               pvAllocationGroupIDScene3DPlanetStatic,
+                                               'TpvScene3DPlanet.TFootprintMapUpdate.fStampBuffers['+IntToStr(Index)+']');
+  fVulkanDevice.DebugUtils.SetObjectName(fStampBuffers[Index].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TFootprintMapUpdate.fStampBuffers['+IntToStr(Index)+']');
+ end;
+
+ // A descriptor set per kind of pass and stamp buffer: kind 0 = state into state (in place, each texel only touches
+ // itself), 1 = scratch into state (moving the map), 2 = state into scratch (copy before moving)
+ fDescriptorPool:=TpvVulkanDescriptorPool.Create(fVulkanDevice,
+                                                 TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
+                                                 3*fCountInFlightFrames);
+ fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),3*fCountInFlightFrames);
+ fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),3*fCountInFlightFrames*3);
+ fDescriptorPool.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TFootprintMapUpdate.fDescriptorPool');
+ for KindIndex:=0 to 2 do begin
+  case KindIndex of
+   0:begin
+    ReadImage:=fImages[0];
+    WriteImage:=fImages[0];
+   end;
+   1:begin
+    ReadImage:=fImages[1];
+    WriteImage:=fImages[0];
+   end;
+   else begin
+    ReadImage:=fImages[0];
+    WriteImage:=fImages[1];
+   end;
+  end;
+  for SlotIndex:=0 to fCountInFlightFrames-1 do begin
+   fDescriptorSets[KindIndex,SlotIndex]:=TpvVulkanDescriptorSet.Create(fDescriptorPool,fDescriptorSetLayout);
+   fDescriptorSets[KindIndex,SlotIndex].WriteToDescriptorSet(0,
+                                                             0,
+                                                             1,
+                                                             TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                             [],
+                                                             [fStampBuffers[SlotIndex].DescriptorBufferInfo],
+                                                             [],
+                                                             false);
+   fDescriptorSets[KindIndex,SlotIndex].WriteToDescriptorSet(1,
+                                                             0,
+                                                             1,
+                                                             TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                                                             [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                            ReadImage.VulkanImageView.Handle,
+                                                                                            VK_IMAGE_LAYOUT_GENERAL)],
+                                                             [],
+                                                             [],
+                                                             false);
+   fDescriptorSets[KindIndex,SlotIndex].WriteToDescriptorSet(2,
+                                                             0,
+                                                             1,
+                                                             TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                                                             [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                            WriteImage.VulkanImageView.Handle,
+                                                                                            VK_IMAGE_LAYOUT_GENERAL)],
+                                                             [],
+                                                             [],
+                                                             false);
+   fDescriptorSets[KindIndex,SlotIndex].WriteToDescriptorSet(3,
+                                                             0,
+                                                             1,
+                                                             TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                                                             [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                            fParameterImage.VulkanImageView.Handle,
+                                                                                            VK_IMAGE_LAYOUT_GENERAL)],
+                                                             [],
+                                                             [],
+                                                             false);
+   fDescriptorSets[KindIndex,SlotIndex].Flush;
+   fVulkanDevice.DebugUtils.SetObjectName(fDescriptorSets[KindIndex,SlotIndex].Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET,'TpvScene3DPlanet.TFootprintMapUpdate.fDescriptorSets['+IntToStr(KindIndex)+','+IntToStr(SlotIndex)+']');
+  end;
+ end;
+
+ fInitialClearPending:=true;
+ fResourcesReady:=true;
+
+end;
+
+// Clears the parameter image alone, so that the terrain reads nothing more while the footprints are off
+procedure TpvScene3DPlanet.TFootprintMapUpdate.ClearParameterImage(const aCommandBuffer:TpvVulkanCommandBuffer);
+var ImageMemoryBarrier:TVkImageMemoryBarrier;
+    ClearColor:TVkClearColorValue;
+    ClearRange:TVkImageSubresourceRange;
+begin
+ FillChar(ClearColor,SizeOf(TVkClearColorValue),#0);
+ ClearRange:=TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1);
+ ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(0,
+                                                  TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                  VK_IMAGE_LAYOUT_GENERAL,
+                                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                  fParameterImage.VulkanImage.Handle,
+                                                  ClearRange);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,
+                                   0,nil,
+                                   0,nil,
+                                   1,@ImageMemoryBarrier);
+ aCommandBuffer.CmdClearColorImage(fParameterImage.VulkanImage.Handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,@ClearColor,1,@ClearRange);
+ ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                  TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                  VK_IMAGE_LAYOUT_GENERAL,
+                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                  fParameterImage.VulkanImage.Handle,
+                                                  ClearRange);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   0,
+                                   0,nil,
+                                   0,nil,
+                                   1,@ImageMemoryBarrier);
+end;
+
+// Clears the state image and the parameter image: no print left, and the terrain reads nothing more
+procedure TpvScene3DPlanet.TFootprintMapUpdate.ClearImages(const aCommandBuffer:TpvVulkanCommandBuffer);
+type TImageMemoryBarriers=array[0..1] of TVkImageMemoryBarrier;
+var Index:TpvSizeInt;
+    ImageMemoryBarriers:TImageMemoryBarriers;
+    ClearColor:TVkClearColorValue;
+    ClearRange:TVkImageSubresourceRange;
+begin
+
+ // Both into the transfer layout
+ FillChar(ClearColor,SizeOf(TVkClearColorValue),#0);
+ ClearRange:=TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1);
+ ImageMemoryBarriers[0]:=TVkImageMemoryBarrier.Create(0,
+                                                      TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                      VK_IMAGE_LAYOUT_GENERAL,
+                                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                      VK_QUEUE_FAMILY_IGNORED,
+                                                      VK_QUEUE_FAMILY_IGNORED,
+                                                      fImages[0].VulkanImage.Handle,
+                                                      ClearRange);
+ ImageMemoryBarriers[1]:=TVkImageMemoryBarrier.Create(0,
+                                                      TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                      VK_IMAGE_LAYOUT_GENERAL,
+                                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                      VK_QUEUE_FAMILY_IGNORED,
+                                                      VK_QUEUE_FAMILY_IGNORED,
+                                                      fParameterImage.VulkanImage.Handle,
+                                                      ClearRange);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,
+                                   0,nil,
+                                   0,nil,
+                                   2,@ImageMemoryBarriers[0]);
+
+ // Cleared
+ for Index:=0 to 1 do begin
+  aCommandBuffer.CmdClearColorImage(ImageMemoryBarriers[Index].image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,@ClearColor,1,@ClearRange);
+ end;
+
+ // Back into the general layout for the compute pass and the terrain
+ for Index:=0 to 1 do begin
+  ImageMemoryBarriers[Index]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                           TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                           VK_IMAGE_LAYOUT_GENERAL,
+                                                           VK_QUEUE_FAMILY_IGNORED,
+                                                           VK_QUEUE_FAMILY_IGNORED,
+                                                           ImageMemoryBarriers[Index].image,
+                                                           ClearRange);
+ end;
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   0,
+                                   0,nil,
+                                   0,nil,
+                                   2,@ImageMemoryBarriers[0]);
+
+ fStateFrame.Valid:=false;
+ fDirty:=false;
+
+end;
+
+// The tangent plane the map is wanted on: kept while the center stays near the anchor, else moved to the center
+// with the old tangent carried over, so that the map keeps its orientation as far as possible
+procedure TpvScene3DPlanet.TFootprintMapUpdate.UpdateFrame(const aCenter:TpvVector3);
+var Radius:TpvFloat;
+    Direction,Tangent:TpvVector3;
+begin
+ Radius:=aCenter.Length;
+ if Radius<1e-3 then begin
+  exit;
+ end;
+ Direction:=aCenter/Radius;
+ if fFrame.Valid then begin
+  if (ArcCos(Min(Max(Direction.Dot(fFrame.Anchor),-1.0),1.0))*Radius)<Max(fPlanet.fFootprintReanchorDistance,0.5) then begin
+   exit;
+  end;
+  Tangent:=fFrame.Tangent-(Direction*Direction.Dot(fFrame.Tangent));
+ end else begin
+  Tangent:=TpvVector3.Null;
+ end;
+ if Tangent.Length<1e-4 then begin
+  if abs(Direction.y)<0.9 then begin
+   Tangent:=TpvVector3.InlineableCreate(0.0,1.0,0.0).Cross(Direction);
+  end else begin
+   Tangent:=TpvVector3.InlineableCreate(1.0,0.0,0.0).Cross(Direction);
+  end;
+ end;
+ fFrame.Anchor:=Direction;
+ fFrame.Tangent:=Tangent.Normalize;
+ fFrame.Bitangent:=Direction.Cross(fFrame.Tangent).Normalize;
+ fFrame.ReferenceRadius:=Radius;
+ fFrame.Valid:=true;
+end;
+
+// The point the map follows, planet-local
+procedure TpvScene3DPlanet.TFootprintMapUpdate.SetCenter(const aCenter:TpvVector3);
+begin
+ fEnqueuedLock.Acquire;
+ try
+  fCenter:=aCenter;
+  fCenterValid:=aCenter.Length>1e-3;
+ finally
+  fEnqueuedLock.Release;
+ end;
+end;
+
+// One print for the pass of the in-flight frame; more than MaxStampsLimit in one frame are dropped
+procedure TpvScene3DPlanet.TFootprintMapUpdate.EnqueueStamp(const aInFlightFrameIndex:TpvSizeInt;
+                                                            const aPosition:TpvVector3;
+                                                            const aForward:TpvVector3;
+                                                            const aLength:TpvFloat;
+                                                            const aWidth:TpvFloat;
+                                                            const aDepth:TpvFloat;
+                                                            const aRimHeight:TpvFloat;
+                                                            const aSide:TpvFloat);
+var Index:TpvSizeInt;
+    Radius:TpvFloat;
+    Direction,Forward:TpvVector3;
+    Stamp:PFootprintStamp;
+begin
+ Radius:=aPosition.Length;
+ if (aInFlightFrameIndex<0) or
+    (aInFlightFrameIndex>=fCountInFlightFrames) or
+    (Radius<1e-3) or
+    (aLength<=0.0) or
+    (aWidth<=0.0) then begin
+  exit;
+ end;
+ Direction:=aPosition/Radius;
+ Forward:=aForward-(Direction*Direction.Dot(aForward));
+ if Forward.Length<1e-4 then begin
+  exit;
+ end;
+ Forward:=Forward.Normalize;
+ fEnqueuedLock.Acquire;
+ try
+  Index:=fEnqueuedStampCounts[aInFlightFrameIndex];
+  if Index<MaxStampsLimit then begin
+   Stamp:=@fEnqueuedStamps[aInFlightFrameIndex,Index];
+   Stamp^.DirectionRadius:=TpvVector4.InlineableCreate(Direction.x,Direction.y,Direction.z,Radius);
+   Stamp^.ForwardLength:=TpvVector4.InlineableCreate(Forward.x,Forward.y,Forward.z,aLength);
+   Stamp^.WidthDepthRimSide:=TpvVector4.InlineableCreate(aWidth,aDepth,aRimHeight,aSide);
+   fEnqueuedStampCounts[aInFlightFrameIndex]:=Index+1;
+   if not fCenterValid then begin
+    fCenter:=aPosition;
+    fCenterValid:=true;
+   end;
+   fActivityRefreshPending:=true;
+  end;
+ finally
+  fEnqueuedLock.Release;
+ end;
+end;
+
+// In the upload of the in-flight frame, when its earlier use on the GPU is over: while the footprints are on, the
+// maps are created the first time, and the planet descriptor set of this frame is pointed at the map before any
+// command buffer of the frame binds it
+procedure TpvScene3DPlanet.TFootprintMapUpdate.PrepareFrame(const aInFlightFrameIndex:TpvSizeInt);
+var DescriptorSet:TpvVulkanDescriptorSet;
+begin
+ if (not fPlanet.fFootprintsActive) or
+    (not assigned(fVulkanDevice)) or
+    (aInFlightFrameIndex<0) or
+    (aInFlightFrameIndex>=fCountInFlightFrames) then begin
+  exit;
+ end;
+ if not fResourcesReady then begin
+  CreateResources;
+ end;
+ if not fBoundToPlanet[aInFlightFrameIndex] then begin
+  DescriptorSet:=fPlanet.fPlanetDescriptorSets[aInFlightFrameIndex];
+  if assigned(DescriptorSet) then begin
+   DescriptorSet.WriteToDescriptorSet(0,
+                                      PlanetTextureFootprintMap,
+                                      1,
+                                      TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                      [TVkDescriptorImageInfo.Create(TpvScene3D(fPlanet.fScene3D).GeneralComputeSampler.Handle,
+                                                                     fImages[0].VulkanImageView.Handle,
+                                                                     VK_IMAGE_LAYOUT_GENERAL)],
+                                      [],
+                                      [],
+                                      false);
+   DescriptorSet.Flush;
+  end;
+  fBoundToPlanet[aInFlightFrameIndex]:=true;
+ end;
+end;
+
+// Binds the pipeline with the descriptor set of a kind of pass and stamp buffer and runs it over the map
+procedure TpvScene3DPlanet.TFootprintMapUpdate.Dispatch(const aCommandBuffer:TpvVulkanCommandBuffer;const aKind,aStampSlot:TpvSizeInt);
+begin
+ aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPipeline.Handle);
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      fPipelineLayout.Handle,
+                                      0,
+                                      1,
+                                      @fDescriptorSets[aKind,aStampSlot].Handle,
+                                      0,
+                                      nil);
+ aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
+                                 TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                 0,
+                                 SizeOf(TPushConstants),
+                                 @fPushConstants);
+ aCommandBuffer.CmdDispatch((fResolution+15) shr 4,
+                            (fResolution+15) shr 4,
+                            1);
+end;
+
+// A barrier over both maps and the parameter image, all in the general layout. Transfer writes (a clear) are only
+// named as source access when the source stages cover transfers, as the access mask has to fit the stage mask.
+procedure TpvScene3DPlanet.TFootprintMapUpdate.Barrier(const aCommandBuffer:TpvVulkanCommandBuffer;const aSourceStage,aDestinationStage:TVkPipelineStageFlags);
+type TImageMemoryBarriers=array[0..2] of TVkImageMemoryBarrier;
+var ImageMemoryBarriers:TImageMemoryBarriers;
+    ImageSubresourceRange:TVkImageSubresourceRange;
+    Index:TpvSizeInt;
+    Image:TpvScene3DRendererImage2D;
+    SourceAccess:TVkAccessFlags;
+begin
+ SourceAccess:=TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT);
+ if (aSourceStage and (TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT)))<>0 then begin
+  SourceAccess:=SourceAccess or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT);
+ end;
+ ImageSubresourceRange:=TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1);
+ for Index:=0 to 2 do begin
+  if Index<2 then begin
+   Image:=fImages[Index];
+  end else begin
+   Image:=fParameterImage;
+  end;
+  ImageMemoryBarriers[Index]:=TVkImageMemoryBarrier.Create(SourceAccess,
+                                                           TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                           VK_IMAGE_LAYOUT_GENERAL,
+                                                           VK_IMAGE_LAYOUT_GENERAL,
+                                                           VK_QUEUE_FAMILY_IGNORED,
+                                                           VK_QUEUE_FAMILY_IGNORED,
+                                                           Image.VulkanImage.Handle,
+                                                           ImageSubresourceRange);
+ end;
+ aCommandBuffer.CmdPipelineBarrier(aSourceStage,
+                                   aDestinationStage,
+                                   0,
+                                   0,nil,
+                                   0,nil,
+                                   3,@ImageMemoryBarriers[0]);
+end;
+
+// The pass of one frame: the stamps of the frame into the stamp buffer, the map moved after its anchor where needed,
+// then aged and stamped in place. Off it runs only to clear what is left once; on it waits until the planet
+// descriptor sets of all in-flight frames point at the map, and idles once every print has gone.
+procedure TpvScene3DPlanet.TFootprintMapUpdate.Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aDeltaTime:TpvFloat;const aInFlightFrameIndex:TpvSizeInt);
+var Index:TpvSizeInt;
+    CountStamps:TpvInt32;
+    MappedPtr:Pointer;
+    BufferPtr:PFootprintStampBuffer;
+    Active,CenterValid,Move,AllBound:Boolean;
+    Center:TpvVector3;
+begin
+
+ // Off: the parameter image is cleared once, so the terrain reads nothing more, and what a switched off map still
+ // holds is cleared once
+ if (not assigned(fVulkanDevice)) or
+    (aInFlightFrameIndex<0) or
+    (aInFlightFrameIndex>=fCountInFlightFrames) then begin
+  exit;
+ end;
+ if not fPlanet.fFootprintsActive then begin
+  if fParameterClearPending or (fResourcesReady and fDirty) then begin
+   fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet FootprintMapUpdate',[0.75,0.6,0.3,1.0]);
+   if fResourcesReady then begin
+    ClearImages(aCommandBuffer);
+   end else begin
+    ClearParameterImage(aCommandBuffer);
+   end;
+   fParameterClearPending:=false;
+   fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+  end;
+  exit;
+ end;
+
+ // On, but not before every in-flight frame reads the real map; until then the terrain reads nothing
+ if fParameterClearPending and not fResourcesReady then begin
+  fParameterClearPending:=false;
+  ClearParameterImage(aCommandBuffer);
+ end;
+ if not fResourcesReady then begin
+  exit;
+ end;
+ AllBound:=true;
+ for Index:=0 to fCountInFlightFrames-1 do begin
+  if not fBoundToPlanet[Index] then begin
+   AllBound:=false;
+   break;
+  end;
+ end;
+ if not AllBound then begin
+  exit;
+ end;
+
+ // Idle gate as with the trample map: skipped once every print has gone
+ fEnqueuedLock.Acquire;
+ try
+  if fActivityRefreshPending then begin
+   fActivityRefreshPending:=false;
+   fActivityTimeRemaining:=Max(fPlanet.fFootprintFadeTime,0.1)+1.0;
+  end else if fActivityTimeRemaining>0.0 then begin
+   fActivityTimeRemaining:=Max(fActivityTimeRemaining-aDeltaTime,0.0);
+  end;
+  Active:=fActivityTimeRemaining>0.0;
+  Center:=fCenter;
+  CenterValid:=fCenterValid;
+ finally
+  fEnqueuedLock.Release;
+ end;
+ if (not Active) and (not fInitialClearPending) and (not fDirty) then begin
+  exit;
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet FootprintMapUpdate',[0.75,0.6,0.3,1.0]);
+
+ if fInitialClearPending then begin
+  fInitialClearPending:=false;
+  fParameterClearPending:=false;
+  ClearImages(aCommandBuffer);
+ end;
+
+ if CenterValid then begin
+  UpdateFrame(Center);
+ end;
+
+ if Active and fFrame.Valid then begin
+
+  // The stamps of this frame
+  fEnqueuedLock.Acquire;
+  try
+   CountStamps:=Min(fEnqueuedStampCounts[aInFlightFrameIndex],MaxStampsLimit);
+   MappedPtr:=fStampBuffers[aInFlightFrameIndex].Memory.MapMemory;
+   if assigned(MappedPtr) then begin
+    try
+     BufferPtr:=PFootprintStampBuffer(MappedPtr);
+     BufferPtr^.Header.Count:=TpvUInt32(CountStamps);
+     BufferPtr^.Header.Pad0:=0;
+     BufferPtr^.Header.Pad1:=0;
+     BufferPtr^.Header.Pad2:=0;
+     BufferPtr^.Header.Softness:=fPlanet.fFootprintSoftness;
+     if CountStamps>0 then begin
+      System.Move(fEnqueuedStamps[aInFlightFrameIndex,0],BufferPtr^.Items[0],CountStamps*SizeOf(TFootprintStamp));
+     end;
+     fStampBuffers[aInFlightFrameIndex].Flush(MappedPtr,0,SizeOf(TFootprintStampBufferHeader)+(TVkDeviceSize(CountStamps)*SizeOf(TFootprintStamp)));
+    finally
+     fStampBuffers[aInFlightFrameIndex].Memory.UnmapMemory;
+    end;
+   end else begin
+    CountStamps:=0;
+   end;
+   fEnqueuedStampCounts[aInFlightFrameIndex]:=0;
+  finally
+   fEnqueuedLock.Release;
+  end;
+
+  // Whatever earlier frames still do with the images has to be done first
+  Barrier(aCommandBuffer,TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+
+  // The anchor moved on: a copy of the state into the scratch image, unchanged (no time, no stamps, same plane)
+  Move:=fDirty and
+        fStateFrame.Valid and
+        not ((fStateFrame.Anchor=fFrame.Anchor) and
+             (fStateFrame.Tangent=fFrame.Tangent) and
+             (fStateFrame.ReferenceRadius=fFrame.ReferenceRadius));
+  if Move then begin
+   fPushConstants.SourceAnchor:=TpvVector4.InlineableCreate(fStateFrame.Anchor,1.0);
+   fPushConstants.SourceTangent:=TpvVector4.InlineableCreate(fStateFrame.Tangent,fStateFrame.ReferenceRadius);
+   fPushConstants.SourceBitangent:=TpvVector4.InlineableCreate(fStateFrame.Bitangent,0.0);
+   fPushConstants.TargetAnchor:=TpvVector4.InlineableCreate(fStateFrame.Anchor,fStateFrame.ReferenceRadius);
+   fPushConstants.TargetTangent:=TpvVector4.InlineableCreate(fStateFrame.Tangent,Max(fPlanet.fFootprintWindowSize,1.0));
+   fPushConstants.TargetBitangent:=TpvVector4.InlineableCreate(fStateFrame.Bitangent,Max(fPlanet.fFootprintFadeTime,0.1));
+   fPushConstants.Resolution:=fResolution;
+   fPushConstants.CountStamps:=0;
+   fPushConstants.DeltaTime:=0.0;
+   fPushConstants.Pad0:=0.0;
+   Dispatch(aCommandBuffer,2,aInFlightFrameIndex);
+   Barrier(aCommandBuffer,TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+  end;
+
+  // The pass itself; the source is 0 = nothing to take over, 1 = in place, 2 = resampled from the scratch image
+  if Move then begin
+   fPushConstants.SourceAnchor:=TpvVector4.InlineableCreate(fStateFrame.Anchor,2.0);
+  end else if fDirty then begin
+   fPushConstants.SourceAnchor:=TpvVector4.InlineableCreate(fStateFrame.Anchor,1.0);
+  end else begin
+   fPushConstants.SourceAnchor:=TpvVector4.InlineableCreate(fStateFrame.Anchor,0.0);
+  end;
+  fPushConstants.SourceTangent:=TpvVector4.InlineableCreate(fStateFrame.Tangent,fStateFrame.ReferenceRadius);
+  fPushConstants.SourceBitangent:=TpvVector4.InlineableCreate(fStateFrame.Bitangent,0.0);
+  fPushConstants.TargetAnchor:=TpvVector4.InlineableCreate(fFrame.Anchor,fFrame.ReferenceRadius);
+  fPushConstants.TargetTangent:=TpvVector4.InlineableCreate(fFrame.Tangent,Max(fPlanet.fFootprintWindowSize,1.0));
+  fPushConstants.TargetBitangent:=TpvVector4.InlineableCreate(fFrame.Bitangent,Max(fPlanet.fFootprintFadeTime,0.1));
+  fPushConstants.Resolution:=fResolution;
+  fPushConstants.CountStamps:=CountStamps;
+  fPushConstants.DeltaTime:=aDeltaTime;
+  fPushConstants.Pad0:=0.0;
+  if Move then begin
+   Dispatch(aCommandBuffer,1,aInFlightFrameIndex);
+  end else begin
+   Dispatch(aCommandBuffer,0,aInFlightFrameIndex);
+  end;
+
+  // For the terrain of this frame and the pass of the next one
+  Barrier(aCommandBuffer,TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+
+  fStateFrame:=fFrame;
+  fDirty:=true;
+
+ end else if fDirty then begin
+
+  // Every print has gone
+  ClearImages(aCommandBuffer);
 
  end;
 
@@ -42293,6 +43164,17 @@ begin
 
  fGrassTrampleMapUpdate:=TGrassTrampleMapUpdate.Create(self);
 
+ // Footprints, off by default: 512 texels over 32 meters are about 6 cm per texel, 8 MB for the two maps once on
+ fFootprintsActive:=false;
+ fFootprintMapResolution:=512;
+ fFootprintWindowSize:=32.0;
+ fFootprintFadeTime:=60.0;
+ fFootprintReanchorDistance:=6.0;
+ for Index:=0 to 15 do begin
+  fFootprintSoftness[Index]:=1.0;
+ end;
+ fFootprintMapUpdate:=TFootprintMapUpdate.Create(self);
+
  fGrassGrowthDuration:=300.0;
 
  fGrassDecayRate:=0.1;
@@ -42513,6 +43395,12 @@ begin
                                                          VK_IMAGE_LAYOUT_GENERAL),
                            TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 35: drawing values of the water surface points (stays in GENERAL layout, written by the level bake pass)
                                                          fData.fWaterDrawMapImage.VulkanImageView.Handle,
+                                                         VK_IMAGE_LAYOUT_GENERAL),
+                           TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 36: footprint map, until the footprints are switched on the parameter image as a stand-in (see TFootprintMapUpdate.PrepareFrame)
+                                                         fFootprintMapUpdate.MapImageView,
+                                                         VK_IMAGE_LAYOUT_GENERAL),
+                           TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 37: footprint map parameters (stays in GENERAL layout, zero while the footprints are off)
+                                                         fFootprintMapUpdate.ParameterImage.VulkanImageView.Handle,
                                                          VK_IMAGE_LAYOUT_GENERAL)];
 
    // Better a clear exception here than an out-of-bounds read inside the Vulkan driver later on
@@ -42818,6 +43706,8 @@ begin
  FreeAndNil(fGrassAgeMapSandboxGrowth);
 
  FreeAndNil(fGrassFlagsMapFlagsUpdate);
+
+ FreeAndNil(fFootprintMapUpdate);
 
  FreeAndNil(fGrassTrampleMapUpdate);
 
@@ -45701,6 +46591,12 @@ begin
 
  if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) then begin
 
+  // Footprints switched on: their maps exist and this frame's planet descriptor set reads them, before any command
+  // buffer of the frame binds it
+  if fFootprintsActive and assigned(fFootprintMapUpdate) then begin
+   fFootprintMapUpdate.PrepareFrame(aInFlightFrameIndex);
+  end;
+
   InFlightFrameData:=fInFlightFrameDataList[aInFlightFrameIndex];
 
   if assigned(InFlightFrameData) then begin
@@ -47123,6 +48019,34 @@ procedure TpvScene3DPlanet.ProcessGrassTrampleMapUpdate(const aCommandBuffer:Tpv
 begin
  if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and assigned(fGrassTrampleMapUpdate) then begin
   fGrassTrampleMapUpdate.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex],aInFlightFrameIndex);
+ end;
+ // The footprints with it, in the same place in the frame
+ if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and assigned(fFootprintMapUpdate) then begin
+  fFootprintMapUpdate.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex],aInFlightFrameIndex);
+ end;
+end;
+
+// The point the footprint map follows, planet-local
+procedure TpvScene3DPlanet.SetFootprintCenter(const aPosition:TpvVector3);
+begin
+ if fFootprintsActive and assigned(fFootprintMapUpdate) then begin
+  fFootprintMapUpdate.SetCenter(aPosition);
+ end;
+end;
+
+// How deep prints go into a planet material, 0 = not at all, 1 = fully
+procedure TpvScene3DPlanet.SetFootprintSoftness(const aMaterialIndex:TpvSizeInt;const aSoftness:TpvFloat);
+begin
+ if (aMaterialIndex>=0) and (aMaterialIndex<=High(fFootprintSoftness)) then begin
+  fFootprintSoftness[aMaterialIndex]:=Min(Max(aSoftness,0.0),1.0);
+ end;
+end;
+
+// One print for the footprint pass of the in-flight frame
+procedure TpvScene3DPlanet.EnqueueFootprint(const aInFlightFrameIndex:TpvSizeInt;const aPosition,aForward:TpvVector3;const aLength,aWidth,aDepth,aRimHeight,aSide:TpvFloat);
+begin
+ if fFootprintsActive and assigned(fFootprintMapUpdate) then begin
+  fFootprintMapUpdate.EnqueueStamp(aInFlightFrameIndex,aPosition,aForward,aLength,aWidth,aDepth,aRimHeight,aSide);
  end;
 end;
 

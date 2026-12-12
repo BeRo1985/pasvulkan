@@ -1,0 +1,215 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Footprint map update pass, see planet_footprints.glsl for the map itself
+//
+// Every frame each texel takes its state from the source image (in place, or resampled from the scratch image when
+// the anchor of the map has moved on), lets it age, presses the stamps of this frame into it, and writes it back
+// together with the map parameters, which the terrain fragment stage reads.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_GOOGLE_include_directive : enable
+
+/* clang-format off */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct FootprintStamp {
+  vec4 directionRadius; // xyz = planet-local direction of the foot center, w = planet radius of the ground there
+  vec4 forwardLength; // xyz = planet-local forward direction (tangential), w = length of the foot in meters
+  vec4 widthDepthRimSide; // x = width in meters, y = depth in meters, z = rim height in meters, w = +1 left foot, -1 right foot, 0 paw
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer FootprintStamps {
+  uint count;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+  vec4 softness[4]; // How deep prints go into each of the 16 planet materials, passed on to the fragment stage
+  FootprintStamp items[];
+} footprintStamps;
+
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D uSourceImage; // State of the previous frame
+
+layout(set = 0, binding = 2, rgba32f) uniform writeonly image2D uTargetImage; // State of this frame
+
+layout(set = 0, binding = 3, rgba32f) uniform writeonly image2D uTargetParameters; // Map parameters, 8x1
+
+layout(push_constant) uniform PushConstants {
+  vec4 sourceAnchor; // xyz = anchor of the source image, w = 0 empty, 1 same anchor as the target, 2 other anchor
+  vec4 sourceTangent; // w = reference radius of the source
+  vec4 sourceBitangent;
+  vec4 targetAnchor; // w = reference radius
+  vec4 targetTangent; // w = window size in meters
+  vec4 targetBitangent; // w = fade time in seconds
+  uint resolution;
+  uint countStamps;
+  float deltaTime;
+  float pad0;
+} pushConstants;
+
+/* clang-format on */
+
+#include "planet_footprints.glsl"
+
+vec4 loadSource(const in ivec2 texel){
+  const int resolution = int(pushConstants.resolution);
+  return (all(greaterThanEqual(texel, ivec2(0))) && all(lessThan(texel, ivec2(resolution)))) ? imageLoad(uSourceImage, texel) : vec4(0.0);
+}
+
+// Height of one print at p (x = forward, y = to the left of the foot, meters), and how much of the texel it claims
+vec2 footprintShape(const in vec2 p, const in vec4 stampA, const in vec4 stampB, out float inside){
+
+  const float footLength = stampA.w;
+  const float footWidth = stampB.x;
+  const float depth = stampB.y;
+  const float rimHeight = stampB.z;
+  const float side = stampB.w;
+
+  // Sole as a capsule from the narrow heel to the wide ball, pinched in at the instep on the inner side
+  const float heelRadius = footWidth * 0.38;
+  const float ballRadius = footWidth * 0.5;
+  const float x0 = (footLength * -0.5) + heelRadius;
+  const float x1 = (footLength * 0.5) - ballRadius;
+  const float h = clamp((p.x - x0) / max(x1 - x0, 1e-4), 0.0, 1.0);
+  float radius = mix(heelRadius, ballRadius, h);
+  if((p.y * side) < 0.0){
+    radius -= footWidth * 0.16 * exp(-(((h - 0.45) * (h - 0.45)) / 0.04));
+  }
+  const float signedDistance = length(p - vec2(mix(x0, x1, h), 0.0)) - radius;
+
+  // Heel and ball press deeper, the sand goes up most in front of the toes
+  const float profile = 0.75 + (0.25 * (exp(-((h * h) / 0.06)) + exp(-(((h - 0.85) * (h - 0.85)) / 0.04))));
+  // Wall and rim scale with the foot, so that small paws do not get the rim of a boot
+  const float rimWidth = clamp(footWidth * 0.3, 0.008, 0.03);
+  inside = 1.0 - smoothstep(-0.8 * rimWidth, 0.2 * rimWidth, signedDistance);
+  const float rimDistance = (signedDistance - (0.7 * rimWidth)) / rimWidth;
+  const float rim = rimHeight * (1.0 + (0.6 * smoothstep(0.6, 1.0, h))) * exp(-(rimDistance * rimDistance));
+
+  return vec2((-depth * profile * inside) + (rim * (1.0 - inside)), 1.0 - smoothstep(2.7 * rimWidth, 4.0 * rimWidth, signedDistance));
+
+}
+
+void main(){
+
+  const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+
+  const int resolution = int(pushConstants.resolution);
+
+  if(any(greaterThanEqual(texel, ivec2(resolution)))){
+    return;
+  }
+
+  const vec3 anchor = pushConstants.targetAnchor.xyz;
+  const vec3 tangent = pushConstants.targetTangent.xyz;
+  const vec3 bitangent = pushConstants.targetBitangent.xyz;
+  const float referenceRadius = pushConstants.targetAnchor.w;
+  const float scale = referenceRadius / max(pushConstants.targetTangent.w, 1e-3);
+
+  const vec2 uv = (vec2(texel) + vec2(0.5)) / float(resolution);
+
+  const vec3 direction = footprintUVToDirection(uv, anchor, tangent, bitangent, scale);
+
+  // Previous state
+  vec4 state = vec4(0.0);
+  if(pushConstants.sourceAnchor.w > 1.5){
+    // The anchor has moved on, so the old map is resampled bilinearly into the new one
+    const vec2 sourceUV = footprintDirectionToUV(direction,
+                                                 pushConstants.sourceAnchor.xyz,
+                                                 pushConstants.sourceTangent.xyz,
+                                                 pushConstants.sourceBitangent.xyz,
+                                                 pushConstants.sourceTangent.w / max(pushConstants.targetTangent.w, 1e-3));
+    const vec2 st = fma(sourceUV, vec2(float(resolution)), vec2(-0.5));
+    const vec2 base = floor(st);
+    const vec2 f = st - base;
+    const ivec2 p = ivec2(base);
+    state = mix(mix(loadSource(p), loadSource(p + ivec2(1, 0)), f.x), mix(loadSource(p + ivec2(0, 1)), loadSource(p + ivec2(1, 1)), f.x), f.y);
+    // The radius must not be blended with the empty outside
+    const vec4 nearest = loadSource(ivec2(st + vec2(0.5)));
+    state.w = (nearest.y > 0.0) ? nearest.w : state.w;
+  }else if(pushConstants.sourceAnchor.w > 0.5){
+    state = imageLoad(uSourceImage, texel);
+  }
+
+  // Aging
+  float life = max(state.y - (pushConstants.deltaTime / max(pushConstants.targetBitangent.w, 1e-3)), 0.0);
+  float height = (life > 0.0) ? state.x : 0.0;
+  float groundRadius = state.w;
+
+  // New prints
+  const uint countStamps = min(pushConstants.countStamps, footprintStamps.count);
+  for(uint stampIndex = 0u; stampIndex < countStamps; stampIndex++){
+
+    const FootprintStamp stamp = footprintStamps.items[stampIndex];
+
+    const vec3 stampDirection = stamp.directionRadius.xyz;
+    const float c = dot(direction, stampDirection);
+    if(c < 0.9){
+      continue;
+    }
+
+    // Texel on the tangent plane of the stamp, in meters
+    const vec3 delta = ((direction / c) - stampDirection) * stamp.directionRadius.w;
+    const vec3 forward = stamp.forwardLength.xyz;
+    const vec2 p = vec2(dot(delta, forward), dot(delta, cross(stampDirection, forward)));
+
+    const float reach = (stamp.forwardLength.w * 0.5) + (4.0 * clamp(stamp.widthDepthRimSide.x * 0.3, 0.008, 0.03)) + 0.03;
+    if(dot(p, p) > (reach * reach)){
+      continue;
+    }
+
+    // Texels near a print know the ground radius too, so that the bilinear lookup at its border does not mix in zero
+    if(life <= 0.0){
+      groundRadius = stamp.directionRadius.w;
+    }
+
+    float inside;
+    const vec2 shape = footprintShape(p, stamp.forwardLength, stamp.widthDepthRimSide, inside);
+
+    if(shape.y > 1e-3){
+      // What is drawn now stays as it is, the new print presses its sole into it and piles its rim on top
+      const float drawn = height * smoothstep(0.0, 0.5, life);
+      height = mix(drawn, shape.x, inside) + (shape.x * (1.0 - inside) * shape.y);
+      groundRadius = (life > 0.0) ? mix(groundRadius, stamp.directionRadius.w, shape.y) : stamp.directionRadius.w;
+      life = 1.0;
+    }
+
+  }
+
+  if(life <= 0.0){
+    height = 0.0;
+  }
+
+  imageStore(uTargetImage, texel, vec4(height, life, height * smoothstep(0.0, 0.5, life), groundRadius));
+
+  if((texel.y == 0) && (texel.x < 8)){
+    vec4 parameter;
+    switch(texel.x){
+      case 0:{
+        parameter = vec4(anchor, referenceRadius);
+        break;
+      }
+      case 1:{
+        parameter = vec4(tangent, pushConstants.targetTangent.w);
+        break;
+      }
+      case 2:{
+        parameter = vec4(bitangent, 0.0);
+        break;
+      }
+      case 3:{
+        parameter = vec4(1.0, 0.0, 0.0, 0.0);
+        break;
+      }
+      default:{
+        parameter = footprintStamps.softness[texel.x - 4];
+        break;
+      }
+    }
+    imageStore(uTargetParameters, ivec2(texel.x, 0), parameter);
+  }
+
+}
