@@ -20535,9 +20535,12 @@ begin
 
         if Count<=1 then begin
 
-         // Only one item, so we must process the rest of the queue item by item from here
+         // Only one item, so the rest of the queue goes item by item from here. The queue is sorted by size, so no
+         // later item can be merged either; without leaving the loop here, the same item would be tried again
+         // forever.
 
          Index:=FromIndex;
+         break;
 
         end else begin
 
