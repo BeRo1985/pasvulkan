@@ -2571,6 +2571,8 @@ type TpvScene3DPlanets=class;
                            Position:TpvVector3; // Centre in planet space
                            Radius:TpvFloat; // Metres
                            Velocity:TpvVector3; // Metres per second in planet space
+                           Head:TpvFloat; // Meters it raises the water by at most, 0 = no limit
+                           Reach:TpvFloat; // Meters around it in which its stream carries on, 0 = none
                           end;
                           PPush=^TPush;
                           TProbe=record
@@ -2583,6 +2585,8 @@ type TpvScene3DPlanets=class;
                            ResultValid:Boolean;
                           end;
                           PProbe=^TProbe;
+                          // A vector per driven wheel slot
+                          TPushVectors=array[0..MaxPushes-1] of TpvVector4;
                           // The part of the buffer the CPU writes every frame with a step; the frame sums at its end
                           // are zeroed by that and read back
                           TUploadData=packed record
@@ -2592,6 +2596,7 @@ type TpvScene3DPlanets=class;
                            PumpRate:array[0..MaxPumps-1] of TpvVector4;
                            PushPositionRadius:array[0..MaxPushes-1] of TpvVector4;
                            PushVelocity:array[0..MaxPushes-1] of TpvVector4;
+                           PushParameters:TPushVectors; // x = head, y = reach
                            ProbePositionRadius:array[0..MaxProbes-1] of TpvVector4;
                            PumpFrameTaken:array[0..MaxPumps-1] of TpvUInt32;
                            ProbeSums:array[0..MaxProbes-1,0..3] of TpvInt32;
@@ -2635,7 +2640,10 @@ type TpvScene3DPlanets=class;
                      constructor Create(const aWaterSimulation:TWaterSimulation); reintroduce;
                      destructor Destroy; override;
                      function SetPump(const aHandle:TpvInt32;const aIntake:TpvVector3;const aIntakeRadius:TpvFloat;const aOutlet:TpvVector3;const aOutletRadius,aRate:TpvFloat):TpvInt32;
-                     function SetPush(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat;const aVelocity:TpvVector3):TpvInt32;
+                     // aHead > 0: a wheel with a limited force, which only speeds the water up to its own speed and
+                     // raises it by no more than aHead meters. aReach > 0: around it, within that many meters, the
+                     // stream it drives carries on, so that one wheel can drive a long river.
+                     function SetPush(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat;const aVelocity:TpvVector3;const aHead:TpvFloat=0.0;const aReach:TpvFloat=0.0):TpvInt32;
                      function SetProbe(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat):TpvInt32;
                      function Remove(const aHandle:TpvInt32):Boolean;
                      function GetPump(const aHandle:TpvInt32;out aActualRate:TpvFloat):Boolean;
@@ -27829,7 +27837,7 @@ begin
 end;
 
 // Adds a driven wheel (aHandle <= 0) or changes the one of aHandle, see SetPump
-function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.SetPush(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat;const aVelocity:TpvVector3):TpvInt32;
+function TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.SetPush(const aHandle:TpvInt32;const aPosition:TpvVector3;const aRadius:TpvFloat;const aVelocity:TpvVector3;const aHead:TpvFloat;const aReach:TpvFloat):TpvInt32;
 var Index,Slot:TpvInt32;
     Push:PPush;
 begin
@@ -27862,6 +27870,8 @@ begin
   Push^.Position:=aPosition;
   Push^.Radius:=Max(aRadius,1e-3);
   Push^.Velocity:=aVelocity;
+  Push^.Head:=Max(aHead,0.0);
+  Push^.Reach:=Max(aReach,0.0);
   fUploadNeeded:=true;
   WakeAround(Push^.Position,Push^.Radius*2.0);
   result:=TpvInt32((Push^.Generation shl 8) or (WaterDriverKindPush shl 6) or TpvUInt32(Slot));
@@ -28050,6 +28060,7 @@ end;
 // valid counts before any simulation pass reads it, so the very first such frame clears it even without drivers.
 procedure TpvScene3DPlanet.TWaterSimulation.TWaterDrivers.Execute(const aCommandBuffer:TpvVulkanCommandBuffer);
 var Index,CountPumps,CountPushes,CountProbes:TpvSizeInt;
+    Push:PPush;
     BufferMemoryBarrier:TVkBufferMemoryBarrier;
 begin
 
@@ -28110,10 +28121,12 @@ begin
 
   CountPushes:=0;
   for Index:=0 to MaxPushes-1 do begin
-   if fPushes[Index].Used then begin
+   Push:=@fPushes[Index];
+   if Push^.Used then begin
     CountPushes:=Index+1;
-    fUploadData.PushPositionRadius[Index]:=TpvVector4.InlineableCreate(fPushes[Index].Position,fPushes[Index].Radius);
-    fUploadData.PushVelocity[Index]:=TpvVector4.InlineableCreate(fPushes[Index].Velocity,0.0);
+    fUploadData.PushPositionRadius[Index]:=TpvVector4.InlineableCreate(Push^.Position,Push^.Radius);
+    fUploadData.PushVelocity[Index]:=TpvVector4.InlineableCreate(Push^.Velocity,0.0);
+    fUploadData.PushParameters[Index]:=TpvVector4.InlineableCreate(Push^.Head,Push^.Reach,0.0,0.0);
    end;
   end;
 

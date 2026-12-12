@@ -10,7 +10,9 @@
 //   the next step divides the one by the other. The two halves of those sums alternate with the step.
 //   A pump only runs while there are more than 3 cm of water at the centre of its intake.
 // - A driven wheel adds the flux of water of its speed to the flows under it in the outflow pass, before the K
-//   factor, which keeps it from moving more than there is.
+//   factor, which keeps it from moving more than there is. With a head given it is a wheel with a limited force: it
+//   only speeds the water up to its own speed and raises it by no more than that head. With a reach given the flows
+//   around it die away much slower than elsewhere, so that the stream it drives carries on along a river.
 // - A probe sums the velocity of the water under it, weighted by the water there, in the water height pass. The CPU
 //   reads the sums back to turn a free wheel or to measure a current.
 //
@@ -41,6 +43,8 @@ layout(set = 0, binding = 10, std430) buffer WaterDrivers {
   vec4 pushPositionRadius[WATER_PUSHES_MAX];
   // xyz = velocity in planet space in metres per second
   vec4 pushVelocity[WATER_PUSHES_MAX];
+  // x = the most it raises the water by in meters, 0 = no limit, y = reach of its stream in meters, 0 = none
+  vec4 pushParameters[WATER_PUSHES_MAX];
   // xyz = centre in planet space, w = radius in metres, 0 = slot unused
   vec4 probePositionRadius[WATER_PROBES_MAX];
   // Zeroed by the CPU once per frame, summed over all steps of the frame, read back: the column the intake of each
@@ -114,10 +118,50 @@ vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow
       }
       const vec3 velocity = waterDrivers.pushVelocity[index].xyz;
       const vec2 mapFlux = vec2(dot(axisX, velocity), dot(axisY, velocity)) * (column * pushConstants.pipeLengthSquared / getWaterDriverCellSize(centerRadius.xyz));
-      outFlow += max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)) * profile;
+      const float head = waterDrivers.pushParameters[index].x;
+      if(head > 0.0){
+        // As the pressure of a slope of the water that adds up to the head across the footprint, whose profile
+        // integrates to 1.3 times the radius, and only as far as the water is slower than the wheel
+        const float fluxLength = length(mapFlux);
+        if(fluxLength > 1e-9){
+          const vec2 fluxDirection = mapFlux / fluxLength;
+          const float missing = fluxLength - dot(vec2(outFlow.x - outFlow.z, outFlow.y - outFlow.w), fluxDirection);
+          const float slopeFlux = (head / (1.3 * centerRadius.w)) * getWaterDriverCellSize(centerRadius.xyz) *
+                                  pushConstants.crossSectionalPipeArea * pushConstants.gravity * pushConstants.compensationFactor * pushConstants.deltaTime * pushConstants.strength *
+                                  ((waterDrivers.pushParameters[index].y > 0.0) ? 2.0 : 1.0);
+          const vec2 push = fluxDirection * (clamp(missing, 0.0, slopeFlux) * profile);
+          outFlow += max(vec4(0.0), vec4(push.x, push.y, -push.x, -push.y));
+        }
+      }else{
+        outFlow += max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)) * profile;
+      }
     }
   }
   return outFlow;
+}
+
+// How the flow at the cell at p answers to a slope of the water (x, times the usual) and the share of the flow of the
+// step before that is kept (y). Within the reach of the stream of a running wheel a small slope is enough to carry the
+// water on over a long way: it answers stronger, twice as much being well within what the step size keeps stable, and
+// nearly all of the flow is kept. Without wheels with a reach it is exactly (1, attenuation).
+vec2 getWaterDriversStream(const in ivec2 p){
+  const uint countPushes = min(waterDrivers.header.y, uint(WATER_PUSHES_MAX));
+  float stream = 0.0;
+  bool directionKnown = false;
+  vec3 direction = vec3(0.0);
+  for(uint index = 0u; index < countPushes; index++){
+    const vec4 centerRadius = waterDrivers.pushPositionRadius[index];
+    const float reach = waterDrivers.pushParameters[index].y;
+    if((centerRadius.w > 0.0) && (reach > 0.0)){
+      if(!directionKnown){
+        const ivec2 size = ivec2(int(pushConstants.waterHeightMapResolution));
+        direction = normalize(octPlanetUnsignedDecode((vec2(wrapOctahedralTexelCoordinates(p, size)) + vec2(0.5)) / vec2(size)));
+        directionKnown = true;
+      }
+      stream = max(stream, 1.0 - smoothstep(reach * 0.7, reach, length((direction * length(centerRadius.xyz)) - centerRadius.xyz)));
+    }
+  }
+  return (stream > 0.0) ? vec2(1.0 + stream, pow(pushConstants.attenuation, mix(1.0, 0.012, stream))) : vec2(1.0, pushConstants.attenuation);
 }
 
 // The pumps' share of the new column of the cell at p (inside the map), from the column after the flows. The step's

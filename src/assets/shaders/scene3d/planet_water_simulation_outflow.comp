@@ -173,7 +173,8 @@ void computeWaterTileBorderCell(){
   }
   const vec4 newFlow = max(vec4(0.0), heightDifferences * conductance * pushConstants.crossSectionalPipeArea * pushConstants.gravity * pushConstants.compensationFactor * pushConstants.deltaTime);
   // Driven wheels push like in main below
-  vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterDriversPush(realPosition, centerHeight.y, max(vec4(0.0), (newFlow * pushConstants.strength) + (oldFlow * pushConstants.attenuation))));
+  const vec2 stream = getWaterDriversStream(realPosition);
+  vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterDriversPush(realPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y))));
   // K factor, the same as in main below
   const float absMinTotalFlow = abs(pushConstants.minTotalFlow);
   if(absMinTotalFlow > 1e-7){
@@ -321,7 +322,8 @@ void main(){
 #ifdef USE_COMPACT_FLOW
       outFlow = (vec2(newFlow.x - newFlow.z, newFlow.y - newFlow.w) * pushConstants.strength) + (oldFlow * pushConstants.attenuation);
 #else
-      outFlow = max(vec4(0.0), (newFlow * pushConstants.strength) + (oldFlow * pushConstants.attenuation));
+      const vec2 stream = getWaterDriversStream(realPosition);
+      outFlow = max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y));
       // Driven wheels push the water along, before the walls and the K factor, which keep them from pushing more water
       // than there is or into a tile that is not computed
       outFlow = applyWaterDriversPush(realPosition, centerHeight.y, outFlow);
