@@ -99,7 +99,8 @@ uses Classes,
      PasVulkan.Image.PNG,
      PasVulkan.Image.QOI,
      PasVulkan.Compression,
-     PasVulkan.Hash.xxHash64;
+     PasVulkan.Hash.xxHash64,
+     PasVulkan.Scene3D.Planet.Volume;
 
 type TpvScene3DPlanets=class;
 
@@ -194,6 +195,16 @@ type TpvScene3DPlanets=class;
              // by MaskMapDistanceBias, so 0 is far outside and the edge lies at the bias.
              MaskMapDistanceUnits=32;
              MaskMapDistanceBias=128;
+             // The grid of the volume (caves and other ground the height map cannot describe): columns along each
+             // axis of the octahedral map and radial levels from the bottom to the top radius. PlanetVolumeCoarse
+             // builds the grid of the earlier cave code for comparisons; everything else follows from these two.
+{$ifdef PlanetVolumeCoarse}
+             VolumeColumnResolution=2048;
+             VolumeCountLevels=241;
+{$else}
+             VolumeColumnResolution=4096;
+             VolumeCountLevels=481;
+{$endif}
        type THeightValue=TpvFloat;
             PHeightValue=^THeightValue;
             THeightMap=array of THeightValue;
@@ -1309,6 +1320,7 @@ type TpvScene3DPlanets=class;
                      ChunkSignatureWaterRippleData:TSignature=('W','R','P','L'); // Water Ripple Data (ping-pong image content, optional)
                      ChunkSignatureMaskMapData:TSignature=('M','K','D','F'); // Mask Map Data as distance fields (optional, only while the planet has a mask map)
                      ChunkSignatureMaskMapBitsData:TSignature=('M','K','D','T'); // Mask Map Data in the older format with one bit per layer, only read
+                     ChunkSignatureVolumeData:TSignature=('V','L','P','G'); // Volume pages as TpvScene3DPlanetVolumeData.SaveToStream writes them (optional, only while the planet has volume)
              private
               fPlanet:TpvScene3DPlanet;
               fHeightMapResolution:TpvUInt32;
@@ -1331,6 +1343,8 @@ type TpvScene3DPlanets=class;
               fWaterHeightMapData:TMemoryStream;
               fWaterRippleData:array[0..1] of TMemoryStream;
               fMaskMapData:TMemoryStream;
+              // The volume as TpvScene3DPlanetVolumeData.SaveToStream writes it, empty where the planet has none
+              fVolumeData:TMemoryStream;
               procedure BilinearResizeRippleImage(const aSrcData:Pointer;const aSrcRes:TpvUInt32;const aDstData:Pointer;const aDstRes:TpvUInt32);
              public 
               constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
@@ -1368,6 +1382,7 @@ type TpvScene3DPlanets=class;
               property WaterRippleMapResolution:TpvUInt32 read fWaterRippleMapResolution write fWaterRippleMapResolution;
               property MaskMapResolution:TpvUInt32 read fMaskMapResolution write fMaskMapResolution;
               property MaskMapData:TMemoryStream read fMaskMapData;
+              property VolumeData:TMemoryStream read fVolumeData;
             end;
             { TBlendMapInitialization }
             TBlendMapInitialization=class
@@ -4790,6 +4805,8 @@ type TpvScene3DPlanets=class;
        fMaskMapProcessItems:TMaskMapModificationItems;
        fMaskMapDataLock:TPasMPCriticalSection; // guards fMaskMapData and the host visible copy of the mask map
        fMaskMapData:TMaskMapData; // CPU side copy of the mask map, refreshed after every change
+       fVolume:TpvScene3DPlanetVolumeData; // the CPU side of the volume, nil until the planet first has volume
+       fVolumeLock:TPasMPCriticalSection; // guards the creation of fVolume and its data
        fMaskMapDataGeneration:TpvUInt64;
        fMaskMapOverlays:array[0..CountMaskMapOverlays-1] of TMaskMapOverlay;
        fPrecipitationMapInitialization:TPrecipitationMapInitialization;
@@ -5054,6 +5071,21 @@ type TpvScene3DPlanets=class;
        // The layers covering the point, as bits. Reads from the CPU side copy, which follows the GPU mask map once
        // the modifications of a frame have run, and interpolates the distances like the shaders do.
        function GetMaskMapBits(const aNormal:TpvVector3):TpvUInt32;
+       // The mask at a direction for the layers of aMaskBits, as planet_maskmap.glsl reads it: the largest signed
+       // distance to the edge of those layers in meters at aRadius (positive inside) and the covered share in [0, 1]
+       procedure GetMaskMapDistanceAndCoverage(const aNormal:TpvVector3D;const aRadius:TpvDouble;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
+       // The volume of the planet, created on first use with the grid of VolumeColumnResolution and
+       // VolumeCountLevels; VolumeLock guards its data against the saving and loading of the planet. ExistingVolume
+       // is nil while the planet has never had volume, so that nothing of it exists before.
+       function GetVolume:TpvScene3DPlanetVolumeData;
+       function HasVolume:Boolean;
+       // The ground height of a column of the volume grid in meters from the center, from the CPU side height of the
+       // planet (the GPU initializes the pages it makes from the height map itself)
+       function VolumeColumnHeight(const aColumnX,aColumnY:TpvInt32):TpvFloat;
+       // The material of the blend map at a column of the volume grid
+       procedure VolumeColumnMaterial(const aColumnX,aColumnY:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
+       // The mask at a column of the volume grid, see GetMaskMapDistanceAndCoverage
+       procedure VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
        // The share in [0, 1] of the circle around aNormal (radius as chord length on the unit sphere) which any of
        // the layers of aMaskBits covers, sampled on a grid of up to aSamplesPerAxis x aSamplesPerAxis points.
        function GetMaskMapCoverage(const aNormal:TpvVector3;const aRadius:TpvFloat;const aMaskBits:TpvUInt32;const aSamplesPerAxis:TpvSizeInt=9):TpvFloat;
@@ -5215,6 +5247,9 @@ type TpvScene3DPlanets=class;
        property AtmosphereMiniMapResolution:TpvInt32 read fAtmosphereMiniMapResolution;
        property WaterMapResolution:TpvInt32 read fWaterMapResolution;
        property MaskMapResolution:TpvInt32 read fMaskMapResolution;
+       property Volume:TpvScene3DPlanetVolumeData read GetVolume;
+       property ExistingVolume:TpvScene3DPlanetVolumeData read fVolume;
+       property VolumeLock:TPasMPCriticalSection read fVolumeLock;
        // Raised whenever the CPU side copy of the mask map has changed.
        property MaskMapDataGeneration:TpvUInt64 read fMaskMapDataGeneration;
        property DecalGroupMask:TpvUInt32 read fDecalGroupMask write fDecalGroupMask;
@@ -11884,12 +11919,14 @@ begin
  fWaterRippleData[1]:=TMemoryStream.Create;
 
  fMaskMapData:=TMemoryStream.Create;
+ fVolumeData:=TMemoryStream.Create;
 
 end;
 
 destructor TpvScene3DPlanet.TSerializedData.Destroy;
 begin
  FreeAndNil(fMaskMapData);
+ FreeAndNil(fVolumeData);
  FreeAndNil(fHeightMapData);
  FreeAndNil(fBlendMapData);
  FreeAndNil(fGrassMapData);
@@ -11950,6 +11987,18 @@ begin
   end;
  end else begin
   fMaskMapData.SetSize(0);
+ end;
+
+ // The volume from its CPU side mirror; nothing where the planet has none, so that a planet without volume saves
+ // exactly as before
+ fVolumeData.SetSize(0);
+ fPlanet.fVolumeLock.Acquire;
+ try
+  if assigned(fPlanet.fVolume) and fPlanet.fVolume.HasContent then begin
+   fPlanet.fVolume.SaveToStream(fVolumeData);
+  end;
+ finally
+  fPlanet.fVolumeLock.Release;
  end;
 
  if fPrecipitationMapData.Size<>(fPrecipitationMapResolution*fPrecipitationMapResolution*SizeOf(TpvInt8)) then begin
@@ -13452,6 +13501,26 @@ begin
 
   end;
 
+  // The volume: loaded into the mirror, which notes every page for the GPU, or cleared where the saved data has
+  // none; a planet that never had volume gets none
+  if fVolumeData.Size>0 then begin
+   fPlanet.GetVolume;
+   fPlanet.fVolumeLock.Acquire;
+   try
+    fVolumeData.Seek(0,soBeginning);
+    fPlanet.fVolume.LoadFromStream(fVolumeData);
+   finally
+    fPlanet.fVolumeLock.Release;
+   end;
+  end else if assigned(fPlanet.fVolume) then begin
+   fPlanet.fVolumeLock.Acquire;
+   try
+    fPlanet.fVolume.Clear;
+   finally
+    fPlanet.fVolumeLock.Release;
+   end;
+  end;
+
   if (fPrecipitationMapData.Size=(fPrecipitationMapResolution*fPrecipitationMapResolution*SizeOf(TpvInt8))) and
      (fPlanet.fPrecipitationMapResolution=fPrecipitationMapResolution) then begin
 
@@ -14309,6 +14378,9 @@ begin
   fMaskMapData.SetSize(0);
  end;
 
+ // Without a volume chunk there is no volume
+ fVolumeData.SetSize(0);
+
  aStream.ReadBuffer(Header.Signature,SizeOf(TpvScene3DPlanet.TSerializedData.TSignature));
 
  if Header.Signature=CompressedSignature then begin
@@ -14624,8 +14696,16 @@ begin
 
      end;
 
+    end else if Chunk.Signature=TpvScene3DPlanet.TSerializedData.ChunkSignatureVolumeData then begin
+
+     // The volume, kept as it is until it is applied to the planet
+     fVolumeData.SetSize(0);
+     if Chunk.Size>0 then begin
+      fVolumeData.CopyFrom(aStream,Chunk.Size);
+     end;
+
     end else if Chunk.Signature=TpvScene3DPlanet.TSerializedData.ChunkSignatureRainMapData then begin
-    
+
      // Old rain map data chunk, use the old format for just 0.0 .. 1.0 wetness, and convert it to -1.0 .. 1.0, where
      // -1.0 = no clouds, 0.0 = dry clouds, 1.0 = wet clouds, so from 0..255 to 0..127 (dry <=> wet clouds), where
      // the negative values aren't used in the old format, but are used in the new format.
@@ -15185,6 +15265,16 @@ begin
     end;
    end;
 
+  end;
+
+  // Only while the planet has volume, so that a planet without saves exactly as before; a reader without volume
+  // support skips the chunk like any unknown chunk
+  if fVolumeData.Size>0 then begin
+   Chunk.Signature:=TpvScene3DPlanet.TSerializedData.ChunkSignatureVolumeData;
+   Chunk.Size:=fVolumeData.Size;
+   OutStream.WriteBuffer(Chunk,SizeOf(TChunk));
+   fVolumeData.Seek(0,soBeginning);
+   OutStream.CopyFrom(fVolumeData,fVolumeData.Size);
   end;
 
   begin
@@ -42536,6 +42626,9 @@ begin
 
  fMaskMapDataLock:=TPasMPCriticalSection.Create;
 
+ fVolume:=nil;
+ fVolumeLock:=TPasMPCriticalSection.Create;
+
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fMaskMapModificationItems[InFlightFrameIndex]:=nil;
   fCountMaskMapModificationItems[InFlightFrameIndex]:=0;
@@ -43810,6 +43903,9 @@ begin
  fMaskMapData:=nil;
 
  FreeAndNil(fMaskMapDataLock);
+
+ FreeAndNil(fVolume);
+ FreeAndNil(fVolumeLock);
 
  FreeAndNil(fMaskMapLock);
 
@@ -47951,6 +48047,115 @@ begin
  end else begin
   result:=0;
  end;
+end;
+
+// The mask at a direction for the layers of aMaskBits, the twin of planetMaskMapDistances and
+// planetMaskMapLayerCoverage in planet_maskmap.glsl: the four texels around the point, bilinear, with the texel
+// centres at (i+0.5)/size; the largest distance of the named layers, from 1/MaskMapDistanceUnits of a texel into
+// meters at aRadius, and the largest covered share, each layer going from 0 to 1 across a quarter of a texel
+procedure TpvScene3DPlanet.GetMaskMapDistanceAndCoverage(const aNormal:TpvVector3D;const aRadius:TpvDouble;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
+const EdgeWidth=8.0;
+type TMaskWords=array[0..3] of TpvUInt32;
+var u,v,TexelX,TexelY,FractionX,FractionY,Value,TexelMeters:TpvDouble;
+    BaseX,BaseY,WrappedX,WrappedY,Corner,Layer,Shift:TpvInt32;
+    Words:TMaskWords;
+begin
+ aDistance:=-1e6;
+ aCoverage:=0.0;
+ if ((aMaskBits and MaskMapAllLayers)=0) or (fMaskMapResolution<=0) then begin
+  exit;
+ end;
+ fMaskMapDataLock.Acquire;
+ try
+  if length(fMaskMapData)<>(fMaskMapResolution*fMaskMapResolution) then begin
+   exit;
+  end;
+
+  // The four texels around the point and their weights
+  TpvScene3DPlanetVolumeData.OctEqualAreaUnsignedEncode(aNormal,u,v);
+  TexelX:=(u*fMaskMapResolution)-0.5;
+  TexelY:=(v*fMaskMapResolution)-0.5;
+  BaseX:=Floor(TexelX);
+  BaseY:=Floor(TexelY);
+  FractionX:=TexelX-BaseX;
+  FractionY:=TexelY-BaseY;
+  for Corner:=0 to 3 do begin
+   WrapOctahedralTexelCoordinatesEx(BaseX+(Corner and 1),BaseY+(Corner shr 1),
+                                    fMaskMapResolution,fMaskMapResolution,WrappedX,WrappedY);
+   Words[Corner]:=fMaskMapData[(WrappedY*fMaskMapResolution)+WrappedX];
+  end;
+
+  // The named layers: their largest distance and covered share
+  TexelMeters:=(sqrt(4.0*PI)/fMaskMapResolution)*aRadius;
+  for Layer:=0 to CountMaskMapLayers-1 do begin
+   if (aMaskBits and (TpvUInt32(1) shl Layer))<>0 then begin
+    Shift:=Layer shl 3;
+    Value:=((((((Words[0] shr Shift) and $ff)*(1.0-FractionX))+(((Words[1] shr Shift) and $ff)*FractionX))*(1.0-FractionY))+
+            (((((Words[2] shr Shift) and $ff)*(1.0-FractionX))+(((Words[3] shr Shift) and $ff)*FractionX))*FractionY))-MaskMapDistanceBias;
+    aDistance:=Max(aDistance,(Value/MaskMapDistanceUnits)*TexelMeters);
+    aCoverage:=Max(aCoverage,Min(Max((Value/EdgeWidth)+0.5,0.0),1.0));
+   end;
+  end;
+
+ finally
+  fMaskMapDataLock.Release;
+ end;
+end;
+
+// The volume of the planet, created on its first use
+function TpvScene3DPlanet.GetVolume:TpvScene3DPlanetVolumeData;
+begin
+ result:=fVolume;
+ if not assigned(result) then begin
+  fVolumeLock.Acquire;
+  try
+   if not assigned(fVolume) then begin
+    fVolume:=TpvScene3DPlanetVolumeData.Create(VolumeColumnResolution,
+                                               VolumeCountLevels,
+                                               fTileMapResolution,
+                                               fBottomRadius,
+                                               fTopRadius);
+    fVolume.OnColumnHeight:=VolumeColumnHeight;
+    fVolume.OnColumnMaterial:=VolumeColumnMaterial;
+    fVolume.FreeDelay:=MaxInFlightFrames+1;
+   end;
+   result:=fVolume;
+  finally
+   fVolumeLock.Release;
+  end;
+ end;
+end;
+
+// Whether the planet has a volume with any change of the ground in it
+function TpvScene3DPlanet.HasVolume:Boolean;
+begin
+ result:=assigned(fVolume) and fVolume.HasContent;
+end;
+
+// The height of the ground at a column of the volume, from the smoothed height map like the surface
+function TpvScene3DPlanet.VolumeColumnHeight(const aColumnX,aColumnY:TpvInt32):TpvFloat;
+var Direction:TpvVector3D;
+begin
+ Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
+ result:=GetHeight(TpvVector3.InlineableCreate(Direction.x,Direction.y,Direction.z),true);
+end;
+
+// The material weights at a column of the volume, from the blend map
+procedure TpvScene3DPlanet.VolumeColumnMaterial(const aColumnX,aColumnY:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
+var Direction:TpvVector3D;
+    BlendMapValue:TBlendMapValue;
+begin
+ Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
+ BlendMapValue:=GetBlendMap(TpvVector3.InlineableCreate(Direction.x,Direction.y,Direction.z));
+ Move(BlendMapValue.Weights[0],aMaterial[0],SizeOf(TpvScene3DPlanetVolumeData.TMaterial));
+end;
+
+// The distance to and coverage of the mask layers at a column of the volume, for the strokes
+procedure TpvScene3DPlanet.VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
+var Direction:TpvVector3D;
+begin
+ Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
+ GetMaskMapDistanceAndCoverage(Direction,VolumeColumnHeight(aColumnX,aColumnY),aMaskBits,aDistance,aCoverage);
 end;
 
 function TpvScene3DPlanet.GetMaskMapCoverage(const aNormal:TpvVector3;const aRadius:TpvFloat;const aMaskBits:TpvUInt32;const aSamplesPerAxis:TpvSizeInt):TpvFloat;
