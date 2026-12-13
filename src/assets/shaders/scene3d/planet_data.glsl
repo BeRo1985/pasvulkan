@@ -4,6 +4,9 @@
 // Kept in step with TpvScene3DPlanet.MaxSurfaceArcs
 #define PLANET_MAX_SURFACE_ARCS 512
 
+// Kept in step with TpvScene3DPlanet.MaxAdditionalBrushes
+#define PLANET_MAX_ADDITIONAL_BRUSHES 8
+
 #if 0
 struct PlanetMaterial {
   uint albedo;
@@ -104,6 +107,17 @@ layout(set = 2, binding = 1, std430) readonly buffer PlanetData
   // where the brush covers it (planet_renderpass.frag).
   uvec4 brushOverlay; // x = texture ID plus one (0 = off), y = flow in texture lengths (float bits), z = intensity (float bits), w = tint (RGBA8, 0 = none: the texture's color as it is, else color * alpha * tint)
   uvec4 brushOverlayShape; // all float bits: x = angular repeats, y = radial fade exponent (0 = no fade), z = core boost (0 = none), w = core radius
+
+  // Brushes besides the selected one, those of others working on the planet at the same time (TpvScene3DPlanet.TData.AddBrush),
+  // five uvec4 each, with the same meaning as the selected brush's values above:
+  //  [0] float bits: xyz = middle, w = radius (as selected)
+  //  [1] xy = half4 color, z = brush index, w = brush rotation in radians (float bits) (as selectedColorBrushIndexBrushRotation)
+  //  [2] x = inner radius (float bits, as selectedInnerRadius), y = overlay texture ID plus one (0 = none), z = overlay flow,
+  //      w = overlay intensity (float bits) (as brushOverlay)
+  //  [3] x = overlay tint (RGBA8), yzw = overlay angular repeats, radial fade exponent, core boost (float bits)
+  //  [4] x = overlay core radius (float bits), yzw = unused
+  uvec4 additionalBrushCount; // x = count of brushes
+  uvec4 additionalBrushes[PLANET_MAX_ADDITIONAL_BRUSHES * 5];
 
   PlanetMaterial materials[16];
 

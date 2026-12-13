@@ -183,6 +183,9 @@ type TpvScene3DPlanets=class;
              CountMaskMapOverlays=4;
              // The most great circle arcs the planet render pass draws on the ground at once (see SetSurfaceArcs).
              MaxSurfaceArcs=512;
+             // The most brushes the planet render pass draws besides the selected one (see AddBrush): those of
+             // others working on the same planet at the same time.
+             MaxAdditionalBrushes=8;
              // The number of mask map layers, each one byte of every texel, and the bits which name all of them in
              // every parameter that takes mask bits (bit i = layer i).
              CountMaskMapLayers=4;
@@ -201,6 +204,28 @@ type TpvScene3DPlanets=class;
              Color:TpvHalfFloatVector4; // rgb = linear color, a = strength
             end;
             PMaskMapOverlayData=^TMaskMapOverlayData;
+            // A brush besides the selected one as the planet render pass reads it from the planet data: the same
+            // values the selected brush and its overlay have there (see TData.SelectedRegion and the BrushOverlay
+            // properties), five uvec4.
+            TAdditionalBrushData=packed record
+             Selected:TpvVector4; // xyz = middle (planet space), w = radius
+             Color:TpvHalfFloatVector4;
+             BrushIndex:TpvUInt32;
+             BrushRotation:TpvFloat; // radians
+             InnerRadius:TpvFloat;
+             OverlayTextureID:TpvUInt32; // texture ID plus one, 0 = no overlay
+             OverlayFlow:TpvFloat;
+             OverlayIntensity:TpvFloat;
+             OverlayTint:TpvUInt32;
+             OverlayAngularRepeats:TpvFloat;
+             OverlayRadialFadeExponent:TpvFloat;
+             OverlayCoreBoost:TpvFloat;
+             OverlayCoreRadius:TpvFloat;
+             Unused0:TpvUInt32;
+             Unused1:TpvUInt32;
+             Unused2:TpvUInt32;
+            end;
+            PAdditionalBrushData=^TAdditionalBrushData;
             // One great circle arc as the planet render pass reads it from the planet data: the arc lies on the
             // great circle with the normal Normal, and a point belongs to its span where it lies on the positive side
             // of both StartPlane and EndPlane, the planes through the planet centre at the two ends of the arc.
@@ -337,6 +362,13 @@ type TpvScene3DPlanets=class;
              BrushOverlayRadialFadeExponent:TpvFloat; // 0 = no fade
              BrushOverlayCoreBoost:TpvFloat; // 0 = none
              BrushOverlayCoreRadius:TpvFloat;
+
+             // The brushes besides the selected one (see TData.AddBrush): how many, then each
+             CountAdditionalBrushes:TpvUInt32;
+             AdditionalBrushesUnused0:TpvUInt32;
+             AdditionalBrushesUnused1:TpvUInt32;
+             AdditionalBrushesUnused2:TpvUInt32;
+             AdditionalBrushes:array[0..MaxAdditionalBrushes-1] of TAdditionalBrushData;
 
              Textures:array[0..15,0..3] of TpvUInt32;
 
@@ -619,6 +651,26 @@ type TpvScene3DPlanets=class;
              Color:TpvVector4; // rgb = linear color, a = strength
             end;
             PMaskMapOverlay=^TMaskMapOverlay;
+            // A brush besides the selected one, see TData.AddBrush: where (Region, as TData.SelectedRegion: xyz the
+            // middle in planet space, w the radius), how it looks (Color, BrushIndex, BrushRotation in turns,
+            // InnerRadius, as the selected brush has them) and its overlay (as the BrushOverlay properties).
+            TAdditionalBrush=record
+             Region:TpvVector4;
+             Color:TpvVector4;
+             BrushIndex:TpvUInt32;
+             BrushRotation:TpvFloat;
+             InnerRadius:TpvFloat;
+             OverlayTextureID:TpvUInt32;
+             OverlayFlow:TpvFloat;
+             OverlayIntensity:TpvFloat;
+             OverlayTint:TpvUInt32;
+             OverlayAngularRepeats:TpvFloat;
+             OverlayRadialFadeExponent:TpvFloat;
+             OverlayCoreBoost:TpvFloat;
+             OverlayCoreRadius:TpvFloat;
+            end;
+            PAdditionalBrush=^TAdditionalBrush;
+            TAdditionalBrushes=array[0..MaxAdditionalBrushes-1] of TAdditionalBrush;
             // A great circle arc on the ground for SetSurfaceArcs: the shorter arc between two directions from the
             // planet centre in planet space, HalfWidth as angle in radians, Color linear rgb with the opacity in w.
             TSurfaceArc=record
@@ -852,6 +904,8 @@ type TpvScene3DPlanets=class;
               fBrushOverlayRadialFadeExponent:TpvFloat;
               fBrushOverlayCoreBoost:TpvFloat;
               fBrushOverlayCoreRadius:TpvFloat;
+              fAdditionalBrushes:TAdditionalBrushes;
+              fCountAdditionalBrushes:TpvSizeInt;
               fWireframeActive:Boolean;
               fDisplacementMappingActive:Boolean;
               fParallaxMappingActive:Boolean;
@@ -930,6 +984,11 @@ type TpvScene3DPlanets=class;
               // Gives the brush overlay the shape of a flame flowing out from the brush's middle: three repeats
               // round it, fading out towards the rim and brighter in the middle.
               procedure SetBrushOverlayFlameShape;
+              // The brushes drawn besides the selected one, those of others working on the planet at the same time:
+              // cleared and added anew whenever they change (every frame while somebody else works). AddBrush is false
+              // when MaxAdditionalBrushes are there already. None, and the render pass does nothing more than before.
+              procedure ClearAdditionalBrushes;
+              function AddBrush(const aBrush:TAdditionalBrush):Boolean;
              published
               property Planet:TpvScene3DPlanet read fPlanet;
               property InFlightFrameIndex:TpvInt32 read fInFlightFrameIndex;
@@ -1047,6 +1106,8 @@ type TpvScene3DPlanets=class;
               property BrushOverlayRadialFadeExponent:TpvFloat read fBrushOverlayRadialFadeExponent write fBrushOverlayRadialFadeExponent;
               property BrushOverlayCoreBoost:TpvFloat read fBrushOverlayCoreBoost write fBrushOverlayCoreBoost;
               property BrushOverlayCoreRadius:TpvFloat read fBrushOverlayCoreRadius write fBrushOverlayCoreRadius;
+              // How many brushes besides the selected one are drawn, see AddBrush
+              property CountAdditionalBrushes:TpvSizeInt read fCountAdditionalBrushes;
               property WireframeActive:Boolean read fWireframeActive write fWireframeActive;
               property DisplacementMappingActive:Boolean read fDisplacementMappingActive write fDisplacementMappingActive;
               property ParallaxMappingActive:Boolean read fParallaxMappingActive write fParallaxMappingActive;
@@ -7674,6 +7735,8 @@ begin
 
  fBrushOverlayTextureID:=0;
 
+ fCountAdditionalBrushes:=0;
+
  fBrushOverlayFlow:=0.0;
 
  fBrushOverlayIntensity:=1.0;
@@ -11483,6 +11546,10 @@ begin
  fBrushOverlayRadialFadeExponent:=aData.fBrushOverlayRadialFadeExponent;
  fBrushOverlayCoreBoost:=aData.fBrushOverlayCoreBoost;
  fBrushOverlayCoreRadius:=aData.fBrushOverlayCoreRadius;
+ fCountAdditionalBrushes:=aData.fCountAdditionalBrushes;
+ if fCountAdditionalBrushes>0 then begin
+  Move(aData.fAdditionalBrushes[0],fAdditionalBrushes[0],fCountAdditionalBrushes*SizeOf(TAdditionalBrush));
+ end;
  fWireframeActive:=aData.fWireframeActive;
  fDisplacementMappingActive:=aData.fDisplacementMappingActive;
  fParallaxMappingActive:=aData.fParallaxMappingActive;
@@ -11498,6 +11565,20 @@ begin
  fBrushOverlayRadialFadeExponent:=1.3;
  fBrushOverlayCoreBoost:=1.5;
  fBrushOverlayCoreRadius:=0.25;
+end;
+
+procedure TpvScene3DPlanet.TData.ClearAdditionalBrushes;
+begin
+ fCountAdditionalBrushes:=0;
+end;
+
+function TpvScene3DPlanet.TData.AddBrush(const aBrush:TAdditionalBrush):Boolean;
+begin
+ result:=fCountAdditionalBrushes<MaxAdditionalBrushes;
+ if result then begin
+  fAdditionalBrushes[fCountAdditionalBrushes]:=aBrush;
+  inc(fCountAdditionalBrushes);
+ end;
 end;
 
 { TpvScene3DPlanet.TWaterRainSettings }
@@ -46582,8 +46663,10 @@ begin
 end;
 
 procedure TpvScene3DPlanet.UploadFrame(const aInFlightFrameIndex:TpvSizeInt);
-var MaterialIndex,OverlayIndex,UploadSize:TpvSizeInt;
+var MaterialIndex,OverlayIndex,UploadSize,BrushIndex:TpvSizeInt;
     InFlightFrameData:TData;
+    AdditionalBrush:PAdditionalBrush;
+    AdditionalBrushData:PAdditionalBrushData;
     Material:TpvScene3DPlanet.PMaterial;
     RenderModelMatrix:TpvMatrix4x4D;
     WindStrength:TpvFloat;
@@ -46870,6 +46953,32 @@ begin
    fPlanetData.BrushOverlayRadialFadeExponent:=InFlightFrameData.fBrushOverlayRadialFadeExponent;
    fPlanetData.BrushOverlayCoreBoost:=InFlightFrameData.fBrushOverlayCoreBoost;
    fPlanetData.BrushOverlayCoreRadius:=InFlightFrameData.fBrushOverlayCoreRadius;
+
+   // The brushes besides the selected one, see TData.AddBrush
+   fPlanetData.CountAdditionalBrushes:=InFlightFrameData.fCountAdditionalBrushes;
+   for BrushIndex:=0 to InFlightFrameData.fCountAdditionalBrushes-1 do begin
+    AdditionalBrush:=@InFlightFrameData.fAdditionalBrushes[BrushIndex];
+    AdditionalBrushData:=@fPlanetData.AdditionalBrushes[BrushIndex];
+    AdditionalBrushData^.Selected:=AdditionalBrush^.Region;
+    AdditionalBrushData^.Color.x:=AdditionalBrush^.Color.x;
+    AdditionalBrushData^.Color.y:=AdditionalBrush^.Color.y;
+    AdditionalBrushData^.Color.z:=AdditionalBrush^.Color.z;
+    AdditionalBrushData^.Color.w:=AdditionalBrush^.Color.w;
+    AdditionalBrushData^.BrushIndex:=AdditionalBrush^.BrushIndex;
+    AdditionalBrushData^.BrushRotation:=AdditionalBrush^.BrushRotation*TwoPI;
+    AdditionalBrushData^.InnerRadius:=Max(AdditionalBrush^.InnerRadius,1e-6);
+    AdditionalBrushData^.OverlayTextureID:=AdditionalBrush^.OverlayTextureID;
+    AdditionalBrushData^.OverlayFlow:=AdditionalBrush^.OverlayFlow;
+    AdditionalBrushData^.OverlayIntensity:=AdditionalBrush^.OverlayIntensity;
+    AdditionalBrushData^.OverlayTint:=AdditionalBrush^.OverlayTint;
+    AdditionalBrushData^.OverlayAngularRepeats:=AdditionalBrush^.OverlayAngularRepeats;
+    AdditionalBrushData^.OverlayRadialFadeExponent:=AdditionalBrush^.OverlayRadialFadeExponent;
+    AdditionalBrushData^.OverlayCoreBoost:=AdditionalBrush^.OverlayCoreBoost;
+    AdditionalBrushData^.OverlayCoreRadius:=AdditionalBrush^.OverlayCoreRadius;
+    AdditionalBrushData^.Unused0:=0;
+    AdditionalBrushData^.Unused1:=0;
+    AdditionalBrushData^.Unused2:=0;
+   end;
 
    for MaterialIndex:=Low(TpvScene3DPlanet.TMaterials) to High(TpvScene3DPlanet.TMaterials) do begin
     Material:=@fMaterials[MaterialIndex];

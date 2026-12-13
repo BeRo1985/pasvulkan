@@ -335,6 +335,130 @@ vec3 workNormal;
 #include "decals.glsl"
 #include "meshlet.glsl"
 
+// One brush on the ground at sphereNormal: its shape (a circle or one of the brush textures) tinted in its color where
+// it covers the point, and its overlay glowing on top. The selected brush and those of others working on the planet at
+// the same time (planetData.additionalBrushes) alike, see main: aSelected xyz = middle, w = radius;
+// aColorBrushIndexBrushRotation as planetData.selectedColorBrushIndexBrushRotation; aInnerRadius as
+// planetData.selectedInnerRadius; aOverlay and aOverlayShape as planetData.brushOverlay and planetData.brushOverlayShape.
+void applyPlanetBrush(const in vec4 aSelected,
+                      const in uvec4 aColorBrushIndexBrushRotation,
+                      const in float aInnerRadius,
+                      const in uvec4 aOverlay,
+                      const in uvec4 aOverlayShape,
+                      inout vec4 c){
+
+  const vec4 selectedColor = vec4(unpackHalf2x16(aColorBrushIndexBrushRotation.x), unpackHalf2x16(aColorBrushIndexBrushRotation.y));
+
+  const uint brushIndex = aColorBrushIndexBrushRotation.z;
+
+  // How much of the brush covers this point, for the brush overlay below.
+  float brushCoverage = 0.0;
+
+  if(brushIndex == 0u){
+
+    // Circle brush
+
+    const float d = length(sphereNormal - normalize(aSelected.xyz)) - aSelected.w;
+
+#if 0
+    float t = fwidth(d);
+    float l = max(1e-6, aSelected.w * 0.25);
+    if((d < l) && ((t < (l * 2.0)) && !(isnan(t) || isinf(t)))){ // to prevent artifacts at normal discontinuities and edges
+      t = clamp(t * 1.41421356237, 1e-3, 1e-2); // minimize the possibility of artifacts at normal discontinuities and edges even more, by limiting the range of t to a reasonable value range
+//    c.xyz = mix(c.xyz, mix(vec3(1.0) - clamp(c.zxy, vec3(1.0), vec3(1.0)), selectedColor.xyz, selectedColor.w), smoothstep(t, -t, d) * 0.5);
+      c.xyz = mix(c.xyz, selectedColor.xyz, selectedColor.w * smoothstep(t, -t, d));
+    }
+#else
+    float t = aInnerRadius;
+//  c.xyz = mix(c.xyz, mix(vec3(1.0) - clamp(c.zxy, vec3(1.0), vec3(1.0)), selectedColor.xyz, selectedColor.w), smoothstep(0.0, -t, d) * 0.5);
+    brushCoverage = smoothstep(0.0, -t, d);
+    c.xyz = mix(c.xyz, selectedColor.xyz, selectedColor.w * brushCoverage);
+#endif
+
+  }else if(brushIndex <= 255u){
+
+    // Brush texture
+
+    const float brushRotation = uintBitsToFloat(aColorBrushIndexBrushRotation.w);
+
+    const vec3 n = normalize(aSelected.xyz),
+               p = sphereNormal;
+
+    vec3 t = n.yzx - n.zxy,
+         b = normalize(cross(n, t = normalize(t - dot(t, n)))),
+         o = p - n;
+
+    if(brushRotation != 0.0){
+      const vec2 rotationSinCos = sin(vec2(brushRotation) + vec2(0.0, 1.57079632679));
+      const vec3 ot = t, ob = b;
+      t = (ot * rotationSinCos.y) - (ob * rotationSinCos.x);
+      b = (ot * rotationSinCos.x) + (ob * rotationSinCos.y);
+    }
+
+    vec2 uv = vec2(dot(o, t), dot(o, b)) / aSelected.w;
+
+    float d = smoothstep(1.0, 1.0 - (1.0 / length(vec2(textureSize(uPlanetArrayTextures[PLANET_TEXTURE_SMOOTHEDBRUSHES], 0).xy))), max(abs(uv.x), abs(uv.y)));
+
+    d *= smoothstep(-1e-4, 1e-4, dot(p, n)); // When we are on the back side of the planet, we need to clear the brush, but smoothly.
+
+    if(d > 0.0){
+
+      // Smooth level interpolation between the 16 brush textures
+      float smoothLevel = clamp(aInnerRadius * 15.0, 0.0, 15.0); // Scale from [0.0, 1.0] to [0.0, 15.0]
+      float smoothLevelFract = fract(smoothLevel);
+      uint smoothLevelInt = uint(smoothLevel);
+      uint smoothLevelIntNext = min(smoothLevelInt + 1u, 15u);
+
+      vec2 uvCoords = fma(uv, vec2(0.5), vec2(0.5));
+
+      // Sample both levels
+      float value0 = textureLod(uPlanetArrayTextures[PLANET_TEXTURE_SMOOTHEDBRUSHES + smoothLevelInt], vec3(uvCoords, float(brushIndex)), 0.0).x;
+      float value1 = textureLod(uPlanetArrayTextures[PLANET_TEXTURE_SMOOTHEDBRUSHES + smoothLevelIntNext], vec3(uvCoords, float(brushIndex)), 0.0).x;
+
+      // Interpolate between levels
+      d *= mix(value0, value1, smoothLevelFract);
+
+    }
+
+//  c.xyz = mix(c.xyz, mix(vec3(1.0) - clamp(c.zxy, vec3(1.0), vec3(1.0)), selectedColor.xyz, selectedColor.w), d);
+    brushCoverage = d;
+    c.xyz = mix(c.xyz, selectedColor.xyz, selectedColor.w * d);
+
+  }
+
+#if !defined(RSMALBEDO)
+  // The brush overlay: a texture in polar coordinates round the brush's middle, flowing outwards and glowing on top of
+  // the ground where the brush covers it, optionally fading out towards the rim and brighter in the middle.
+  const uint brushOverlayTextureID = aOverlay.x;
+  if(brushOverlayTextureID != 0u){
+    const vec3 brushOverlayNormal = normalize(aSelected.xyz);
+    vec3 brushOverlayTangent = brushOverlayNormal.yzx - brushOverlayNormal.zxy;
+    brushOverlayTangent = normalize(brushOverlayTangent - (dot(brushOverlayTangent, brushOverlayNormal) * brushOverlayNormal));
+    const vec3 brushOverlayBitangent = normalize(cross(brushOverlayNormal, brushOverlayTangent));
+    const vec3 brushOverlayOffset = sphereNormal - brushOverlayNormal;
+    const vec2 brushOverlayPosition = vec2(dot(brushOverlayOffset, brushOverlayTangent), dot(brushOverlayOffset, brushOverlayBitangent)) / max(aSelected.w, 1e-6);
+    const float brushOverlayRadius = length(brushOverlayPosition);
+    const int brushOverlayTextureIndex = ((int(brushOverlayTextureID - 1u) & 0x3fff) << 1) | 1;
+    // The level of detail from how fast the distance from the middle changes on the screen (the angle wraps).
+    const float brushOverlayLOD = max(0.0, log2(max(fwidth(brushOverlayRadius) * float(textureSize(u2DTextures[nonuniformEXT(brushOverlayTextureIndex)], 0).y), 1e-6)));
+    if((brushOverlayRadius < 1.0) && (brushCoverage > 0.0) && (dot(sphereNormal, brushOverlayNormal) > 0.0)){
+      // x = angular repeats, y = radial fade exponent, z = core boost, w = core radius
+      const vec4 brushOverlayShape = uintBitsToFloat(aOverlayShape);
+      const vec2 brushOverlayUV = vec2(atan(brushOverlayPosition.y, brushOverlayPosition.x) * (brushOverlayShape.x * 0.15915494309), brushOverlayRadius - uintBitsToFloat(aOverlay.y));
+      const vec4 brushOverlayTexel = textureLod(u2DTextures[nonuniformEXT(brushOverlayTextureIndex)], brushOverlayUV, brushOverlayLOD);
+      // A tint (RGBA8) for a texture whose pattern lies in its alpha, white in color: drawn in the tint with its
+      // alpha. None (0): the texture's color as it is.
+      const uint brushOverlayTint = aOverlay.w;
+      const vec3 brushOverlayColor = (brushOverlayTint != 0u) ? (brushOverlayTexel.xyz * (brushOverlayTexel.w * unpackUnorm4x8(brushOverlayTint).xyz)) : brushOverlayTexel.xyz;
+      // Radius below 1 here, so the base of pow stays positive, and an exponent of 0 gives 1, no fade.
+      const float brushOverlayFade = pow(1.0 - brushOverlayRadius, brushOverlayShape.y) * (1.0 + (brushOverlayShape.z * (1.0 - smoothstep(0.0, max(brushOverlayShape.w, 1e-6), brushOverlayRadius))));
+      c.xyz += brushOverlayColor * (uintBitsToFloat(aOverlay.z) * brushOverlayFade * brushCoverage);
+    }
+  }
+#endif
+
+}
+
 void main(){
 
   layerMaterialSetup(sphereNormal);
@@ -795,118 +919,33 @@ void main(){
   vec4 c = vec4(colorOutput, 1.0);
 #endif
 
+  // The selected brush, then those of others working on the planet at the same time, each the same way (see
+  // applyPlanetBrush); none of the latter, and the loop does not run.
   if(planetData.selected.w > 1e-6){
-
-    const vec4 selectedColor = vec4(unpackHalf2x16(planetData.selectedColorBrushIndexBrushRotation.x), unpackHalf2x16(planetData.selectedColorBrushIndexBrushRotation.y));
-
-    const uint brushIndex = planetData.selectedColorBrushIndexBrushRotation.z;
-
-    // How much of the brush covers this point, for the brush overlay below.
-    float brushCoverage = 0.0;
-
-    if(brushIndex == 0u){
-
-      // Circle brush
-
-      const float d = length(sphereNormal - normalize(planetData.selected.xyz)) - planetData.selected.w;
-
-#if 0
-      float t = fwidth(d);
-      float l = max(1e-6, planetData.selected.w * 0.25);
-      if((d < l) && ((t < (l * 2.0)) && !(isnan(t) || isinf(t)))){ // to prevent artifacts at normal discontinuities and edges
-        t = clamp(t * 1.41421356237, 1e-3, 1e-2); // minimize the possibility of artifacts at normal discontinuities and edges even more, by limiting the range of t to a reasonable value range
-//      c.xyz = mix(c.xyz, mix(vec3(1.0) - clamp(c.zxy, vec3(1.0), vec3(1.0)), selectedColor.xyz, selectedColor.w), smoothstep(t, -t, d) * 0.5);
-        c.xyz = mix(c.xyz, selectedColor.xyz, selectedColor.w * smoothstep(t, -t, d));
-      }
-#else
-      float t = planetData.selectedInnerRadius;
-//    c.xyz = mix(c.xyz, mix(vec3(1.0) - clamp(c.zxy, vec3(1.0), vec3(1.0)), selectedColor.xyz, selectedColor.w), smoothstep(0.0, -t, d) * 0.5);
-      brushCoverage = smoothstep(0.0, -t, d);
-      c.xyz = mix(c.xyz, selectedColor.xyz, selectedColor.w * brushCoverage);
-#endif
-
-    }else if(brushIndex <= 255u){
-
-      // Brush texture
-
-      const float brushRotation = uintBitsToFloat(planetData.selectedColorBrushIndexBrushRotation.w);
-
-      const vec3 n = normalize(planetData.selected.xyz),
-                 p = sphereNormal;
-
-      vec3 t = n.yzx - n.zxy,
-           b = normalize(cross(n, t = normalize(t - dot(t, n)))),
-           o = p - n;
-
-      if(brushRotation != 0.0){
-        const vec2 rotationSinCos = sin(vec2(brushRotation) + vec2(0.0, 1.57079632679));
-        const vec3 ot = t, ob = b;
-        t = (ot * rotationSinCos.y) - (ob * rotationSinCos.x);
-        b = (ot * rotationSinCos.x) + (ob * rotationSinCos.y);
-      }
-
-      vec2 uv = vec2(dot(o, t), dot(o, b)) / planetData.selected.w;
-
-      float d = smoothstep(1.0, 1.0 - (1.0 / length(vec2(textureSize(uPlanetArrayTextures[PLANET_TEXTURE_SMOOTHEDBRUSHES], 0).xy))), max(abs(uv.x), abs(uv.y)));
-
-      d *= smoothstep(-1e-4, 1e-4, dot(p, n)); // When we are on the back side of the planet, we need to clear the brush, but smoothly.
-
-      if(d > 0.0){
-
-        // Smooth level interpolation between the 16 brush textures
-        float smoothLevel = clamp(planetData.selectedInnerRadius * 15.0, 0.0, 15.0); // Scale from [0.0, 1.0] to [0.0, 15.0]
-        float smoothLevelFract = fract(smoothLevel);
-        uint smoothLevelInt = uint(smoothLevel);
-        uint smoothLevelIntNext = min(smoothLevelInt + 1u, 15u);
-
-        vec2 uvCoords = fma(uv, vec2(0.5), vec2(0.5));
-
-        // Sample both levels
-        float value0 = textureLod(uPlanetArrayTextures[PLANET_TEXTURE_SMOOTHEDBRUSHES + smoothLevelInt], vec3(uvCoords, float(brushIndex)), 0.0).x;
-        float value1 = textureLod(uPlanetArrayTextures[PLANET_TEXTURE_SMOOTHEDBRUSHES + smoothLevelIntNext], vec3(uvCoords, float(brushIndex)), 0.0).x;
-
-        // Interpolate between levels
-        d *= mix(value0, value1, smoothLevelFract);
-
-      }
-
-//    c.xyz = mix(c.xyz, mix(vec3(1.0) - clamp(c.zxy, vec3(1.0), vec3(1.0)), selectedColor.xyz, selectedColor.w), d);
-      brushCoverage = d;
-      c.xyz = mix(c.xyz, selectedColor.xyz, selectedColor.w * d);
-
-    }
-
-#if !defined(RSMALBEDO)
-    // The brush overlay: a texture in polar coordinates round the brush's middle, flowing outwards and glowing on top of
-    // the ground where the brush covers it, optionally fading out towards the rim and brighter in the middle.
-    const uint brushOverlayTextureID = planetData.brushOverlay.x;
-    if(brushOverlayTextureID != 0u){
-      const vec3 brushOverlayNormal = normalize(planetData.selected.xyz);
-      vec3 brushOverlayTangent = brushOverlayNormal.yzx - brushOverlayNormal.zxy;
-      brushOverlayTangent = normalize(brushOverlayTangent - (dot(brushOverlayTangent, brushOverlayNormal) * brushOverlayNormal));
-      const vec3 brushOverlayBitangent = normalize(cross(brushOverlayNormal, brushOverlayTangent));
-      const vec3 brushOverlayOffset = sphereNormal - brushOverlayNormal;
-      const vec2 brushOverlayPosition = vec2(dot(brushOverlayOffset, brushOverlayTangent), dot(brushOverlayOffset, brushOverlayBitangent)) / max(planetData.selected.w, 1e-6);
-      const float brushOverlayRadius = length(brushOverlayPosition);
-      const int brushOverlayTextureIndex = ((int(brushOverlayTextureID - 1u) & 0x3fff) << 1) | 1;
-      // The level of detail from how fast the distance from the middle changes on the screen (the angle wraps).
-      const float brushOverlayLOD = max(0.0, log2(max(fwidth(brushOverlayRadius) * float(textureSize(u2DTextures[nonuniformEXT(brushOverlayTextureIndex)], 0).y), 1e-6)));
-      if((brushOverlayRadius < 1.0) && (brushCoverage > 0.0) && (dot(sphereNormal, brushOverlayNormal) > 0.0)){
-        // x = angular repeats, y = radial fade exponent, z = core boost, w = core radius
-        const vec4 brushOverlayShape = uintBitsToFloat(planetData.brushOverlayShape);
-        const vec2 brushOverlayUV = vec2(atan(brushOverlayPosition.y, brushOverlayPosition.x) * (brushOverlayShape.x * 0.15915494309), brushOverlayRadius - uintBitsToFloat(planetData.brushOverlay.y));
-        const vec4 brushOverlayTexel = textureLod(u2DTextures[nonuniformEXT(brushOverlayTextureIndex)], brushOverlayUV, brushOverlayLOD);
-        // A tint (RGBA8) for a texture whose pattern lies in its alpha, white in color: drawn in the tint with its
-        // alpha. None (0): the texture's color as it is.
-        const uint brushOverlayTint = planetData.brushOverlay.w;
-        const vec3 brushOverlayColor = (brushOverlayTint != 0u) ? (brushOverlayTexel.xyz * (brushOverlayTexel.w * unpackUnorm4x8(brushOverlayTint).xyz)) : brushOverlayTexel.xyz;
-        // Radius below 1 here, so the base of pow stays positive, and an exponent of 0 gives 1, no fade.
-        const float brushOverlayFade = pow(1.0 - brushOverlayRadius, brushOverlayShape.y) * (1.0 + (brushOverlayShape.z * (1.0 - smoothstep(0.0, max(brushOverlayShape.w, 1e-6), brushOverlayRadius))));
-        c.xyz += brushOverlayColor * (uintBitsToFloat(planetData.brushOverlay.z) * brushOverlayFade * brushCoverage);
+    applyPlanetBrush(planetData.selected,
+                     planetData.selectedColorBrushIndexBrushRotation,
+                     planetData.selectedInnerRadius,
+                     planetData.brushOverlay,
+                     planetData.brushOverlayShape,
+                     c);
+  }
+  {
+    const uint countAdditionalBrushes = min(planetData.additionalBrushCount.x, uint(PLANET_MAX_ADDITIONAL_BRUSHES));
+    for(uint additionalBrushIndex = 0u; additionalBrushIndex < countAdditionalBrushes; additionalBrushIndex++){
+      const uint additionalBrushBase = additionalBrushIndex * 5u;
+      const vec4 additionalBrushSelected = uintBitsToFloat(planetData.additionalBrushes[additionalBrushBase + 0u]);
+      if(additionalBrushSelected.w > 1e-6){
+        const uvec4 additionalBrush2 = planetData.additionalBrushes[additionalBrushBase + 2u];
+        const uvec4 additionalBrush3 = planetData.additionalBrushes[additionalBrushBase + 3u];
+        const uvec4 additionalBrush4 = planetData.additionalBrushes[additionalBrushBase + 4u];
+        applyPlanetBrush(additionalBrushSelected,
+                         planetData.additionalBrushes[additionalBrushBase + 1u],
+                         uintBitsToFloat(additionalBrush2.x),
+                         uvec4(additionalBrush2.yzw, additionalBrush3.x),
+                         uvec4(additionalBrush3.yzw, additionalBrush4.x),
+                         c);
       }
     }
-#endif
-
   }
 
   // Mask map overlays: tint the ground where any of the layers of an overlay covers it, with the same soft edge the
