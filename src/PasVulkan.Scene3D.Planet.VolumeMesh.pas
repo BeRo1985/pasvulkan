@@ -77,12 +77,13 @@ unit PasVulkan.Scene3D.Planet.VolumeMesh;
 // of the side they share. Each such pair is one square with the four other corners, the corner in its middle is no
 // corner of the mesh, and every edge has at least three cells around it.
 //
-// Physical sampling. On a coarser grid the corners on its last column and row lie half a column inwards, elsewhere
-// than their fine samples, and the squares along the folds are wider than their step; a merged square is not a
-// square of the map at all. These cells are sampled physically: the values of such corners, the values along their
-// edges, the gradients and the normals all come from the fine field at the points of the cell itself, trilinear in
-// the fine cell a point lies in (found by the inverse of the map of the fine cells). The other cells read the fine
-// samples along their edges directly.
+// Physical sampling. Every corner lies where its fine sample lies (on a coarser grid not where a grid of that
+// resolution of its own would put its last column and row, half of one of its columns inwards). Along the folds the
+// squares of a coarser grid are wider than their step and their edges are no lines of fine samples, and a merged
+// square is not a square of the map at all. These cells, and on a coarser grid those next to the last column and
+// row, are sampled physically: the values along their edges, the gradients and the normals come from the fine field
+// at the points of the cell itself, trilinear in the fine cell a point lies in (found by the inverse of the map of
+// the fine cells). The other cells read the fine samples along their edges directly.
 //
 // Cut. A square is special where the composed field differs from the bare height map within its band (the levels
 // around the ground of its columns); the squares within one square of a special square are cut out of the surface of
@@ -95,9 +96,10 @@ unit PasVulkan.Scene3D.Planet.VolumeMesh;
 // gradients of the field there, bounded to the cell. The crossings are found on the fine samples also where the step
 // is coarse, linear between the two around the change of sign (the field is an exact distance within its band; a
 // cubic is there for comparisons); the gradients are the local slope of the trilinear field at the crossings, so
-// that edges and corners stay sharp. On a coarser grid, and in merged squares, the vertex is then moved onto the
-// surface of the fine field, so that every grid stands on the surface the finest one shows (the physics is a coarser
-// grid).
+// that edges and corners stay sharp. The vertex is then moved onto the surface of the fine field: on a coarser grid
+// and in merged squares always, so that every grid stands on the same surface (the physics is a coarser grid), and
+// on the grid of the fine columns where the gradients at its crossings lie close together, on a smoothly curved
+// sheet, whose vertex the error function would put inside its bend, while edges and corners stay sharp.
 //
 // Manifold. A face crossed four times (earth at two opposite corners) keeps its earth corners apart. Where one group
 // of a cell would pass such a face twice and so would the group of the cell on the other side, a single vertex on
@@ -157,6 +159,13 @@ type { TpvScene3DPlanetVolumeMesher }
        const NewtonSteps=4;
              EigenvalueCut=Double(0.1);
 
+       // The default of the smallest cosine between the gradients (in planet-local space) at the crossings of a vertex
+       // on the grid of the fine columns for its sheet to count as smoothly curved: 40 degrees. On the fine grid the
+       // gradients next to the edges of a cube spread wider; on the coarse grid a curved sheet (31 to 34 degrees for a
+       // tunnel of 0.5 m) spreads as wide as next to an edge, and its sheet is taken as curved, so that it lies on the
+       // surface of the fine field as the physics does, at the price of rounder edges there.
+       const DefaultSmoothSheetCosine=Double(0.76604444311897803520);
+
        // The kinds of vertices, in the two top bits of a vertex key
        const VertexKindCell=0;
              VertexKindRing=1;
@@ -175,9 +184,10 @@ type { TpvScene3DPlanetVolumeMesher }
               MonotoneHermite
              );
 
-            // How the cells along the folds of the map are sampled on a coarser grid, where the fine samples do not
-            // lie along their edges: from the fine field at the points of the cell itself, or from their corners
-            // alone (for comparisons)
+            // How the cells along the folds of the map (and the merged squares) are sampled, where the fine samples do
+            // not lie along their edges: from the fine field at the points of the cell itself, with every corner where
+            // its fine sample lies; or from their corners alone, with the corners of a coarser grid where a grid of
+            // its resolution of its own would put them (for comparisons)
             TFoldSampling=
              (
               Physical,
@@ -295,15 +305,22 @@ type { TpvScene3DPlanetVolumeMesher }
             TCellEdgeFlags=array[0..CellEdges-1] of Boolean;
             TCellEdgeGroups=array[0..CellEdges-1] of TpvInt32;
 
-            // A cell: its square, its layer, its corners, the face that one group of its crossed edges passes twice
-            // when every face keeps its earth corners apart (-1 for none; there is never more than one), and once
-            // worked out its vertices per crossed edge
+            // The directions of the four corners of a square
+            TSquareDirections=array[0..SquareCorners-1] of TpvVector3D;
+
+            // A cell: its square, its layer, its corners (with their directions and the radii of both its layers,
+            // which its map blends), the face that one group of its crossed edges passes twice when every face keeps
+            // its earth corners apart (-1 for none; there is never more than one), and once worked out its vertices
+            // per crossed edge
             TCell=record
              Key:TpvUInt64;
              Square:TSquare;
              Z:TpvInt32;
              Samples:TCellSamples;
              Values:TCellValues;
+             Directions:TSquareDirections;
+             RadiusBelow:TpvDouble;
+             RadiusAbove:TpvDouble;
              DoubleFace:TpvInt32;
              Physical:Boolean;
              Computed:Boolean;
@@ -373,9 +390,6 @@ type { TpvScene3DPlanetVolumeMesher }
             PMergedPair=^TMergedPair;
             TMergedPairs=array of TMergedPair;
 
-            // The directions of the four corners of a square
-            TSquareDirections=array[0..SquareCorners-1] of TpvVector3D;
-
             // Fine columns by their coordinates
             TColumnCoordinates=array of TpvInt32;
 
@@ -404,6 +418,7 @@ type { TpvScene3DPlanetVolumeMesher }
        fCrossingInterpolation:TCrossingInterpolation;
        fFoldSampling:TFoldSampling;
        fSurfaceProjection:Boolean;
+       fSmoothSheetCosine:TpvDouble;
        fMergedPairs:TMergedPairs;
        fCountMergedPairs:TpvInt32;
        fFine:TpvScene3DPlanetVolumeMesher;
@@ -421,7 +436,7 @@ type { TpvScene3DPlanetVolumeMesher }
        function FieldGradientAt(const aPosition:TpvVector3D):TpvVector3D;
        function NormalAt(const aPosition:TpvVector3D):TpvVector3D;
        function ProjectOntoFineSurface(const aCell:PCell;const aPosition:TpvVector3D):TpvVector3D;
-       function CornerShifted(const aCornerKey:TpvUInt32):Boolean;
+       function CornerDirectionAt(const aCanonicalX,aCanonicalY:TpvInt32):TpvVector3D;
        function CornerValue(const aCornerKey:TpvUInt32;const aLevel:TpvInt32):TpvDouble;
        procedure CornerCoordinates(const aSquare:TSquare;const aCorner:TpvInt32;out aX,aY:TpvInt32);
        procedure SideCoordinates(const aSquare:TSquare;const aCornerA,aCornerB:TpvInt32;
@@ -499,10 +514,14 @@ type { TpvScene3DPlanetVolumeMesher }
        property CrossingInterpolation:TCrossingInterpolation read fCrossingInterpolation write fCrossingInterpolation;
        // The sampling of the cells along the folds of the map on a coarser grid, physical by default
        property FoldSampling:TFoldSampling read fFoldSampling write SetFoldSampling;
-       // Whether the vertices of a coarser grid are moved onto the surface of the fine field after dual contouring
-       // placed them (on by default: the physics, a coarser grid, then stands on the surface the finest grid shows);
-       // off for comparisons
+       // Whether the vertices are moved onto the surface of the fine field after dual contouring placed them (on a
+       // coarser grid and in merged squares all, on the grid of the fine columns those on smoothly curved sheets; on
+       // by default: the physics, a coarser grid, then stands on the surface the finest grid shows); off for
+       // comparisons
        property SurfaceProjection:Boolean read fSurfaceProjection write fSurfaceProjection;
+       // The smallest cosine between the gradients at the crossings of a vertex on the grid of the fine columns for
+       // its sheet to count as smoothly curved and to be moved onto the surface (DefaultSmoothSheetCosine by default)
+       property SmoothSheetCosine:TpvDouble read fSmoothSheetCosine write fSmoothSheetCosine;
      end;
 
 implementation
@@ -644,6 +663,7 @@ begin
  fCrossingInterpolation:=TCrossingInterpolation.Linear;
  fFoldSampling:=TFoldSampling.Physical;
  fSurfaceProjection:=true;
+ fSmoothSheetCosine:=DefaultSmoothSheetCosine;
 
  // The squares merged in pairs, and the mesher of the grid of the fine columns that the physical sampling of a
  // coarser grid locates its points in
@@ -1104,26 +1124,25 @@ begin
  end;
 end;
 
-// Whether a corner of a coarser grid lies elsewhere than its fine sample: on the last column or row of the grid, whose
-// direction is moved half a column inwards (on the grid of the fine columns that is the last fine column itself)
-function TpvScene3DPlanetVolumeMesher.CornerShifted(const aCornerKey:TpvUInt32):Boolean;
+// The direction of a corner by its canonical coordinates: where its fine sample lies. With the sampling from the
+// corners alone (for comparisons) the direction a grid of this resolution of its own would give it, which on a
+// coarser grid moves its last column and row half of one of its columns inwards, away from their fine samples.
+function TpvScene3DPlanetVolumeMesher.CornerDirectionAt(const aCanonicalX,aCanonicalY:TpvInt32):TpvVector3D;
 begin
- result:=(fStep>1) and
-         (((aCornerKey mod TpvUInt32(fResolution))=TpvUInt32(fResolution-1)) or
-          ((aCornerKey div TpvUInt32(fResolution))=TpvUInt32(fResolution-1)));
+ if (fStep>1) and (fFoldSampling=TFoldSampling.Physical) then begin
+  result:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aCanonicalX*fStep,aCanonicalY*fStep,fFineResolution);
+ end else begin
+  result:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aCanonicalX,aCanonicalY,fResolution);
+ end;
 end;
 
-// The value of the field at a corner and a level of the grid: its fine sample, or with physical sampling for a
-// corner that lies elsewhere the fine field where it lies; the same for every cell that has the corner
+// The value of the field at a corner and a level of the grid: its fine sample, the same for every cell that has the
+// corner
 function TpvScene3DPlanetVolumeMesher.CornerValue(const aCornerKey:TpvUInt32;const aLevel:TpvInt32):TpvDouble;
 begin
- if (fFoldSampling=TFoldSampling.Physical) and CornerShifted(aCornerKey) then begin
-  result:=FieldAt(SamplePosition(SampleKey(aCornerKey,aLevel)));
- end else begin
-  result:=fData.GetValue(TpvInt32(aCornerKey mod TpvUInt32(fResolution))*fStep,
-                         TpvInt32(aCornerKey div TpvUInt32(fResolution))*fStep,
-                         aLevel*fStep);
- end;
+ result:=fData.GetValue(TpvInt32(aCornerKey mod TpvUInt32(fResolution))*fStep,
+                        TpvInt32(aCornerKey div TpvUInt32(fResolution))*fStep,
+                        aLevel*fStep);
 end;
 
 // The coordinates of a corner of a square on the grid as seen from the first of its parts that has it, unwrapped
@@ -1296,13 +1315,12 @@ begin
  end;
 end;
 
-// The direction of a corner of the coarse grid: corrected along the last row and column of the coarse grid, as the
-// surface of the same step places its vertex there
+// The direction of a corner of the grid at coordinates that may lie outside of the map (see CornerDirectionAt)
 function TpvScene3DPlanetVolumeMesher.CornerDirection(const aX,aY:TpvInt32):TpvVector3D;
 var CanonicalX,CanonicalY:TpvInt32;
 begin
  CanonicalCorner(aX,aY,CanonicalX,CanonicalY);
- result:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(CanonicalX,CanonicalY,fResolution);
+ result:=CornerDirectionAt(CanonicalX,CanonicalY);
 end;
 
 // The canonical fine column of fine column coordinates: wrapped into the map, and of the two columns the fold along
@@ -1423,14 +1441,18 @@ begin
  result.Key:=(TpvUInt32(aY)*TpvUInt32(fResolution))+TpvUInt32(aX);
  result.Corners:=Corners;
 
- // A single part, sampled physically on a coarser grid where a corner lies elsewhere than its fine sample
+ // A single part; on a coarser grid sampled physically where it has a corner on the last column or row (the squares
+ // along the folds, which are wider than the step, and their neighbors, whose corners lie elsewhere with the
+ // sampling from the corners alone)
  result.CountParts:=1;
  result.PartsX[0]:=aX;
  result.PartsY[0]:=aY;
  for Index:=0 to SquareCorners-1 do begin
   result.PartCorners[0][Index]:=Index;
   result.PartCorners[1][Index]:=-1;
-  if CornerShifted(Corners[Index]) then begin
+  if (fStep>1) and
+     (((Corners[Index] mod TpvUInt32(fResolution))=TpvUInt32(fResolution-1)) or
+      ((Corners[Index] div TpvUInt32(fResolution))=TpvUInt32(fResolution-1))) then begin
    result.Physical:=true;
   end;
  end;
@@ -1691,14 +1713,13 @@ begin
  result:=(TpvUInt64(aCornerKey) shl 10) or TpvUInt64(aLevel);
 end;
 
-// The planet-local position of a sample of the coarse grid
+// The planet-local position of a sample of the grid
 function TpvScene3DPlanetVolumeMesher.SamplePosition(const aSample:TpvUInt64):TpvVector3D;
 var CornerKey:TpvUInt32;
 begin
  CornerKey:=TpvUInt32(aSample shr 10);
- result:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(TpvInt32(CornerKey mod TpvUInt32(fResolution)),
-                                                     TpvInt32(CornerKey div TpvUInt32(fResolution)),
-                                                     fResolution)*
+ result:=CornerDirectionAt(TpvInt32(CornerKey mod TpvUInt32(fResolution)),
+                           TpvInt32(CornerKey div TpvUInt32(fResolution)))*
          fData.LevelRadius(TpvInt32(aSample and $3ff)*fStep);
 end;
 
@@ -1763,6 +1784,9 @@ begin
    result^.Samples[CornerIndex]:=SampleKey(CornerKey,aZ+(CornerIndex shr 2));
    result^.Values[CornerIndex]:=CornerValue(CornerKey,aZ+(CornerIndex shr 2));
   end;
+  result^.Directions:=SquareDirections(aSquare);
+  result^.RadiusBelow:=fData.LevelRadius(aZ*fStep);
+  result^.RadiusAbove:=fData.LevelRadius((aZ+1)*fStep);
   result^.DoubleFace:=DoubleFaceOf(result^.Values);
   for CornerIndex:=0 to CellEdges-1 do begin
    result^.EdgeVertices[CornerIndex]:=-1;
@@ -1777,11 +1801,9 @@ end;
 function TpvScene3DPlanetVolumeMesher.CellMap(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvVector3D;
 var Direction:TpvVector3D;
 begin
- Direction:=(((SamplePosition(aCell^.Samples[0]).Normalize*(1.0-aX))+(SamplePosition(aCell^.Samples[1]).Normalize*aX))*
-             (1.0-aY))+
-            (((SamplePosition(aCell^.Samples[2]).Normalize*(1.0-aX))+(SamplePosition(aCell^.Samples[3]).Normalize*aX))*
-             aY);
- result:=Direction.Normalize*((fData.LevelRadius(aCell^.Z*fStep)*(1.0-aZ))+(fData.LevelRadius((aCell^.Z+1)*fStep)*aZ));
+ Direction:=(((aCell^.Directions[0]*(1.0-aX))+(aCell^.Directions[1]*aX))*(1.0-aY))+
+            (((aCell^.Directions[2]*(1.0-aX))+(aCell^.Directions[3]*aX))*aY);
+ result:=Direction.Normalize*((aCell^.RadiusBelow*(1.0-aZ))+(aCell^.RadiusAbove*aZ));
 end;
 
 // The normal at a point of a cell: the stored normals trilinear in the fine cell around it (for a physically sampled
@@ -2357,9 +2379,12 @@ end;
 procedure TpvScene3DPlanetVolumeMesher.ComputeCellVertices(const aCell:PCell);
 type TEdgeVectors=array[0..CellEdges-1] of TpvVector3D;
 var Groups:TCellEdgeGroups;
-    Points,Normals:TEdgeVectors;
+    Points,Normals,WorldNormals:TEdgeVectors;
+    AlongX,AlongY,AlongZ,WorldNormal:TpvVector3D;
     Crossed:TCellEdgeFlags;
     EdgeIndex,Other,CountCrossed,Joined,Root,Component,CountPoints,Row,Column,Sweep,Pivot,Partner,Axis:TpvInt32;
+    SecondEdge:TpvInt32;
+    Spread:TpvDouble;
     Position:TpvVector3D;
     CornerFrom,CornerTo:TpvInt32;
     Fraction,Theta,Tangent,CosinePart,SinePart,Largest,Projection,Shift:TpvDouble;
@@ -2422,6 +2447,19 @@ begin
    Normal:=Normal.Normalize;
   end;
   Normals[EdgeIndex]:=Normal;
+
+  // The same gradient in planet-local space, by the dual basis of the derivative of the map of the cell there
+  AlongX:=(CellMap(aCell,Points[EdgeIndex].x+Double(1e-3),Points[EdgeIndex].y,Points[EdgeIndex].z)-
+           CellMap(aCell,Points[EdgeIndex].x-Double(1e-3),Points[EdgeIndex].y,Points[EdgeIndex].z))*500.0;
+  AlongY:=(CellMap(aCell,Points[EdgeIndex].x,Points[EdgeIndex].y+Double(1e-3),Points[EdgeIndex].z)-
+           CellMap(aCell,Points[EdgeIndex].x,Points[EdgeIndex].y-Double(1e-3),Points[EdgeIndex].z))*500.0;
+  AlongZ:=(CellMap(aCell,Points[EdgeIndex].x,Points[EdgeIndex].y,Points[EdgeIndex].z+Double(1e-3))-
+           CellMap(aCell,Points[EdgeIndex].x,Points[EdgeIndex].y,Points[EdgeIndex].z-Double(1e-3)))*500.0;
+  WorldNormal:=(AlongY.Cross(AlongZ)*Normal.x)+(AlongZ.Cross(AlongX)*Normal.y)+(AlongX.Cross(AlongY)*Normal.z);
+  if WorldNormal.Length>Double(1e-30) then begin
+   WorldNormal:=WorldNormal.Normalize;
+  end;
+  WorldNormals[EdgeIndex]:=WorldNormal;
  end;
 
  // One vertex per group
@@ -2523,11 +2561,26 @@ begin
                                Min(Max(Solution.y,0.0),1.0),
                                Min(Max(Solution.z,0.0),1.0));
 
-  // The vertex, keyed by its cell and the lowest edge of its group; on a coarser grid, and in a merged square (two
-  // squares wide, with its corner in the middle), moved onto the surface of the fine field
+  // The spread of the gradients at the crossings in planet-local space (a cell is not as high as it is wide, which
+  // would spread them in its own coordinates): the smallest cosine between two of them
+  Spread:=1.0;
+  for Other:=0 to CellEdges-1 do begin
+   if Crossed[Other] and (Groups[Other]=Component) then begin
+    for SecondEdge:=Other+1 to CellEdges-1 do begin
+     if Crossed[SecondEdge] and (Groups[SecondEdge]=Component) then begin
+      Spread:=Min(Spread,WorldNormals[Other].Dot(WorldNormals[SecondEdge]));
+     end;
+    end;
+   end;
+  end;
+
+  // The vertex, keyed by its cell and the lowest edge of its group, moved onto the surface of the fine field: on a
+  // coarser grid always, in a merged square (two squares wide, with its corner in the middle) always, and else where
+  // the gradients at its crossings lie close together (a smoothly curved sheet, whose vertex the error function puts
+  // inside its bend; next to an edge or a corner they spread, and the vertex stays sharp)
   Key:=(TpvUInt64(VertexKindCell) shl 62) or (aCell^.Key shl 4) or TpvUInt64(Component);
   Position:=CellMap(aCell,Solution.x,Solution.y,Solution.z);
-  if fSurfaceProjection and ((fStep>1) or aCell^.Square.Merged) then begin
+  if fSurfaceProjection and ((fStep>1) or aCell^.Square.Merged or (Spread>=fSmoothSheetCosine)) then begin
    Position:=ProjectOntoFineSurface(aCell,Position);
   end;
   Root:=AddVertex(Key,

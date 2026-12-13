@@ -219,6 +219,15 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
             // The keys of pages a stroke changed
             TPageKeys=array of TpvUInt32;
 
+            // A page by its coordinates (the level of pages may lie one outside of the volume)
+            TPagePosition=record
+             PageX:TpvInt32;
+             PageY:TpvInt32;
+             PageZ:TpvInt32;
+            end;
+            PPagePosition=^TPagePosition;
+            TPagePositions=array of TPagePosition;
+
             // A unit frame
             TFrame=record
              AxisX:TpvVector3D;
@@ -305,9 +314,15 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        fOnShape:TpvScene3DPlanetVolumeShapeEvent;
        fOnMask:TpvScene3DPlanetVolumeMaskEvent;
        fCountShapes:TpvInt32;
-       // The pages changed by the stroke running now, each once
+       // The pages changed by the stroke running now, each once, with a table of them by their keys
        fChangedKeys:TPageKeys;
        fCountChangedKeys:TpvSizeInt;
+       fChangedTable:TColumnTable;
+       // The pages whose normals the stroke running now renews (those it changed and their neighbors), each once,
+       // with a table of them
+       fNormalPages:TPagePositions;
+       fCountNormalPages:TpvSizeInt;
+       fNormalTable:TColumnTable;
        // The columns flattenings filled or made plates on
        fFlattenTable:TColumnTable;
        fFlattenColumns:TFlattenColumns;
@@ -465,6 +480,10 @@ begin
  fCountShapes:=0;
  fChangedKeys:=nil;
  fCountChangedKeys:=0;
+ fChangedTable:=TColumnTable.Create;
+ fNormalPages:=nil;
+ fCountNormalPages:=0;
+ fNormalTable:=TColumnTable.Create;
  fFlattenTable:=TColumnTable.Create;
  fFlattenColumns:=nil;
  fSmoothTable:=TColumnTable.Create;
@@ -477,6 +496,9 @@ end;
 destructor TpvScene3DPlanetVolumeStrokes.Destroy;
 begin
  fChangedKeys:=nil;
+ FreeAndNil(fChangedTable);
+ fNormalPages:=nil;
+ FreeAndNil(fNormalTable);
  FreeAndNil(fFlattenTable);
  fFlattenColumns:=nil;
  FreeAndNil(fSmoothTable);
@@ -779,34 +801,70 @@ end;
 procedure TpvScene3DPlanetVolumeStrokes.NoteChanged(const aColumnX,aColumnY,aLevel:TpvInt32);
 var ColumnX,ColumnY:TpvInt32;
     Key:TpvUInt32;
-    Index:TpvSizeInt;
 begin
  TpvScene3DPlanetVolumeData.WrapColumn(aColumnX,aColumnY,fData.ColumnResolution,ColumnX,ColumnY);
  Key:=fData.PageKey(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,
                     ColumnY shr TpvScene3DPlanetVolumeData.PageShift,
                     aLevel shr TpvScene3DPlanetVolumeData.PageShift);
- for Index:=fCountChangedKeys-1 downto 0 do begin
-  if fChangedKeys[Index]=Key then begin
-   exit;
-  end;
+ if fChangedTable.Find(Key)>=0 then begin
+  exit;
  end;
  if length(fChangedKeys)<=fCountChangedKeys then begin
   SetLength(fChangedKeys,(fCountChangedKeys*2)+16);
  end;
  fChangedKeys[fCountChangedKeys]:=Key;
+ fChangedTable.Add(Key,fCountChangedKeys);
  inc(fCountChangedKeys);
 end;
 
-// The normals of the pages the stroke changed and of their neighbors
+// The normals of the pages the stroke changed and of their neighbors: every page around a changed one (the same ones
+// as UpdatePageNormalsAround of the volume visits, over the folds of the map) gathered once, then each renewed once,
+// so that a page next to many changed ones is not worked out again for each of them
 procedure TpvScene3DPlanetVolumeStrokes.FinishChanged;
 var Index:TpvSizeInt;
-    PageX,PageY,PageZ:TpvInt32;
+    PageX,PageY,PageZ,OffsetX,OffsetY,OffsetZ,ColumnX,ColumnY,NeighborX,NeighborY,NeighborZ:TpvInt32;
+    Key:TpvInt64;
+    Position:PPagePosition;
 begin
+ // The pages around the changed ones, each once
+ fNormalTable.Clear;
+ fCountNormalPages:=0;
  for Index:=0 to fCountChangedKeys-1 do begin
   fData.KeyToPage(fChangedKeys[Index],PageX,PageY,PageZ);
-  fData.UpdatePageNormalsAround(PageX,PageY,PageZ);
+  for OffsetZ:=-1 to 1 do begin
+   for OffsetY:=-1 to 1 do begin
+    for OffsetX:=-1 to 1 do begin
+     TpvScene3DPlanetVolumeData.WrapColumn((PageX+OffsetX) shl TpvScene3DPlanetVolumeData.PageShift,
+                                          (PageY+OffsetY) shl TpvScene3DPlanetVolumeData.PageShift,
+                                          fData.ColumnResolution,ColumnX,ColumnY);
+     NeighborX:=ColumnX shr TpvScene3DPlanetVolumeData.PageShift;
+     NeighborY:=ColumnY shr TpvScene3DPlanetVolumeData.PageShift;
+     NeighborZ:=PageZ+OffsetZ;
+     Key:=(TpvInt64(NeighborZ+1) shl 40) or (TpvInt64(NeighborY) shl 20) or TpvInt64(NeighborX);
+     if fNormalTable.Find(Key)>=0 then begin
+      continue;
+     end;
+     if length(fNormalPages)<=fCountNormalPages then begin
+      SetLength(fNormalPages,(fCountNormalPages*2)+16);
+     end;
+     Position:=@fNormalPages[fCountNormalPages];
+     Position^.PageX:=NeighborX;
+     Position^.PageY:=NeighborY;
+     Position^.PageZ:=NeighborZ;
+     fNormalTable.Add(Key,fCountNormalPages);
+     inc(fCountNormalPages);
+    end;
+   end;
+  end;
+ end;
+
+ // Their normals
+ for Index:=0 to fCountNormalPages-1 do begin
+  Position:=@fNormalPages[Index];
+  fData.UpdatePageNormals(Position^.PageX,Position^.PageY,Position^.PageZ);
  end;
  fCountChangedKeys:=0;
+ fChangedTable.Clear;
 end;
 
 // The columns whose rays may pass within aOuter of aCenter, each once: the window around the nearest column, as wide
@@ -2108,6 +2166,7 @@ end;
 procedure TpvScene3DPlanetVolumeStrokes.Apply(const aStroke:TpvScene3DPlanetVolumeStroke);
 begin
  fCountChangedKeys:=0;
+ fChangedTable.Clear;
  case aStroke.Kind of
   TpvScene3DPlanetVolumeStrokeKind.Dig,
   TpvScene3DPlanetVolumeStrokeKind.Fill,
