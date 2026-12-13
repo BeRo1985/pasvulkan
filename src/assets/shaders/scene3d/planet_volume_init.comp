@@ -1,0 +1,82 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// Initializes the pages of the volume that the CPU has just made for strokes the GPU runs, see planet_volume.glsl:
+// the fields as the entry they replace stood for them (untouched, all air, all earth), the ground heights of their
+// columns from the height map, the materials of their columns from the blend map, and the normals of the plain ground
+// (up along each column). One work group per page, each invocation two neighboring samples, which share their words.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_volume.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D uTextureHeightMap; // r32f, normalized between the radii
+layout(set = 0, binding = 1) uniform texture2DArray uTextureBlendMap; // rgba8, two layers of four weights
+
+// One page to initialize: its slot, its key (page x | page y << 12 | page z << 24) and the entry it replaced
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VolumeInitializations {
+  uvec4 items[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 initializations;
+  uint count;
+  uint unused0;
+  uint unused1;
+  uint unused2;
+} pushConstants;
+
+void main(){
+
+  volume = VolumeInfo(pushConstants.info);
+
+  uint itemIndex = gl_WorkGroupID.x;
+  if(itemIndex >= pushConstants.count){
+    return;
+  }
+  uvec4 item = VolumeInitializations(pushConstants.initializations).items[itemIndex];
+  VolumePage page = VolumePage(volumePageAddress(item.x));
+  ivec3 pageCoordinate = ivec3(int(item.y & 0xfffu), int((item.y >> 12u) & 0xfffu), int(item.y >> 24u));
+  uint invocation = gl_LocalInvocationID.x;
+
+  // The fields of both samples as the replaced entry stood for them
+  ivec3 fields = volumeUniformSample(item.z);
+  page.words[VOLUME_PAGE_CARVE + invocation] = volumePackHalves(fields.x, fields.x);
+  page.words[VOLUME_PAGE_FILL + invocation] = volumePackHalves(fields.y, fields.y);
+  page.words[VOLUME_PAGE_DELTA + invocation] = volumePackHalves(fields.z, fields.z);
+
+  // The normals of both samples: up along their columns
+  int sampleIndex = int(invocation) << 1;
+  ivec2 columnA = (pageCoordinate.xy << ivec2(VOLUME_PAGE_SHIFT)) + ivec2(sampleIndex & VOLUME_PAGE_MASK, (sampleIndex >> VOLUME_PAGE_SHIFT) & VOLUME_PAGE_MASK);
+  ivec2 columnB = columnA + ivec2(1, 0);
+  page.words[VOLUME_PAGE_NORMALS + invocation] = volumeEncodeNormal(volumeColumnDirection(columnA)) |
+                                                 (volumeEncodeNormal(volumeColumnDirection(columnB)) << 16u);
+
+  // The ground height and the material of one column each for the first 64 invocations
+  if(invocation < 64u){
+    ivec2 column = volumeWrapColumn((pageCoordinate.xy << ivec2(VOLUME_PAGE_SHIFT)) + ivec2(int(invocation) & VOLUME_PAGE_MASK, int(invocation) >> VOLUME_PAGE_SHIFT));
+    page.words[VOLUME_PAGE_HEIGHTS + invocation] = floatBitsToUint(volumeHeightMapColumnHeight(uTextureHeightMap, column));
+    ivec2 blendTexel = (column * volume.blendMapResolution) / volume.columnResolution;
+    uvec4 weightsA = uvec4(clamp(ivec4(round(texelFetch(uTextureBlendMap, ivec3(blendTexel, 0), 0) * 255.0)), ivec4(0), ivec4(255)));
+    uvec4 weightsB = uvec4(clamp(ivec4(round(texelFetch(uTextureBlendMap, ivec3(blendTexel, 1), 0) * 255.0)), ivec4(0), ivec4(255)));
+    page.words[VOLUME_PAGE_MATERIALS + (invocation << 1u)] = weightsA.x | (weightsA.y << 8u) | (weightsA.z << 16u) | (weightsA.w << 24u);
+    page.words[VOLUME_PAGE_MATERIALS + (invocation << 1u) + 1u] = weightsB.x | (weightsB.y << 8u) | (weightsB.z << 16u) | (weightsB.w << 24u);
+  }
+
+  // No color page and nothing reserved
+  if(invocation < 4u){
+    page.words[VOLUME_PAGE_COLORPAGE + invocation] = 0u;
+  }
+
+}

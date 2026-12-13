@@ -828,6 +828,13 @@ compileshaderarguments=(
 
   "-V planet_maskmap_modification.comp -o ${tempPath}/planet_maskmap_modification_comp.spv"
 
+  "-V planet_volume_init.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_init_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_pages_comp.spv"
+  "-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_columns_comp.spv"
+  "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_comp.spv"
+  "-V planet_volume_normals.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_normals_comp.spv"
+  "-V planet_volume_undo.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_undo_comp.spv"
+
   "-V planet_precipitationmap_initialization.comp -o ${tempPath}/planet_precipitationmap_initialization_comp.spv"
 
   "-V planet_precipitationmap_modification.comp -o ${tempPath}/planet_precipitationmap_modification_comp.spv"

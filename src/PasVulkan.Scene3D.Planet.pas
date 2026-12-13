@@ -100,7 +100,8 @@ uses Classes,
      PasVulkan.Image.QOI,
      PasVulkan.Compression,
      PasVulkan.Hash.xxHash64,
-     PasVulkan.Scene3D.Planet.Volume;
+     PasVulkan.Scene3D.Planet.Volume,
+     PasVulkan.Scene3D.Planet.VolumeStrokes;
 
 type TpvScene3DPlanets=class;
 
@@ -208,6 +209,24 @@ type TpvScene3DPlanets=class;
        type THeightValue=TpvFloat;
             PHeightValue=^THeightValue;
             THeightMap=array of THeightValue;
+            // What a queued volume operation does
+            TVolumeOperationKind=
+             (
+              Stroke,
+              Undo,
+              ForgetFlatten
+             );
+            // A queued volume operation
+            TVolumeOperation=record
+             Kind:TVolumeOperationKind;
+             Stroke:TpvScene3DPlanetVolumeStroke;
+             JournalID:TpvUInt64;
+            end;
+            PVolumeOperation=^TVolumeOperation;
+            TVolumeOperations=array of TVolumeOperation;
+            // The queue of volume operations of each in-flight frame, and their counts
+            TVolumeOperationQueues=array[0..MaxInFlightFrames-1] of TVolumeOperations;
+            TVolumeOperationCounts=array[0..MaxInFlightFrames-1] of TpvSizeInt;
             // One mask map overlay as the planet render pass reads it from the planet data.
             TMaskMapOverlayData=packed record
              Bits:TpvUInt32; // layers, 0 = overlay off
@@ -1836,6 +1855,302 @@ type TpvScene3DPlanets=class;
              public
               property PushConstants:TPushConstants read fPushConstants write fPushConstants;
               property HostBuffer:TpvVulkanBuffer read fHostBuffer;
+            end;
+            { TVolumeUpdate }
+            // The GPU side of the volume (TpvScene3DPlanetVolumeData, see planet_volume.glsl): the pages and color
+            // pages in blocks with device addresses, the tables of the tiles with volume in blocks as well, found
+            // through a directory, and the info of the grid. The CPU owns every entry; this uploads what it changed,
+            // lets the GPU initialize the pages the CPU made for strokes (from the entry they replaced, the height map
+            // and the blend map), and reads pages back into the CPU mirror. Nothing of it exists before the planet
+            // first has volume.
+            TVolumeUpdate=class
+             public
+              // The tables of tiles in one table block
+              const TablesPerBlock=16;
+              // The slots of the table of the flattenings (a power of two)
+              const FlattenTableSlots=262144;
+              // The info of the grid as planet_volume.glsl reads it
+              type TInfo=packed record
+                    Directory:TVkDeviceAddress;
+                    PageBlocks:TVkDeviceAddress;
+                    ColorPageBlocks:TVkDeviceAddress;
+                    ColumnResolution:TpvInt32;
+                    CountLevels:TpvInt32;
+                    PagesPerTileAxis:TpvInt32;
+                    PageLayers:TpvInt32;
+                    TileMapResolution:TpvInt32;
+                    EntriesPerTile:TpvInt32;
+                    BandSample:TpvInt32;
+                    HeightMapResolution:TpvInt32;
+                    BlendMapResolution:TpvInt32;
+                    Unused0:TpvInt32;
+                    BottomRadius:TpvFloat;
+                    TopRadius:TpvFloat;
+                    LevelHeight:TpvFloat;
+                    Band:TpvFloat;
+                   end;
+                   // The push constants of the initialization pass
+                   TInitializationPushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    Initializations:TVkDeviceAddress;
+                    Count:TpvUInt32;
+                    Unused0:TpvUInt32;
+                    Unused1:TpvUInt32;
+                    Unused2:TpvUInt32;
+                   end;
+                   // One page to initialize, as planet_volume_init.comp reads it
+                   TInitializationItem=packed record
+                    Slot:TpvUInt32;
+                    Key:TpvUInt32;
+                    Previous:TpvUInt32;
+                    Unused0:TpvUInt32;
+                   end;
+                   // Blocks of a kind
+                   TBuffers=array of TpvVulkanBuffer;
+                   // The table slot of each tile, -1 for a tile without table on the GPU
+                   TTileTableSlots=array of TpvInt32;
+                   // Copies from the staging buffer into one buffer
+                   TBufferCopies=array of TVkBufferCopy;
+                   // A buffer and the copies into it
+                   TUpload=record
+                    Buffer:TpvVulkanBuffer;
+                    Copies:TBufferCopies;
+                    CountCopies:TpvSizeInt;
+                   end;
+                   PUpload=^TUpload;
+                   TUploads=array of TUpload;
+                   // The bytes to stage
+                   TStagingBytes=array of TpvUInt8;
+                   // The keys of the pages read back, and their slots
+                   TReadbackKeys=array of TpvUInt32;
+                   // Four unsigned words, as an uvec4 of a shader
+                   TUnsignedWords=array[0..3] of TpvUInt32;
+                   // One stroke as planet_volume_strokes.glsl reads it (VolumeStroke)
+                   TStroke=packed record
+                    PositionRadius:TpvVector4;
+                    PreviousInner:TpvVector4;
+                    NormalValue:TpvVector4;
+                    AmountStartOppositePlate:TpvVector4;
+                    ShapeX:TpvVector4;
+                    ShapeY:TpvVector4;
+                    ShapeZ:TpvVector4;
+                    AxisX:TpvVector4;
+                    AxisY:TpvVector4;
+                    AxisZ:TpvVector4;
+                    FormSize:TpvVector4;
+                    CenterReach:TpvVector4;
+                    KindFlagsMaskShape:TUnsignedWords;
+                    StrokeFormSteps:TUnsignedWords;
+                    SmoothBlur:TpvVector4;
+                   end;
+                   // A listed page as the stroke passes read it: slot, key, flags (bit 0 untouched before, bit 1 new
+                   // to the press of a smoothing), snapshot index, and the columns of the page the stroke works on
+                   TPageListItem=packed record
+                    Slot:TpvUInt32;
+                    Key:TpvUInt32;
+                    Flags:TpvUInt32;
+                    SnapshotIndex:TpvUInt32;
+                    ColumnMaskLow:TpvUInt32;
+                    ColumnMaskHigh:TpvUInt32;
+                    Unused0:TpvUInt32;
+                    Unused1:TpvUInt32;
+                   end;
+                   TPageListItems=array of TPageListItem;
+                   // A listed column as planet_volume_stroke_columns.comp reads it
+                   TColumnListItem=packed record
+                    ColumnX:TpvInt32;
+                    ColumnY:TpvInt32;
+                   end;
+                   PColumnListItem=^TColumnListItem;
+                   TColumnListItems=array of TColumnListItem;
+                   // The push constants of the stroke passes, the largest of them; each pass pushes its own part
+                   TPagesPushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    Strokes:TVkDeviceAddress;
+                    PageList:TVkDeviceAddress;
+                    Scratch:TVkDeviceAddress;
+                    WallCells:TVkDeviceAddress;
+                    Snapshots:TVkDeviceAddress;
+                    SnapshotMap:TVkDeviceAddress;
+                    StrokeIndex:TpvUInt32;
+                    CountPages:TpvUInt32;
+                    Phase:TpvUInt32;
+                    WallCellCount:TpvInt32;
+                   end;
+                   TColumnsPushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    Strokes:TVkDeviceAddress;
+                    ColumnList:TVkDeviceAddress;
+                    FlattenTable:TVkDeviceAddress;
+                    StrokeIndex:TpvUInt32;
+                    CountColumns:TpvUInt32;
+                    FlattenTableMask:TpvUInt32;
+                    Unused0:TpvUInt32;
+                   end;
+                   TWallCellsPushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    Strokes:TVkDeviceAddress;
+                    WallCells:TVkDeviceAddress;
+                    StrokeIndex:TpvUInt32;
+                    CellCount:TpvInt32;
+                   end;
+                   TListPushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    List:TVkDeviceAddress;
+                    Count:TpvUInt32;
+                    Unused0:TpvUInt32;
+                    Unused1:TpvUInt32;
+                    Unused2:TpvUInt32;
+                   end;
+                   // What one stroke of a batch dispatches: its record and list offsets in the staging bytes
+                   TBatchStroke=record
+                    Kind:TpvScene3DPlanetVolumeStrokeKind;
+                    StrokeOffset:TpvSizeInt;
+                    PageListOffset:TpvSizeInt;
+                    CountPages:TpvSizeInt;
+                    ColumnListOffset:TpvSizeInt;
+                    CountColumns:TpvSizeInt;
+                    WallCells:TpvInt32;
+                    JournalID:TpvUInt64;
+                    Keys:TpvScene3DPlanetVolumeStrokes.TPageKeys;
+                   end;
+                   PBatchStroke=^TBatchStroke;
+                   TBatchStrokes=array of TBatchStroke;
+                   // An undo entry as planet_volume_undo.comp reads it
+                   TUndoItem=packed record
+                    Slot:TpvUInt32;
+                    SampleIndex:TpvUInt32;
+                    BeforeCarveFill:TpvUInt32;
+                    BeforeDelta:TpvUInt32;
+                    AfterCarveFill:TpvUInt32;
+                    AfterDelta:TpvUInt32;
+                    Unused0:TpvUInt32;
+                    Unused1:TpvUInt32;
+                   end;
+                   TUndoItems=array of TUndoItem;
+                   // Snapshot indices of page slots, -1 for none
+                   TSnapshotIndices=array of TpvInt32;
+                   // Pipelines of the stroke passes
+                   TStrokePipeline=(Pages,Columns,WallCells,Normals,Undo);
+                   TStrokeShaderModules=array[TStrokePipeline] of TpvVulkanShaderModule;
+                   TStrokeShaderStages=array[TStrokePipeline] of TpvVulkanPipelineShaderStage;
+                   TStrokePipelines=array[TStrokePipeline] of TpvVulkanComputePipeline;
+             private
+              fPlanet:TpvScene3DPlanet;
+              fVulkanDevice:TpvVulkanDevice;
+              fData:TpvScene3DPlanetVolumeData;
+              // The clear count of the data the tables here belong to
+              fClearCount:TpvUInt64;
+              // The info, the directory and the address tables of the blocks
+              fInfo:TInfo;
+              fInfoBuffer:TpvVulkanBuffer;
+              fDirectoryBuffer:TpvVulkanBuffer;
+              fPageBlockAddressBuffer:TpvVulkanBuffer;
+              fColorPageBlockAddressBuffer:TpvVulkanBuffer;
+              fCapacityBlockAddresses:TpvSizeInt;
+              // The blocks
+              fPageBlocks:TBuffers;
+              fColorPageBlocks:TBuffers;
+              fTableBlocks:TBuffers;
+              // The table slots: of each tile, and how many are handed out
+              fTileTableSlots:TTileTableSlots;
+              fCountTableSlots:TpvSizeInt;
+              // What this frame stages and copies
+              fStagingBytes:TStagingBytes;
+              fCountStagingBytes:TpvSizeInt;
+              fStagingBuffer:TpvVulkanBuffer;
+              fUploads:TUploads;
+              fCountUploads:TpvSizeInt;
+              fInfoChanged:Boolean;
+              // Whether the tables the CPU side has already have to be uploaded, as at the first preparation
+              fUploadAllTables:Boolean;
+              // The pages to initialize this frame, as offset into the staging bytes
+              fCountInitializations:TpvSizeInt;
+              fInitializationsOffset:TpvSizeInt;
+              // The pages to read back this frame
+              fReadbackKeys:TReadbackKeys;
+              fCountReadbackKeys:TpvSizeInt;
+              fReadbackBuffer:TpvVulkanBuffer;
+              // The initialization pass
+              fInitializationShaderModule:TpvVulkanShaderModule;
+              fInitializationShaderStage:TpvVulkanPipelineShaderStage;
+              fInitializationDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
+              fInitializationDescriptorPool:TpvVulkanDescriptorPool;
+              fInitializationDescriptorSet:TpvVulkanDescriptorSet;
+              fInitializationPipelineLayout:TpvVulkanPipelineLayout;
+              fInitializationPipeline:TpvVulkanComputePipeline;
+              // The stroke passes: one descriptor set (height map, mask map, brush shapes) and one layout for all
+              fStrokeDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
+              fStrokeDescriptorPool:TpvVulkanDescriptorPool;
+              fStrokeDescriptorSet:TpvVulkanDescriptorSet;
+              fStrokePipelineLayout:TpvVulkanPipelineLayout;
+              fStrokeShaderModules:TStrokeShaderModules;
+              fStrokeShaderStages:TStrokeShaderStages;
+              fStrokePipelines:TStrokePipelines;
+              // The strokes of the batch being recorded
+              fBatchStrokes:TBatchStrokes;
+              fCountBatchStrokes:TpvSizeInt;
+              // The pages the batch changes, whose normals are made anew together with their neighbors
+              fTouchedKeys:TReadbackKeys;
+              fCountTouchedKeys:TpvSizeInt;
+              fNormalsListOffset:TpvSizeInt;
+              fCountNormalsPages:TpvSizeInt;
+              // The undo entries of the batch
+              fUndoItems:TUndoItems;
+              fUndoOffset:TpvSizeInt;
+              fCountUndoItems:TpvSizeInt;
+              // The page slots whose snapshot is to be forgotten, as their pages were given up
+              fPendingSnapshotClears:TReadbackKeys;
+              fCountPendingSnapshotClears:TpvSizeInt;
+              // Whether the batch clears the table of the flattenings first
+              fClearFlattenTable:Boolean;
+              // The scratch values of the passes with phases, the grid of a wall, the snapshots of a smoothing press
+              // with the snapshot index of each page slot, and the table of the flattenings
+              fScratchBuffer:TpvVulkanBuffer;
+              fWallCellsBuffer:TpvVulkanBuffer;
+              fSnapshotBuffer:TpvVulkanBuffer;
+              fOldSnapshotBuffer:TpvVulkanBuffer;
+              fCountSnapshots:TpvSizeInt;
+              fSnapshotMapBuffer:TpvVulkanBuffer;
+              fSnapshotIndices:TSnapshotIndices;
+              fClearSnapshotMap:Boolean;
+              fFlattenTableBuffer:TpvVulkanBuffer;
+              // The copies of the pages of journaled strokes before they ran
+              fJournalBuffer:TpvVulkanBuffer;
+              fCountJournalPages:TpvSizeInt;
+              procedure CreateStrokePasses;
+              function GrowDeviceBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String):Boolean;
+              function CreateDeviceBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
+              function CreateHostBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
+              function Stage(const aData;const aSize:TpvSizeInt):TpvSizeInt;
+              procedure AddUpload(const aBuffer:TpvVulkanBuffer;const aDestinationOffset:TVkDeviceSize;const aData;const aSize:TpvSizeInt);
+              procedure EnsureBlockAddressCapacity(const aCountBlocks:TpvSizeInt);
+              procedure EnsureBlocks;
+              function TableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
+              function TableBlockOffset(const aSlot:TpvSizeInt):TVkDeviceSize;
+              procedure UploadTile(const aTileIndex:TpvInt32);
+              procedure ResetTables;
+             public
+              constructor Create(const aPlanet:TpvScene3DPlanet;const aData:TpvScene3DPlanetVolumeData); reintroduce;
+              destructor Destroy; override;
+              procedure Prepare;
+              procedure RecordUploadAndInitialization(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure AddReadback(const aKey:TpvUInt32);
+              procedure RecordReadback(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure FinishReadback;
+              function PageAddress(const aSlot:TpvUInt32):TVkDeviceAddress;
+              function HasWork:Boolean;
+              procedure BeginBatch;
+              procedure AddStroke(const aStroke:TpvScene3DPlanetVolumeStroke;const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan);
+              procedure AddUndo(const aJournalID:TpvUInt64);
+              procedure AddClearFlattenTable;
+              procedure PrepareBatch;
+              procedure RecordBatch(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure FinishBatch;
+              function BatchHasJournal:Boolean;
+              property CountBatchStrokes:TpvSizeInt read fCountBatchStrokes;
+             public
+              property InfoBuffer:TpvVulkanBuffer read fInfoBuffer;
             end;
             { TGrassFlagsMapFlagsUpdate }
             TGrassFlagsMapFlagsUpdate=class
@@ -4807,6 +5122,12 @@ type TpvScene3DPlanets=class;
        fMaskMapData:TMaskMapData; // CPU side copy of the mask map, refreshed after every change
        fVolume:TpvScene3DPlanetVolumeData; // the CPU side of the volume, nil until the planet first has volume
        fVolumeLock:TPasMPCriticalSection; // guards the creation of fVolume and its data
+       fVolumeUpdate:TVolumeUpdate; // the GPU side of the volume, nil while there is none to keep
+       fVolumeStrokes:TpvScene3DPlanetVolumeStrokes; // plans the strokes for the GPU, made with the volume
+       fVolumeOperationLock:TPasMPCriticalSection; // guards the queues of volume operations
+       fVolumeOperations:TVolumeOperationQueues; // the queue of each in-flight frame
+       fCountVolumeOperations:TVolumeOperationCounts;
+       fVolumeProcessOperations:TVolumeOperations; // the operations being processed, taken from a queue
        fMaskMapDataGeneration:TpvUInt64;
        fMaskMapOverlays:array[0..CountMaskMapOverlays-1] of TMaskMapOverlay;
        fPrecipitationMapInitialization:TPrecipitationMapInitialization;
@@ -4966,6 +5287,10 @@ type TpvScene3DPlanets=class;
                                      out aMeshLODCounts:TpvScene3DPlanet.TSizeIntArray);
        procedure AddMaskMapModification(const aInFlightFrameIndex:TpvSizeInt;const aItem:TMaskMapModificationItem;const aData:PpvInt32;const aCountData:TpvSizeInt);
        procedure ProcessMaskMapModifications(const aInFlightFrameIndex:TpvSizeInt);
+       // The volume on the GPU for this frame: its uploads, the initialization of new pages and the readback into
+       // the CPU side; the GPU side is made on first need and given up once the planet has no volume left
+       function AddVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TVolumeOperationKind):PVolumeOperation;
+       procedure ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
        function GetMaskMapBitsUnlocked(const aNormal:TpvVector3):TpvUInt32;
       public
        constructor Create(const aScene3D:TObject;
@@ -5086,6 +5411,16 @@ type TpvScene3DPlanets=class;
        procedure VolumeColumnMaterial(const aColumnX,aColumnY:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
        // The mask at a column of the volume grid, see GetMaskMapDistanceAndCoverage
        procedure VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
+       // A stroke on the volume, applied in order with the others of the same in-flight frame by the GPU
+       procedure EnqueueVolumeStroke(const aInFlightFrameIndex:TpvSizeInt;const aStroke:TpvScene3DPlanetVolumeStroke);
+       // Takes a journal back on the GPU (each field where it still holds what the journal made of it), in order with
+       // the strokes of the same in-flight frame
+       procedure EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64);
+       // Forgets what the flattenings kept of their columns, as a new flattening stroke begins
+       procedure EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt);
+       // The height map the volume and the surface are made of (the smoothed one where the planet smooths), normalized
+       // between the radii, read back from the GPU and waited for; for checks
+       procedure DownloadVolumeHeightMap(out aHeights:THeightMap);
        // The share in [0, 1] of the circle around aNormal (radius as chord length on the unit sphere) which any of
        // the layers of aMaskBits covers, sampled on a grid of up to aSamplesPerAxis x aSamplesPerAxis points.
        function GetMaskMapCoverage(const aNormal:TpvVector3;const aRadius:TpvFloat;const aMaskBits:TpvUInt32;const aSamplesPerAxis:TpvSizeInt=9):TpvFloat;
@@ -19309,6 +19644,1607 @@ begin
    end;
   end;
  end;
+end;
+
+{ TpvScene3DPlanet.TVolumeUpdate }
+
+// The GPU side of aData, with the info of its grid and the initialization pass; the blocks come as the pools grow
+constructor TpvScene3DPlanet.TVolumeUpdate.Create(const aPlanet:TpvScene3DPlanet;const aData:TpvScene3DPlanetVolumeData);
+var Stream:TStream;
+    Index:TpvSizeInt;
+    HeightMapImageView:TVkImageView;
+begin
+ inherited Create;
+
+ fPlanet:=aPlanet;
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ fData:=aData;
+ fClearCount:=aData.ClearCount;
+
+ fPageBlocks:=nil;
+ fColorPageBlocks:=nil;
+ fTableBlocks:=nil;
+ fTileTableSlots:=nil;
+ SetLength(fTileTableSlots,fData.TileMapResolution*fData.TileMapResolution);
+ for Index:=0 to length(fTileTableSlots)-1 do begin
+  fTileTableSlots[Index]:=-1;
+ end;
+ fCountTableSlots:=0;
+ fStagingBytes:=nil;
+ fCountStagingBytes:=0;
+ fStagingBuffer:=nil;
+ fUploads:=nil;
+ fCountUploads:=0;
+ fReadbackKeys:=nil;
+ fCountReadbackKeys:=0;
+ fReadbackBuffer:=nil;
+ fCapacityBlockAddresses:=0;
+ fPageBlockAddressBuffer:=nil;
+ fColorPageBlockAddressBuffer:=nil;
+
+ // The info of the grid, the directory (one address per tile, zero for none) and the address tables of the blocks
+ FillChar(fInfo,SizeOf(TInfo),#0);
+ fInfo.ColumnResolution:=fData.ColumnResolution;
+ fInfo.CountLevels:=fData.CountLevels;
+ fInfo.PagesPerTileAxis:=fData.PagesPerTileAxis;
+ fInfo.PageLayers:=fData.PageLayers;
+ fInfo.TileMapResolution:=fData.TileMapResolution;
+ fInfo.EntriesPerTile:=fData.EntriesPerTile;
+ fInfo.BandSample:=fData.BandSample;
+ fInfo.HeightMapResolution:=fPlanet.fHeightMapResolution;
+ fInfo.BlendMapResolution:=fPlanet.fBlendMapResolution;
+ fInfo.BottomRadius:=fData.BottomRadius;
+ fInfo.TopRadius:=fData.TopRadius;
+ fInfo.LevelHeight:=fData.LevelHeight;
+ fInfo.Band:=fData.Band;
+ fInfoBuffer:=CreateDeviceBuffer(SizeOf(TInfo),'TpvScene3DPlanet.TVolumeUpdate.fInfoBuffer');
+ fDirectoryBuffer:=CreateDeviceBuffer(TVkDeviceSize(length(fTileTableSlots))*SizeOf(TVkDeviceAddress),
+                                      'TpvScene3DPlanet.TVolumeUpdate.fDirectoryBuffer');
+ fInfo.Directory:=fDirectoryBuffer.DeviceAddress;
+ EnsureBlockAddressCapacity((fData.MaximumPages div TpvScene3DPlanetVolumeData.SlotsPerBlock)+1);
+
+ // The directory starts empty, which the first upload writes, together with every table the CPU side has already
+ fInfoChanged:=true;
+ fUploadAllTables:=true;
+ fCountInitializations:=0;
+ fInitializationsOffset:=0;
+
+ // The initialization pass: the height map the surface is made of, and the blend map
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_volume_init_comp.spv');
+ try
+  fInitializationShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fInitializationShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fInitializationShaderModule');
+ fInitializationShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,
+                                                                 fInitializationShaderModule,'main');
+
+ fInitializationDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fVulkanDevice);
+ fInitializationDescriptorSetLayout.AddBinding(0,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),1,
+                                               TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+ fInitializationDescriptorSetLayout.AddBinding(1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),1,
+                                               TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+ fInitializationDescriptorSetLayout.Initialize;
+
+ fInitializationPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fInitializationPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                                    0,SizeOf(TInitializationPushConstants));
+ fInitializationPipelineLayout.AddDescriptorSetLayout(fInitializationDescriptorSetLayout);
+ fInitializationPipelineLayout.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fInitializationPipelineLayout.Handle,VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fInitializationPipelineLayout');
+
+ fInitializationDescriptorPool:=TpvVulkanDescriptorPool.Create(fVulkanDevice,TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),1);
+ fInitializationDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),2);
+ fInitializationDescriptorPool.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fInitializationDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fInitializationDescriptorPool');
+
+ // The same height map the vertices of the surface come from
+ if fPlanet.fUseHeightMapSmoothing and assigned(fPlanet.fData.fHeightMapSmoothedImage) then begin
+  HeightMapImageView:=fPlanet.fData.fHeightMapSmoothedImage.VulkanImageView.Handle;
+ end else begin
+  HeightMapImageView:=fPlanet.fData.fHeightMapImage.VulkanImageView.Handle;
+ end;
+ fInitializationDescriptorSet:=TpvVulkanDescriptorSet.Create(fInitializationDescriptorPool,
+                                                             fInitializationDescriptorSetLayout);
+ fInitializationDescriptorSet.WriteToDescriptorSet(0,
+                                                   0,
+                                                   1,
+                                                   TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+                                                   [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                  HeightMapImageView,
+                                                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                                   [],
+                                                   [],
+                                                   false);
+ fInitializationDescriptorSet.WriteToDescriptorSet(1,
+                                                   0,
+                                                   1,
+                                                   TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+                                                   [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                  fPlanet.fData.fBlendMapImage.VulkanArrayImageView.Handle,
+                                                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                                   [],
+                                                   [],
+                                                   false);
+ fInitializationDescriptorSet.Flush;
+
+ fInitializationPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                          pvApplication.VulkanPipelineCache,
+                                                          TVkPipelineCreateFlags(0),
+                                                          fInitializationShaderStage,
+                                                          fInitializationPipelineLayout,
+                                                          nil,
+                                                          0);
+
+end;
+
+// Frees every buffer, the initialization pass and the stroke passes
+destructor TpvScene3DPlanet.TVolumeUpdate.Destroy;
+var Index:TpvSizeInt;
+    StrokePipeline:TStrokePipeline;
+begin
+ for StrokePipeline:=Low(TStrokePipeline) to High(TStrokePipeline) do begin
+  FreeAndNil(fStrokePipelines[StrokePipeline]);
+  FreeAndNil(fStrokeShaderStages[StrokePipeline]);
+  FreeAndNil(fStrokeShaderModules[StrokePipeline]);
+ end;
+ FreeAndNil(fStrokeDescriptorSet);
+ FreeAndNil(fStrokeDescriptorPool);
+ FreeAndNil(fStrokePipelineLayout);
+ FreeAndNil(fStrokeDescriptorSetLayout);
+ FreeAndNil(fScratchBuffer);
+ FreeAndNil(fWallCellsBuffer);
+ FreeAndNil(fSnapshotBuffer);
+ FreeAndNil(fOldSnapshotBuffer);
+ FreeAndNil(fSnapshotMapBuffer);
+ FreeAndNil(fFlattenTableBuffer);
+ FreeAndNil(fJournalBuffer);
+ FreeAndNil(fInitializationPipeline);
+ FreeAndNil(fInitializationDescriptorSet);
+ FreeAndNil(fInitializationDescriptorPool);
+ FreeAndNil(fInitializationPipelineLayout);
+ FreeAndNil(fInitializationDescriptorSetLayout);
+ FreeAndNil(fInitializationShaderStage);
+ FreeAndNil(fInitializationShaderModule);
+ for Index:=0 to length(fPageBlocks)-1 do begin
+  FreeAndNil(fPageBlocks[Index]);
+ end;
+ for Index:=0 to length(fColorPageBlocks)-1 do begin
+  FreeAndNil(fColorPageBlocks[Index]);
+ end;
+ for Index:=0 to length(fTableBlocks)-1 do begin
+  FreeAndNil(fTableBlocks[Index]);
+ end;
+ fPageBlocks:=nil;
+ fColorPageBlocks:=nil;
+ fTableBlocks:=nil;
+ FreeAndNil(fPageBlockAddressBuffer);
+ FreeAndNil(fColorPageBlockAddressBuffer);
+ FreeAndNil(fDirectoryBuffer);
+ FreeAndNil(fInfoBuffer);
+ FreeAndNil(fStagingBuffer);
+ FreeAndNil(fReadbackBuffer);
+ inherited Destroy;
+end;
+
+// A device local storage buffer with a device address
+function TpvScene3DPlanet.TVolumeUpdate.CreateDeviceBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
+begin
+ result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                aSize,
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                fPlanet.fGlobalBufferSharingMode,
+                                fPlanet.fGlobalBufferQueueFamilyIndices,
+                                0,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                0,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                0,
+                                0,
+                                0,
+                                0,
+                                [],
+                                0,
+                                pvAllocationGroupIDScene3DPlanetStatic,
+                                aName);
+ fVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_BUFFER,aName);
+end;
+
+// A host visible, persistently mapped buffer
+function TpvScene3DPlanet.TVolumeUpdate.CreateHostBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
+begin
+ result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                aSize,
+                                aUsage,
+                                fPlanet.fGlobalBufferSharingMode,
+                                fPlanet.fGlobalBufferQueueFamilyIndices,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                0,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                0,
+                                0,
+                                0,
+                                0,
+                                [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                0,
+                                pvAllocationGroupIDScene3DPlanetStatic,
+                                aName);
+ fVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_BUFFER,aName);
+end;
+
+// Appends bytes to what this frame stages, aligned to 16 bytes; their offset
+function TpvScene3DPlanet.TVolumeUpdate.Stage(const aData;const aSize:TpvSizeInt):TpvSizeInt;
+begin
+ result:=(fCountStagingBytes+15) and not TpvSizeInt(15);
+ if length(fStagingBytes)<(result+aSize) then begin
+  SetLength(fStagingBytes,((result+aSize)*2)+16);
+ end;
+ if aSize>0 then begin
+  Move(aData,fStagingBytes[result],aSize);
+ end;
+ fCountStagingBytes:=result+aSize;
+end;
+
+// Stages bytes and notes their copy into a buffer at an offset
+procedure TpvScene3DPlanet.TVolumeUpdate.AddUpload(const aBuffer:TpvVulkanBuffer;const aDestinationOffset:TVkDeviceSize;const aData;const aSize:TpvSizeInt);
+var Index:TpvSizeInt;
+    Upload,Candidate:PUpload;
+    Offset:TpvSizeInt;
+    BufferCopy:PVkBufferCopy;
+begin
+ Offset:=Stage(aData,aSize);
+ Upload:=nil;
+ for Index:=0 to fCountUploads-1 do begin
+  Candidate:=@fUploads[Index];
+  if Candidate^.Buffer=aBuffer then begin
+   Upload:=Candidate;
+   break;
+  end;
+ end;
+ if not assigned(Upload) then begin
+  if length(fUploads)<=fCountUploads then begin
+   SetLength(fUploads,(fCountUploads*2)+16);
+  end;
+  Upload:=@fUploads[fCountUploads];
+  inc(fCountUploads);
+  Upload^.Buffer:=aBuffer;
+  Upload^.CountCopies:=0;
+ end;
+ if length(Upload^.Copies)<=Upload^.CountCopies then begin
+  SetLength(Upload^.Copies,(Upload^.CountCopies*2)+16);
+ end;
+ BufferCopy:=@Upload^.Copies[Upload^.CountCopies];
+ BufferCopy^.srcOffset:=Offset;
+ BufferCopy^.dstOffset:=aDestinationOffset;
+ BufferCopy^.size:=aSize;
+ inc(Upload^.CountCopies);
+end;
+
+// Address tables for at least aCountBlocks blocks of each pool; a larger one takes over the addresses it had
+procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlockAddressCapacity(const aCountBlocks:TpvSizeInt);
+var Index:TpvSizeInt;
+    Address:TVkDeviceAddress;
+begin
+ if aCountBlocks<=fCapacityBlockAddresses then begin
+  exit;
+ end;
+ fCapacityBlockAddresses:=Max(aCountBlocks,fCapacityBlockAddresses*2);
+ FreeAndNil(fPageBlockAddressBuffer);
+ FreeAndNil(fColorPageBlockAddressBuffer);
+ fPageBlockAddressBuffer:=CreateDeviceBuffer(TVkDeviceSize(fCapacityBlockAddresses)*SizeOf(TVkDeviceAddress),
+                                             'TpvScene3DPlanet.TVolumeUpdate.fPageBlockAddressBuffer');
+ fColorPageBlockAddressBuffer:=CreateDeviceBuffer(TVkDeviceSize(fCapacityBlockAddresses)*SizeOf(TVkDeviceAddress),
+                                                  'TpvScene3DPlanet.TVolumeUpdate.fColorPageBlockAddressBuffer');
+ fInfo.PageBlocks:=fPageBlockAddressBuffer.DeviceAddress;
+ fInfo.ColorPageBlocks:=fColorPageBlockAddressBuffer.DeviceAddress;
+ fInfoChanged:=true;
+ for Index:=0 to length(fPageBlocks)-1 do begin
+  Address:=fPageBlocks[Index].DeviceAddress;
+  AddUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+ end;
+ for Index:=0 to length(fColorPageBlocks)-1 do begin
+  Address:=fColorPageBlocks[Index].DeviceAddress;
+  AddUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
+            Address,SizeOf(TVkDeviceAddress));
+ end;
+end;
+
+// Blocks for every block the pools of the CPU side have, with their addresses in the address tables
+procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlocks;
+var Address:TVkDeviceAddress;
+    Index,First:TpvSizeInt;
+    Block:TpvVulkanBuffer;
+begin
+ EnsureBlockAddressCapacity(Max(fData.PagePool.CountBlocks,fData.ColorPagePool.CountBlocks));
+
+ // The page blocks, the count known beforehand
+ First:=length(fPageBlocks);
+ if First<fData.PagePool.CountBlocks then begin
+  SetLength(fPageBlocks,fData.PagePool.CountBlocks);
+  for Index:=First to fData.PagePool.CountBlocks-1 do begin
+   Block:=CreateDeviceBuffer(TVkDeviceSize(TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TPage),
+                             'TpvScene3DPlanet.TVolumeUpdate.fPageBlocks['+IntToStr(Index)+']');
+   fPageBlocks[Index]:=Block;
+   Address:=Block.DeviceAddress;
+   AddUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+  end;
+ end;
+
+ // The color page blocks likewise
+ First:=length(fColorPageBlocks);
+ if First<fData.ColorPagePool.CountBlocks then begin
+  SetLength(fColorPageBlocks,fData.ColorPagePool.CountBlocks);
+  for Index:=First to fData.ColorPagePool.CountBlocks-1 do begin
+   Block:=CreateDeviceBuffer(TVkDeviceSize(TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TColorPage),
+                             'TpvScene3DPlanet.TVolumeUpdate.fColorPageBlocks['+IntToStr(Index)+']');
+   fColorPageBlocks[Index]:=Block;
+   Address:=Block.DeviceAddress;
+   AddUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
+             Address,SizeOf(TVkDeviceAddress));
+  end;
+ end;
+end;
+
+// The offset of a table in its table block
+function TpvScene3DPlanet.TVolumeUpdate.TableBlockOffset(const aSlot:TpvSizeInt):TVkDeviceSize;
+begin
+ result:=TVkDeviceSize(aSlot mod TablesPerBlock)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+end;
+
+// The device address of a table
+function TpvScene3DPlanet.TVolumeUpdate.TableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
+begin
+ result:=fTableBlocks[aSlot div TablesPerBlock].DeviceAddress+TableBlockOffset(aSlot);
+end;
+
+// The device address of a page by its slot
+function TpvScene3DPlanet.TVolumeUpdate.PageAddress(const aSlot:TpvUInt32):TVkDeviceAddress;
+begin
+ result:=fPageBlocks[aSlot div TpvScene3DPlanetVolumeData.SlotsPerBlock].DeviceAddress+
+         (TVkDeviceAddress(aSlot mod TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TPage));
+end;
+
+// Gives a tile its table on the GPU where it has none, uploads all of its entries and its directory entry
+procedure TpvScene3DPlanet.TVolumeUpdate.UploadTile(const aTileIndex:TpvInt32);
+type TEntryWords=array of TpvUInt32;
+var Table:TpvScene3DPlanetVolumeData.PTileTable;
+    Slot,Index,First:TpvSizeInt;
+    Address:TVkDeviceAddress;
+    Words:TEntryWords;
+begin
+ Table:=fData.GetTileTableByIndex(aTileIndex);
+ if not assigned(Table) then begin
+  exit;
+ end;
+
+ // The slot, with a new table block where the last one is full
+ Slot:=fTileTableSlots[aTileIndex];
+ if Slot<0 then begin
+  Slot:=fCountTableSlots;
+  inc(fCountTableSlots);
+  fTileTableSlots[aTileIndex]:=Slot;
+  // The table blocks up to the one of this slot, the count known beforehand
+  First:=length(fTableBlocks);
+  if First<=(Slot div TablesPerBlock) then begin
+   SetLength(fTableBlocks,(Slot div TablesPerBlock)+1);
+   for Index:=First to length(fTableBlocks)-1 do begin
+    fTableBlocks[Index]:=CreateDeviceBuffer(TVkDeviceSize(TablesPerBlock)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32),
+                                            'TpvScene3DPlanet.TVolumeUpdate.fTableBlocks['+IntToStr(Index)+']');
+   end;
+  end;
+  Address:=TableAddress(Slot);
+  AddUpload(fDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+ end;
+
+ // All entries, without the flags of the CPU side
+ Words:=nil;
+ SetLength(Words,fData.EntriesPerTile);
+ for Index:=0 to fData.EntriesPerTile-1 do begin
+  Words[Index]:=Table^.Entries[Index] and not TpvScene3DPlanetVolumeData.EntryFlagsMask;
+ end;
+ AddUpload(fTableBlocks[Slot div TablesPerBlock],TableBlockOffset(Slot),Words[0],
+           fData.EntriesPerTile*SizeOf(TpvUInt32));
+end;
+
+// Forgets the tables after the data was cleared: every directory entry zero again
+procedure TpvScene3DPlanet.TVolumeUpdate.ResetTables;
+type TAddresses=array of TVkDeviceAddress;
+var Index:TpvSizeInt;
+    Zeros:TAddresses;
+begin
+ for Index:=0 to length(fTileTableSlots)-1 do begin
+  fTileTableSlots[Index]:=-1;
+ end;
+ fCountTableSlots:=0;
+ Zeros:=nil;
+ SetLength(Zeros,length(fTileTableSlots));
+ FillChar(Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress),#0);
+ AddUpload(fDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+end;
+
+// Gathers what the GPU needs this frame from the CPU side, before the update command buffer is recorded: blocks for
+// new pool blocks, tables for new tiles, the changed entries, the data of pages the CPU changed, and the pages the
+// GPU is to initialize; then fills the staging buffer, which may be replaced as it grows
+procedure TpvScene3DPlanet.TVolumeUpdate.Prepare;
+var Tiles:TpvScene3DPlanetVolumeData.TTileIndices;
+    Pages:TpvScene3DPlanetVolumeData.TDirtyPages;
+    Initializations:TpvScene3DPlanetVolumeData.TGPUInitializations;
+    Index,TileIndex:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Slot:TpvSizeInt;
+    Page:TpvScene3DPlanetVolumeData.TPage;
+    Item:TInitializationItem;
+    Entry,Key,PageSlot:TpvUInt32;
+    MappedPointer:Pointer;
+    Uploaded:Boolean;
+    Gap,Other,EntryIndex:TpvSizeInt;
+    DirtyPage:TpvScene3DPlanetVolumeData.PDirtyPage;
+    GPUInitialization:TpvScene3DPlanetVolumeData.PGPUInitialization;
+begin
+ fCountInitializations:=0;
+
+ // A cleared volume starts over with empty tables
+ if fClearCount<>fData.ClearCount then begin
+  fClearCount:=fData.ClearCount;
+  ResetTables;
+ end;
+
+ EnsureBlocks;
+
+ // At first every table the CPU side has, a zeroed directory under it
+ if fUploadAllTables then begin
+  fUploadAllTables:=false;
+  ResetTables;
+  for TileIndex:=0 to (fData.TileMapResolution*fData.TileMapResolution)-1 do begin
+   if assigned(fData.GetTileTableByIndex(TileIndex)) then begin
+    UploadTile(TileIndex);
+   end;
+  end;
+ end;
+
+ // The tables of new tiles, whole
+ fData.TakeDirtyTiles(Tiles);
+ for Index:=0 to length(Tiles)-1 do begin
+  UploadTile(Tiles[Index]);
+ end;
+
+ // The changed entries, and the data of pages the CPU changed
+ fData.TakeDirtyPages(Pages);
+ for Index:=0 to length(Pages)-1 do begin
+  DirtyPage:=@Pages[Index];
+  fData.KeyToPage(DirtyPage^.Key,PageX,PageY,PageZ);
+  TileIndex:=((PageY div fData.PagesPerTileAxis)*fData.TileMapResolution)+(PageX div fData.PagesPerTileAxis);
+  Slot:=fTileTableSlots[TileIndex];
+  if Slot<0 then begin
+   UploadTile(TileIndex);
+   Slot:=fTileTableSlots[TileIndex];
+  end;
+  if Slot>=0 then begin
+   Entry:=DirtyPage^.Entry;
+   EntryIndex:=(((PageZ*fData.PagesPerTileAxis)+(PageY mod fData.PagesPerTileAxis))*fData.PagesPerTileAxis)+
+               (PageX mod fData.PagesPerTileAxis);
+   AddUpload(fTableBlocks[Slot div TablesPerBlock],
+             TableBlockOffset(Slot)+(TVkDeviceSize(EntryIndex)*SizeOf(TpvUInt32)),
+             Entry,
+             SizeOf(TpvUInt32));
+  end;
+  if DirtyPage^.WithData then begin
+   PageSlot:=DirtyPage^.Entry-TpvScene3DPlanetVolumeData.EntryFirstPage;
+   Page:=fData.GetSlotPage(PageSlot)^;
+   AddUpload(fPageBlocks[PageSlot div TpvScene3DPlanetVolumeData.SlotsPerBlock],
+             TVkDeviceSize(PageSlot mod TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TPage),
+             Page,
+             SizeOf(TpvScene3DPlanetVolumeData.TPage));
+  end;
+ end;
+
+ // The pages the GPU initializes itself, read by the pass straight from the staging buffer, and read back afterwards
+ fData.TakeGPUInitializations(Initializations);
+ fCountInitializations:=length(Initializations);
+ if fCountInitializations>0 then begin
+  for Index:=0 to fCountInitializations-1 do begin
+   GPUInitialization:=@Initializations[Index];
+   Item.Slot:=GPUInitialization^.Slot;
+   Item.Key:=GPUInitialization^.Key;
+   Item.Previous:=GPUInitialization^.Previous;
+   Item.Unused0:=0;
+   if Index=0 then begin
+    fInitializationsOffset:=Stage(Item,SizeOf(TInitializationItem));
+   end else begin
+    Stage(Item,SizeOf(TInitializationItem));
+   end;
+   AddReadback(GPUInitialization^.Key);
+  end;
+ end;
+
+ // The info last, as the addresses above may have changed it
+ if fInfoChanged then begin
+  fInfoChanged:=false;
+  AddUpload(fInfoBuffer,0,fInfo,SizeOf(TInfo));
+ end;
+
+ // The pages to read back, each once, sorted (shell sort), and a readback buffer large enough for them
+ if fCountReadbackKeys>1 then begin
+  Gap:=1;
+  while Gap<(fCountReadbackKeys div 3) do begin
+   Gap:=(Gap*3)+1;
+  end;
+  while Gap>=1 do begin
+   for Index:=Gap to fCountReadbackKeys-1 do begin
+    Key:=fReadbackKeys[Index];
+    Other:=Index;
+    while (Other>=Gap) and (fReadbackKeys[Other-Gap]>Key) do begin
+     fReadbackKeys[Other]:=fReadbackKeys[Other-Gap];
+     dec(Other,Gap);
+    end;
+    fReadbackKeys[Other]:=Key;
+   end;
+   Gap:=Gap div 3;
+  end;
+  Other:=1;
+  for Index:=1 to fCountReadbackKeys-1 do begin
+   if fReadbackKeys[Index]<>fReadbackKeys[Other-1] then begin
+    fReadbackKeys[Other]:=fReadbackKeys[Index];
+    inc(Other);
+   end;
+  end;
+  fCountReadbackKeys:=Other;
+ end;
+ if (fCountReadbackKeys>0) and
+    ((not assigned(fReadbackBuffer)) or
+     (fReadbackBuffer.Size<(TVkDeviceSize(fCountReadbackKeys)*SizeOf(TpvScene3DPlanetVolumeData.TPage)))) then begin
+  FreeAndNil(fReadbackBuffer);
+  fReadbackBuffer:=CreateHostBuffer(TVkDeviceSize(fCountReadbackKeys)*2*SizeOf(TpvScene3DPlanetVolumeData.TPage),
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                    'TpvScene3DPlanet.TVolumeUpdate.fReadbackBuffer');
+ end;
+
+ // The staging buffer, as large as needed
+ if fCountStagingBytes>0 then begin
+  if (not assigned(fStagingBuffer)) or (fStagingBuffer.Size<TVkDeviceSize(fCountStagingBytes)) then begin
+   FreeAndNil(fStagingBuffer);
+   fStagingBuffer:=CreateHostBuffer(Max(TpvInt64(fCountStagingBytes)*2,TpvInt64(1) shl 20),
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                    'TpvScene3DPlanet.TVolumeUpdate.fStagingBuffer');
+  end;
+  MappedPointer:=fStagingBuffer.Memory.MapMemory;
+  Uploaded:=assigned(MappedPointer);
+  if Uploaded then begin
+   try
+    Move(fStagingBytes[0],MappedPointer^,fCountStagingBytes);
+    fStagingBuffer.Flush(MappedPointer,0,fCountStagingBytes);
+   finally
+    fStagingBuffer.Memory.UnmapMemory;
+   end;
+  end else begin
+   raise EpvScene3DPlanet.Create('Planet volume staging buffer cannot be mapped');
+  end;
+ end;
+
+end;
+
+// Records the copies of what Prepare staged, then the initialization of the new pages, each with the barrier the
+// next step needs
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordUploadAndInitialization(const aCommandBuffer:TpvVulkanCommandBuffer);
+var Index:TpvSizeInt;
+    MemoryBarrier:TVkMemoryBarrier;
+    PushConstants:TInitializationPushConstants;
+    Upload:PUpload;
+begin
+ if fCountUploads>0 then begin
+  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeUpload',[0.5,0.25,0.0,1.0]);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    1,@MemoryBarrier,
+                                    0,nil,
+                                    0,nil);
+  for Index:=0 to fCountUploads-1 do begin
+   Upload:=@fUploads[Index];
+   aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies,@Upload^.Copies[0]);
+  end;
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,
+                                    1,@MemoryBarrier,
+                                    0,nil,
+                                    0,nil);
+  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+ end;
+
+ if fCountInitializations>0 then begin
+  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeInitialization',[0.5,0.25,0.0,1.0]);
+  PushConstants.Info:=fInfoBuffer.DeviceAddress;
+  PushConstants.Initializations:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fInitializationsOffset);
+  PushConstants.Count:=fCountInitializations;
+  PushConstants.Unused0:=0;
+  PushConstants.Unused1:=0;
+  PushConstants.Unused2:=0;
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fInitializationPipeline.Handle);
+  aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fInitializationPipelineLayout.Handle,
+                                       0,1,@fInitializationDescriptorSet.Handle,0,nil);
+  aCommandBuffer.CmdPushConstants(fInitializationPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TInitializationPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(fCountInitializations,1,1);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,
+                                    1,@MemoryBarrier,
+                                    0,nil,
+                                    0,nil);
+  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+ end;
+end;
+
+// Notes a page to read back into the CPU side at the end of this frame; Prepare drops the doubles
+procedure TpvScene3DPlanet.TVolumeUpdate.AddReadback(const aKey:TpvUInt32);
+begin
+ if length(fReadbackKeys)<=fCountReadbackKeys then begin
+  SetLength(fReadbackKeys,(fCountReadbackKeys*2)+16);
+ end;
+ fReadbackKeys[fCountReadbackKeys]:=aKey;
+ inc(fCountReadbackKeys);
+end;
+
+// Records the copies of the pages to read back into the readback buffer, which must have been made large enough
+// before the update command buffer was begun (see Prepare, which also grows it)
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordReadback(const aCommandBuffer:TpvVulkanCommandBuffer);
+type TPageCopies=array of TVkBufferCopy;
+var Index,BlockIndex,CountCopies:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Entry:TpvUInt32;
+    Copies:TPageCopies;
+    MemoryBarrier:TVkMemoryBarrier;
+    BufferCopy:PVkBufferCopy;
+begin
+ if (fCountReadbackKeys=0) or not assigned(fReadbackBuffer) then begin
+  exit;
+ end;
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeReadback',[0.5,0.25,0.0,1.0]);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,
+                                   1,@MemoryBarrier,
+                                   0,nil,
+                                   0,nil);
+ // One copy command per page block, with a region per page in it
+ for BlockIndex:=0 to length(fPageBlocks)-1 do begin
+  Copies:=nil;
+  CountCopies:=0;
+  for Index:=0 to fCountReadbackKeys-1 do begin
+   fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
+   Entry:=fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask;
+   if (Entry>=TpvScene3DPlanetVolumeData.EntryFirstPage) and
+      (TpvSizeInt((Entry-TpvScene3DPlanetVolumeData.EntryFirstPage) div TpvScene3DPlanetVolumeData.SlotsPerBlock)=BlockIndex) then begin
+    if length(Copies)<=CountCopies then begin
+     SetLength(Copies,(CountCopies*2)+16);
+    end;
+    BufferCopy:=@Copies[CountCopies];
+    BufferCopy^.srcOffset:=TVkDeviceSize((Entry-TpvScene3DPlanetVolumeData.EntryFirstPage) mod TpvScene3DPlanetVolumeData.SlotsPerBlock)*
+                           SizeOf(TpvScene3DPlanetVolumeData.TPage);
+    BufferCopy^.dstOffset:=TVkDeviceSize(Index)*SizeOf(TpvScene3DPlanetVolumeData.TPage);
+    BufferCopy^.size:=SizeOf(TpvScene3DPlanetVolumeData.TPage);
+    inc(CountCopies);
+   end;
+  end;
+  if CountCopies>0 then begin
+   aCommandBuffer.CmdCopyBuffer(fPageBlocks[BlockIndex].Handle,fReadbackBuffer.Handle,CountCopies,@Copies[0]);
+  end;
+ end;
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,
+                                   1,@MemoryBarrier,
+                                   0,nil,
+                                   0,nil);
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+end;
+
+// The descriptor set and the pipelines of the stroke passes, made with the first stroke
+procedure TpvScene3DPlanet.TVolumeUpdate.CreateStrokePasses;
+type TShaderNames=array[TStrokePipeline] of TpvUTF8String;
+     TBrushLevels=array[0..3] of TpvSizeInt;
+     TBrushImageInfos=array[0..3] of TVkDescriptorImageInfo;
+const ShaderNames:TShaderNames=('planet_volume_stroke_pages_comp.spv',
+                                'planet_volume_stroke_columns_comp.spv',
+                                'planet_volume_wall_cells_comp.spv',
+                                'planet_volume_normals_comp.spv',
+                                'planet_volume_undo_comp.spv');
+      BrushLevels:TBrushLevels=(0,5,10,15);
+var StrokePipeline:TStrokePipeline;
+    Stream:TStream;
+    HeightMapImageView:TVkImageView;
+    BrushImageInfos:TBrushImageInfos;
+    Index:TpvSizeInt;
+begin
+ if assigned(fStrokePipelineLayout) then begin
+  exit;
+ end;
+
+ // The bindings: the height map the surface is made of, the mask map, the four smoothing levels of the brush shapes
+ fStrokeDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fVulkanDevice);
+ fStrokeDescriptorSetLayout.AddBinding(0,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),1,
+                                       TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+ fStrokeDescriptorSetLayout.AddBinding(1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1,
+                                       TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+ fStrokeDescriptorSetLayout.AddBinding(2,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),4,
+                                       TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+ fStrokeDescriptorSetLayout.Initialize;
+
+ fStrokePipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fStrokePipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                            0,SizeOf(TPagesPushConstants));
+ fStrokePipelineLayout.AddDescriptorSetLayout(fStrokeDescriptorSetLayout);
+ fStrokePipelineLayout.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fStrokePipelineLayout.Handle,VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fStrokePipelineLayout');
+
+ fStrokeDescriptorPool:=TpvVulkanDescriptorPool.Create(fVulkanDevice,TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),1);
+ fStrokeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),5);
+ fStrokeDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1);
+ fStrokeDescriptorPool.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fStrokeDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fStrokeDescriptorPool');
+
+ if fPlanet.fUseHeightMapSmoothing and assigned(fPlanet.fData.fHeightMapSmoothedImage) then begin
+  HeightMapImageView:=fPlanet.fData.fHeightMapSmoothedImage.VulkanImageView.Handle;
+ end else begin
+  HeightMapImageView:=fPlanet.fData.fHeightMapImage.VulkanImageView.Handle;
+ end;
+ for Index:=0 to 3 do begin
+  BrushImageInfos[Index]:=TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                        fPlanet.fBrushesTextures[BrushLevels[Index]].ImageView.Handle,
+                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+ end;
+ fStrokeDescriptorSet:=TpvVulkanDescriptorSet.Create(fStrokeDescriptorPool,fStrokeDescriptorSetLayout);
+ fStrokeDescriptorSet.WriteToDescriptorSet(0,0,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+                                           [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,HeightMapImageView,
+                                                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                           [],[],false);
+ fStrokeDescriptorSet.WriteToDescriptorSet(1,0,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                           [TVkDescriptorImageInfo.Create(TpvScene3D(fPlanet.fScene3D).GeneralNearestSampler.Handle,
+                                                                          fPlanet.fData.fMaskMapImage.VulkanImageView.Handle,
+                                                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                           [],[],false);
+ fStrokeDescriptorSet.WriteToDescriptorSet(2,0,4,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+                                           BrushImageInfos,
+                                           [],[],false);
+ fStrokeDescriptorSet.Flush;
+
+ // The pipelines
+ for StrokePipeline:=Low(TStrokePipeline) to High(TStrokePipeline) do begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(ShaderNames[StrokePipeline]);
+  try
+   fStrokeShaderModules[StrokePipeline]:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  fVulkanDevice.DebugUtils.SetObjectName(fStrokeShaderModules[StrokePipeline].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                         'TpvScene3DPlanet.TVolumeUpdate.'+ShaderNames[StrokePipeline]);
+  fStrokeShaderStages[StrokePipeline]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,
+                                                                           fStrokeShaderModules[StrokePipeline],'main');
+  fStrokePipelines[StrokePipeline]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                                    pvApplication.VulkanPipelineCache,
+                                                                    TVkPipelineCreateFlags(0),
+                                                                    fStrokeShaderStages[StrokePipeline],
+                                                                    fStrokePipelineLayout,
+                                                                    nil,
+                                                                    0);
+ end;
+
+end;
+
+// Makes a device buffer at least aSize large, keeping it where it is large enough; true where it was made anew
+function TpvScene3DPlanet.TVolumeUpdate.GrowDeviceBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String):Boolean;
+begin
+ result:=(not assigned(aBuffer)) or (aBuffer.Size<aSize);
+ if result then begin
+  FreeAndNil(aBuffer);
+  aBuffer:=CreateDeviceBuffer(Max(TpvInt64(aSize)*2,TpvInt64(65536)),aName);
+ end;
+end;
+
+// Begins a batch of strokes: nothing staged, nothing listed
+procedure TpvScene3DPlanet.TVolumeUpdate.BeginBatch;
+begin
+ fCountStagingBytes:=0;
+ fCountUploads:=0;
+ fCountBatchStrokes:=0;
+ fCountTouchedKeys:=0;
+ fCountNormalsPages:=0;
+ fCountUndoItems:=0;
+ fClearFlattenTable:=false;
+ fCountJournalPages:=0;
+end;
+
+// Adds a stroke with its plan to the batch: its record, its pages (with their snapshot indices for a smoothing) and
+// its columns into the staging bytes
+procedure TpvScene3DPlanet.TVolumeUpdate.AddStroke(const aStroke:TpvScene3DPlanetVolumeStroke;const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan);
+var Stroke:TStroke;
+    BatchStroke:PBatchStroke;
+    Index,OldLength,FillIndex:TpvSizeInt;
+    Item:TPageListItem;
+    Columns:TColumnListItems;
+    Column:PColumnListItem;
+    Restart:Boolean;
+    PlanPage:TpvScene3DPlanetVolumeStrokes.PPlanPage;
+    PlanColumn:TpvScene3DPlanetVolumeStrokes.PColumn;
+begin
+ if not assigned(fStrokePipelineLayout) then begin
+  CreateStrokePasses;
+ end;
+
+ // A new press of a smoothing forgets the snapshots of the last one
+ Restart:=(aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) and
+          ((aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagRestart)<>0);
+ if Restart then begin
+  for Index:=0 to length(fSnapshotIndices)-1 do begin
+   fSnapshotIndices[Index]:=-1;
+  end;
+  fCountSnapshots:=0;
+  fClearSnapshotMap:=true;
+ end;
+
+ // The record
+ FillChar(Stroke,SizeOf(TStroke),#0);
+ Stroke.PositionRadius:=TpvVector4.InlineableCreate(aStroke.Position.x,aStroke.Position.y,aStroke.Position.z,aStroke.Radius);
+ Stroke.PreviousInner:=TpvVector4.InlineableCreate(aStroke.PreviousPosition.x,aStroke.PreviousPosition.y,aStroke.PreviousPosition.z,aStroke.Inner);
+ Stroke.NormalValue:=TpvVector4.InlineableCreate(aStroke.Normal.x,aStroke.Normal.y,aStroke.Normal.z,aStroke.Value);
+ Stroke.AmountStartOppositePlate:=TpvVector4.InlineableCreate(aStroke.Amount,aStroke.Start,aStroke.Opposite,aStroke.Plate);
+ Stroke.ShapeX:=TpvVector4.InlineableCreate(aPlan.Frame.AxisX.x,aPlan.Frame.AxisX.y,aPlan.Frame.AxisX.z,aStroke.ShapeSoft);
+ Stroke.ShapeY:=TpvVector4.InlineableCreate(aPlan.Frame.AxisY.x,aPlan.Frame.AxisY.y,aPlan.Frame.AxisY.z,aPlan.ShapeReach);
+ Stroke.ShapeZ:=TpvVector4.InlineableCreate(aPlan.Frame.AxisZ.x,aPlan.Frame.AxisZ.y,aPlan.Frame.AxisZ.z,0.0);
+ Stroke.AxisX:=TpvVector4.InlineableCreate(aStroke.AxisX.x,aStroke.AxisX.y,aStroke.AxisX.z,0.0);
+ Stroke.AxisY:=TpvVector4.InlineableCreate(aStroke.AxisY.x,aStroke.AxisY.y,aStroke.AxisY.z,0.0);
+ Stroke.AxisZ:=TpvVector4.InlineableCreate(aStroke.AxisZ.x,aStroke.AxisZ.y,aStroke.AxisZ.z,0.0);
+ Stroke.FormSize:=TpvVector4.InlineableCreate(aStroke.FormSize.x,aStroke.FormSize.y,aStroke.FormSize.z,0.0);
+ Stroke.CenterReach:=TpvVector4.InlineableCreate(aPlan.HullCenter.x,aPlan.HullCenter.y,aPlan.HullCenter.z,aPlan.HullReach);
+ Stroke.KindFlagsMaskShape[0]:=TpvUInt32(Ord(aStroke.Kind));
+ Stroke.KindFlagsMaskShape[1]:=aStroke.Flags;
+ Stroke.KindFlagsMaskShape[2]:=aStroke.MaskBits;
+ Stroke.KindFlagsMaskShape[3]:=TpvUInt32(Max(aStroke.Shape,0));
+ Stroke.StrokeFormSteps[0]:=aStroke.StrokeID;
+ Stroke.StrokeFormSteps[1]:=TpvUInt32(Ord(aStroke.Form));
+ Stroke.StrokeFormSteps[2]:=TpvUInt32(Max(aStroke.FormSteps,0));
+ Stroke.SmoothBlur:=TpvVector4.InlineableCreate(aPlan.SmoothBlur.x,aPlan.SmoothBlur.y,aPlan.SmoothBlur.z,aPlan.SmoothBlur.w);
+
+ if length(fBatchStrokes)<=fCountBatchStrokes then begin
+  SetLength(fBatchStrokes,(fCountBatchStrokes*2)+16);
+ end;
+ BatchStroke:=@fBatchStrokes[fCountBatchStrokes];
+ inc(fCountBatchStrokes);
+ BatchStroke^.Kind:=aStroke.Kind;
+ BatchStroke^.StrokeOffset:=Stage(Stroke,SizeOf(TStroke));
+ BatchStroke^.WallCells:=aPlan.WallCells;
+ BatchStroke^.JournalID:=aStroke.JournalID;
+ BatchStroke^.CountPages:=aPlan.CountPages;
+ BatchStroke^.CountColumns:=aPlan.CountColumns;
+ BatchStroke^.Keys:=nil;
+ SetLength(BatchStroke^.Keys,aPlan.CountPages);
+
+ // The pages, with the snapshot of each page new to the press of a smoothing
+ BatchStroke^.PageListOffset:=-1;
+ for Index:=0 to aPlan.CountPages-1 do begin
+  PlanPage:=@aPlan.Pages[Index];
+  Item.Slot:=PlanPage^.Slot;
+  Item.Key:=PlanPage^.Key;
+  Item.Flags:=ord(PlanPage^.Untouched) and 1;
+  Item.SnapshotIndex:=TpvUInt32($ffffffff);
+  Item.ColumnMaskLow:=TpvUInt32(PlanPage^.ColumnMask and $ffffffff);
+  Item.ColumnMaskHigh:=TpvUInt32(PlanPage^.ColumnMask shr 32);
+  Item.Unused0:=0;
+  Item.Unused1:=0;
+  if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth then begin
+   if length(fSnapshotIndices)<=TpvSizeInt(Item.Slot) then begin
+    OldLength:=length(fSnapshotIndices);
+    SetLength(fSnapshotIndices,Max(TpvSizeInt(Item.Slot)+1,(OldLength*2)+16));
+    for FillIndex:=OldLength to length(fSnapshotIndices)-1 do begin
+     fSnapshotIndices[FillIndex]:=-1;
+    end;
+   end;
+   if fSnapshotIndices[Item.Slot]<0 then begin
+    fSnapshotIndices[Item.Slot]:=fCountSnapshots;
+    inc(fCountSnapshots);
+    Item.Flags:=Item.Flags or 2;
+   end;
+   Item.SnapshotIndex:=fSnapshotIndices[Item.Slot];
+  end;
+  if Index=0 then begin
+   BatchStroke^.PageListOffset:=Stage(Item,SizeOf(TPageListItem));
+  end else begin
+   Stage(Item,SizeOf(TPageListItem));
+  end;
+  BatchStroke^.Keys[Index]:=Item.Key;
+  if length(fTouchedKeys)<=fCountTouchedKeys then begin
+   SetLength(fTouchedKeys,(fCountTouchedKeys*2)+16);
+  end;
+  fTouchedKeys[fCountTouchedKeys]:=Item.Key;
+  inc(fCountTouchedKeys);
+ end;
+
+ // The columns, staged as one block, as each staging is aligned to 16 bytes and an item has only 8
+ BatchStroke^.ColumnListOffset:=-1;
+ if aPlan.CountColumns>0 then begin
+  Columns:=nil;
+  SetLength(Columns,aPlan.CountColumns);
+  for Index:=0 to aPlan.CountColumns-1 do begin
+   PlanColumn:=@aPlan.Columns[Index];
+   Column:=@Columns[Index];
+   Column^.ColumnX:=PlanColumn^.ColumnX;
+   Column^.ColumnY:=PlanColumn^.ColumnY;
+  end;
+  BatchStroke^.ColumnListOffset:=Stage(Columns[0],aPlan.CountColumns*SizeOf(TColumnListItem));
+ end;
+
+ if aStroke.JournalID<>0 then begin
+  inc(fCountJournalPages,aPlan.CountPages);
+ end;
+end;
+
+// Adds the undo of a journal to the batch: its entries merged per sample (the first before and the last after, as
+// the journal was written in order), a page made for every sample, the journal gone afterwards
+procedure TpvScene3DPlanet.TVolumeUpdate.AddUndo(const aJournalID:TpvUInt64);
+type TMergedEntries=array of TpvScene3DPlanetVolumeData.TJournalEntry;
+var Journal:TpvScene3DPlanetVolumeData.PJournal;
+    Table:TpvScene3DPlanetVolumeStrokes.TColumnTable;
+    Merged:TMergedEntries;
+    CountMerged,Index,Found:TpvSizeInt;
+    Entry:TpvScene3DPlanetVolumeData.PJournalEntry;
+    Number:TpvInt64;
+    PageX,PageY,PageZ:TpvInt32;
+    Item:TUndoItem;
+    MergedEntry:TpvScene3DPlanetVolumeData.PJournalEntry;
+begin
+ Journal:=fData.GetJournal(aJournalID);
+ if not assigned(Journal) then begin
+  exit;
+ end;
+ if not assigned(fStrokePipelineLayout) then begin
+  CreateStrokePasses;
+ end;
+
+ // The entries merged per sample
+ Merged:=nil;
+ SetLength(Merged,Journal^.CountEntries);
+ CountMerged:=0;
+ Table:=TpvScene3DPlanetVolumeStrokes.TColumnTable.Create;
+ try
+  for Index:=0 to Journal^.CountEntries-1 do begin
+   Entry:=@Journal^.Entries[Index];
+   Number:=(TpvInt64(Entry^.Key) shl 9) or Entry^.SampleIndex;
+   Found:=Table.Find(Number);
+   if Found<0 then begin
+    Merged[CountMerged]:=Entry^;
+    Table.Add(Number,CountMerged);
+    inc(CountMerged);
+   end else begin
+    Merged[Found].After:=Entry^.After;
+   end;
+  end;
+ finally
+  FreeAndNil(Table);
+ end;
+
+ // A page for every sample, and the entries for the GPU
+ for Index:=0 to CountMerged-1 do begin
+  MergedEntry:=@Merged[Index];
+  fData.KeyToPage(MergedEntry^.Key,PageX,PageY,PageZ);
+  if not assigned(fData.AcquirePageForGPU(PageX,PageY,PageZ)) then begin
+   continue;
+  end;
+  Item.Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
+             TpvScene3DPlanetVolumeData.EntryFirstPage;
+  Item.SampleIndex:=MergedEntry^.SampleIndex;
+  Item.BeforeCarveFill:=TpvUInt32(TpvUInt16(MergedEntry^.Before.Carve)) or
+                        (TpvUInt32(TpvUInt16(MergedEntry^.Before.Fill)) shl 16);
+  Item.BeforeDelta:=TpvUInt32(TpvUInt16(MergedEntry^.Before.Delta));
+  Item.AfterCarveFill:=TpvUInt32(TpvUInt16(MergedEntry^.After.Carve)) or
+                       (TpvUInt32(TpvUInt16(MergedEntry^.After.Fill)) shl 16);
+  Item.AfterDelta:=TpvUInt32(TpvUInt16(MergedEntry^.After.Delta));
+  Item.Unused0:=0;
+  Item.Unused1:=0;
+  if length(fUndoItems)<=fCountUndoItems then begin
+   SetLength(fUndoItems,(fCountUndoItems*2)+16);
+  end;
+  fUndoItems[fCountUndoItems]:=Item;
+  inc(fCountUndoItems);
+  if length(fTouchedKeys)<=fCountTouchedKeys then begin
+   SetLength(fTouchedKeys,(fCountTouchedKeys*2)+16);
+  end;
+  fTouchedKeys[fCountTouchedKeys]:=MergedEntry^.Key;
+  inc(fCountTouchedKeys);
+ end;
+
+ fData.ForgetJournal(aJournalID);
+end;
+
+// The batch clears the table of the flattenings first, as a new flattening stroke begins
+procedure TpvScene3DPlanet.TVolumeUpdate.AddClearFlattenTable;
+begin
+ fClearFlattenTable:=true;
+end;
+
+// Whether a stroke of the batch writes a journal
+function TpvScene3DPlanet.TVolumeUpdate.BatchHasJournal:Boolean;
+begin
+ result:=fCountJournalPages>0;
+end;
+
+// Before the update command buffer is begun: the undo entries and the list of pages whose normals are made anew (the
+// pages the batch changes and their existing neighbors) staged, the buffers the passes need made large enough, then
+// the uploads, initializations and the readback of Prepare
+procedure TpvScene3DPlanet.TVolumeUpdate.PrepareBatch;
+type TNormalsKeys=array of TpvUInt32;
+var Index,Other,Gap,CountNormalsKeys,MaximumPhasePages,MaximumWallCells,CountKeys:TpvSizeInt;
+    NormalsKeys:TNormalsKeys;
+    Key:TpvUInt32;
+    PageX,PageY,PageZ,OffsetX,OffsetY,OffsetZ,ColumnX,ColumnY:TpvInt32;
+    Item:TPageListItem;
+    MapValue:TpvUInt32;
+    NeedSnapshots,NeedFlattenTable:Boolean;
+    BatchStroke:PBatchStroke;
+begin
+
+ // The undo entries, together
+ if fCountUndoItems>0 then begin
+  fUndoOffset:=Stage(fUndoItems[0],fCountUndoItems*SizeOf(TUndoItem));
+ end;
+
+ // The pages whose normals change: the touched pages and their existing neighbors, each once
+ NormalsKeys:=nil;
+ CountNormalsKeys:=0;
+ for Index:=0 to fCountTouchedKeys-1 do begin
+  fData.KeyToPage(fTouchedKeys[Index],PageX,PageY,PageZ);
+  for OffsetZ:=-1 to 1 do begin
+   for OffsetY:=-1 to 1 do begin
+    for OffsetX:=-1 to 1 do begin
+     TpvScene3DPlanetVolumeData.WrapColumn((PageX+OffsetX) shl TpvScene3DPlanetVolumeData.PageShift,
+                                           (PageY+OffsetY) shl TpvScene3DPlanetVolumeData.PageShift,
+                                           fData.ColumnResolution,
+                                           ColumnX,
+                                           ColumnY);
+     if assigned(fData.FindPage(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,
+                                ColumnY shr TpvScene3DPlanetVolumeData.PageShift,PageZ+OffsetZ)) then begin
+      if length(NormalsKeys)<=CountNormalsKeys then begin
+       SetLength(NormalsKeys,(CountNormalsKeys*2)+16);
+      end;
+      NormalsKeys[CountNormalsKeys]:=fData.PageKey(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,
+                                                   ColumnY shr TpvScene3DPlanetVolumeData.PageShift,PageZ+OffsetZ);
+      inc(CountNormalsKeys);
+     end;
+    end;
+   end;
+  end;
+ end;
+ if CountNormalsKeys>1 then begin
+  Gap:=1;
+  while Gap<(CountNormalsKeys div 3) do begin
+   Gap:=(Gap*3)+1;
+  end;
+  while Gap>=1 do begin
+   for Index:=Gap to CountNormalsKeys-1 do begin
+    Key:=NormalsKeys[Index];
+    Other:=Index;
+    while (Other>=Gap) and (NormalsKeys[Other-Gap]>Key) do begin
+     NormalsKeys[Other]:=NormalsKeys[Other-Gap];
+     dec(Other,Gap);
+    end;
+    NormalsKeys[Other]:=Key;
+   end;
+   Gap:=Gap div 3;
+  end;
+  CountKeys:=1;
+  for Index:=1 to CountNormalsKeys-1 do begin
+   if NormalsKeys[Index]<>NormalsKeys[CountKeys-1] then begin
+    NormalsKeys[CountKeys]:=NormalsKeys[Index];
+    inc(CountKeys);
+   end;
+  end;
+  CountNormalsKeys:=CountKeys;
+ end;
+ fCountNormalsPages:=CountNormalsKeys;
+ for Index:=0 to CountNormalsKeys-1 do begin
+  Key:=NormalsKeys[Index];
+  fData.KeyToPage(Key,PageX,PageY,PageZ);
+  Item.Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
+             TpvScene3DPlanetVolumeData.EntryFirstPage;
+  Item.Key:=Key;
+  Item.Flags:=0;
+  Item.SnapshotIndex:=0;
+  Item.ColumnMaskLow:=TpvUInt32($ffffffff);
+  Item.ColumnMaskHigh:=TpvUInt32($ffffffff);
+  Item.Unused0:=0;
+  Item.Unused1:=0;
+  if Index=0 then begin
+   fNormalsListOffset:=Stage(Item,SizeOf(TPageListItem));
+  end else begin
+   Stage(Item,SizeOf(TPageListItem));
+  end;
+  AddReadback(Key);
+ end;
+
+ // The sizes the passes need
+ MaximumPhasePages:=0;
+ MaximumWallCells:=0;
+ NeedSnapshots:=fClearSnapshotMap;
+ NeedFlattenTable:=fClearFlattenTable;
+ for Index:=0 to fCountBatchStrokes-1 do begin
+  BatchStroke:=@fBatchStrokes[Index];
+  case BatchStroke^.Kind of
+   TpvScene3DPlanetVolumeStrokeKind.Push:begin
+    MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages);
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Smooth:begin
+    MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages);
+    NeedSnapshots:=true;
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Wall:begin
+    MaximumWallCells:=Max(MaximumWallCells,sqr((BatchStroke^.WallCells*2)+1));
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Flatten:begin
+    NeedFlattenTable:=true;
+   end;
+   else begin
+   end;
+  end;
+ end;
+ if MaximumPhasePages>0 then begin
+  GrowDeviceBuffer(fScratchBuffer,
+                   TVkDeviceSize(MaximumPhasePages)*TpvScene3DPlanetVolumeData.PageSamples*SizeOf(TpvFloat),
+                   'TpvScene3DPlanet.TVolumeUpdate.fScratchBuffer');
+ end;
+ if MaximumWallCells>0 then begin
+  GrowDeviceBuffer(fWallCellsBuffer,TVkDeviceSize(MaximumWallCells)*SizeOf(TpvUInt32),
+                   'TpvScene3DPlanet.TVolumeUpdate.fWallCellsBuffer');
+ end;
+ if NeedSnapshots then begin
+  if not assigned(fSnapshotMapBuffer) then begin
+   fSnapshotMapBuffer:=CreateDeviceBuffer(TVkDeviceSize(fData.MaximumPages)*SizeOf(TpvUInt32),
+                                          'TpvScene3DPlanet.TVolumeUpdate.fSnapshotMapBuffer');
+   fClearSnapshotMap:=true;
+  end;
+  if (not assigned(fSnapshotBuffer)) or
+     (fSnapshotBuffer.Size<(TVkDeviceSize(Max(fCountSnapshots,1))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat))) then begin
+   FreeAndNil(fOldSnapshotBuffer);
+   fOldSnapshotBuffer:=fSnapshotBuffer;
+   fSnapshotBuffer:=CreateDeviceBuffer(Max(TpvInt64(Max(fCountSnapshots,1))*2,TpvInt64(256))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat),
+                                       'TpvScene3DPlanet.TVolumeUpdate.fSnapshotBuffer');
+  end;
+ end;
+ if NeedFlattenTable and not assigned(fFlattenTableBuffer) then begin
+  fFlattenTableBuffer:=CreateDeviceBuffer(TVkDeviceSize(FlattenTableSlots)*4*SizeOf(TpvUInt32),
+                                          'TpvScene3DPlanet.TVolumeUpdate.fFlattenTableBuffer');
+  fClearFlattenTable:=true;
+ end;
+ if fCountJournalPages>0 then begin
+  if (not assigned(fJournalBuffer)) or
+     (fJournalBuffer.Size<(TVkDeviceSize(fCountJournalPages)*SizeOf(TpvScene3DPlanetVolumeData.TPage))) then begin
+   FreeAndNil(fJournalBuffer);
+   fJournalBuffer:=CreateHostBuffer(TVkDeviceSize(fCountJournalPages)*2*SizeOf(TpvScene3DPlanetVolumeData.TPage),
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                    'TpvScene3DPlanet.TVolumeUpdate.fJournalBuffer');
+  end;
+ end;
+
+ // The snapshots of pages given up since, forgotten (after a clear of the whole map nothing is left to forget)
+ if assigned(fSnapshotMapBuffer) and not fClearSnapshotMap then begin
+  MapValue:=TpvUInt32($ffffffff);
+  for Index:=0 to fCountPendingSnapshotClears-1 do begin
+   AddUpload(fSnapshotMapBuffer,TVkDeviceSize(fPendingSnapshotClears[Index])*SizeOf(TpvUInt32),
+             MapValue,SizeOf(TpvUInt32));
+  end;
+ end;
+ fCountPendingSnapshotClears:=0;
+
+ // The snapshot indices of the pages of the smoothings, which the passes look up
+ for Index:=0 to fCountBatchStrokes-1 do begin
+  BatchStroke:=@fBatchStrokes[Index];
+  if BatchStroke^.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth then begin
+   for Other:=0 to BatchStroke^.CountPages-1 do begin
+    fData.KeyToPage(BatchStroke^.Keys[Other],PageX,PageY,PageZ);
+    Key:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
+         TpvScene3DPlanetVolumeData.EntryFirstPage;
+    if (TpvSizeInt(Key)<length(fSnapshotIndices)) and (fSnapshotIndices[Key]>=0) then begin
+     MapValue:=TpvUInt32(fSnapshotIndices[Key]);
+     AddUpload(fSnapshotMapBuffer,TVkDeviceSize(Key)*SizeOf(TpvUInt32),MapValue,SizeOf(TpvUInt32));
+    end;
+   end;
+  end;
+ end;
+
+ Prepare;
+end;
+
+// Records the batch: uploads and initializations, the clears, then each stroke with its passes in order, the undo,
+// the normals and the readback, with the barriers between them
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordBatch(const aCommandBuffer:TpvVulkanCommandBuffer);
+var Index,PageIndex,JournalPage:TpvSizeInt;
+    BatchStroke:PBatchStroke;
+    PagesPushConstants:TPagesPushConstants;
+    ColumnsPushConstants:TColumnsPushConstants;
+    WallCellsPushConstants:TWallCellsPushConstants;
+    ListPushConstants:TListPushConstants;
+    StagingAddress:TVkDeviceAddress;
+    BufferCopy:TVkBufferCopy;
+    PageX,PageY,PageZ:TpvInt32;
+    Slot:TpvUInt32;
+    Phase:TpvUInt32;
+
+ // A barrier between two steps, compute, transfer and host stages only
+ procedure Barrier(const aSourceStages,aDestinationStages:TVkPipelineStageFlags;const aSourceAccess,aDestinationAccess:TVkAccessFlags);
+ var MemoryBarrier:TVkMemoryBarrier;
+ begin
+  MemoryBarrier:=TVkMemoryBarrier.Create(aSourceAccess,aDestinationAccess);
+  aCommandBuffer.CmdPipelineBarrier(aSourceStages,aDestinationStages,0,1,@MemoryBarrier,0,nil,0,nil);
+ end;
+
+ // A barrier from one compute pass to the next
+ procedure ComputeBarrier;
+ begin
+  Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+          TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+          TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ end;
+
+ // The pages pass of the current stroke in one phase
+ procedure DispatchPages(const aPhase:TpvUInt32);
+ begin
+  PagesPushConstants.Phase:=aPhase;
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Pages].Handle);
+  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TPagesPushConstants),@PagesPushConstants);
+  aCommandBuffer.CmdDispatch(BatchStroke^.CountPages,1,1);
+ end;
+
+begin
+
+ RecordUploadAndInitialization(aCommandBuffer);
+ if (fCountBatchStrokes=0) and (fCountUndoItems=0) and (fCountNormalsPages=0) then begin
+  RecordReadback(aCommandBuffer);
+  exit;
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeStrokes',[0.5,0.25,0.0,1.0]);
+ StagingAddress:=fStagingBuffer.DeviceAddress;
+
+ // The clears and the snapshots of the press carried over into a larger buffer
+ Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+         TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+         TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ if assigned(fOldSnapshotBuffer) and assigned(fSnapshotBuffer) and not fClearSnapshotMap then begin
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=fOldSnapshotBuffer.Size;
+  aCommandBuffer.CmdCopyBuffer(fOldSnapshotBuffer.Handle,fSnapshotBuffer.Handle,1,@BufferCopy);
+ end;
+ if fClearSnapshotMap and assigned(fSnapshotMapBuffer) then begin
+  aCommandBuffer.CmdFillBuffer(fSnapshotMapBuffer.Handle,0,VK_WHOLE_SIZE,TpvUInt32($ffffffff));
+  fClearSnapshotMap:=false;
+ end;
+ if fClearFlattenTable and assigned(fFlattenTableBuffer) then begin
+  aCommandBuffer.CmdFillBuffer(fFlattenTableBuffer.Handle,0,VK_WHOLE_SIZE,0);
+  fClearFlattenTable:=false;
+ end;
+ Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+         TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
+                                      0,1,@fStrokeDescriptorSet.Handle,0,nil);
+
+ // The strokes in order
+ JournalPage:=0;
+ for Index:=0 to fCountBatchStrokes-1 do begin
+  BatchStroke:=@fBatchStrokes[Index];
+
+  // The pages of a journaled stroke as they are before it
+  if (BatchStroke^.JournalID<>0) and (BatchStroke^.CountPages>0) and assigned(fJournalBuffer) then begin
+   Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+           TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+           TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+           TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+   for PageIndex:=0 to BatchStroke^.CountPages-1 do begin
+    fData.KeyToPage(BatchStroke^.Keys[PageIndex],PageX,PageY,PageZ);
+    Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
+          TpvScene3DPlanetVolumeData.EntryFirstPage;
+    BufferCopy.srcOffset:=TVkDeviceSize(Slot mod TpvScene3DPlanetVolumeData.SlotsPerBlock)*
+                          SizeOf(TpvScene3DPlanetVolumeData.TPage);
+    BufferCopy.dstOffset:=TVkDeviceSize(JournalPage+PageIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage);
+    BufferCopy.size:=SizeOf(TpvScene3DPlanetVolumeData.TPage);
+    aCommandBuffer.CmdCopyBuffer(fPageBlocks[Slot div TpvScene3DPlanetVolumeData.SlotsPerBlock].Handle,
+                                 fJournalBuffer.Handle,
+                                 1,
+                                 @BufferCopy);
+   end;
+   inc(JournalPage,BatchStroke^.CountPages);
+   Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+           TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+           TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+           TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+           TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  end;
+
+  FillChar(PagesPushConstants,SizeOf(TPagesPushConstants),#0);
+  PagesPushConstants.Info:=fInfoBuffer.DeviceAddress;
+  PagesPushConstants.Strokes:=StagingAddress+TVkDeviceAddress(BatchStroke^.StrokeOffset);
+  if BatchStroke^.PageListOffset>=0 then begin
+   PagesPushConstants.PageList:=StagingAddress+TVkDeviceAddress(BatchStroke^.PageListOffset);
+  end;
+  if assigned(fScratchBuffer) then begin
+   PagesPushConstants.Scratch:=fScratchBuffer.DeviceAddress;
+  end;
+  if assigned(fWallCellsBuffer) then begin
+   PagesPushConstants.WallCells:=fWallCellsBuffer.DeviceAddress;
+  end;
+  if assigned(fSnapshotBuffer) then begin
+   PagesPushConstants.Snapshots:=fSnapshotBuffer.DeviceAddress;
+  end;
+  if assigned(fSnapshotMapBuffer) then begin
+   PagesPushConstants.SnapshotMap:=fSnapshotMapBuffer.DeviceAddress;
+  end;
+  PagesPushConstants.StrokeIndex:=0;
+  PagesPushConstants.CountPages:=BatchStroke^.CountPages;
+  PagesPushConstants.WallCellCount:=BatchStroke^.WallCells;
+
+  case BatchStroke^.Kind of
+   TpvScene3DPlanetVolumeStrokeKind.Dig,
+   TpvScene3DPlanetVolumeStrokeKind.Fill,
+   TpvScene3DPlanetVolumeStrokeKind.Bore,
+   TpvScene3DPlanetVolumeStrokeKind.Form:begin
+    if BatchStroke^.CountPages>0 then begin
+     DispatchPages(0);
+    end;
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Wall:begin
+    if BatchStroke^.CountPages>0 then begin
+     WallCellsPushConstants.Info:=fInfoBuffer.DeviceAddress;
+     WallCellsPushConstants.Strokes:=PagesPushConstants.Strokes;
+     WallCellsPushConstants.WallCells:=fWallCellsBuffer.DeviceAddress;
+     WallCellsPushConstants.StrokeIndex:=0;
+     WallCellsPushConstants.CellCount:=BatchStroke^.WallCells;
+     aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.WallCells].Handle);
+     aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                     0,SizeOf(TWallCellsPushConstants),@WallCellsPushConstants);
+     aCommandBuffer.CmdDispatch((sqr((BatchStroke^.WallCells*2)+1)+63) shr 6,1,1);
+     ComputeBarrier;
+     DispatchPages(0);
+    end;
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Push:begin
+    if BatchStroke^.CountPages>0 then begin
+     DispatchPages(0);
+     ComputeBarrier;
+     DispatchPages(1);
+    end;
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Smooth:begin
+    if BatchStroke^.CountPages>0 then begin
+     for Phase:=0 to 2 do begin
+      if Phase>0 then begin
+       ComputeBarrier;
+      end;
+      DispatchPages(Phase);
+     end;
+    end;
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Flatten,
+   TpvScene3DPlanetVolumeStrokeKind.Melt:begin
+    if BatchStroke^.CountColumns>0 then begin
+     ColumnsPushConstants.Info:=fInfoBuffer.DeviceAddress;
+     ColumnsPushConstants.Strokes:=PagesPushConstants.Strokes;
+     ColumnsPushConstants.ColumnList:=StagingAddress+TVkDeviceAddress(BatchStroke^.ColumnListOffset);
+     if assigned(fFlattenTableBuffer) then begin
+      ColumnsPushConstants.FlattenTable:=fFlattenTableBuffer.DeviceAddress;
+     end else begin
+      ColumnsPushConstants.FlattenTable:=0;
+     end;
+     ColumnsPushConstants.StrokeIndex:=0;
+     ColumnsPushConstants.CountColumns:=BatchStroke^.CountColumns;
+     ColumnsPushConstants.FlattenTableMask:=FlattenTableSlots-1;
+     ColumnsPushConstants.Unused0:=0;
+     aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Columns].Handle);
+     aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                     0,SizeOf(TColumnsPushConstants),@ColumnsPushConstants);
+     aCommandBuffer.CmdDispatch((BatchStroke^.CountColumns+63) shr 6,1,1);
+    end;
+   end;
+  end;
+  ComputeBarrier;
+ end;
+
+ // The undo entries
+ if fCountUndoItems>0 then begin
+  ListPushConstants.Info:=fInfoBuffer.DeviceAddress;
+  ListPushConstants.List:=StagingAddress+TVkDeviceAddress(fUndoOffset);
+  ListPushConstants.Count:=fCountUndoItems;
+  ListPushConstants.Unused0:=0;
+  ListPushConstants.Unused1:=0;
+  ListPushConstants.Unused2:=0;
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Undo].Handle);
+  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TListPushConstants),@ListPushConstants);
+  aCommandBuffer.CmdDispatch((fCountUndoItems+63) shr 6,1,1);
+  ComputeBarrier;
+ end;
+
+ // The normals of the changed pages and their neighbors
+ if fCountNormalsPages>0 then begin
+  ListPushConstants.Info:=fInfoBuffer.DeviceAddress;
+  ListPushConstants.List:=StagingAddress+TVkDeviceAddress(fNormalsListOffset);
+  ListPushConstants.Count:=fCountNormalsPages;
+  ListPushConstants.Unused0:=0;
+  ListPushConstants.Unused1:=0;
+  ListPushConstants.Unused2:=0;
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Normals].Handle);
+  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TListPushConstants),@ListPushConstants);
+  aCommandBuffer.CmdDispatch(fCountNormalsPages,1,1);
+  ComputeBarrier;
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+
+ RecordReadback(aCommandBuffer);
+end;
+
+// After the update command buffer has completed: the journals of the journaled strokes from their pages before and
+// after, then the readback into the CPU side, and the old snapshot buffer given up
+procedure TpvScene3DPlanet.TVolumeUpdate.FinishBatch;
+var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
+    BatchStroke:PBatchStroke;
+    JournalPointer,ReadbackPointer:Pointer;
+    Before,After:TpvScene3DPlanetVolumeData.PPage;
+    SampleIndex:TpvInt32;
+    BeforeSample,AfterSample:TpvScene3DPlanetVolumeData.TSample;
+begin
+ if (fCountJournalPages>0) and assigned(fJournalBuffer) and assigned(fReadbackBuffer) then begin
+  JournalPointer:=fJournalBuffer.Memory.MapMemory;
+  ReadbackPointer:=fReadbackBuffer.Memory.MapMemory;
+  try
+   fJournalBuffer.Invalidate(JournalPointer,0,
+                             TVkDeviceSize(fCountJournalPages)*SizeOf(TpvScene3DPlanetVolumeData.TPage));
+   fReadbackBuffer.Invalidate(ReadbackPointer,0,
+                              TVkDeviceSize(fCountReadbackKeys)*SizeOf(TpvScene3DPlanetVolumeData.TPage));
+   JournalPage:=0;
+   for Index:=0 to fCountBatchStrokes-1 do begin
+    BatchStroke:=@fBatchStrokes[Index];
+    if (BatchStroke^.JournalID=0) or (BatchStroke^.CountPages=0) then begin
+     continue;
+    end;
+    for PageIndex:=0 to BatchStroke^.CountPages-1 do begin
+     // The page after the batch, by its key among the sorted keys read back
+     ReadbackIndex:=-1;
+     Lower:=0;
+     Upper:=fCountReadbackKeys-1;
+     while Lower<=Upper do begin
+      Middle:=(Lower+Upper) shr 1;
+      if fReadbackKeys[Middle]<BatchStroke^.Keys[PageIndex] then begin
+       Lower:=Middle+1;
+      end else if fReadbackKeys[Middle]>BatchStroke^.Keys[PageIndex] then begin
+       Upper:=Middle-1;
+      end else begin
+       ReadbackIndex:=Middle;
+       break;
+      end;
+     end;
+     if ReadbackIndex<0 then begin
+      continue;
+     end;
+     Before:=Pointer(TpvPtrUInt(TpvPtrUInt(JournalPointer)+
+                                (TpvPtrUInt(JournalPage+PageIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+     After:=Pointer(TpvPtrUInt(TpvPtrUInt(ReadbackPointer)+
+                               (TpvPtrUInt(ReadbackIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+     for SampleIndex:=0 to TpvScene3DPlanetVolumeData.PageSamples-1 do begin
+      if (Before^.Carve[SampleIndex]<>After^.Carve[SampleIndex]) or
+         (Before^.Fill[SampleIndex]<>After^.Fill[SampleIndex]) or
+         (Before^.Delta[SampleIndex]<>After^.Delta[SampleIndex]) then begin
+       BeforeSample.Carve:=Before^.Carve[SampleIndex];
+       BeforeSample.Fill:=Before^.Fill[SampleIndex];
+       BeforeSample.Delta:=Before^.Delta[SampleIndex];
+       AfterSample.Carve:=After^.Carve[SampleIndex];
+       AfterSample.Fill:=After^.Fill[SampleIndex];
+       AfterSample.Delta:=After^.Delta[SampleIndex];
+       fData.AddJournalEntry(BatchStroke^.JournalID,BatchStroke^.Keys[PageIndex],SampleIndex,BeforeSample,AfterSample);
+      end;
+     end;
+    end;
+    inc(JournalPage,BatchStroke^.CountPages);
+   end;
+  finally
+   fReadbackBuffer.Memory.UnmapMemory;
+   fJournalBuffer.Memory.UnmapMemory;
+  end;
+ end;
+ FinishReadback;
+ FreeAndNil(fOldSnapshotBuffer);
+ fCountBatchStrokes:=0;
+ fCountUndoItems:=0;
+ fCountTouchedKeys:=0;
+ fCountJournalPages:=0;
+end;
+
+// Whether Prepare left anything to record
+function TpvScene3DPlanet.TVolumeUpdate.HasWork:Boolean;
+begin
+ result:=(fCountUploads>0) or (fCountInitializations>0) or (fCountReadbackKeys>0);
+end;
+
+// After the update command buffer has completed: the pages read back into the CPU side, which gives up those that
+// say nothing a uniform entry would not
+procedure TpvScene3DPlanet.TVolumeUpdate.FinishReadback;
+var Index:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    MappedPointer:Pointer;
+    Page:TpvScene3DPlanetVolumeData.PPage;
+    Slot:TpvUInt32;
+begin
+ if (fCountReadbackKeys=0) or not assigned(fReadbackBuffer) then begin
+  exit;
+ end;
+ MappedPointer:=fReadbackBuffer.Memory.MapMemory;
+ if not assigned(MappedPointer) then begin
+  raise EpvScene3DPlanet.Create('Planet volume readback buffer cannot be mapped');
+ end;
+ try
+  fReadbackBuffer.Invalidate(MappedPointer,0,TVkDeviceSize(fCountReadbackKeys)*SizeOf(TpvScene3DPlanetVolumeData.TPage));
+  for Index:=0 to fCountReadbackKeys-1 do begin
+   fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
+   Page:=Pointer(TpvPtrUInt(TpvPtrUInt(MappedPointer)+(TpvPtrUInt(Index)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+   if fData.ReplacePageData(PageX,PageY,PageZ,Page^) then begin
+    // A page given up loses its snapshot of the press, as its slot is handed out again later
+    Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-TpvScene3DPlanetVolumeData.EntryFirstPage;
+    if fData.CompactPage(PageX,PageY,PageZ) and (TpvSizeInt(Slot)<length(fSnapshotIndices)) and (fSnapshotIndices[Slot]>=0) then begin
+     fSnapshotIndices[Slot]:=-1;
+     if length(fPendingSnapshotClears)<=fCountPendingSnapshotClears then begin
+      SetLength(fPendingSnapshotClears,(fCountPendingSnapshotClears*2)+16);
+     end;
+     fPendingSnapshotClears[fCountPendingSnapshotClears]:=Slot;
+     inc(fCountPendingSnapshotClears);
+    end;
+   end;
+  end;
+ finally
+  fReadbackBuffer.Memory.UnmapMemory;
+ end;
+ fCountReadbackKeys:=0;
 end;
 
 { TpvScene3DPlanet.TGrassFlagsMapFlagsUpdate }
@@ -42628,6 +44564,14 @@ begin
 
  fVolume:=nil;
  fVolumeLock:=TPasMPCriticalSection.Create;
+ fVolumeUpdate:=nil;
+ fVolumeStrokes:=nil;
+ fVolumeOperationLock:=TPasMPCriticalSection.Create;
+ for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
+  fVolumeOperations[InFlightFrameIndex]:=nil;
+  fCountVolumeOperations[InFlightFrameIndex]:=0;
+ end;
+ fVolumeProcessOperations:=nil;
 
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fMaskMapModificationItems[InFlightFrameIndex]:=nil;
@@ -43904,8 +45848,11 @@ begin
 
  FreeAndNil(fMaskMapDataLock);
 
+ FreeAndNil(fVolumeUpdate);
+ FreeAndNil(fVolumeStrokes);
  FreeAndNil(fVolume);
  FreeAndNil(fVolumeLock);
+ FreeAndNil(fVolumeOperationLock);
 
  FreeAndNil(fMaskMapLock);
 
@@ -46061,6 +48008,9 @@ begin
  // modifications queued before them.
  ProcessMaskMapModifications(aInFlightFrameIndex);
 
+ // The volume after the mask, so that its strokes see the mask of this frame
+ ProcessVolumeModifications(aInFlightFrameIndex);
+
  if (fData.fHeightMapProcessedGeneration<>fData.fHeightMapGeneration) or
     ((aInFlightFrameIndex>=0) and (abs(fHeightMapModificationItems[aInFlightFrameIndex].Value)>1e-7)) or
     ((aInFlightFrameIndex>=0) and (abs(fHeightMapFlattenItems[aInFlightFrameIndex].TargetHeight)>1e-7)) or
@@ -47927,6 +49877,255 @@ begin
  end;
 end;
 
+// Appends an empty operation to the queue of the in-flight frame, called with the operation lock held
+function TpvScene3DPlanet.AddVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TVolumeOperationKind):PVolumeOperation;
+var Index:TpvSizeInt;
+begin
+ Index:=fCountVolumeOperations[aInFlightFrameIndex];
+ if length(fVolumeOperations[aInFlightFrameIndex])<=Index then begin
+  SetLength(fVolumeOperations[aInFlightFrameIndex],(Index*2)+16);
+ end;
+ result:=@fVolumeOperations[aInFlightFrameIndex][Index];
+ result^.Kind:=aKind;
+ FillChar(result^.Stroke,SizeOf(TpvScene3DPlanetVolumeStroke),#0);
+ result^.JournalID:=0;
+ fCountVolumeOperations[aInFlightFrameIndex]:=Index+1;
+end;
+
+// Queues a stroke on the volume for the in-flight frame, creating the volume on its first use
+procedure TpvScene3DPlanet.EnqueueVolumeStroke(const aInFlightFrameIndex:TpvSizeInt;const aStroke:TpvScene3DPlanetVolumeStroke);
+begin
+ GetVolume;
+ fVolumeOperationLock.Acquire;
+ try
+  AddVolumeOperation(aInFlightFrameIndex,TVolumeOperationKind.Stroke)^.Stroke:=aStroke;
+ finally
+  fVolumeOperationLock.Release;
+ end;
+end;
+
+// Queues the undo of the strokes of a journal for the in-flight frame
+procedure TpvScene3DPlanet.EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64);
+begin
+ if not assigned(fVolume) then begin
+  exit;
+ end;
+ fVolumeOperationLock.Acquire;
+ try
+  AddVolumeOperation(aInFlightFrameIndex,TVolumeOperationKind.Undo)^.JournalID:=aJournalID;
+ finally
+  fVolumeOperationLock.Release;
+ end;
+end;
+
+// Queues forgetting the floor levels of the columns of the last flatten stroke for the in-flight frame
+procedure TpvScene3DPlanet.EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt);
+begin
+ if not assigned(fVolume) then begin
+  exit;
+ end;
+ fVolumeOperationLock.Acquire;
+ try
+  AddVolumeOperation(aInFlightFrameIndex,TVolumeOperationKind.ForgetFlatten);
+ finally
+  fVolumeOperationLock.Release;
+ end;
+end;
+
+// Copies the height map image the GPU uses back to the CPU, waiting for it, for tests that compare against it
+procedure TpvScene3DPlanet.DownloadVolumeHeightMap(out aHeights:THeightMap);
+var Image:TVkImage;
+    HostBuffer:TpvVulkanBuffer;
+    ImageMemoryBarrier:TVkImageMemoryBarrier;
+    Region:TVkBufferImageCopy;
+    MappedPointer:Pointer;
+    Size:TVkDeviceSize;
+begin
+ aHeights:=nil;
+ if not assigned(fVulkanDevice) then begin
+  exit;
+ end;
+ if fUseHeightMapSmoothing and assigned(fData.fHeightMapSmoothedImage) then begin
+  Image:=fData.fHeightMapSmoothedImage.VulkanImage.Handle;
+ end else begin
+  Image:=fData.fHeightMapImage.VulkanImage.Handle;
+ end;
+ Size:=TVkDeviceSize(fHeightMapResolution)*TVkDeviceSize(fHeightMapResolution)*SizeOf(TpvFloat);
+ HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                    Size,
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                    fGlobalBufferSharingMode,
+                                    fGlobalBufferQueueFamilyIndices,
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                    0,
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                    0,
+                                    pvAllocationGroupIDScene3DPlanetStatic,
+                                    'TpvScene3DPlanet.DownloadVolumeHeightMap.HostBuffer');
+ try
+  BeginUpdate;
+  try
+   ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    Image,
+                                                    TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 0,0,nil,0,nil,1,@ImageMemoryBarrier);
+   FillChar(Region,SizeOf(TVkBufferImageCopy),#0);
+   Region.imageSubresource.aspectMask:=TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT);
+   Region.imageSubresource.mipLevel:=0;
+   Region.imageSubresource.baseArrayLayer:=0;
+   Region.imageSubresource.layerCount:=1;
+   Region.imageExtent.width:=fHeightMapResolution;
+   Region.imageExtent.height:=fHeightMapResolution;
+   Region.imageExtent.depth:=1;
+   fVulkanUpdateCommandBuffer.CmdCopyImageToBuffer(Image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                   HostBuffer.Handle,1,@Region);
+   ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    Image,
+                                                    TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                 0,0,nil,0,nil,1,@ImageMemoryBarrier);
+  finally
+   EndUpdate;
+  end;
+  SetLength(aHeights,fHeightMapResolution*fHeightMapResolution);
+  MappedPointer:=HostBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    HostBuffer.Invalidate(MappedPointer,0,Size);
+    Move(MappedPointer^,aHeights[0],Size);
+   finally
+    HostBuffer.Memory.UnmapMemory;
+   end;
+  end;
+ finally
+  FreeAndNil(HostBuffer);
+ end;
+end;
+
+// Works off the volume operations queued for the in-flight frame on the GPU, in batches, and takes the results over
+procedure TpvScene3DPlanet.ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
+var CountOperations,Index:TpvSizeInt;
+    Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
+    Operation:PVolumeOperation;
+
+ // Records, submits and waits for the batch so far, takes its readback over and begins the next one
+ procedure FlushBatch;
+ begin
+  fVolumeUpdate.PrepareBatch;
+  if fVolumeUpdate.HasWork then begin
+   BeginUpdate;
+   try
+    fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+   finally
+    EndUpdate;
+   end;
+   fVolumeUpdate.FinishBatch;
+  end;
+  fVolumeUpdate.BeginBatch;
+ end;
+
+begin
+ if not assigned(fVolume) then begin
+  exit;
+ end;
+
+ // The operations of this in-flight frame, taken over so that the queue can fill again meanwhile
+ fVolumeOperationLock.Acquire;
+ try
+  CountOperations:=fCountVolumeOperations[aInFlightFrameIndex];
+  if length(fVolumeProcessOperations)<=CountOperations then begin
+   SetLength(fVolumeProcessOperations,(CountOperations*2)+16);
+  end;
+  for Index:=0 to CountOperations-1 do begin
+   fVolumeProcessOperations[Index]:=fVolumeOperations[aInFlightFrameIndex][Index];
+  end;
+  fCountVolumeOperations[aInFlightFrameIndex]:=0;
+ finally
+  fVolumeOperationLock.Release;
+ end;
+
+ fVolumeLock.Acquire;
+ try
+
+  // The slots freed frames ago may be handed out again
+  fVolume.AdvanceFrame;
+
+  // The GPU side only once there is something for it
+  if not assigned(fVolumeUpdate) then begin
+   if (CountOperations=0) and (fVolume.CountDirtyKeys=0) and
+      (fVolume.CountDirtyTiles=0) and (fVolume.CountGPUInitializations=0) then begin
+    exit;
+   end;
+   fVolumeUpdate:=TVolumeUpdate.Create(self,fVolume);
+  end;
+
+  // The operations in order, in batches; a batch is submitted before a stroke whose pages depend on the data (so that
+  // its plan sees what the strokes before it did), before an undo, and after a journaled stroke (so that its journal
+  // holds only its own changes)
+  fVolumeUpdate.BeginBatch;
+  for Index:=0 to CountOperations-1 do begin
+   Operation:=@fVolumeProcessOperations[Index];
+   case Operation^.Kind of
+    TVolumeOperationKind.Stroke:begin
+     if (Operation^.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Flatten) and
+        (fVolumeUpdate.CountBatchStrokes>0) then begin
+      FlushBatch;
+     end;
+     fVolumeStrokes.Plan(Operation^.Stroke,Plan);
+     fVolumeUpdate.AddStroke(Operation^.Stroke,Plan);
+     if Operation^.Stroke.JournalID<>0 then begin
+      FlushBatch;
+     end;
+    end;
+    TVolumeOperationKind.Undo:begin
+     if fVolumeUpdate.CountBatchStrokes>0 then begin
+      FlushBatch;
+     end;
+     fVolumeUpdate.AddUndo(Operation^.JournalID);
+    end;
+    TVolumeOperationKind.ForgetFlatten:begin
+     fVolumeStrokes.ForgetFlattenColumns;
+     fVolumeUpdate.AddClearFlattenTable;
+    end;
+   end;
+  end;
+
+  // The rest, and the uploads, initializations and readback of what the CPU side changed by itself
+  FlushBatch;
+
+  // Without volume left nothing of the GPU side stays; the update command buffer that last used it has completed
+  if (not fVolume.HasContent) and (fVolume.CountDirtyKeys=0) and (fVolume.CountGPUInitializations=0) then begin
+   FreeAndNil(fVolumeUpdate);
+  end;
+
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
 procedure TpvScene3DPlanet.ProcessMaskMapModifications(const aInFlightFrameIndex:TpvSizeInt);
 var CountItems,CountData,Index:TpvSizeInt;
 begin
@@ -48102,7 +50301,7 @@ begin
  end;
 end;
 
-// The volume of the planet, created on its first use
+// The volume of the planet, created together with its stroke reference on the first use
 function TpvScene3DPlanet.GetVolume:TpvScene3DPlanetVolumeData;
 begin
  result:=fVolume;
@@ -48118,6 +50317,8 @@ begin
     fVolume.OnColumnHeight:=VolumeColumnHeight;
     fVolume.OnColumnMaterial:=VolumeColumnMaterial;
     fVolume.FreeDelay:=MaxInFlightFrames+1;
+    fVolumeStrokes:=TpvScene3DPlanetVolumeStrokes.Create(fVolume);
+    fVolumeStrokes.OnMask:=VolumeColumnMask;
    end;
    result:=fVolume;
   finally

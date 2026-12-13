@@ -1,0 +1,478 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The strokes on the volume that work sample by sample, one work group per listed page, each invocation two
+// neighboring samples (one word of each field); the twin of ApplyCarveFill, ApplyWall, ApplyPush and ApplySmooth of
+// PasVulkan.Scene3D.Planet.VolumeStrokes.pas. The phases:
+//  Dig, Fill, Bore, Form, Wall  0: written at once (each sample depends on itself and on what nobody writes here)
+//  Push                         0: the new values into the scratch buffer, from the field before the stroke
+//                               1: written through Delta
+//  Smooth                       0: the snapshot of the pages new to this press
+//                               1: the targets (once per press) and the changes into the scratch buffer
+//                               2: the changes added to Delta
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_maskmap.glsl"
+#include "planet_volume.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D uTextureHeightMap;
+layout(set = 0, binding = 1) uniform usampler2D uMaskMap;
+layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
+
+#include "planet_volume_strokes.glsl"
+
+// A listed page in two vectors: its slot, its key, its flags (bit 0: untouched before the stroke, bit 1: new to the
+// press of a smoothing) and its snapshot index for a smoothing; then the columns of the page the stroke works on (bit
+// y*8+x over both words), the only ones written
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VolumePageList {
+  uvec4 items[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer VolumeScratch {
+  float values[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VolumeWallCells {
+  uint cells[];
+};
+
+// The snapshot of a page for a smoothing: the clamped values when the press first touched it, and the targets
+struct VolumeSnapshot {
+  float before[VOLUME_PAGE_SAMPLES];
+  float target[VOLUME_PAGE_SAMPLES];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer VolumeSnapshots {
+  VolumeSnapshot snapshots[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VolumeSnapshotMap {
+  uint indices[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 strokes;
+  uvec2 pageList;
+  uvec2 scratch;
+  uvec2 wallCells;
+  uvec2 snapshots;
+  uvec2 snapshotMap;
+  uint strokeIndex;
+  uint countPages;
+  uint phase;
+  int wallCellCount;
+} pushConstants;
+
+#define VOLUME_NO_CHANGE 1e30
+#define VOLUME_NO_TARGET 1e30
+#define VOLUME_SMOOTH_LIMIT 0.6
+#define VOLUME_PUSH_LIMIT 0.6
+#define VOLUME_SMOOTH_MARGIN 4
+#define VOLUME_SMOOTH_MAXIMUM_THIN 5
+
+VolumeStroke stroke;
+
+// The signed distance of the shape of a carve, fill, bore or form stroke at a sample, positive inside
+float carveFillShapeDistance(const in vec3 direction, const in int level, const in float maskDistance){
+  float levelRadius = volumeLevelRadius(level);
+  vec3 position = direction * levelRadius;
+  float result;
+  uint kind = stroke.kindFlagsMaskShape.x;
+  if(kind == VOLUME_STROKE_BORE){
+    vec3 offset = position - stroke.positionRadius.xyz;
+    float a = dot(offset, stroke.normalValue.xyz);
+    if(stroke.previousInner.w > 0.0){
+      result = min(stroke.positionRadius.w - sqrt(max(dot(offset, offset) - (a * a), 0.0)), stroke.previousInner.w - abs(a));
+    }else{
+      result = stroke.positionRadius.w - length(offset);
+    }
+    if(stroke.normalValue.w > 0.0){
+      result = min(result, levelRadius - stroke.normalValue.w);
+    }
+  }else if(kind == VOLUME_STROKE_FORM){
+    vec3 offset = position - stroke.positionRadius.xyz;
+    result = volumeFormDistance(int(stroke.strokeFormSteps.y),
+                                vec3(dot(offset, stroke.axisX.xyz), dot(offset, stroke.axisY.xyz), dot(offset, stroke.axisZ.xyz)),
+                                stroke.formSize.xyz,
+                                int(stroke.strokeFormSteps.z));
+  }else{
+    result = stroke.positionRadius.w - length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
+  }
+  return min(result, -maskDistance);
+}
+
+// Dig, Fill, Bore, Form at one sample: the new fields, or the old ones where the stroke does not reach it
+ivec3 carveFillSample(const in ivec3 s, const in ivec3 before){
+  uint kind = stroke.kindFlagsMaskShape.x;
+  bool build = (kind == VOLUME_STROKE_FILL) || (kind == VOLUME_STROKE_FORM) || ((kind == VOLUME_STROKE_BORE) && ((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u));
+  vec3 direction = volumeColumnDirection(s.xy);
+  float band = volume.band;
+  float outer = stroke.centerReach.w + band;
+  float along, lateral, lowRadius, highRadius;
+  if((kind == VOLUME_STROKE_DIG) || (kind == VOLUME_STROKE_FILL)){
+    vec3 closest;
+    lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+    along = dot(closest, direction);
+    float a = dot(stroke.positionRadius.xyz, direction);
+    float b = dot(stroke.previousInner.xyz, direction);
+    lowRadius = min(a, b) - (stroke.positionRadius.w + band);
+    highRadius = max(a, b) + (stroke.positionRadius.w + band);
+  }else{
+    along = dot(stroke.centerReach.xyz, direction);
+    lateral = length(stroke.centerReach.xyz - (direction * along));
+    float radius = sqrt(max((outer * outer) - (lateral * lateral), 0.0));
+    lowRadius = along - radius;
+    highRadius = along + radius;
+  }
+  if((along <= 0.0) || (lateral >= outer)){
+    return before;
+  }
+  int firstLevel = max(1, int(floor((lowRadius - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - 2, int(ceil((highRadius - volume.bottomRadius) / volume.levelHeight)));
+  if((s.z < firstLevel) || (s.z > lastLevel)){
+    return before;
+  }
+  vec2 mask = volumeMaskAt(stroke, s.xy);
+  float value = carveFillShapeDistance(direction, s.z, mask.x);
+  if(value <= -band){
+    return before;
+  }
+  float old = (before.z != 0) ? volumeGetValue(uTextureHeightMap, s) : 0.0;
+  ivec3 after = before;
+  if(build){
+    after.y = max(before.y, volumeEncodeSample(min(value, band)));
+  }else{
+    after.x = max(before.x, volumeEncodeSample(min(value, band)));
+    int erase = volumeEncodeSample(max(-value, -band));
+    if((before.y != VOLUME_SAMPLE_NEVER) && (before.y > erase)){
+      after.y = erase;
+    }
+  }
+  if(before.z != 0){
+    float wanted = build ? min(old, -value) : max(old, value);
+    after.z = 0;
+    after.z = volumeEncodeSample(wanted - volumeComposeValue(volumeLevelRadius(s.z), volumeComposeHeight(uTextureHeightMap, s), after));
+  }
+  return after;
+}
+
+// Wall at one sample: onto the plane where the mask grid of the prepass says the surface passes near it
+ivec3 wallSample(const in ivec3 s, const in ivec3 before){
+  float radius = stroke.positionRadius.w;
+  float reach = min(max(radius * 0.6, 0.5), 1.2);
+  float shapeReach = stroke.shapeY.w;
+  vec3 direction = volumeColumnDirection(s.xy);
+  vec3 closest;
+  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float along = dot(closest, direction);
+  if((along <= 0.0) || (lateral >= shapeReach)){
+    return before;
+  }
+  float columnRadius = sqrt((shapeReach * shapeReach) - (lateral * lateral));
+  float a = dot(stroke.positionRadius.xyz, direction);
+  float b = dot(stroke.previousInner.xyz, direction);
+  int firstLevel = max(2, int(ceil(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - 3, int(floor(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  if((s.z < firstLevel) || (s.z > lastLevel)){
+    return before;
+  }
+  vec3 position = direction * volumeLevelRadius(s.z);
+  vec3 normal = stroke.normalValue.xyz;
+  float planeDistance = dot(normal, position) - stroke.normalValue.w;
+  if(abs(planeDistance) > reach){
+    return before;
+  }
+  vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
+  vec3 planeCenter = center - (normal * (dot(normal, center) - stroke.normalValue.w));
+  vec3 up = normalize(planeCenter);
+  vec3 side = normalize(cross(up, normal));
+  up = normalize(cross(normal, side));
+  int cells = pushConstants.wallCellCount;
+  vec3 place = position - planeCenter;
+  int cellX = int(round(dot(place, side) / 0.15));
+  int cellY = int(round(dot(place, up) / 0.15));
+  if((abs(cellX) > cells) || (abs(cellY) > cells) ||
+     (VolumeWallCells(pushConstants.wallCells).cells[((cellY + cells) * ((cells * 2) + 1)) + (cellX + cells)] == 0u)){
+    return before;
+  }
+  float weight;
+  if(stroke.kindFlagsMaskShape.w > 0u){
+    weight = volumeShapeWeight(stroke, position);
+  }else{
+    weight = volumeFalloffWeight(stroke, length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz)));
+  }
+  weight *= stroke.amountStartOppositePlate.x * (1.0 - volumeMaskAt(stroke, s.xy).y);
+  if(weight < 1e-3){
+    return before;
+  }
+  float old = clamp(volumeGetValue(uTextureHeightMap, s), -1.0, 1.0);
+  float wanted = old + ((clamp(planeDistance, -1.0, 1.0) - old) * weight);
+  if(abs(wanted - old) <= 0.003){
+    return before;
+  }
+  ivec3 after = before;
+  after.z = 0;
+  after.z = volumeEncodeSample(wanted - volumeComposeValue(volumeLevelRadius(s.z), volumeComposeHeight(uTextureHeightMap, s), after));
+  return after;
+}
+
+// Push at one sample, phase 0: the new value, or no change
+float pushValue(const in ivec3 s){
+  float shapeReach = stroke.shapeY.w;
+  vec3 direction = volumeColumnDirection(s.xy);
+  vec3 closest;
+  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  if((dot(closest, direction) <= 0.0) || (lateral >= shapeReach)){
+    return VOLUME_NO_CHANGE;
+  }
+  float columnRadius = sqrt((shapeReach * shapeReach) - (lateral * lateral));
+  float a = dot(stroke.positionRadius.xyz, direction);
+  float b = dot(stroke.previousInner.xyz, direction);
+  int firstLevel = max(1, int(floor(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - 2, int(ceil(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  if((s.z < firstLevel) || (s.z > lastLevel)){
+    return VOLUME_NO_CHANGE;
+  }
+  vec3 position = direction * volumeLevelRadius(s.z);
+  float capsuleDistance = length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
+  if(capsuleDistance >= shapeReach){
+    return VOLUME_NO_CHANGE;
+  }
+  float weight = (stroke.kindFlagsMaskShape.w > 0u) ? volumeShapeWeight(stroke, position) : volumeFalloffWeight(stroke, capsuleDistance);
+  weight *= 1.0 - volumeMaskAt(stroke, s.xy).y;
+  if((weight * stroke.amountStartOppositePlate.x) <= 1e-5){
+    return VOLUME_NO_CHANGE;
+  }
+  float value = volumeGetValue(uTextureHeightMap, s);
+  if(abs(value) >= VOLUME_PUSH_LIMIT){
+    return VOLUME_NO_CHANGE;
+  }
+  float gradientLength = length(volumeGradient(uTextureHeightMap, s));
+  if(gradientLength < 1e-6){
+    return VOLUME_NO_CHANGE;
+  }
+  float distanceToSurface = clamp(value / gradientLength, -(VOLUME_PUSH_LIMIT * 0.999), VOLUME_PUSH_LIMIT * 0.999);
+  value += (distanceToSurface - value) * min(weight * 4.0, 1.0);
+  if((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u){
+    value -= weight * stroke.amountStartOppositePlate.x;
+  }else{
+    value += weight * stroke.amountStartOppositePlate.x;
+  }
+  return value;
+}
+
+// The clamped composed value of a sample now
+float smoothCurrent(const in ivec3 s){
+  return clamp(volumeGetValue(uTextureHeightMap, s), -VOLUME_SMOOTH_LIMIT, VOLUME_SMOOTH_LIMIT);
+}
+
+// The value of a sample as the press saw it first, or now where its page has no snapshot
+float smoothBefore(const in ivec3 s){
+  ivec2 column = volumeWrapColumn(s.xy);
+  int level = clamp(s.z, 0, volume.countLevels - 1);
+  uint entry = volumeEntry(ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT));
+  if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+    uint snapshotIndex = VolumeSnapshotMap(pushConstants.snapshotMap).indices[entry - VOLUME_ENTRY_FIRST_PAGE];
+    if(snapshotIndex != 0xffffffffu){
+      return VolumeSnapshots(pushConstants.snapshots).snapshots[snapshotIndex].before[volumeSampleIndex(ivec3(column & ivec2(VOLUME_PAGE_MASK), level & VOLUME_PAGE_MASK))];
+    }
+  }
+  return smoothCurrent(ivec3(column, level));
+}
+
+// Whether the earth at or next to a level of a column is a plate thinner than five levels with earth under it
+bool smoothIsThin(const in ivec3 s){
+  int first;
+  if(smoothCurrent(s) < 0.0){
+    first = s.z;
+  }else if((s.z > 0) && (smoothCurrent(s - ivec3(0, 0, 1)) < 0.0)){
+    first = s.z - 1;
+  }else if((s.z < (volume.countLevels - 1)) && (smoothCurrent(s + ivec3(0, 0, 1)) < 0.0)){
+    first = s.z + 1;
+  }else{
+    return false;
+  }
+  int last = first;
+  while((first > 0) && (smoothCurrent(ivec3(s.xy, first - 1)) < 0.0) && ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN)){
+    first--;
+  }
+  while((last < (volume.countLevels - 1)) && (smoothCurrent(ivec3(s.xy, last + 1)) < 0.0) && ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN)){
+    last++;
+  }
+  return ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN) && (first > 1);
+}
+
+// Smooth at one sample, phase 1: the change towards the target, the target worked out once per press
+float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int sampleIndex){
+  float radius = stroke.positionRadius.w;
+  vec3 direction = volumeColumnDirection(s.xy);
+  vec3 closest;
+  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  if((lateral >= radius) || (dot(closest, direction) <= 0.0)){
+    return 0.0;
+  }
+  vec2 mask = volumeMaskAt(stroke, s.xy);
+  if(mask.y >= 1.0){
+    return 0.0;
+  }
+  float columnRadius = sqrt((radius * radius) - (lateral * lateral));
+  float a = dot(stroke.positionRadius.xyz, direction);
+  float b = dot(stroke.previousInner.xyz, direction);
+  int firstLevel = max(VOLUME_SMOOTH_MARGIN, int(floor(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - (1 + VOLUME_SMOOTH_MARGIN), int(ceil(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  if((s.z < firstLevel) || (s.z > lastLevel)){
+    return 0.0;
+  }
+  float value = smoothCurrent(s);
+  if(abs(value) >= VOLUME_SMOOTH_LIMIT){
+    return 0.0;
+  }
+  vec3 position = direction * volumeLevelRadius(s.z);
+  vec3 offset = position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz);
+  float weight = 1.0 - (dot(offset, offset) / (radius * radius));
+  if(weight <= 0.0){
+    return 0.0;
+  }
+  VolumeSnapshots snapshots = VolumeSnapshots(pushConstants.snapshots);
+  float target = snapshots.snapshots[snapshotIndex].target[sampleIndex];
+  if(target >= VOLUME_NO_TARGET){
+    int reach = int(stroke.smoothBlur.x);
+    int reachLevels = int(stroke.smoothBlur.y);
+    float sigmaColumns = stroke.smoothBlur.z;
+    float sigmaLevels = stroke.smoothBlur.w;
+    bool thin = smoothIsThin(s);
+    float sum = 0.0;
+    float total = 0.0;
+    for(int offsetLevel = -reachLevels; offsetLevel <= reachLevels; offsetLevel++){
+      if(thin && (offsetLevel != 0)){
+        continue;
+      }
+      int at = clamp(s.z + offsetLevel, 0, volume.countLevels - 1);
+      for(int offsetY = -reach; offsetY <= reach; offsetY++){
+        for(int offsetX = -reach; offsetX <= reach; offsetX++){
+          float w = exp(-((float((offsetX * offsetX) + (offsetY * offsetY)) / (2.0 * sigmaColumns * sigmaColumns)) +
+                          (float(offsetLevel * offsetLevel) / (2.0 * sigmaLevels * sigmaLevels))));
+          sum += smoothBefore(ivec3(s.xy + ivec2(offsetX, offsetY), at)) * w;
+          total += w;
+        }
+      }
+    }
+    target = sum / total;
+    snapshots.snapshots[snapshotIndex].target[sampleIndex] = target;
+  }
+  return (target - value) * min(min(weight * 2.0, 1.0) * stroke.amountStartOppositePlate.x * (1.0 - mask.y), 1.0);
+}
+
+void main(){
+
+  volume = VolumeInfo(pushConstants.info);
+  stroke = VolumeStrokes(pushConstants.strokes).strokes[pushConstants.strokeIndex];
+
+  uint listIndex = gl_WorkGroupID.x;
+  if(listIndex >= pushConstants.countPages){
+    return;
+  }
+  uvec4 item = VolumePageList(pushConstants.pageList).items[listIndex << 1u];
+  uvec2 columnMask = VolumePageList(pushConstants.pageList).items[(listIndex << 1u) + 1u].xy;
+  VolumePage page = VolumePage(volumePageAddress(item.x));
+  ivec3 pageCoordinate = ivec3(int(item.y & 0xfffu), int((item.y >> 12u) & 0xfffu), int(item.y >> 24u));
+  uint invocation = gl_LocalInvocationID.x;
+  uint kind = stroke.kindFlagsMaskShape.x;
+  uint phase = pushConstants.phase;
+  VolumeScratch scratch = VolumeScratch(pushConstants.scratch);
+
+  // The two samples of this invocation
+  ivec3 samples[2];
+  ivec3 fields[2];
+  for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+    int sampleIndex = int(invocation << 1u) + pairIndex;
+    ivec3 local = ivec3(sampleIndex & VOLUME_PAGE_MASK, (sampleIndex >> VOLUME_PAGE_SHIFT) & VOLUME_PAGE_MASK, sampleIndex >> (VOLUME_PAGE_SHIFT * 2));
+    samples[pairIndex] = (pageCoordinate << ivec3(VOLUME_PAGE_SHIFT)) + local;
+    fields[pairIndex] = ivec3(volumePageField(page, VOLUME_PAGE_CARVE, sampleIndex),
+                              volumePageField(page, VOLUME_PAGE_FILL, sampleIndex),
+                              volumePageField(page, VOLUME_PAGE_DELTA, sampleIndex));
+  }
+
+  // Whether the stroke works on the columns of the two samples
+  bool planned[2];
+  for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+    int columnBit = ((samples[pairIndex].y & VOLUME_PAGE_MASK) << VOLUME_PAGE_SHIFT) + (samples[pairIndex].x & VOLUME_PAGE_MASK);
+    planned[pairIndex] = (((columnBit < 32) ? (columnMask.x >> uint(columnBit)) : (columnMask.y >> uint(columnBit - 32))) & 1u) != 0u;
+  }
+
+  bool write = false;
+  ivec3 newFields[2] = fields;
+
+  if((kind == VOLUME_STROKE_DIG) || (kind == VOLUME_STROKE_FILL) || (kind == VOLUME_STROKE_BORE) || (kind == VOLUME_STROKE_FORM)){
+    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+      if(planned[pairIndex]){
+        newFields[pairIndex] = carveFillSample(samples[pairIndex], fields[pairIndex]);
+      }
+    }
+    write = true;
+  }else if(kind == VOLUME_STROKE_WALL){
+    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+      if(planned[pairIndex]){
+        newFields[pairIndex] = wallSample(samples[pairIndex], fields[pairIndex]);
+      }
+    }
+    write = true;
+  }else if(kind == VOLUME_STROKE_PUSH){
+    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+      uint scratchIndex = (listIndex * uint(VOLUME_PAGE_SAMPLES)) + (invocation << 1u) + uint(pairIndex);
+      if(phase == 0u){
+        scratch.values[scratchIndex] = planned[pairIndex] ? pushValue(samples[pairIndex]) : VOLUME_NO_CHANGE;
+      }else{
+        float value = scratch.values[scratchIndex];
+        if(value < VOLUME_NO_CHANGE){
+          newFields[pairIndex].z = 0;
+          newFields[pairIndex].z = volumeEncodeSample(value - volumeComposeValue(volumeLevelRadius(samples[pairIndex].z), volumeComposeHeight(uTextureHeightMap, samples[pairIndex]), newFields[pairIndex]));
+        }
+      }
+    }
+    write = phase == 1u;
+  }else if(kind == VOLUME_STROKE_SMOOTH){
+    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+      int sampleIndex = int(invocation << 1u) + pairIndex;
+      uint scratchIndex = (listIndex * uint(VOLUME_PAGE_SAMPLES)) + uint(sampleIndex);
+      if(phase == 0u){
+        // The snapshot of a page new to this press
+        if((item.z & 2u) != 0u){
+          VolumeSnapshots snapshots = VolumeSnapshots(pushConstants.snapshots);
+          snapshots.snapshots[item.w].before[sampleIndex] = smoothCurrent(samples[pairIndex]);
+          snapshots.snapshots[item.w].target[sampleIndex] = VOLUME_NO_TARGET;
+        }
+      }else if(phase == 1u){
+        scratch.values[scratchIndex] = planned[pairIndex] ? smoothChange(samples[pairIndex], item.w, sampleIndex) : 0.0;
+      }else{
+        float change = scratch.values[scratchIndex];
+        // A page the height map alone decided before only takes a change worth it
+        if((change != 0.0) && (((item.z & 1u) == 0u) || (abs(change) > 1e-4))){
+          newFields[pairIndex].z = volumeEncodeSample(volumeDecodeSample(fields[pairIndex].z) + change);
+        }
+      }
+    }
+    write = phase == 2u;
+  }
+
+  // Both samples of the word at once
+  if(write){
+    page.words[VOLUME_PAGE_CARVE + invocation] = volumePackHalves(newFields[0].x, newFields[1].x);
+    page.words[VOLUME_PAGE_FILL + invocation] = volumePackHalves(newFields[0].y, newFields[1].y);
+    page.words[VOLUME_PAGE_DELTA + invocation] = volumePackHalves(newFields[0].z, newFields[1].z);
+  }
+
+}

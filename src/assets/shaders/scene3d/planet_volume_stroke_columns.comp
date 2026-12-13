@@ -1,0 +1,381 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The strokes on the volume that work column by column, one invocation per listed column, walking its levels across
+// page boundaries; the twin of ApplyFlatten and ApplyMelt of PasVulkan.Scene3D.Planet.VolumeStrokes.pas. Two
+// neighboring columns share the words of their samples, so every sample is written by itself into its half of the
+// word, atomically. What a flattening keeps of a column (its stroke id and the floor of its own fill) lies in a hash
+// table, cleared when a new flattening stroke begins.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_maskmap.glsl"
+#include "planet_volume.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D uTextureHeightMap;
+layout(set = 0, binding = 1) uniform usampler2D uMaskMap;
+layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
+
+#include "planet_volume_strokes.glsl"
+
+// The listed columns (x, y)
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer VolumeColumnList {
+  ivec2 columns[];
+};
+
+// The columns a flattening keeps: key (column number plus one, zero for a free slot), stroke id, floor level of its
+// own fill (-1 for a plate)
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer VolumeFlattenTable {
+  uvec4 slots[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 strokes;
+  uvec2 columnList;
+  uvec2 flattenTable;
+  uint strokeIndex;
+  uint countColumns;
+  uint flattenTableMask;
+  uint unused0;
+} pushConstants;
+
+VolumeStroke stroke;
+
+// Writes one signed 16 bit field of a sample into its half of the word, atomically, as the neighbor column writes the
+// other half; nothing where the sample has no stored page (the CPU made pages for every sample a stroke may write)
+void writeField(const in ivec3 s, const in int field, const in int value){
+  ivec2 column = volumeWrapColumn(s.xy);
+  uint entry = volumeEntry(ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), s.z >> VOLUME_PAGE_SHIFT));
+  if(entry < VOLUME_ENTRY_FIRST_PAGE){
+    return;
+  }
+  VolumePage page = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
+  int sampleIndex = volumeSampleIndex(ivec3(column & ivec2(VOLUME_PAGE_MASK), s.z & VOLUME_PAGE_MASK));
+  uint wordIndex = uint(field + (sampleIndex >> 1));
+  uint shift = uint(sampleIndex & 1) << 4u;
+  atomicAnd(page.words[wordIndex], ~(0xffffu << shift));
+  atomicOr(page.words[wordIndex], (uint(value) & 0xffffu) << shift);
+}
+
+// The slot of a column in the flattening table, found or made; -1 where the table is full
+int flattenSlot(const in uint key, const in bool create){
+  VolumeFlattenTable table = VolumeFlattenTable(pushConstants.flattenTable);
+  uint mask = pushConstants.flattenTableMask;
+  uint index = ((key * 2654435761u) >> 8u) & mask;
+  for(uint probe = 0u; probe <= mask; probe++){
+    uint current = table.slots[index].x;
+    if(current == key){
+      return int(index);
+    }
+    if(current == 0u){
+      if(!create){
+        return -1;
+      }
+      uint previous = atomicCompSwap(table.slots[index].x, 0u, key);
+      if((previous == 0u) || (previous == key)){
+        return int(index);
+      }
+    }
+    index = (index + 1u) & mask;
+  }
+  return -1;
+}
+
+// Whether a level is one the flattening works on, two levels off both ends
+bool flattenInside(const in int level){
+  return (level >= 2) && (level <= (volume.countLevels - 3));
+}
+
+// Flatten one column, see ApplyFlatten
+void flattenColumn(const in ivec2 column){
+  bool ceiling = (stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_CEILING) != 0u;
+  bool deep = (stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_DEEP) != 0u;
+  int way = ceiling ? -1 : 1;
+  float radius = stroke.positionRadius.w;
+  float inner = stroke.previousInner.w;
+  float amount = stroke.amountStartOppositePlate.x;
+  float start = stroke.amountStartOppositePlate.y;
+  float opposite = stroke.amountStartOppositePlate.z;
+  float plateThickness = stroke.amountStartOppositePlate.w;
+  uint strokeID = stroke.strokeFormSteps.x;
+  bool roundBody = ((plateThickness > 0.0) || deep) && (stroke.kindFlagsMaskShape.w == 0u) && (amount > 0.99) && (way > 0);
+  float rim = max((radius + inner) * 0.5, radius - 0.3);
+  float outer = stroke.shapeY.w + (roundBody ? 0.25 : 0.0);
+
+  vec3 direction = volumeColumnDirection(column);
+  vec3 closest;
+  float distanceToCapsule = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float side = distanceToCapsule - rim;
+  if((distanceToCapsule >= outer) || (dot(closest, direction) <= 0.0)){
+    return;
+  }
+
+  // The weight across, less where masked
+  vec2 mask = volumeMaskAt(stroke, column);
+  float weight;
+  if(stroke.kindFlagsMaskShape.w > 0u){
+    weight = volumeShapeWeight(stroke, direction * length(closest)) * amount * (1.0 - mask.y);
+    if(weight < 1e-3){
+      return;
+    }
+  }else{
+    weight = volumeFalloffWeight(stroke, distanceToCapsule) * amount * (1.0 - mask.y);
+  }
+
+  // The target radius on this column
+  float target = stroke.normalValue.w;
+  if(dot(stroke.normalValue.xyz, stroke.normalValue.xyz) > 0.5){
+    float cosine = dot(stroke.normalValue.xyz, direction);
+    if(cosine < 0.5){
+      return;
+    }
+    target /= cosine;
+  }
+
+  // The height of the air over the target, and how far under it to look for something to fill
+  float top = max((start - target) * float(way), 0.0) + sqrt(max((radius * radius) - (distanceToCapsule * distanceToCapsule), 0.0));
+  if(opposite > 0.0){
+    top = min(top, ((opposite - target) * float(way)) - 0.1);
+  }
+  float searchDepth;
+  if(plateThickness > 0.0){
+    searchDepth = plateThickness;
+  }else if(deep){
+    searchDepth = 1e3;
+  }else{
+    searchDepth = 1.2 + max(abs(start - target), (target - length(closest)) * float(way) * 2.0);
+  }
+
+  // The last level under the target
+  int targetLevel = (way > 0) ? int(floor((target - volume.bottomRadius) / volume.levelHeight)) : int(ceil((target - volume.bottomRadius) / volume.levelHeight));
+  if(!(flattenInside(targetLevel) && flattenInside(targetLevel + way))){
+    return;
+  }
+
+  // Earth at the target, else earth under it to fill up from
+  bool earth = volumeGetValue(uTextureHeightMap, ivec3(column, targetLevel)) < 0.0;
+  bool fill = false;
+  int floorLevel = targetLevel;
+  if(!earth){
+    while(flattenInside(floorLevel) && (volumeGetValue(uTextureHeightMap, ivec3(column, floorLevel)) >= 0.0) &&
+          ((float(abs(targetLevel - floorLevel)) * volume.levelHeight) <= searchDepth)){
+      floorLevel -= way;
+    }
+    fill = flattenInside(floorLevel) && (volumeGetValue(uTextureHeightMap, ivec3(column, floorLevel)) < 0.0);
+  }
+
+  // The own plate or fill of this stroke, or a thinner piece of earth with air under it
+  ivec2 wrapped = volumeWrapColumn(column);
+  uint key = uint((wrapped.y * volume.columnResolution) + wrapped.x) + 1u;
+  int keepSlot = flattenSlot(key, false);
+  VolumeFlattenTable table = VolumeFlattenTable(pushConstants.flattenTable);
+  bool again = earth && (strokeID != 0u) && (keepSlot >= 0) && (table.slots[keepSlot].y == strokeID);
+  if(earth && (plateThickness > 0.0) && (way > 0) && !again){
+    int level = targetLevel;
+    while(flattenInside(level) && (volumeGetValue(uTextureHeightMap, ivec3(column, level)) < 0.0) &&
+          ((float(targetLevel - level) * volume.levelHeight) <= plateThickness)){
+      level--;
+    }
+    again = flattenInside(level) && (volumeGetValue(uTextureHeightMap, ivec3(column, level)) >= 0.0) &&
+            ((float(targetLevel - level) * volume.levelHeight) < (plateThickness - (volume.levelHeight * 0.5)));
+  }
+  bool plate = (plateThickness > 0.0) && (again || !(earth || fill));
+
+  // A deep fill of the own column goes on from the earth it started from
+  if(again && deep && !plate){
+    if((keepSlot >= 0) && (table.slots[keepSlot].y == strokeID) && (int(table.slots[keepSlot].z) >= 0)){
+      floorLevel = int(table.slots[keepSlot].z);
+      fill = true;
+    }else{
+      floorLevel = targetLevel;
+    }
+  }
+  if(plate){
+    floorLevel = max(targetLevel - (int(ceil(plateThickness / volume.levelHeight)) + 2), 2);
+  }
+
+  // The levels from the floor upwards (downwards for a ceiling): first worked out, then written, as the reads above
+  // and below must see the values before the stroke
+  bool any = false;
+  int level = floorLevel;
+  int firstChanged = volume.countLevels;
+  int lastChanged = -1;
+  while(flattenInside(level)){
+    float p = (volumeLevelRadius(level) - target) * float(way);
+    if(p > max(top + 0.3, volume.levelHeight)){
+      break;
+    }
+    float u = volumeGetValue(uTextureHeightMap, ivec3(column, level));
+    float wanted = u;
+    bool changed = false;
+    if(roundBody && (fill || plate) && ((!earth) || again) && ((p <= 0.0) || (level == (targetLevel + 1))) &&
+       !((side < -0.1) && ((level == targetLevel) || (level == (targetLevel + 1))))){
+      wanted = max(p, side);
+      if(plate){
+        wanted = max(wanted, -(p + plateThickness));
+      }
+      wanted = min(u, wanted);
+      float old = clamp(u, -1.0, 1.0);
+      wanted = clamp(wanted, -1.0, 1.0);
+      if(abs(wanted - old) > 0.003){
+        any = true;
+        firstChanged = min(firstChanged, level);
+        lastChanged = max(lastChanged, level);
+      }else{
+        wanted = u;
+      }
+    }else if(((level == targetLevel) || (level == (targetLevel + way))) && (earth || fill || plate)){
+      wanted = p;
+      changed = true;
+    }else if(p <= 0.0){
+      if(fill){
+        wanted = min(u, p);
+        changed = wanted != u;
+      }else if(plate){
+        wanted = min(u, max(p, -(p + plateThickness)));
+        changed = wanted != u;
+      }
+    }else if(top > 0.0){
+      wanted = max(u, min(p, top - p));
+      changed = wanted != u;
+    }
+    if(changed){
+      float old = clamp(u, -1.0, 1.0);
+      wanted = old + ((clamp(wanted, -1.0, 1.0) - old) * weight);
+      firstChanged = min(firstChanged, level);
+      lastChanged = max(lastChanged, level);
+      if(abs(wanted - old) > 0.003){
+        any = true;
+      }
+    }
+    level += way;
+  }
+  if(!any){
+    return;
+  }
+
+  // What the column keeps for further stamps of the same stroke
+  if((strokeID != 0u) && (plate || fill)){
+    int slot = flattenSlot(key, true);
+    if((slot >= 0) && (table.slots[slot].y != strokeID)){
+      table.slots[slot].y = strokeID;
+      table.slots[slot].z = uint((fill && !plate) ? floorLevel : -1);
+    }
+  }
+
+  // The second walk writes what the first worked out, through Delta, from the floor on as before; a level below the
+  // ones it reads is never written before it is read, as each level is written right after it is worked out again
+  level = floorLevel;
+  while(flattenInside(level)){
+    float p = (volumeLevelRadius(level) - target) * float(way);
+    if(p > max(top + 0.3, volume.levelHeight)){
+      break;
+    }
+    float u = volumeGetValue(uTextureHeightMap, ivec3(column, level));
+    float wanted = u;
+    bool used = false;
+    if(roundBody && (fill || plate) && ((!earth) || again) && ((p <= 0.0) || (level == (targetLevel + 1))) &&
+       !((side < -0.1) && ((level == targetLevel) || (level == (targetLevel + 1))))){
+      wanted = max(p, side);
+      if(plate){
+        wanted = max(wanted, -(p + plateThickness));
+      }
+      wanted = min(u, wanted);
+      float old = clamp(u, -1.0, 1.0);
+      wanted = clamp(wanted, -1.0, 1.0);
+      used = abs(wanted - old) > 0.003;
+    }else if(((level == targetLevel) || (level == (targetLevel + way))) && (earth || fill || plate)){
+      float old = clamp(u, -1.0, 1.0);
+      wanted = old + ((clamp(p, -1.0, 1.0) - old) * weight);
+      used = true;
+    }else if(p <= 0.0){
+      if(fill || plate){
+        float candidate = fill ? min(u, p) : min(u, max(p, -(p + plateThickness)));
+        if(candidate != u){
+          float old = clamp(u, -1.0, 1.0);
+          wanted = old + ((clamp(candidate, -1.0, 1.0) - old) * weight);
+          used = true;
+        }
+      }
+    }else if(top > 0.0){
+      float candidate = max(u, min(p, top - p));
+      if(candidate != u){
+        float old = clamp(u, -1.0, 1.0);
+        wanted = old + ((clamp(candidate, -1.0, 1.0) - old) * weight);
+        used = true;
+      }
+    }
+    if(used){
+      ivec3 s = ivec3(column, level);
+      ivec3 fields = volumeGetSample(s);
+      fields.z = 0;
+      writeField(s, VOLUME_PAGE_DELTA, volumeEncodeSample(wanted - volumeComposeValue(volumeLevelRadius(level), volumeComposeHeight(uTextureHeightMap, s), fields)));
+    }
+    level += way;
+  }
+}
+
+// Melt one column, see ApplyMelt
+void meltColumn(const in ivec2 column){
+  float radius = stroke.positionRadius.w;
+  vec3 direction = volumeColumnDirection(column);
+  vec3 closest;
+  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float along = dot(closest, direction);
+  if((lateral >= radius) || (along <= 0.0)){
+    return;
+  }
+  vec2 mask = volumeMaskAt(stroke, column);
+  float weight = max(volumeFalloffWeight(stroke, lateral), 0.15) * stroke.amountStartOppositePlate.x * (1.0 - mask.y);
+  if(weight <= 0.0){
+    return;
+  }
+  float height = volumeHeightMapColumnHeight(uTextureHeightMap, column);
+  int firstLevel = max(0, int(floor((min(height, along) - (radius + volume.bottomRadius)) / volume.levelHeight)));
+  ivec2 wrapped = volumeWrapColumn(column);
+  for(int level = firstLevel; level < volume.countLevels; level++){
+    if(volumeEntry(ivec3(wrapped >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT)) == VOLUME_ENTRY_UNTOUCHED){
+      continue;
+    }
+    ivec3 s = ivec3(wrapped, level);
+    ivec3 fields = volumeGetSample(s);
+    float plain = clamp(volumeLevelRadius(level) - height, -1.0, 1.0);
+    float old = clamp(volumeGetValue(uTextureHeightMap, s), -1.0, 1.0);
+    if((abs(plain - old) > 0.01) && (level > 0) && (level < (volume.countLevels - 1))){
+      float wanted = old + clamp(plain - old, -weight, weight);
+      fields.z = 0;
+      writeField(s, VOLUME_PAGE_DELTA, volumeEncodeSample(wanted - volumeComposeValue(volumeLevelRadius(level), volumeComposeHeight(uTextureHeightMap, s), fields)));
+    }else{
+      writeField(s, VOLUME_PAGE_CARVE, VOLUME_SAMPLE_NEVER);
+      writeField(s, VOLUME_PAGE_FILL, VOLUME_SAMPLE_NEVER);
+      writeField(s, VOLUME_PAGE_DELTA, 0);
+    }
+  }
+}
+
+void main(){
+  volume = VolumeInfo(pushConstants.info);
+  stroke = VolumeStrokes(pushConstants.strokes).strokes[pushConstants.strokeIndex];
+  uint columnIndex = gl_GlobalInvocationID.x;
+  if(columnIndex >= pushConstants.countColumns){
+    return;
+  }
+  ivec2 column = VolumeColumnList(pushConstants.columnList).columns[columnIndex];
+  if(stroke.kindFlagsMaskShape.x == VOLUME_STROKE_FLATTEN){
+    flattenColumn(column);
+  }else if(stroke.kindFlagsMaskShape.x == VOLUME_STROKE_MELT){
+    meltColumn(column);
+  }
+}

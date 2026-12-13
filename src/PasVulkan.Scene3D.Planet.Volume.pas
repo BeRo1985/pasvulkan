@@ -140,8 +140,11 @@ type // Raised for volume data that cannot be read or does not fit
              EntryFirstPage=16;
              EntryPageMask=TpvUInt32($0fffffff);
 
-       // A flag of an entry on the CPU only: the entry or its page changed since the GPU last took it
+       // Flags of an entry on the CPU only: the entry changed since the GPU last took it (and is in the list of
+       // changed pages), and the data of its page changed on the CPU, so that the GPU needs it too
        const EntryFlagDirty=TpvUInt32($80000000);
+             EntryFlagDataDirty=TpvUInt32($40000000);
+             EntryFlagsMask=TpvUInt32($c0000000);
 
        // The slots of one storage block of each pool, which are allocated together and never moved
        const SlotsPerBlock=1024;
@@ -229,6 +232,25 @@ type // Raised for volume data that cannot be read or does not fit
 
             // Indices of height map tiles
             TTileIndices=array of TpvInt32;
+
+            // A page changed for the GPU: its key, its entry, and whether the GPU needs its data
+            TDirtyPage=record
+             Key:TpvUInt32;
+             Entry:TpvUInt32;
+             WithData:Boolean;
+            end;
+            PDirtyPage=^TDirtyPage;
+            TDirtyPages=array of TDirtyPage;
+
+            // A page the GPU is to initialize: its key, its slot and the entry it replaced (untouched, all air or
+            // all earth)
+            TGPUInitialization=record
+             Key:TpvUInt32;
+             Slot:TpvUInt32;
+             Previous:TpvUInt32;
+            end;
+            PGPUInitialization=^TGPUInitialization;
+            TGPUInitializations=array of TGPUInitialization;
 
             // The entries of the table of one height map tile, page x fastest, then page y, then page layer
             TEntries=array of TpvUInt32;
@@ -345,6 +367,9 @@ type // Raised for volume data that cannot be read or does not fit
        // The tiles whose table was created since the GPU last took them
        fDirtyTiles:TTileIndices;
        fCountDirtyTiles:TpvSizeInt;
+       // The pages the GPU is to initialize itself
+       fGPUInitializations:TGPUInitializations;
+       fCountGPUInitializations:TpvSizeInt;
        // The journals by id
        fJournals:TJournals;
        fCountJournals:TpvSizeInt;
@@ -354,7 +379,7 @@ type // Raised for volume data that cannot be read or does not fit
        fOnColumnMaterial:TColumnMaterialEvent;
        function GetTileTable(const aPageX,aPageY:TpvInt32;const aCreate:Boolean):PTileTable;
        function GetEntryPointer(const aPageX,aPageY,aPageZ:TpvInt32;const aCreate:Boolean):PpvUInt32;
-       procedure MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32);
+       procedure MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32;const aWithData:Boolean);
        procedure UniformSample(const aEntry:TpvUInt32;out aSample:TSample);
        procedure InitializePage(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32;const aEntry:TpvUInt32);
        procedure ReleasePage(const aPage:PPage;const aSlot:TpvUInt32);
@@ -412,6 +437,10 @@ type // Raised for volume data that cannot be read or does not fit
        function UndoJournal(const aID:TpvUInt64):TpvSizeInt;
        procedure ForgetJournal(const aID:TpvUInt64);
        function TakeDirtyKeys(out aKeys:TPageKeys):TpvSizeInt;
+       function TakeDirtyPages(out aPages:TDirtyPages):TpvSizeInt;
+       function AcquirePageForGPU(const aPageX,aPageY,aPageZ:TpvInt32):PPage;
+       function TakeGPUInitializations(out aInitializations:TGPUInitializations):TpvSizeInt;
+       function ReplacePageData(const aPageX,aPageY,aPageZ:TpvInt32;const aPage:TPage):Boolean;
        function TakeDirtyTiles(out aTiles:TTileIndices):TpvSizeInt;
        procedure AdvanceFrame;
        function HasContent:Boolean;
@@ -433,6 +462,9 @@ type // Raised for volume data that cannot be read or does not fit
        property EntriesPerTile:TpvInt32 read fEntriesPerTile;
        property CountPages:TpvSizeInt read fCountPages;
        property CountJournals:TpvSizeInt read fCountJournals;
+       property CountDirtyKeys:TpvSizeInt read fCountDirtyKeys;
+       property CountDirtyTiles:TpvSizeInt read fCountDirtyTiles;
+       property CountGPUInitializations:TpvSizeInt read fCountGPUInitializations;
        property PagePool:TPool read fPagePool;
        property ColorPagePool:TPool read fColorPagePool;
        property ClearCount:TpvUInt64 read fClearCount;
@@ -661,6 +693,8 @@ begin
  fCountDirtyKeys:=0;
  fDirtyTiles:=nil;
  fCountDirtyTiles:=0;
+ fGPUInitializations:=nil;
+ fCountGPUInitializations:=0;
  fJournals:=nil;
  fCountJournals:=0;
  fClearCount:=0;
@@ -981,9 +1015,12 @@ begin
  end;
 end;
 
-// Notes a page as changed for the GPU, once
-procedure TpvScene3DPlanetVolumeData.MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32);
+// Notes a page as changed for the GPU, once; with its data where the CPU changed that
+procedure TpvScene3DPlanetVolumeData.MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32;const aWithData:Boolean);
 begin
+ if aWithData then begin
+  aEntry^:=aEntry^ or EntryFlagDataDirty;
+ end;
  if (aEntry^ and EntryFlagDirty)=0 then begin
   aEntry^:=aEntry^ or EntryFlagDirty;
   if length(fDirtyKeys)<=fCountDirtyKeys then begin
@@ -1071,7 +1108,7 @@ var Entry:PpvUInt32;
 begin
  Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,false);
  if assigned(Entry) then begin
-  result:=Entry^ and not EntryFlagDirty;
+  result:=Entry^ and not EntryFlagsMask;
  end else begin
   result:=EntryUntouched;
  end;
@@ -1120,7 +1157,7 @@ begin
  if assigned(Entry) and ((Entry^ and EntryPageMask)>=EntryFirstPage) then begin
   result:=GetSlotPage((Entry^ and EntryPageMask)-EntryFirstPage);
   if aMarkExisting then begin
-   MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ));
+   MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),true);
   end;
   exit;
  end;
@@ -1133,11 +1170,11 @@ begin
  Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,true);
  result:=GetSlotPage(Slot);
  InitializePage(result,aPageX,aPageY,aPageZ,Entry^);
- Entry^:=(Entry^ and EntryFlagDirty) or (Slot+EntryFirstPage);
+ Entry^:=(Entry^ and EntryFlagsMask) or (Slot+EntryFirstPage);
  Table:=GetTileTable(aPageX,aPageY,false);
  inc(Table^.CountPages);
  inc(fCountPages);
- MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ));
+ MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),true);
 
 end;
 
@@ -1188,7 +1225,7 @@ begin
  end;
  if Value<>aEntry then begin
   Entry^:=(Entry^ and EntryFlagDirty) or aEntry;
-  MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ));
+  MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),false);
  end;
 end;
 
@@ -1359,7 +1396,7 @@ begin
  if not assigned(Page) then begin
   exit;
  end;
- MarkDirty(GetEntryPointer(aPageX,aPageY,aPageZ,false),PageKey(aPageX,aPageY,aPageZ));
+ MarkDirty(GetEntryPointer(aPageX,aPageY,aPageZ,false),PageKey(aPageX,aPageY,aPageZ),true);
  for LocalZ:=0 to PageMask do begin
   Level:=(aPageZ shl PageShift)+LocalZ;
   for LocalY:=0 to PageMask do begin
@@ -1561,19 +1598,116 @@ end;
 
 // Hands out the keys of the pages changed since the last call, and clears their marks
 function TpvScene3DPlanetVolumeData.TakeDirtyKeys(out aKeys:TPageKeys):TpvSizeInt;
+var Pages:TDirtyPages;
+    Index:TpvSizeInt;
+begin
+ result:=TakeDirtyPages(Pages);
+ aKeys:=nil;
+ SetLength(aKeys,result);
+ for Index:=0 to result-1 do begin
+  aKeys[Index]:=Pages[Index].Key;
+ end;
+end;
+
+// Hands out the pages changed since the last call with their entries, and whether the GPU needs the data of each,
+// and clears their marks
+function TpvScene3DPlanetVolumeData.TakeDirtyPages(out aPages:TDirtyPages):TpvSizeInt;
 var Index,PageX,PageY,PageZ:TpvInt32;
     Entry:PpvUInt32;
+    DirtyPage:PDirtyPage;
 begin
  result:=fCountDirtyKeys;
- aKeys:=Copy(fDirtyKeys,0,fCountDirtyKeys);
+ aPages:=nil;
+ SetLength(aPages,fCountDirtyKeys);
  for Index:=0 to fCountDirtyKeys-1 do begin
+  DirtyPage:=@aPages[Index];
+  DirtyPage^.Key:=fDirtyKeys[Index];
   KeyToPage(fDirtyKeys[Index],PageX,PageY,PageZ);
   Entry:=GetEntryPointer(PageX,PageY,PageZ,false);
   if assigned(Entry) then begin
-   Entry^:=Entry^ and not EntryFlagDirty;
+   DirtyPage^.Entry:=Entry^ and not EntryFlagsMask;
+   DirtyPage^.WithData:=((Entry^ and EntryFlagDataDirty)<>0) and ((Entry^ and EntryPageMask)>=EntryFirstPage);
+   Entry^:=Entry^ and not EntryFlagsMask;
+  end else begin
+   DirtyPage^.Entry:=EntryUntouched;
+   DirtyPage^.WithData:=false;
   end;
  end;
  fCountDirtyKeys:=0;
+end;
+
+// A stored page at these coordinates whose data the GPU makes itself, for a stroke the GPU runs: an existing page
+// is returned as it is; a new one gets its slot and entry, is noted for the GPU without its data and with the entry
+// it replaces, so that the GPU initializes it from that, from the height map and from the blend map. The copy here
+// starts the same way from what the planet tells, until the data of the GPU comes back. Nil outside of the volume and
+// where the pool is at its limit.
+function TpvScene3DPlanetVolumeData.AcquirePageForGPU(const aPageX,aPageY,aPageZ:TpvInt32):PPage;
+var Entry:PpvUInt32;
+    Slot,Previous:TpvUInt32;
+    Table:PTileTable;
+    GPUInitialization:PGPUInitialization;
+begin
+
+ // Nothing outside of the grid
+ if (aPageX<0) or (aPageY<0) or (aPageZ<0) or
+    (aPageX>=fPagesPerAxis) or (aPageY>=fPagesPerAxis) or (aPageZ>=fPageLayers) then begin
+  result:=nil;
+  exit;
+ end;
+
+ // A page stored already
+ Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,false);
+ if assigned(Entry) and ((Entry^ and EntryPageMask)>=EntryFirstPage) then begin
+  result:=GetSlotPage((Entry^ and EntryPageMask)-EntryFirstPage);
+  exit;
+ end;
+
+ // A new page, initialized by the GPU
+ if not fPagePool.Allocate(Slot) then begin
+  result:=nil;
+  exit;
+ end;
+ Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,true);
+ Previous:=Entry^ and EntryPageMask;
+ result:=GetSlotPage(Slot);
+ InitializePage(result,aPageX,aPageY,aPageZ,Previous);
+ Entry^:=(Entry^ and EntryFlagsMask) or (Slot+EntryFirstPage);
+ Table:=GetTileTable(aPageX,aPageY,false);
+ inc(Table^.CountPages);
+ inc(fCountPages);
+ MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),false);
+ if length(fGPUInitializations)<=fCountGPUInitializations then begin
+  SetLength(fGPUInitializations,(fCountGPUInitializations*2)+16);
+ end;
+ GPUInitialization:=@fGPUInitializations[fCountGPUInitializations];
+ GPUInitialization^.Key:=PageKey(aPageX,aPageY,aPageZ);
+ GPUInitialization^.Slot:=Slot;
+ GPUInitialization^.Previous:=Previous;
+ inc(fCountGPUInitializations);
+
+end;
+
+// Hands out the pages the GPU is to initialize since the last call
+function TpvScene3DPlanetVolumeData.TakeGPUInitializations(out aInitializations:TGPUInitializations):TpvSizeInt;
+begin
+ result:=fCountGPUInitializations;
+ aInitializations:=Copy(fGPUInitializations,0,fCountGPUInitializations);
+ fCountGPUInitializations:=0;
+end;
+
+// Takes the data of a stored page as the GPU has it, without noting it as changed; the color page stays the one of
+// this side. False where there is no stored page at these coordinates (given up since).
+function TpvScene3DPlanetVolumeData.ReplacePageData(const aPageX,aPageY,aPageZ:TpvInt32;const aPage:TPage):Boolean;
+var Page:PPage;
+    ColorPage:TpvUInt32;
+begin
+ Page:=FindPage(aPageX,aPageY,aPageZ);
+ result:=assigned(Page);
+ if result then begin
+  ColorPage:=Page^.ColorPage;
+  Page^:=aPage;
+  Page^.ColorPage:=ColorPage;
+ end;
 end;
 
 // Hands out the tiles whose table was created since the last call
@@ -1634,6 +1768,8 @@ begin
  fCountDirtyKeys:=0;
  fDirtyTiles:=nil;
  fCountDirtyTiles:=0;
+ fGPUInitializations:=nil;
+ fCountGPUInitializations:=0;
  for Index:=0 to fCountJournals-1 do begin
   fJournals[Index].Entries:=nil;
  end;

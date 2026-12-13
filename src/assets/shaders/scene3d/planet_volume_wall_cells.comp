@@ -1,0 +1,62 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The grid of a wall stroke in its plane, 0.15 m per cell, before anything is written: whether the surface passes
+// near each cell with earth behind and air before (the twin of the grid of ApplyWall), one invocation per cell
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_maskmap.glsl"
+#include "planet_volume.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D uTextureHeightMap;
+layout(set = 0, binding = 1) uniform usampler2D uMaskMap;
+layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
+
+#include "planet_volume_strokes.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer VolumeWallCellsOutput {
+  uint cells[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 strokes;
+  uvec2 wallCells;
+  uint strokeIndex;
+  int cellCount;
+} pushConstants;
+
+void main(){
+  volume = VolumeInfo(pushConstants.info);
+  VolumeStroke stroke = VolumeStrokes(pushConstants.strokes).strokes[pushConstants.strokeIndex];
+  int cells = pushConstants.cellCount;
+  int width = (cells * 2) + 1;
+  uint cellIndex = gl_GlobalInvocationID.x;
+  if(cellIndex >= uint(width * width)){
+    return;
+  }
+  int cellX = int(cellIndex % uint(width)) - cells;
+  int cellY = int(cellIndex / uint(width)) - cells;
+  float reach = min(max(stroke.positionRadius.w * 0.6, 0.5), 1.2);
+  vec3 normal = stroke.normalValue.xyz;
+  vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
+  vec3 planeCenter = center - (normal * (dot(normal, center) - stroke.normalValue.w));
+  vec3 up = normalize(planeCenter);
+  vec3 side = normalize(cross(up, normal));
+  up = normalize(cross(normal, side));
+  vec3 place = planeCenter + (side * (float(cellX) * 0.15)) + (up * (float(cellY) * 0.15));
+  bool near = (volumeSampleAt(place - (normal * reach)) < 0.0) && (volumeSampleAt(place + (normal * reach)) > 0.0);
+  VolumeWallCellsOutput(pushConstants.wallCells).cells[cellIndex] = near ? 1u : 0u;
+}

@@ -252,6 +252,34 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
             TColumnKeys=array of TpvInt64;
             TColumnSlots=array of TpvInt32;
 
+            // A page a stroke may write: its key, its slot, whether it was untouched before the plan made it, and the
+            // columns of it the stroke works on (bit y*8+x), the only ones the GPU writes, as a page made for one
+            // column holds seven more on each axis that the reference leaves alone
+            TPlanPage=record
+             Key:TpvUInt32;
+             Slot:TpvUInt32;
+             Untouched:Boolean;
+             ColumnMask:TpvUInt64;
+            end;
+            PPlanPage=^TPlanPage;
+            TPlanPages=array of TPlanPage;
+
+            // What the GPU needs to run a stroke: the pages it may write (made where missing), the columns of the
+            // kinds that work column by column, the cells of the grid of a wall, the blur of a smoothing, the frame
+            // and the reach of the brush shape, and the hull
+            TStrokePlan=record
+             Pages:TPlanPages;
+             CountPages:TpvSizeInt;
+             Columns:TColumns;
+             CountColumns:TpvSizeInt;
+             WallCells:TpvInt32;
+             SmoothBlur:TpvVector4D;
+             Frame:TFrame;
+             ShapeReach:TpvDouble;
+             HullCenter:TpvVector3D;
+             HullReach:TpvDouble;
+            end;
+
             { TColumnTable }
 
             // Columns by their number, an open addressing hash with the index of a record per column
@@ -288,6 +316,15 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        fSmoothTable:TColumnTable;
        fSmoothColumns:TSmoothColumns;
        fCountSmoothColumns:TpvSizeInt;
+       // While planning: nothing is written, the pages and columns are noted in the plan instead
+       fPlanning:Boolean;
+       fPlan:TStrokePlan;
+       fPlanPageTable:TColumnTable;
+       // The pages written since the last TakeWrittenKeys, with doubles
+       fWrittenKeys:TPageKeys;
+       fCountWrittenKeys:TpvSizeInt;
+       procedure PlanLevels(const aColumnX,aColumnY,aFirstLevel,aLastLevel:TpvInt32;const aOnlyExisting:Boolean);
+       procedure PlanColumn(const aColumnX,aColumnY:TpvInt32);
        procedure NoteChanged(const aColumnX,aColumnY,aLevel:TpvInt32);
        procedure FinishChanged;
        function CollectColumns(const aCenter:TpvVector3D;const aOuter:TpvDouble):TColumns;
@@ -314,6 +351,8 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        function FalloffWeight(const aStroke:TpvScene3DPlanetVolumeStroke;const aDistance:TpvDouble):TpvDouble;
        function SampleAt(const aPosition:TpvVector3D):TpvDouble;
        procedure Apply(const aStroke:TpvScene3DPlanetVolumeStroke);
+       procedure Plan(const aStroke:TpvScene3DPlanetVolumeStroke;out aPlan:TStrokePlan);
+       function TakeWrittenKeys(out aKeys:TPageKeys):TpvSizeInt;
        procedure ForgetFlattenColumns;
       public
        property Data:TpvScene3DPlanetVolumeData read fData;
@@ -430,6 +469,8 @@ begin
  fFlattenColumns:=nil;
  fSmoothTable:=TColumnTable.Create;
  fSmoothColumns:=nil;
+ fPlanning:=false;
+ fPlanPageTable:=TColumnTable.Create;
 end;
 
 // Frees the tables of the flattenings and the smoothing
@@ -440,7 +481,134 @@ begin
  fFlattenColumns:=nil;
  FreeAndNil(fSmoothTable);
  fSmoothColumns:=nil;
+ FreeAndNil(fPlanPageTable);
  inherited Destroy;
+end;
+
+// Notes the pages of a column between two levels as pages the stroke may write, each once, made for the GPU where
+// missing; with aOnlyExisting only pages whose entry is not untouched
+procedure TpvScene3DPlanetVolumeStrokes.PlanLevels(const aColumnX,aColumnY,aFirstLevel,aLastLevel:TpvInt32;const aOnlyExisting:Boolean);
+var ColumnX,ColumnY,PageX,PageY,PageZ:TpvInt32;
+    Key,Entry:TpvUInt32;
+    Page:TpvScene3DPlanetVolumeData.PPage;
+    ColumnBit:TpvUInt64;
+    PlanIndex:TpvInt32;
+    PlanPage:PPlanPage;
+begin
+ TpvScene3DPlanetVolumeData.WrapColumn(aColumnX,aColumnY,fData.ColumnResolution,ColumnX,ColumnY);
+ PageX:=ColumnX shr TpvScene3DPlanetVolumeData.PageShift;
+ PageY:=ColumnY shr TpvScene3DPlanetVolumeData.PageShift;
+ ColumnBit:=TpvUInt64(1) shl ((((ColumnY and TpvScene3DPlanetVolumeData.PageMask) shl TpvScene3DPlanetVolumeData.PageShift)+(ColumnX and TpvScene3DPlanetVolumeData.PageMask)));
+ for PageZ:=Max(aFirstLevel,0) shr TpvScene3DPlanetVolumeData.PageShift to
+            Min(aLastLevel,fData.CountLevels-1) shr TpvScene3DPlanetVolumeData.PageShift do begin
+  Key:=fData.PageKey(PageX,PageY,PageZ);
+  PlanIndex:=fPlanPageTable.Find(Key);
+  if PlanIndex>=0 then begin
+   PlanPage:=@fPlan.Pages[PlanIndex];
+   PlanPage^.ColumnMask:=PlanPage^.ColumnMask or ColumnBit;
+   continue;
+  end;
+  Entry:=fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask;
+  if aOnlyExisting and (Entry=TpvScene3DPlanetVolumeData.EntryUntouched) then begin
+   continue;
+  end;
+  Page:=fData.AcquirePageForGPU(PageX,PageY,PageZ);
+  if not assigned(Page) then begin
+   continue;
+  end;
+  if length(fPlan.Pages)<=fPlan.CountPages then begin
+   SetLength(fPlan.Pages,(fPlan.CountPages*2)+16);
+  end;
+  PlanPage:=@fPlan.Pages[fPlan.CountPages];
+  PlanPage^.Key:=Key;
+  PlanPage^.Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
+                  TpvScene3DPlanetVolumeData.EntryFirstPage;
+  PlanPage^.Untouched:=Entry=TpvScene3DPlanetVolumeData.EntryUntouched;
+  PlanPage^.ColumnMask:=ColumnBit;
+  fPlanPageTable.Add(Key,fPlan.CountPages);
+  inc(fPlan.CountPages);
+ end;
+end;
+
+// Hands out the pages written since the last call, with doubles
+function TpvScene3DPlanetVolumeStrokes.TakeWrittenKeys(out aKeys:TPageKeys):TpvSizeInt;
+begin
+ result:=fCountWrittenKeys;
+ aKeys:=Copy(fWrittenKeys,0,fCountWrittenKeys);
+ fCountWrittenKeys:=0;
+end;
+
+// Notes a column for the kinds that work column by column
+procedure TpvScene3DPlanetVolumeStrokes.PlanColumn(const aColumnX,aColumnY:TpvInt32);
+var Column:PColumn;
+begin
+ if length(fPlan.Columns)<=fPlan.CountColumns then begin
+  SetLength(fPlan.Columns,(fPlan.CountColumns*2)+16);
+ end;
+ Column:=@fPlan.Columns[fPlan.CountColumns];
+ Column^.ColumnX:=aColumnX;
+ Column^.ColumnY:=aColumnY;
+ inc(fPlan.CountColumns);
+end;
+
+// The plan of a stroke for the GPU: the same walk as Apply, writing nothing, noting the pages (made where missing)
+// and the columns instead. A flattening keeps the stroke ids of its columns while planned, as the GPU does in its
+// table. The pages of the plan are the only ones the GPU writes.
+procedure TpvScene3DPlanetVolumeStrokes.Plan(const aStroke:TpvScene3DPlanetVolumeStroke;out aPlan:TStrokePlan);
+var Center:TpvVector3D;
+begin
+ fPlan.Pages:=nil;
+ fPlan.CountPages:=0;
+ fPlan.Columns:=nil;
+ fPlan.CountColumns:=0;
+ fPlan.WallCells:=0;
+ fPlan.SmoothBlur:=TpvVector4D.Create(0.0,0.0,0.0,0.0);
+ fPlanPageTable.Clear;
+
+ // The frame and the reach of the brush shape, as the kinds work them out
+ Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ case aStroke.Kind of
+  TpvScene3DPlanetVolumeStrokeKind.Flatten:begin
+   fPlan.Frame:=ShapeFrame(Center,Center.Normalize,aStroke.ShapeRotation);
+  end;
+  else begin
+   fPlan.Frame:=ShapeFrame(Center,aStroke.Normal,aStroke.ShapeRotation);
+  end;
+ end;
+ if aStroke.Shape>0 then begin
+  fPlan.ShapeReach:=aStroke.Radius*ShapeCornerFactor;
+ end else begin
+  fPlan.ShapeReach:=aStroke.Radius;
+ end;
+
+ // The hull, as ApplyCarveFill reaches
+ case aStroke.Kind of
+  TpvScene3DPlanetVolumeStrokeKind.Bore:begin
+   fPlan.HullCenter:=aStroke.Position;
+   fPlan.HullReach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+  end;
+  TpvScene3DPlanetVolumeStrokeKind.Form:begin
+   FormBounds(aStroke,fPlan.HullCenter,fPlan.HullReach);
+  end;
+  else begin
+   fPlan.HullCenter:=Center;
+   fPlan.HullReach:=aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5);
+  end;
+ end;
+
+ // The walk
+ fPlanning:=true;
+ try
+  Apply(aStroke);
+ finally
+  fPlanning:=false;
+ end;
+
+ aPlan:=fPlan;
+ SetLength(aPlan.Pages,aPlan.CountPages);
+ SetLength(aPlan.Columns,aPlan.CountColumns);
+ fPlan.Pages:=nil;
+ fPlan.Columns:=nil;
 end;
 
 // Forgets what the flattenings kept of their columns, as when a new flattening stroke begins
@@ -558,8 +726,10 @@ function TpvScene3DPlanetVolumeStrokes.ShapeWeight(const aStroke:TpvScene3DPlane
 var Segment:TpvVector3D;
     Steps,StepIndex:TpvInt32;
 begin
+ // The count of steps with a hundredth of a step of slack, so that a length of a whole number of steps gives the same
+ // count in single precision on the GPU as here
  Segment:=aStroke.Position-aStroke.PreviousPosition;
- Steps:=Ceil(Segment.Length/(aStroke.Radius*Double(0.0625)));
+ Steps:=Max(0,Ceil((Segment.Length/(aStroke.Radius*Double(0.0625)))-Double(0.01)));
  result:=0.0;
  for StepIndex:=0 to Steps do begin
   if Steps>0 then begin
@@ -738,6 +908,13 @@ begin
  end;
  fData.SetSample(aColumnX,aColumnY,aLevel,aAfter);
  NoteChanged(aColumnX,aColumnY,aLevel);
+ if length(fWrittenKeys)<=fCountWrittenKeys then begin
+  SetLength(fWrittenKeys,(fCountWrittenKeys*2)+16);
+ end;
+ fWrittenKeys[fCountWrittenKeys]:=fData.PageKey(aColumnX shr TpvScene3DPlanetVolumeData.PageShift,
+                                                aColumnY shr TpvScene3DPlanetVolumeData.PageShift,
+                                                aLevel shr TpvScene3DPlanetVolumeData.PageShift);
+ inc(fCountWrittenKeys);
  if (aStroke.JournalID<>0) and
     (aStroke.Kind in [TpvScene3DPlanetVolumeStrokeKind.Dig,
                       TpvScene3DPlanetVolumeStrokeKind.Fill,
@@ -1069,6 +1246,12 @@ begin
    end;
   end;
 
+  // Planned only: the pages of the levels the shape may reach
+  if fPlanning then begin
+   PlanLevels(ColumnX,ColumnY,FirstLevel,LastLevel,false);
+   continue;
+  end;
+
   // Every sample within the band of the shape
   for Level:=FirstLevel to LastLevel do begin
    Value:=ShapeDistance(Level);
@@ -1151,6 +1334,12 @@ begin
   Height:=fData.ColumnHeight(ColumnX,ColumnY);
   CenterRadius:=Along;
   FirstLevel:=Max(0,Floor((Min(Height,CenterRadius)-(aStroke.Radius+fData.BottomRadius))/fData.LevelHeight));
+  if fPlanning then begin
+   // A margin of one page below, for the ground of the GPU, which the CPU only knows approximately
+   PlanColumn(ColumnX,ColumnY);
+   PlanLevels(ColumnX,ColumnY,FirstLevel-TpvScene3DPlanetVolumeData.PageSize,fData.CountLevels-1,true);
+   continue;
+  end;
   for Level:=FirstLevel to fData.CountLevels-1 do begin
    PageZ:=Level shr TpvScene3DPlanetVolumeData.PageShift;
    Entry:=fData.GetEntry(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,
@@ -1213,13 +1402,16 @@ begin
  Side:=Up.Cross(aStroke.Normal).Normalize;
  Up:=aStroke.Normal.Cross(Side).Normalize;
  Cells:=Ceil(Outer/CellSize)+1;
+ fPlan.WallCells:=Cells;
  Near:=nil;
- SetLength(Near,sqr((Cells*2)+1));
- for CellY:=-Cells to Cells do begin
-  for CellX:=-Cells to Cells do begin
-   Place:=PlaneCenter+(Side*(CellX*CellSize))+(Up*(CellY*CellSize));
-   Near[((CellY+Cells)*((Cells*2)+1))+(CellX+Cells)]:=(SampleAt(Place-(aStroke.Normal*Reach))<0.0) and
-                                                      (SampleAt(Place+(aStroke.Normal*Reach))>0.0);
+ if not fPlanning then begin
+  SetLength(Near,sqr((Cells*2)+1));
+  for CellY:=-Cells to Cells do begin
+   for CellX:=-Cells to Cells do begin
+    Place:=PlaneCenter+(Side*(CellX*CellSize))+(Up*(CellY*CellSize));
+    Near[((CellY+Cells)*((Cells*2)+1))+(CellX+Cells)]:=(SampleAt(Place-(aStroke.Normal*Reach))<0.0) and
+                                                       (SampleAt(Place+(aStroke.Normal*Reach))>0.0);
+   end;
   end;
  end;
 
@@ -1238,6 +1430,10 @@ begin
   Radius:=sqrt(sqr(ShapeReach)-sqr(Lateral));
   FirstLevel:=Max(2,Ceil(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
   LastLevel:=Min(fData.CountLevels-3,Floor(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  if fPlanning then begin
+   PlanLevels(ColumnX,ColumnY,FirstLevel,LastLevel,false);
+   continue;
+  end;
   for Level:=FirstLevel to LastLevel do begin
    Position:=Direction*fData.LevelRadius(Level);
    Distance:=aStroke.Normal.Dot(Position)-aStroke.Value;
@@ -1290,7 +1486,7 @@ var Columns:TColumns;
     Center,Direction,Closest:TpvVector3D;
     Frame:TFrame;
     Rim,Outer,ShapeReach,Distance,Side,Weight,Target,Cosine,Top,Depth,p,u,Wanted,Old,MaskDistance,MaskCoverage:TpvDouble;
-    Way,ColumnX,ColumnY,TargetLevel,FloorLevel,Level,KeepIndex,FirstChanged,LastChanged:TpvInt32;
+    Way,ColumnX,ColumnY,TargetLevel,FloorLevel,Level,KeepIndex,FirstChanged,LastChanged,FirstVisited,LastVisited:TpvInt32;
     RoundBody,Earth,Fill,Again,Plate,Changed,Any,Ceiling,Deep:Boolean;
     ColumnKey:TpvInt64;
     Used:TLevelFlags;
@@ -1358,7 +1554,8 @@ begin
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
   if aStroke.Shape>0 then begin
    Weight:=ShapeWeight(aStroke,Frame,Direction*Closest.Length)*aStroke.Amount*(1.0-MaskCoverage);
-   if Weight<Double(1e-3) then begin
+   // The plan cannot know the shape and the mask as the GPU has them, so it keeps every column
+   if (Weight<Double(1e-3)) and not fPlanning then begin
     continue;
    end;
   end else begin
@@ -1449,8 +1646,12 @@ begin
   Any:=false;
   FirstChanged:=fData.CountLevels;
   LastChanged:=-1;
+  FirstVisited:=FloorLevel;
+  LastVisited:=FloorLevel;
   Level:=FloorLevel;
   while Inside(Level) do begin
+   FirstVisited:=Min(FirstVisited,Level);
+   LastVisited:=Max(LastVisited,Level);
    p:=(fData.LevelRadius(Level)-Target)*Way;
    if p>Max(Top+Double(0.3),fData.LevelHeight) then begin
     break;
@@ -1506,7 +1707,16 @@ begin
    inc(Level,Way);
   end;
 
-  // Written where anything changed noticeably: the composed value through Delta
+  // Planned only: the pages of every level visited, with a page of margin on both sides, as float on the GPU may
+  // decide a level near a sign differently
+  if fPlanning then begin
+   PlanColumn(ColumnX,ColumnY);
+   PlanLevels(ColumnX,ColumnY,FirstVisited-TpvScene3DPlanetVolumeData.PageSize,
+              LastVisited+TpvScene3DPlanetVolumeData.PageSize,false);
+  end;
+
+  // Written where anything changed noticeably: the composed value through Delta (the column keeps its stroke id
+  // when planned as well, as the GPU keeps it in its table)
   if Any then begin
    if (aStroke.StrokeID<>0) and (Plate or Fill) then begin
     if KeepIndex<0 then begin
@@ -1529,16 +1739,18 @@ begin
      end;
     end;
    end;
-   for Level:=FirstChanged to LastChanged do begin
-    if Used[Level] then begin
-     fData.GetSample(ColumnX,ColumnY,Level,Before);
-     After:=Before;
-     After.Delta:=0;
-     After.Delta:=TpvScene3DPlanetVolumeData.EncodeSample(Changes[Level]-
-                                                          fData.ComposeValue(fData.LevelRadius(Level),
-                                                                             fData.GetComposeHeight(ColumnX,ColumnY,Level),
-                                                                             After));
-     WriteSample(aStroke,ColumnX,ColumnY,Level,Before,After);
+   if not fPlanning then begin
+    for Level:=FirstChanged to LastChanged do begin
+     if Used[Level] then begin
+      fData.GetSample(ColumnX,ColumnY,Level,Before);
+      After:=Before;
+      After.Delta:=0;
+      After.Delta:=TpvScene3DPlanetVolumeData.EncodeSample(Changes[Level]-
+                                                           fData.ComposeValue(fData.LevelRadius(Level),
+                                                                              fData.GetComposeHeight(ColumnX,ColumnY,Level),
+                                                                              After));
+      WriteSample(aStroke,ColumnX,ColumnY,Level,Before,After);
+     end;
     end;
    end;
   end;
@@ -1632,7 +1844,7 @@ var Columns:TColumns;
 begin
 
  // A new press forgets the pictures of the last one
- if (aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagRestart)<>0 then begin
+ if ((aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagRestart)<>0) and not fPlanning then begin
   fSmoothTable.Clear;
   fSmoothColumns:=nil;
   fCountSmoothColumns:=0;
@@ -1647,6 +1859,7 @@ begin
  ReachLevels:=Min(Max(System.Round((aStroke.Radius*0.5)/fData.LevelHeight),1),3);
  SigmaColumns:=Max((aStroke.Radius*0.25)/Spacing,0.5);
  SigmaLevels:=Max((aStroke.Radius*0.25)/fData.LevelHeight,0.5);
+ fPlan.SmoothBlur:=TpvVector4D.Create(Reach,ReachLevels,SigmaColumns,SigmaLevels);
 
  Changes:=nil;
  CountChanges:=0;
@@ -1661,13 +1874,19 @@ begin
    continue;
   end;
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
-  if MaskCoverage>=1.0 then begin
+  if (MaskCoverage>=1.0) and not fPlanning then begin
    continue;
   end;
   Radius:=sqrt(sqr(aStroke.Radius)-sqr(Lateral));
   FirstLevel:=Max(Margin,Floor(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
   LastLevel:=Min(fData.CountLevels-(1+Margin),Ceil(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));
   if FirstLevel>LastLevel then begin
+   continue;
+  end;
+
+  // Planned only: the pages of the levels of the ball
+  if fPlanning then begin
+   PlanLevels(ColumnX,ColumnY,FirstLevel,LastLevel,false);
    continue;
   end;
 
@@ -1811,6 +2030,10 @@ begin
   Radius:=sqrt(sqr(ShapeReach)-sqr(Lateral));
   FirstLevel:=Max(1,Floor(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
   LastLevel:=Min(fData.CountLevels-2,Ceil(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  if fPlanning then begin
+   PlanLevels(ColumnX,ColumnY,FirstLevel,LastLevel,false);
+   continue;
+  end;
   for Level:=FirstLevel to LastLevel do begin
    Position:=Direction*fData.LevelRadius(Level);
    CapsuleDistance:=(Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).Length;
