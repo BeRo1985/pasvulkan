@@ -487,6 +487,7 @@ type { TpvScene3DPlanetVolumeMesher }
        function CornerAliases(const aKey:TpvUInt32;out aAliasesX,aAliasesY:TCoordinates):TpvInt32;
        function CornerDirection(const aX,aY:TpvInt32):TpvVector3D;
        function SquareAt(const aX,aY:TpvInt32):TSquare;
+       procedure GetMergedPair(const aIndex:TpvInt32;out aFirstX,aFirstY,aSecondX,aSecondY:TpvInt32);
        function FineFieldAt(const aPosition:TpvVector3D):TpvDouble;
        function SquaresAroundCorner(const aKey:TpvUInt32;out aSquares:TSquareKeys):TpvInt32;
        function SquareBand(const aX,aY:TpvInt32;out aLow,aHigh:TpvInt32):Boolean;
@@ -504,6 +505,8 @@ type { TpvScene3DPlanetVolumeMesher }
        property SurfaceResolution:TpvInt32 read fSurfaceResolution;
        property SurfaceSub:TpvInt32 read fSurfaceSub;
        property CountCells:TpvInt32 read fCountCells;
+       // The pairs of squares merged into one (see the unit comment)
+       property CountMergedPairs:TpvInt32 read fCountMergedPairs;
        property OnSurfaceVertex:TSurfaceVertexEvent read fOnSurfaceVertex write fOnSurfaceVertex;
        // Whether a vertex is the point of least error (dual contouring, sharp edges and corners) or the mean of the
        // crossings (surface nets); for comparisons, on by default
@@ -1021,6 +1024,17 @@ begin
  end;
  result:=(((((Values[0]*(1.0-U))+(Values[1]*U))*(1.0-V))+(((Values[2]*(1.0-U))+(Values[3]*U))*V))*(1.0-W))+
          (((((Values[4]*(1.0-U))+(Values[5]*U))*(1.0-V))+(((Values[6]*(1.0-U))+(Values[7]*U))*V))*W);
+end;
+
+// The coordinates of both squares of a merged pair, the first with the lower key
+procedure TpvScene3DPlanetVolumeMesher.GetMergedPair(const aIndex:TpvInt32;out aFirstX,aFirstY,aSecondX,aSecondY:TpvInt32);
+var Pair:PMergedPair;
+begin
+ Pair:=@fMergedPairs[aIndex];
+ aFirstX:=Pair^.FirstX;
+ aFirstY:=Pair^.FirstY;
+ aSecondX:=Pair^.SecondX;
+ aSecondY:=Pair^.SecondY;
 end;
 
 // The fine field at a point, as the physical sampling and the projection onto the fine surface see it (for the tests)
@@ -1644,6 +1658,7 @@ var Square,Other:TSquare;
     State:PSquareState;
     Neighbors:TSquareKeys;
     CornerIndex,CountNeighbors,NeighborIndex:TpvInt32;
+    Inside:Boolean;
 begin
  Square:=SquareAt(aX,aY);
  if not Square.Valid then begin
@@ -1651,26 +1666,29 @@ begin
   exit;
  end;
  State:=SquareStateOf(Square);
- if not State^.InsideKnown then begin
-  State^.Inside:=SquareSpecial(Square.X,Square.Y);
+ if State^.InsideKnown then begin
+  result:=State^.Inside;
+ end else begin
+  // Worked out in a local, as the state can move while the other squares are looked at
+  Inside:=SquareSpecial(Square.X,Square.Y);
   CornerIndex:=0;
-  while (not State^.Inside) and (CornerIndex<4) do begin
+  while (not Inside) and (CornerIndex<4) do begin
    CountNeighbors:=SquaresAroundCorner(Square.Corners[CornerIndex],Neighbors);
    for NeighborIndex:=0 to CountNeighbors-1 do begin
     Other:=SquareAt(TpvInt32(Neighbors[NeighborIndex] mod TpvUInt32(fResolution)),
                     TpvInt32(Neighbors[NeighborIndex] div TpvUInt32(fResolution)));
     if SquareSpecial(Other.X,Other.Y) then begin
-     State^.Inside:=true;
+     Inside:=true;
      break;
     end;
    end;
    inc(CornerIndex);
   end;
-  // The state may have moved while the neighbors were looked at
   State:=SquareStateOf(Square);
+  State^.Inside:=Inside;
   State^.InsideKnown:=true;
+  result:=Inside;
  end;
- result:=State^.Inside;
 end;
 
 // The corners of the edges of a cell (corner = x + 2y + 4z; edges 0 to 3 along x, 4 to 7 along y, 8 to 11 along z)

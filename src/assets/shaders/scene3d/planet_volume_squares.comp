@@ -1,0 +1,370 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The states of the listed squares of the meshing grid, the twin of ComputeBand, SquareSpecial and SquareCut of
+// PasVulkan.Scene3D.Planet.VolumeMesh.pas, in two phases over the same list:
+//
+// Phase 0, one workgroup per square (its invocations share the columns, and the samples within the band): the band
+// (from one level under the lowest ground of the columns of the square to two levels over the highest) and whether
+// the composed field differs from the bare height map anywhere within it (special). The columns of a square are the
+// fine columns of its parts from their lowest corners on and its four corners; for a physically sampled square every
+// fine column it covers (within a fine column outside of it), found among the candidates around its corners. The
+// band is a minimum and a maximum and the flag an or over the columns, so neither depends on their order or on a
+// column met twice.
+//
+// Phase 1, one workgroup per square (its invocations share the squares around its corners): whether the square is
+// cut (special itself, or sharing a corner with a special square), and the cut mask: every fine square of every
+// representation of the square (its parts, and the second coordinates of a square that exists twice along a fold)
+// set or cleared, with the count of cut fine squares of each tile kept along.
+//
+// Both phases go over the list in strides of the dispatched workgroups, so that a list of any length fits within the
+// limits of a dispatch.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_volume.glsl"
+#include "planet_volume_mesh.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D uTextureHeightMap;
+layout(set = 0, binding = 1) uniform usampler2D uMaskMap;
+layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer MeshSquareList {
+  uint keys[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 meshInfo;
+  uvec2 squareList;
+  uint countSquares;
+  uint phase;
+} pushConstants;
+
+// The band and the special flag of the square of the workgroup in phase 0, gathered over its invocations
+shared int sharedBandLow;
+shared int sharedBandHigh;
+shared uint sharedSpecial;
+
+// The columns a physically sampled square takes among its candidates, found while the band is gathered, so that
+// their search does not run again for the special flag (where more than fit, the candidates are searched again)
+#define SQUARE_MAXIMUM_SHARED_COLUMNS 1024
+shared uint sharedColumns[SQUARE_MAXIMUM_SHARED_COLUMNS];
+shared uint sharedCountColumns;
+
+// The cut flag of the square of the workgroup in phase 1, and the aliases of its corners
+shared uint sharedCut;
+shared ivec2 sharedAliases[MESH_SQUARE_CORNERS * MESH_MAXIMUM_ALIASES];
+shared int sharedCountAliases[MESH_SQUARE_CORNERS];
+
+// The value of the bare height map at a sample (PlainValue): the lowest level earth, the highest air
+float plainValue(const in ivec3 sampleCoordinate){
+  if(sampleCoordinate.z <= 0){
+    return -1.0;
+  }else if(sampleCoordinate.z >= (volume.countLevels - 1)){
+    return 1.0;
+  }else{
+    float value = clamp(volumeLevelRadius(sampleCoordinate.z) - volumeComposeHeight(uTextureHeightMap, sampleCoordinate),
+                        -VOLUME_GROUND_RANGE,
+                        VOLUME_GROUND_RANGE);
+    return (abs(value) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : value;
+  }
+}
+
+// The lowest and the highest level of the band a column gives (one under its ground, two over it)
+ivec2 bandOfColumn(const in ivec2 column){
+  int ground = int(floor((volumeHeightMapColumnHeight(uTextureHeightMap, column) - volume.bottomRadius) / volume.levelHeight));
+  return ivec2(ground - 1, ground + 2);
+}
+
+// Whether the field of a sample differs from the bare height map
+bool specialSample(const in ivec3 sampleCoordinate){
+  return abs(volumeGetValue(uTextureHeightMap, sampleCoordinate) - plainValue(sampleCoordinate)) > mesh.editThreshold;
+}
+
+// The candidate columns of a square: for a physically sampled square every fine column within the reach around each
+// of its corners (PhysicalColumns), else the fine columns of each of its parts from their lowest corners on; then
+// its four corners
+int squareBodyCandidates(const in MeshSquare square, const in bool physical){
+  if(physical){
+    int side = (((mesh.step * 2) + 1) * 2) + 1;
+    return MESH_SQUARE_CORNERS * side * side;
+  }else{
+    return square.countParts * mesh.step * mesh.step;
+  }
+}
+
+// The column of a candidate of a square, false where it is none (a candidate around a corner of a physically sampled
+// square whose direction lies neither within the square nor less than a fine column outside of it)
+bool squareCandidateColumn(const in MeshSquare square,
+                           const in bool physical,
+                           const in vec3 directions[MESH_SQUARE_CORNERS],
+                           const in int bodyCandidates,
+                           const in int candidate,
+                           out ivec2 column){
+  if(candidate >= bodyCandidates){
+    column = meshCornerCoordinates(square.corners[candidate - bodyCandidates]) * mesh.step;
+    return true;
+  }else if(physical){
+    int reach = (mesh.step * 2) + 1;
+    int side = (reach * 2) + 1;
+    int cornerIndex = candidate / (side * side);
+    int offsetIndex = candidate - (cornerIndex * side * side);
+    ivec2 offset = ivec2(offsetIndex % side, offsetIndex / side) - ivec2(reach);
+    ivec2 center = volumeWrapColumn(ivec2(round(octPlanetUnsignedEncode(directions[cornerIndex]) * float(mesh.fineResolution))));
+    column = meshCanonicalFineColumn(center + offset);
+    vec2 start = square.merged ? vec2(0.5) : clamp((vec2(column) / float(mesh.step)) - vec2(square.coordinates), vec2(0.0), vec2(1.0));
+    vec2 uv;
+    float margin = 1.0 / float(mesh.step);
+    return meshInverseBilinear(directions, volumeColumnDirection(column), start, uv) &&
+           !(any(lessThan(uv, vec2(-margin))) || any(greaterThan(uv, vec2(1.0 + margin))));
+  }else{
+    int stepSquared = mesh.step * mesh.step;
+    int partIndex = candidate / stepSquared;
+    int offsetIndex = candidate - (partIndex * stepSquared);
+    column = volumeWrapColumn((square.parts[partIndex] * mesh.step) + ivec2(offsetIndex % mesh.step, offsetIndex / mesh.step));
+    return true;
+  }
+}
+
+// Phase 0 for the square of a list index, by the whole workgroup
+void squareBandAndSpecial(const in uint listIndex){
+  MeshSquare square = meshSquareOfKey(MeshSquareList(pushConstants.squareList).keys[listIndex]);
+  uvec2 table;
+  int word = meshSquareTableWord(square, table);
+  if((!square.valid) || (word < 0)){
+    return;
+  }
+  bool physical = square.physical && ((mesh.flags & MESH_FLAG_PHYSICAL_SAMPLING) != 0u);
+  vec3 directions[MESH_SQUARE_CORNERS];
+  if(physical){
+    meshSquareDirections(square, directions);
+  }
+  int bodyCandidates = squareBodyCandidates(square, physical);
+  int countCandidates = bodyCandidates + MESH_SQUARE_CORNERS;
+  int invocation = int(gl_LocalInvocationIndex);
+  int invocations = int(gl_WorkGroupSize.x);
+
+  // The band over the columns
+  if(invocation == 0){
+    sharedBandLow = 0x7fffffff;
+    sharedBandHigh = -0x7fffffff;
+    sharedSpecial = 0u;
+    sharedCountColumns = 0u;
+  }
+  barrier();
+  ivec2 band = ivec2(0x7fffffff, -0x7fffffff);
+  for(int candidate = invocation; candidate < countCandidates; candidate += invocations){
+    ivec2 column;
+    if(squareCandidateColumn(square, physical, directions, bodyCandidates, candidate, column)){
+      ivec2 columnBand = bandOfColumn(column);
+      band = ivec2(min(band.x, columnBand.x), max(band.y, columnBand.y));
+      if(physical){
+        uint columnIndex = atomicAdd(sharedCountColumns, 1u);
+        if(columnIndex < SQUARE_MAXIMUM_SHARED_COLUMNS){
+          sharedColumns[columnIndex] = (uint(column.y) * uint(mesh.fineResolution)) + uint(column.x);
+        }
+      }
+    }
+  }
+  atomicMin(sharedBandLow, band.x);
+  atomicMax(sharedBandHigh, band.y);
+  barrier();
+  int bandLow = clamp(sharedBandLow, 0, volume.countLevels - 1);
+  int bandHigh = clamp(sharedBandHigh, 0, volume.countLevels - 1);
+  int countLevels = max((bandHigh - bandLow) + 1, 0);
+
+  // The special flag over the samples of the columns within the band, sample by sample: for a physically sampled
+  // square over the columns it took, or where they did not all fit candidate by candidate with its levels (so that
+  // its search runs once per candidate)
+  bool special = false;
+  uint countColumns = sharedCountColumns;
+  if(physical && (countColumns <= SQUARE_MAXIMUM_SHARED_COLUMNS)){
+    int countSamples = int(countColumns) * countLevels;
+    for(int sampleIndex = invocation; (sampleIndex < countSamples) && !special && (sharedSpecial == 0u); sampleIndex += invocations){
+      int columnIndex = sampleIndex / countLevels;
+      uint key = sharedColumns[columnIndex];
+      ivec2 column = ivec2(int(key % uint(mesh.fineResolution)), int(key / uint(mesh.fineResolution)));
+      if(specialSample(ivec3(column, bandLow + (sampleIndex - (columnIndex * countLevels))))){
+        special = true;
+      }
+    }
+  }else if(physical){
+    for(int candidate = invocation; (candidate < countCandidates) && !special && (sharedSpecial == 0u); candidate += invocations){
+      ivec2 column;
+      if(squareCandidateColumn(square, physical, directions, bodyCandidates, candidate, column)){
+        for(int level = bandLow; level <= bandHigh; level++){
+          if(specialSample(ivec3(column, level))){
+            special = true;
+            break;
+          }
+        }
+      }
+    }
+  }else{
+    int countSamples = countCandidates * countLevels;
+    for(int sampleIndex = invocation; (sampleIndex < countSamples) && !special && (sharedSpecial == 0u); sampleIndex += invocations){
+      int candidate = sampleIndex / countLevels;
+      ivec2 column;
+      if(squareCandidateColumn(square, physical, directions, bodyCandidates, candidate, column) &&
+         specialSample(ivec3(column, bandLow + (sampleIndex - (candidate * countLevels))))){
+        special = true;
+      }
+    }
+  }
+  if(special){
+    atomicOr(sharedSpecial, 1u);
+  }
+  barrier();
+  if(invocation == 0){
+    MeshWords(table).words[word] = (uint(bandLow) & MESH_SQUARE_BAND_MASK) |
+                                   ((uint(bandHigh) & MESH_SQUARE_BAND_MASK) << MESH_SQUARE_BAND_BITS) |
+                                   ((sharedSpecial != 0u) ? MESH_SQUARE_SPECIAL : 0u) |
+                                   MESH_SQUARE_BAND_KNOWN;
+  }
+  barrier();
+}
+
+// Sets or clears the fine squares of the square of the grid at coordinates within the map in the cut mask, keeping
+// the count of the cut fine squares of their tiles: the bits of a row within one word and one tile with one atomic
+// operation, the changed ones counted, and the count of a tile changed once for all of them
+void markFineSquares(const in ivec2 coordinates, const in bool cut){
+  int countTile = -1;
+  uint countChanged = 0u;
+  for(int offsetY = 0; offsetY < mesh.step; offsetY++){
+    int fineY = (coordinates.y * mesh.step) + offsetY;
+    int fineX = coordinates.x * mesh.step;
+    int remaining = mesh.step;
+    while(remaining > 0){
+      uint index = (uint(fineY) * uint(mesh.fineResolution)) + uint(fineX);
+      int bitPosition = int(index & 31u);
+      int countBits = min(min(remaining, 32 - bitPosition), mesh.tileColumns - (fineX % mesh.tileColumns));
+      uint bits = ((countBits >= 32) ? 0xffffffffu : ((1u << uint(countBits)) - 1u)) << uint(bitPosition);
+      uint changed;
+      if(cut){
+        changed = uint(bitCount(~atomicOr(MeshWords(mesh.cutMask).words[index >> 5u], bits) & bits));
+      }else{
+        changed = uint(bitCount(atomicAnd(MeshWords(mesh.cutMask).words[index >> 5u], ~bits) & bits));
+      }
+      int tile = ((fineY / mesh.tileColumns) * volume.tileMapResolution) + (fineX / mesh.tileColumns);
+      if(tile != countTile){
+        if((countTile >= 0) && (countChanged != 0u)){
+          atomicAdd(MeshWords(mesh.tileCutCounts).words[countTile], cut ? countChanged : (0u - countChanged));
+        }
+        countTile = tile;
+        countChanged = 0u;
+      }
+      countChanged += changed;
+      fineX += countBits;
+      remaining -= countBits;
+    }
+  }
+  if((countTile >= 0) && (countChanged != 0u)){
+    atomicAdd(MeshWords(mesh.tileCutCounts).words[countTile], cut ? countChanged : (0u - countChanged));
+  }
+}
+
+// The fine squares of every representation of a square in the cut mask: each part, and for a part along a folded
+// edge the second coordinates of the same square
+void markSquare(const in MeshSquare square, const in bool cut){
+  for(int partIndex = 0; partIndex < square.countParts; partIndex++){
+    ivec2 part = square.parts[partIndex];
+    markFineSquares(part, cut);
+    uint partCorners[MESH_SQUARE_CORNERS];
+    meshCornersOf(part, partCorners);
+    uint twinCorners[MESH_SQUARE_CORNERS];
+    if(part.x == (mesh.resolution - 1)){
+      ivec2 twin = ivec2(mesh.resolution - 1, mesh.resolution - 2 - part.y);
+      if((twin.y > part.y) && (twin.y < mesh.resolution)){
+        meshCornersOf(twin, twinCorners);
+        if(meshSameCorners(partCorners, twinCorners)){
+          markFineSquares(twin, cut);
+        }
+      }
+    }
+    if(part.y == (mesh.resolution - 1)){
+      ivec2 twin = ivec2(mesh.resolution - 2 - part.x, mesh.resolution - 1);
+      if((twin.x > part.x) && (twin.x < mesh.resolution)){
+        meshCornersOf(twin, twinCorners);
+        if(meshSameCorners(partCorners, twinCorners)){
+          markFineSquares(twin, cut);
+        }
+      }
+    }
+  }
+}
+
+// Phase 1 for the square of a list index, by the whole workgroup: the aliases of its corners first, one invocation
+// per corner, then the squares around each alias, shared among the invocations (the squares around a corner are
+// those of SquaresAroundCorner, met more than once where aliases share them, which leaves an or unchanged)
+void squareCut(const in uint listIndex){
+  MeshSquare square = meshSquareOfKey(MeshSquareList(pushConstants.squareList).keys[listIndex]);
+  uvec2 table;
+  int word = meshSquareTableWord(square, table);
+  if((!square.valid) || (word < 0)){
+    return;
+  }
+  uint state = MeshWords(table).words[word];
+  int invocation = int(gl_LocalInvocationIndex);
+  int invocations = int(gl_WorkGroupSize.x);
+
+  // Cut where it or a square around one of its corners is special
+  if(invocation == 0){
+    sharedCut = ((state & MESH_SQUARE_SPECIAL) != 0u) ? 1u : 0u;
+  }
+  if(invocation < MESH_SQUARE_CORNERS){
+    ivec2 aliases[MESH_MAXIMUM_ALIASES];
+    int countAliases = meshCornerAliases(square.corners[invocation], aliases);
+    for(int aliasIndex = 0; aliasIndex < countAliases; aliasIndex++){
+      sharedAliases[(invocation * MESH_MAXIMUM_ALIASES) + aliasIndex] = aliases[aliasIndex];
+    }
+    sharedCountAliases[invocation] = countAliases;
+  }
+  barrier();
+  int countItems = MESH_SQUARE_CORNERS * MESH_MAXIMUM_ALIASES * 4;
+  for(int item = invocation; (item < countItems) && (sharedCut == 0u); item += invocations){
+    int cornerIndex = item / (MESH_MAXIMUM_ALIASES * 4);
+    int aliasIndex = (item / 4) % MESH_MAXIMUM_ALIASES;
+    int offsetIndex = item & 3;
+    if(aliasIndex < sharedCountAliases[cornerIndex]){
+      MeshSquare other = meshSquareAt(sharedAliases[(cornerIndex * MESH_MAXIMUM_ALIASES) + aliasIndex] -
+                                      ivec2(offsetIndex & 1, offsetIndex >> 1));
+      if(other.valid && ((meshSquareState(other) & MESH_SQUARE_SPECIAL) != 0u)){
+        atomicOr(sharedCut, 1u);
+      }
+    }
+  }
+  barrier();
+  if(invocation == 0){
+    bool cut = sharedCut != 0u;
+    bool wasCut = (state & MESH_SQUARE_CUT_KNOWN) != 0u ? ((state & MESH_SQUARE_CUT) != 0u) : false;
+    MeshWords(table).words[word] = (state & ~MESH_SQUARE_CUT) | (cut ? MESH_SQUARE_CUT : 0u) | MESH_SQUARE_CUT_KNOWN;
+    if((cut != wasCut) || ((state & MESH_SQUARE_CUT_KNOWN) == 0u)){
+      markSquare(square, cut);
+    }
+  }
+  barrier();
+}
+
+void main(){
+  volume = VolumeInfo(pushConstants.info);
+  mesh = MeshInfo(pushConstants.meshInfo);
+  for(uint listIndex = gl_WorkGroupID.x; listIndex < pushConstants.countSquares; listIndex += gl_NumWorkGroups.x){
+    if(pushConstants.phase == 0u){
+      squareBandAndSpecial(listIndex);
+    }else{
+      squareCut(listIndex);
+    }
+  }
+}

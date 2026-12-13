@@ -1,0 +1,444 @@
+#ifndef PLANET_VOLUME_MESH_GLSL
+#define PLANET_VOLUME_MESH_GLSL
+
+// The meshing of the volume of a planet on the GPU, the twin of PasVulkan.Scene3D.Planet.VolumeMesh.pas: the grid of
+// corners every step columns and levels with its canonical corners and squares along the folds of the octahedral
+// map, the merged squares where only two squares meet in a corner, the directions of the corners where their fine
+// samples lie, and the inverse of the map of a square. Everything about the grid comes from the mesh info, which the
+// CPU fills from its own mesher, so that both work on the same grid.
+//
+// Requires planet_volume.glsl to be included before.
+
+#define MESH_SQUARE_CORNERS 4
+#define MESH_MAXIMUM_MERGED_PAIRS 4
+#define MESH_MAXIMUM_ALIASES 16
+#define MESH_MAXIMUM_SQUARES_AROUND 16
+
+#define MESH_FLAG_PHYSICAL_SAMPLING 1u
+#define MESH_FLAG_SURFACE_PROJECTION 2u
+#define MESH_FLAG_SHARP_FEATURES 4u
+
+// The square states in the square tables: the band in fine levels, whether the square is worked on (special),
+// whether it is cut, and whether the band and the cut are known
+#define MESH_SQUARE_BAND_BITS 11u
+#define MESH_SQUARE_BAND_MASK 0x7ffu
+#define MESH_SQUARE_SPECIAL (1u << 22u)
+#define MESH_SQUARE_CUT (1u << 23u)
+#define MESH_SQUARE_BAND_KNOWN (1u << 24u)
+#define MESH_SQUARE_CUT_KNOWN (1u << 25u)
+
+// The grid of the meshing and the addresses of its tables, written by the CPU
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer MeshInfo {
+  ivec4 mergedPairs[MESH_MAXIMUM_MERGED_PAIRS]; // the coordinates of both squares of each merged pair
+  uvec2 squareDirectory;                        // one square table address per tile, zero for a tile without one
+  uvec2 cutMask;                                // one bit per square of the fine columns
+  uvec2 tileCutCounts;                          // the cut squares of each tile
+  uvec2 unused0;
+  int step;                                     // columns and levels per corner
+  int resolution;                               // corners per axis of the map, without the last one
+  int fineResolution;                           // columns per axis
+  int surfaceResolution;                        // vertices per axis of the surface the volume meets
+  int surfaceSub;                               // squares of the surface per square of the volume and axis
+  int countCells;                               // cells over the levels
+  int countMergedPairs;
+  uint flags;
+  int squaresPerTileAxis;                       // squares of the grid per height map tile and axis
+  int tileColumns;                              // fine columns per height map tile and axis
+  float smoothSheetCosine;
+  float editThreshold;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer MeshWords {
+  uint words[];
+};
+
+// The mesh info of the pass, set by its main function from its push constants
+MeshInfo mesh;
+
+// A square of the grid: its key (the canonical lowest corner), its coordinates, its corners in the order (0, 0),
+// (1, 0), (0, 1), (1, 1) as seen from its first part, whether it is merged and whether it is sampled physically, and
+// its parts (one, or two where merged) with the index of each of its corners among the corners of each part
+struct MeshSquare {
+  bool valid;
+  bool merged;
+  bool physical;
+  ivec2 coordinates;
+  uint key;
+  uint corners[MESH_SQUARE_CORNERS];
+  int countParts;
+  ivec2 parts[2];
+  int partCorners[2][MESH_SQUARE_CORNERS];
+};
+
+// The canonical coordinates of a corner at coordinates that may lie outside of the map, and its key: wrapped across
+// the folds, and of the two corners the fold along u = 0 and v = 0 brings together the one with the smaller coordinate
+uint meshCanonicalCorner(const in ivec2 coordinates, out ivec2 canonical){
+  canonical = wrapOctahedralTexelCoordinates(coordinates, ivec2(mesh.resolution));
+  if((canonical.x == 0) && (canonical.y > (mesh.resolution - canonical.y))){
+    canonical.y = mesh.resolution - canonical.y;
+  }else if((canonical.y == 0) && (canonical.x > (mesh.resolution - canonical.x))){
+    canonical.x = mesh.resolution - canonical.x;
+  }
+  return (uint(canonical.y) * uint(mesh.resolution)) + uint(canonical.x);
+}
+
+// The key of a corner at coordinates that may lie outside of the map
+uint meshCornerKey(const in ivec2 coordinates){
+  ivec2 canonical;
+  return meshCanonicalCorner(coordinates, canonical);
+}
+
+// The coordinates of a corner key
+ivec2 meshCornerCoordinates(const in uint key){
+  return ivec2(int(key % uint(mesh.resolution)), int(key / uint(mesh.resolution)));
+}
+
+// The canonical coordinates of a fine column at coordinates that may lie outside of the map
+ivec2 meshCanonicalFineColumn(const in ivec2 coordinates){
+  ivec2 column = wrapOctahedralTexelCoordinates(coordinates, ivec2(mesh.fineResolution));
+  if((column.x == 0) && (column.y > (mesh.fineResolution - column.y))){
+    column.y = mesh.fineResolution - column.y;
+  }else if((column.y == 0) && (column.x > (mesh.fineResolution - column.x))){
+    column.x = mesh.fineResolution - column.x;
+  }
+  return column;
+}
+
+// The four corner keys of the square of the grid with its lowest corner at coordinates within the map
+void meshCornersOf(const in ivec2 coordinates, out uint corners[MESH_SQUARE_CORNERS]){
+  corners[0] = meshCornerKey(coordinates);
+  corners[1] = meshCornerKey(coordinates + ivec2(1, 0));
+  corners[2] = meshCornerKey(coordinates + ivec2(0, 1));
+  corners[3] = meshCornerKey(coordinates + ivec2(1, 1));
+}
+
+// Whether two squares have the same corners, in any order
+bool meshSameCorners(const in uint a[MESH_SQUARE_CORNERS], const in uint b[MESH_SQUARE_CORNERS]){
+  for(int index = 0; index < MESH_SQUARE_CORNERS; index++){
+    bool found = false;
+    for(int other = 0; other < MESH_SQUARE_CORNERS; other++){
+      if(a[index] == b[other]){
+        found = true;
+      }
+    }
+    if(!found){
+      return false;
+    }
+  }
+  return true;
+}
+
+// An invalid square
+MeshSquare meshInvalidSquare(const in ivec2 coordinates){
+  MeshSquare square;
+  square.valid = false;
+  square.merged = false;
+  square.physical = false;
+  square.coordinates = coordinates;
+  square.key = 0u;
+  square.countParts = 0;
+  for(int index = 0; index < MESH_SQUARE_CORNERS; index++){
+    square.corners[index] = 0u;
+    square.partCorners[0][index] = -1;
+    square.partCorners[1][index] = -1;
+  }
+  square.parts[0] = coordinates;
+  square.parts[1] = coordinates;
+  return square;
+}
+
+// The square of the grid with its lowest corner at coordinates within the map: invalid where its corners fall
+// together (the middle of a folded edge of the map), and of the two coordinates of a square that exists twice along a
+// folded edge the one with the smaller row (or column) as the canonical one; on a coarser grid sampled physically
+// where it has a corner on the last column or row
+MeshSquare meshPlainSquareAt(const in ivec2 coordinatesIn){
+  ivec2 coordinates = coordinatesIn;
+  if(any(lessThan(coordinates, ivec2(0))) || any(greaterThanEqual(coordinates, ivec2(mesh.resolution)))){
+    return meshInvalidSquare(coordinatesIn);
+  }
+  uint corners[MESH_SQUARE_CORNERS];
+  meshCornersOf(coordinates, corners);
+
+  // Degenerate where two corners fall together
+  for(int index = 0; index < 3; index++){
+    for(int other = index + 1; other < 4; other++){
+      if(corners[index] == corners[other]){
+        return meshInvalidSquare(coordinatesIn);
+      }
+    }
+  }
+
+  // The partner along a folded edge, if it has the same corners and is the canonical one (a partner is never folded
+  // again, so one step resolves it)
+  uint partnerCorners[MESH_SQUARE_CORNERS];
+  if(coordinates.x == (mesh.resolution - 1)){
+    ivec2 partner = ivec2(mesh.resolution - 1, mesh.resolution - 2 - coordinates.y);
+    if((partner.y >= 0) && (partner.y < coordinates.y)){
+      meshCornersOf(partner, partnerCorners);
+      if(meshSameCorners(corners, partnerCorners)){
+        coordinates = partner;
+        corners = partnerCorners;
+      }
+    }
+  }
+  if(coordinates.y == (mesh.resolution - 1)){
+    ivec2 partner = ivec2(mesh.resolution - 2 - coordinates.x, mesh.resolution - 1);
+    if((partner.x >= 0) && (partner.x < coordinates.x)){
+      meshCornersOf(partner, partnerCorners);
+      if(meshSameCorners(corners, partnerCorners)){
+        coordinates = partner;
+        corners = partnerCorners;
+      }
+    }
+  }
+
+  // A single part
+  MeshSquare square = meshInvalidSquare(coordinates);
+  square.valid = true;
+  square.key = (uint(coordinates.y) * uint(mesh.resolution)) + uint(coordinates.x);
+  square.countParts = 1;
+  square.parts[0] = coordinates;
+  for(int index = 0; index < MESH_SQUARE_CORNERS; index++){
+    square.corners[index] = corners[index];
+    square.partCorners[0][index] = index;
+    ivec2 corner = meshCornerCoordinates(corners[index]);
+    if((mesh.step > 1) && ((corner.x == (mesh.resolution - 1)) || (corner.y == (mesh.resolution - 1)))){
+      square.physical = true;
+    }
+  }
+  return square;
+}
+
+// The square two squares of the grid are merged into: its corners are the corner of the first that is not shared,
+// the two shared corners next to it, and the corner of the second that is not shared, ordered so that the square
+// keeps the orientation of the first
+MeshSquare meshMergedSquare(const in ivec4 pair){
+  MeshSquare first = meshPlainSquareAt(pair.xy);
+  MeshSquare second = meshPlainSquareAt(pair.zw);
+
+  // The corner of the first that the second does not have, and the two next to it
+  int lone = 0;
+  for(int index = MESH_SQUARE_CORNERS - 1; index >= 0; index--){
+    bool found = false;
+    for(int other = 0; other < MESH_SQUARE_CORNERS; other++){
+      if(first.corners[index] == second.corners[other]){
+        found = true;
+      }
+    }
+    if(!found){
+      lone = index;
+    }
+  }
+  int cornerA = ((lone == 0) || (lone == 3)) ? (lone ^ 1) : (lone ^ 2);
+  int cornerB = ((lone == 0) || (lone == 3)) ? (lone ^ 2) : (lone ^ 1);
+  MeshSquare square = first;
+  square.corners[0] = first.corners[lone];
+  square.corners[1] = first.corners[cornerA];
+  square.corners[2] = first.corners[cornerB];
+
+  // The corner of the second that the first does not have
+  for(int index = MESH_SQUARE_CORNERS - 1; index >= 0; index--){
+    bool found = false;
+    for(int other = 0; other < MESH_SQUARE_CORNERS; other++){
+      if(second.corners[index] == first.corners[other]){
+        found = true;
+      }
+    }
+    if(!found){
+      square.corners[3] = second.corners[index];
+    }
+  }
+
+  // Both squares as its parts, with the indices of its corners among theirs
+  square.merged = true;
+  square.physical = true;
+  square.countParts = 2;
+  square.parts[0] = first.coordinates;
+  square.parts[1] = second.coordinates;
+  for(int index = 0; index < MESH_SQUARE_CORNERS; index++){
+    square.partCorners[0][index] = -1;
+    square.partCorners[1][index] = -1;
+    for(int other = MESH_SQUARE_CORNERS - 1; other >= 0; other--){
+      if(first.corners[other] == square.corners[index]){
+        square.partCorners[0][index] = other;
+      }
+      if(second.corners[other] == square.corners[index]){
+        square.partCorners[1][index] = other;
+      }
+    }
+  }
+  return square;
+}
+
+// The square with its lowest corner at coordinates within the map: the square two squares of the grid are merged
+// into for either of them, else the square of the grid itself
+MeshSquare meshSquareAt(const in ivec2 coordinates){
+  MeshSquare square = meshPlainSquareAt(coordinates);
+  if(square.valid){
+    for(int index = 0; index < mesh.countMergedPairs; index++){
+      ivec4 pair = mesh.mergedPairs[index];
+      if(all(equal(pair.xy, square.coordinates)) || all(equal(pair.zw, square.coordinates))){
+        return meshMergedSquare(pair);
+      }
+    }
+  }
+  return square;
+}
+
+// The coordinates within [0, resolution] on both axes under which a corner can be reached, as a lowest corner of a
+// square or as one of its other corners; their count
+int meshCornerAliases(const in uint key, out ivec2 aliases[MESH_MAXIMUM_ALIASES]){
+  ivec2 corner = meshCornerCoordinates(key);
+  int candidatesX[6] = int[6](corner.x, mesh.resolution - corner.x, mesh.resolution - 1 - corner.x, mesh.resolution, 0, mesh.resolution - 1);
+  int candidatesY[6] = int[6](corner.y, mesh.resolution - corner.y, mesh.resolution - 1 - corner.y, mesh.resolution, 0, mesh.resolution - 1);
+  int count = 0;
+  for(int indexY = 0; indexY < 6; indexY++){
+    int y = candidatesY[indexY];
+    if((y < 0) || (y > mesh.resolution)){
+      continue;
+    }
+    for(int indexX = 0; indexX < 6; indexX++){
+      int x = candidatesX[indexX];
+      if((x < 0) || (x > mesh.resolution) || (meshCornerKey(ivec2(x, y)) != key)){
+        continue;
+      }
+      bool known = false;
+      for(int other = 0; other < count; other++){
+        if(all(equal(aliases[other], ivec2(x, y)))){
+          known = true;
+        }
+      }
+      if((!known) && (count < MESH_MAXIMUM_ALIASES)){
+        aliases[count] = ivec2(x, y);
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
+// The keys of the squares that have a corner, each once, in the order the aliases and offsets find them; their count
+int meshSquaresAroundCorner(const in uint key, out uint squares[MESH_MAXIMUM_SQUARES_AROUND]){
+  ivec2 aliases[MESH_MAXIMUM_ALIASES];
+  int countAliases = meshCornerAliases(key, aliases);
+  int count = 0;
+  for(int aliasIndex = 0; aliasIndex < countAliases; aliasIndex++){
+    for(int offsetY = 0; offsetY <= 1; offsetY++){
+      for(int offsetX = 0; offsetX <= 1; offsetX++){
+        MeshSquare square = meshSquareAt(aliases[aliasIndex] - ivec2(offsetX, offsetY));
+        if(!square.valid){
+          continue;
+        }
+        bool known = false;
+        for(int other = 0; other < count; other++){
+          if(squares[other] == square.key){
+            known = true;
+          }
+        }
+        if((!known) && (count < MESH_MAXIMUM_SQUARES_AROUND)){
+          squares[count] = square.key;
+          count++;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+// The square of a key
+MeshSquare meshSquareOfKey(const in uint key){
+  return meshSquareAt(ivec2(int(key % uint(mesh.resolution)), int(key / uint(mesh.resolution))));
+}
+
+// The direction of a corner by its canonical coordinates: where its fine sample lies; with the sampling from the
+// corners alone (for comparisons) the direction a grid of this resolution of its own would give it
+vec3 meshCornerDirectionAt(const in ivec2 canonical){
+  vec2 uv;
+  int resolution;
+  ivec2 column;
+  if((mesh.step > 1) && ((mesh.flags & MESH_FLAG_PHYSICAL_SAMPLING) != 0u)){
+    column = canonical * mesh.step;
+    resolution = mesh.fineResolution;
+  }else{
+    column = canonical;
+    resolution = mesh.resolution;
+  }
+  uv = vec2(column);
+  int last = resolution - 1;
+  if(column.x == last){
+    uv.x -= 0.5;
+    if(column.y == last){
+      uv.y -= 0.5;
+    }
+  }else if(column.y == last){
+    uv.y -= 0.5;
+  }
+  return octPlanetUnsignedDecode(uv / vec2(float(resolution)));
+}
+
+// The direction of a corner by its key
+vec3 meshCornerDirection(const in uint key){
+  return meshCornerDirectionAt(meshCornerCoordinates(key));
+}
+
+// The coordinates within a square of a direction: the point where the bilinear blend of the directions of its corners
+// points the same way, by Newton steps on its two components across the direction from a start near it; false where
+// they do not converge or the point lies on the far side
+bool meshInverseBilinear(const in vec3 directions[MESH_SQUARE_CORNERS], const in vec3 direction, const in vec2 start, out vec2 uv){
+  vec3 axisA = normalize(cross(direction, (abs(direction.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+  vec3 axisB = cross(direction, axisA);
+  uv = start;
+  for(int iteration = 0; iteration < 16; iteration++){
+    vec3 blend = mix(mix(directions[0], directions[1], uv.x), mix(directions[2], directions[3], uv.x), uv.y);
+    vec3 alongU = mix(directions[1] - directions[0], directions[3] - directions[2], uv.y);
+    vec3 alongV = mix(directions[2] - directions[0], directions[3] - directions[1], uv.x);
+    float valueA = dot(blend, axisA);
+    float valueB = dot(blend, axisB);
+    float ua = dot(alongU, axisA);
+    float va = dot(alongV, axisA);
+    float ub = dot(alongU, axisB);
+    float vb = dot(alongV, axisB);
+    float determinant = (ua * vb) - (va * ub);
+    if(abs(determinant) < 1e-30){
+      return false;
+    }
+    vec2 stepUV = vec2((valueA * vb) - (va * valueB), (ua * valueB) - (valueA * ub)) / determinant;
+    uv -= stepUV;
+    if(all(lessThan(abs(stepUV), vec2(1e-7)))){
+      break;
+    }
+  }
+  vec3 blend = mix(mix(directions[0], directions[1], uv.x), mix(directions[2], directions[3], uv.x), uv.y);
+  float across = dot(blend, axisA);
+  float acrossB = dot(blend, axisB);
+  return (dot(blend, direction) > 0.0) && (((across * across) + (acrossB * acrossB)) <= (dot(blend, blend) * 1e-10));
+}
+
+// The directions of the corners of a square
+void meshSquareDirections(const in MeshSquare square, out vec3 directions[MESH_SQUARE_CORNERS]){
+  for(int index = 0; index < MESH_SQUARE_CORNERS; index++){
+    directions[index] = meshCornerDirection(square.corners[index]);
+  }
+}
+
+// The square table entry of a square, as the index of its word, or -1 where its tile has no table
+int meshSquareTableWord(const in MeshSquare square, out uvec2 table){
+  ivec2 fineColumn = square.coordinates * mesh.step;
+  ivec2 tile = fineColumn / ivec2(mesh.tileColumns);
+  int tileIndex = (tile.y * volume.tileMapResolution) + tile.x;
+  table = VolumeAddresses(mesh.squareDirectory).addresses[tileIndex];
+  if(all(equal(table, uvec2(0u)))){
+    return -1;
+  }
+  ivec2 local = square.coordinates - (tile * ivec2(mesh.squaresPerTileAxis));
+  return (local.y * mesh.squaresPerTileAxis) + local.x;
+}
+
+// The state of a square from its table, zero where its tile has none
+uint meshSquareState(const in MeshSquare square){
+  uvec2 table;
+  int word = meshSquareTableWord(square, table);
+  return (word < 0) ? 0u : MeshWords(table).words[word];
+}
+
+#endif

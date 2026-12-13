@@ -834,6 +834,7 @@ compileshaderarguments=(
   "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_comp.spv"
   "-V planet_volume_normals.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_normals_comp.spv"
   "-V planet_volume_undo.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_undo_comp.spv"
+  "-V planet_volume_squares.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_squares_comp.spv"
 
   "-V planet_precipitationmap_initialization.comp -o ${tempPath}/planet_precipitationmap_initialization_comp.spv"
 
