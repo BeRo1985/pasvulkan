@@ -3362,6 +3362,11 @@ type EpvScene3D=class(Exception);
                           // overwrites are blended, and may change them in place, so for example a blink can be
                           // laid over whatever the clips do. Result true when something was changed.
                           TOnNodeWeights=function(const aInstance:TInstance;aNode,aInstanceNode:pointer;var aWeights:TpvFloatDynamicArray):Boolean of object;
+                          // Gets whether a node of this instance is shown, once its own visibility and the
+                          // animations are taken into account, and may change it, so that one instance shows
+                          // other nodes of the same group than another one. Result true when something was
+                          // changed. A hidden node hides its children as well.
+                          TOnNodeVisibility=function(const aInstance:TInstance;aNode,aInstanceNode:pointer;var aVisible:Boolean):Boolean of object;
                           TNodeMatrices=array of TpvMatrix4x4;
                           TMorphTargetVertexWeights=array of TpvFloat;
                           { TLight }
@@ -3914,6 +3919,7 @@ type EpvScene3D=class(Exception);
                      fOnNodeMatrixPre:TOnNodeMatrix;
                      fOnNodeMatrixPost:TOnNodeMatrix;
                      fOnNodeWeights:TOnNodeWeights;
+                     fOnNodeVisibility:TOnNodeVisibility;
                      fActiveRenderPasses:TpvScene3DRendererRenderPasses;
                      fOnUpdate:TpvScene3D.TGroup.TInstance.TOnUpdate;
                      fUploaded:boolean;
@@ -4189,6 +4195,9 @@ type EpvScene3D=class(Exception);
                      // Not called on updates that skip the instance as a whole (InstanceUpdateDirtySkippable),
                      // so a hook with weights that change on their own has to keep those from happening.
                      property OnNodeWeights:TOnNodeWeights read fOnNodeWeights write fOnNodeWeights;
+                     // The same holds for this one: a hook that changes its answer on its own has to keep the
+                     // instance from being skipped.
+                     property OnNodeVisibility:TOnNodeVisibility read fOnNodeVisibility write fOnNodeVisibility;
                      property ActiveRenderPasses:TpvScene3DRendererRenderPasses read fActiveRenderPasses write SetActiveRenderPasses;
                      property OnUpdate:TpvScene3D.TGroup.TInstance.TOnUpdate read fOnUpdate write fOnUpdate;
                    end;
@@ -33645,6 +33654,7 @@ begin
     (not assigned(fOnNodeMatrixPre)) and
     (not assigned(fOnNodeMatrixPost)) and
     (not assigned(fOnNodeWeights)) and
+    (not assigned(fOnNodeVisibility)) and
     (InstanceNode.fSubtreeCleanInFlightFrameGenerations[aInFlightFrameIndex]=InstanceNode.fSubtreeCleanGeneration) and
     (InstanceNode.fSubtreeCleanGeneration>0) then begin
   exit;
@@ -33890,6 +33900,9 @@ begin
    end;
   end;
  end;
+ if assigned(fOnNodeVisibility) then begin
+  fOnNodeVisibility(self,Node,InstanceNode,OwnVisible);
+ end;
  EffectiveVisible:=aParentVisible and OwnVisible;
  if aInFlightFrameIndex>=0 then begin
   if InstanceNode.fInFlightFrameVisible[aInFlightFrameIndex]<>EffectiveVisible then begin
@@ -34017,7 +34030,8 @@ begin
     (InstanceNode.fCountOverwrites=0) and
     (not assigned(fOnNodeMatrixPre)) and
     (not assigned(fOnNodeMatrixPost)) and
-    (not assigned(fOnNodeWeights)) then begin
+    (not assigned(fOnNodeWeights)) and
+    (not assigned(fOnNodeVisibility)) then begin
   SubtreeClean:=true;
   for Index:=0 to Node.Children.Count-1 do begin
    if fNodes.RawItems[Node.Children[Index].Index].fSubtreeCleanInFlightFrameGenerations[aInFlightFrameIndex]<>
@@ -34974,7 +34988,8 @@ begin
            (fCameras.Count=0) and
            (not assigned(fOnNodeMatrixPre)) and
            (not assigned(fOnNodeMatrixPost)) and
-           (not assigned(fOnNodeWeights));
+           (not assigned(fOnNodeWeights)) and
+           (not assigned(fOnNodeVisibility));
   end else begin
    fAnimationUpdateCountdown:=fAnimationUpdateInterval-1;
   end;
@@ -49643,7 +49658,8 @@ begin
    if Candidate.Active then begin
     if assigned(Candidate.fOnNodeMatrixPre) or
        assigned(Candidate.fOnNodeMatrixPost) or
-       assigned(Candidate.fOnNodeWeights) then begin
+       assigned(Candidate.fOnNodeWeights) or
+       assigned(Candidate.fOnNodeVisibility) then begin
      // Its pose is changed by the node callbacks of the one virtual instance it stands for, so it is
      // not shared with others
      continue;
@@ -49699,7 +49715,8 @@ begin
    // Virtual instances with node callbacks need a non-virtual instance of their own, so they go first
    if assigned(Candidate.fOnNodeMatrixPre) or
       assigned(Candidate.fOnNodeMatrixPost) or
-      assigned(Candidate.fOnNodeWeights) then begin
+      assigned(Candidate.fOnNodeWeights) or
+      assigned(Candidate.fOnNodeVisibility) then begin
     Score:=Score+100.0;
    end;
 
@@ -49795,6 +49812,7 @@ begin
    NonVirtualInstance.fOnNodeMatrixPre:=nil;
    NonVirtualInstance.fOnNodeMatrixPost:=nil;
    NonVirtualInstance.fOnNodeWeights:=nil;
+   NonVirtualInstance.fOnNodeVisibility:=nil;
    fAvailableNonVirtualInstances.Add(NonVirtualInstance);
    if NonVirtualInstance.fActive then begin
     NonVirtualInstance.fActive:=false;
@@ -49934,6 +49952,7 @@ begin
     NonVirtualInstance.fOnNodeMatrixPre:=VirtualInstance.fOnNodeMatrixPre;
     NonVirtualInstance.fOnNodeMatrixPost:=VirtualInstance.fOnNodeMatrixPost;
     NonVirtualInstance.fOnNodeWeights:=VirtualInstance.fOnNodeWeights;
+    NonVirtualInstance.fOnNodeVisibility:=VirtualInstance.fOnNodeVisibility;
 
     // Copy animation states
     if VirtualInstance.fUseAnimationStates and (length(VirtualInstance.fAnimationStates)>0) then begin
