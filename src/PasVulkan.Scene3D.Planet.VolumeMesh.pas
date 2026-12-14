@@ -1479,15 +1479,44 @@ begin
  end;
 end;
 
-// The canonical squares that have a corner at the corner of a key
+// The canonical squares that have a corner at the corner of a key. A corner two squares or more away from every edge
+// of the map has itself as its only alias and the four plain squares around it (none of which has a corner on an edge,
+// where the folds of the map and the partners along them are), unless one of them is merged: those four directly, in
+// the order of the general way.
 function TpvScene3DPlanetVolumeMesher.SquaresAroundCorner(const aKey:TpvUInt32;out aSquares:TSquareKeys):TpvInt32;
 var AliasesX,AliasesY:TCoordinates;
-    CountAliases,AliasIndex,OffsetX,OffsetY,Other:TpvInt32;
+    CountAliases,AliasIndex,OffsetX,OffsetY,Other,CornerX,CornerY,SquareX,SquareY:TpvInt32;
     Square:TSquare;
-    Known:Boolean;
+    Known,Plain:Boolean;
+    Pair:PMergedPair;
 begin
  aSquares:=nil;
  result:=0;
+ CornerX:=TpvInt32(aKey mod TpvUInt32(fResolution));
+ CornerY:=TpvInt32(aKey div TpvUInt32(fResolution));
+ if (CornerX>=2) and (CornerY>=2) and (CornerX<=(fResolution-3)) and (CornerY<=(fResolution-3)) then begin
+  Plain:=true;
+  for Other:=0 to fCountMergedPairs-1 do begin
+   Pair:=@fMergedPairs[Other];
+   if ((Pair^.FirstX>=(CornerX-1)) and (Pair^.FirstX<=CornerX) and (Pair^.FirstY>=(CornerY-1)) and (Pair^.FirstY<=CornerY)) or
+      ((Pair^.SecondX>=(CornerX-1)) and (Pair^.SecondX<=CornerX) and (Pair^.SecondY>=(CornerY-1)) and (Pair^.SecondY<=CornerY)) then begin
+    Plain:=false;
+    break;
+   end;
+  end;
+  if Plain then begin
+   SetLength(aSquares,4);
+   for OffsetY:=0 to 1 do begin
+    for OffsetX:=0 to 1 do begin
+     SquareX:=CornerX-OffsetX;
+     SquareY:=CornerY-OffsetY;
+     aSquares[result]:=(TpvUInt32(SquareY)*TpvUInt32(fResolution))+TpvUInt32(SquareX);
+     inc(result);
+    end;
+   end;
+   exit;
+  end;
+ end;
  CountAliases:=CornerAliases(aKey,AliasesX,AliasesY);
  for AliasIndex:=0 to CountAliases-1 do begin
   for OffsetY:=0 to 1 do begin

@@ -2229,6 +2229,8 @@ type TpvScene3DPlanets=class;
               // the staging bytes
               fSquareKeys:TReadbackKeys;
               fCountSquareKeys:TpvSizeInt;
+              fCornerKeys:TReadbackKeys; // the corners whose squares are listed for the square pass, see AddCornersOfColumns
+              fCountCornerKeys:TpvSizeInt;
               fSquareListOffset:TpvSizeInt;
               // The square pass
               fSquareShaderModule:TpvVulkanShaderModule;
@@ -2259,7 +2261,7 @@ type TpvScene3DPlanets=class;
               function SquareTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
               procedure EnsureSquareTable(const aTileIndex:TpvInt32);
               procedure AddSquare(const aKey:TpvUInt32);
-              procedure AddSquaresOfColumns(const aColumnX,aColumnY,aColumns:TpvInt32);
+              procedure AddCornersOfColumns(const aColumnX,aColumnY,aColumns:TpvInt32);
               procedure AddSquaresOfPage(const aKey:TpvUInt32);
               procedure PrepareSquares;
               procedure RecordSquares(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -5595,6 +5597,10 @@ type TpvScene3DPlanets=class;
        // mesher, sorted and each once) in a batch of its own, its cell tables read back and waited for (for the self
        // test): CellBlockBytes per block in the order of the keys; false where the volume has no GPU side
        function DownloadVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aCellBlocks:TVolumeWords):Boolean;
+       // The cell pass over blocks of the meshing grid (as for DownloadVolumeCellBlocks) all in one batch without
+       // reading anything back, timed (for the self test): the time on the CPU to prepare the batch and the time from
+       // the submission to the fence, in seconds; false where the volume has no GPU side
+       function TimeVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aPrepareTime,aWaitTime:TpvDouble):Boolean;
        // The CPU mesher of the grid the GPU meshes on, nil where the volume has no GPU side
        function VolumeMesher:TpvScene3DPlanetVolumeMesher;
        // Whether the GPU time of the meshing passes of the volume is measured (off unless asked for), and the
@@ -20038,6 +20044,8 @@ begin
  fMeshInfoChanged:=true;
  fSquareKeys:=nil;
  fCountSquareKeys:=0;
+ fCornerKeys:=nil;
+ fCountCornerKeys:=0;
  fSquareListOffset:=0;
  fSquareTimerQuery:=nil;
  fSquareTimerQueryStarted:=false;
@@ -20381,6 +20389,7 @@ begin
  AddUpload(fSquareDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
  fCutMaskCleared:=false;
  fCountSquareKeys:=0;
+ fCountCornerKeys:=0;
 end;
 
 // The device address of a square table
@@ -20431,34 +20440,35 @@ begin
  inc(fCountSquareKeys);
 end;
 
-// Lists the squares whose states fine columns can change: every square around the corners from two squares before
-// the first column to one after the last (the corners and fine columns of a square reach one corner over its lowest,
-// a physically sampled square a fine column beyond its corners, and its cut flag depends on the squares around its
-// corners), found around canonical corners, so that the folds of the map are resolved
-procedure TpvScene3DPlanet.TVolumeUpdate.AddSquaresOfColumns(const aColumnX,aColumnY,aColumns:TpvInt32);
-var FirstX,FirstY,LastX,LastY,CornerX,CornerY,CountSquares,SquareIndex:TpvInt32;
-    Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
+// Lists the corners around which the squares lie whose states fine columns can change: every corner from two squares
+// before the first column to one after the last (the corners and fine columns of a square reach one corner over its
+// lowest, a physically sampled square a fine column beyond its corners, and its cut flag depends on the squares around
+// its corners), as canonical corners, so that the folds of the map are resolved. PrepareSquares lists the squares
+// around them, each corner once, since the columns of neighboring blocks and pages share most of their corners.
+procedure TpvScene3DPlanet.TVolumeUpdate.AddCornersOfColumns(const aColumnX,aColumnY,aColumns:TpvInt32);
+var FirstX,FirstY,LastX,LastY,CornerX,CornerY:TpvInt32;
 begin
  FirstX:=(aColumnX div fMesher.Step)-2;
  FirstY:=(aColumnY div fMesher.Step)-2;
  LastX:=((aColumnX+aColumns) div fMesher.Step)+2;
  LastY:=((aColumnY+aColumns) div fMesher.Step)+2;
+ if length(fCornerKeys)<(fCountCornerKeys+(((LastX-FirstX)+1)*((LastY-FirstY)+1))) then begin
+  SetLength(fCornerKeys,((fCountCornerKeys+(((LastX-FirstX)+1)*((LastY-FirstY)+1)))*2)+16);
+ end;
  for CornerY:=FirstY to LastY do begin
   for CornerX:=FirstX to LastX do begin
-   CountSquares:=fMesher.SquaresAroundCorner(fMesher.CornerKey(CornerX,CornerY),Squares);
-   for SquareIndex:=0 to CountSquares-1 do begin
-    AddSquare(Squares[SquareIndex]);
-   end;
+   fCornerKeys[fCountCornerKeys]:=fMesher.CornerKey(CornerX,CornerY);
+   inc(fCountCornerKeys);
   end;
  end;
 end;
 
-// Lists the squares the columns of a page can change
+// Lists the corners of the squares the columns of a page can change
 procedure TpvScene3DPlanet.TVolumeUpdate.AddSquaresOfPage(const aKey:TpvUInt32);
 var PageX,PageY,PageZ:TpvInt32;
 begin
  fData.KeyToPage(aKey,PageX,PageY,PageZ);
- AddSquaresOfColumns(PageX shl TpvScene3DPlanetVolumeData.PageShift,
+ AddCornersOfColumns(PageX shl TpvScene3DPlanetVolumeData.PageShift,
                      PageY shl TpvScene3DPlanetVolumeData.PageShift,
                      TpvScene3DPlanetVolumeData.PageSize);
 end;
@@ -20514,11 +20524,13 @@ begin
 end;
 
 // The blocks listed for the batch, each once and sorted, staged for the cell pass, with the work buffer as large as
-// they need; each lists the squares of its columns for the square pass before it, so that the cell pass knows the
-// states of every square it meets (those of the block and those around it, over the folds of the map as well)
+// they need; each column of blocks lists the corners of its columns for the square pass before it (once for all
+// blocks above each other), so that the cell pass knows the states of every square it meets (those of the block and
+// those around it, over the folds of the map as well)
 procedure TpvScene3DPlanet.TVolumeUpdate.PrepareCells;
-var Index:TpvSizeInt;
+var Index,CountColumnKeys:TpvSizeInt;
     BlocksPerAxis,BlockX,BlockY,Columns:TpvInt32;
+    ColumnKeys:TReadbackKeys;
 begin
  fCountMeshBlockKeys:=SortUniqueKeys(fMeshBlockKeys,fCountMeshBlockKeys);
  if fCountMeshBlockKeys=0 then begin
@@ -20526,10 +20538,16 @@ begin
  end;
  BlocksPerAxis:=fMesher.BlocksPerAxis;
  Columns:=TpvScene3DPlanetVolumeMesher.BlockCells*fMesher.Step;
+ ColumnKeys:=nil;
+ SetLength(ColumnKeys,fCountMeshBlockKeys);
  for Index:=0 to fCountMeshBlockKeys-1 do begin
-  BlockX:=TpvInt32(fMeshBlockKeys[Index] mod TpvUInt32(BlocksPerAxis));
-  BlockY:=TpvInt32((fMeshBlockKeys[Index] div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
-  AddSquaresOfColumns(BlockX*Columns,BlockY*Columns,Columns);
+  ColumnKeys[Index]:=fMeshBlockKeys[Index] mod TpvUInt32(BlocksPerAxis*BlocksPerAxis);
+ end;
+ CountColumnKeys:=SortUniqueKeys(ColumnKeys,fCountMeshBlockKeys);
+ for Index:=0 to CountColumnKeys-1 do begin
+  BlockX:=TpvInt32(ColumnKeys[Index] mod TpvUInt32(BlocksPerAxis));
+  BlockY:=TpvInt32(ColumnKeys[Index] div TpvUInt32(BlocksPerAxis));
+  AddCornersOfColumns(BlockX*Columns,BlockY*Columns,Columns);
  end;
  fMeshBlockListOffset:=Stage(fMeshBlockKeys[0],fCountMeshBlockKeys*SizeOf(TpvUInt32));
  GrowDeviceBuffer(fCellBlocksBuffer,
@@ -20633,8 +20651,9 @@ end;
 // changed by itself, listed while preparing), each once and sorted, staged for the square pass
 procedure TpvScene3DPlanet.TVolumeUpdate.PrepareSquares;
 var Index,CountColumns:TpvSizeInt;
-    PageX,PageY,PageZ:TpvInt32;
+    PageX,PageY,PageZ,CountSquares,SquareIndex:TpvInt32;
     ColumnKeys:TReadbackKeys;
+    Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
 begin
  // The page columns of the touched pages, each once (the pages above each other share their squares)
  ColumnKeys:=nil;
@@ -20647,6 +20666,17 @@ begin
  for Index:=0 to CountColumns-1 do begin
   AddSquaresOfPage(ColumnKeys[Index]);
  end;
+
+ // The squares around the listed corners, each corner once
+ fCountCornerKeys:=SortUniqueKeys(fCornerKeys,fCountCornerKeys);
+ Squares:=nil;
+ for Index:=0 to fCountCornerKeys-1 do begin
+  CountSquares:=fMesher.SquaresAroundCorner(fCornerKeys[Index],Squares);
+  for SquareIndex:=0 to CountSquares-1 do begin
+   AddSquare(Squares[SquareIndex]);
+  end;
+ end;
+ fCountCornerKeys:=0;
 
  // The squares, each once, staged
  fCountSquareKeys:=SortUniqueKeys(fSquareKeys,fCountSquareKeys);
@@ -50931,6 +50961,42 @@ begin
   finally
    FreeAndNil(HostBuffer);
   end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The cell pass over blocks of the meshing grid all in one batch, timed
+function TpvScene3DPlanet.TimeVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aPrepareTime,aWaitTime:TpvDouble):Boolean;
+var Index:TpvSizeInt;
+    StartTime,RecordedTime:TpvHighResolutionTime;
+begin
+ aPrepareTime:=0.0;
+ aWaitTime:=0.0;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  StartTime:=pvApplication.HighResolutionTimer.GetTime;
+  fVolumeUpdate.BeginBatch;
+  for Index:=0 to length(aBlockKeys)-1 do begin
+   fVolumeUpdate.AddMeshBlock(aBlockKeys[Index]);
+  end;
+  fVolumeUpdate.PrepareBatch;
+  BeginUpdate;
+  try
+   fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+  finally
+   RecordedTime:=pvApplication.HighResolutionTimer.GetTime;
+   EndUpdate;
+  end;
+  aWaitTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-RecordedTime);
+  aPrepareTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(RecordedTime-StartTime);
+  fVolumeUpdate.FinishBatch;
+  fVolumeUpdate.BeginBatch;
+  result:=true;
  finally
   fVolumeLock.Release;
  end;
