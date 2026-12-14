@@ -194,6 +194,14 @@ type { TpvScene3DPlanetVolumeMesher }
               Corners
              );
 
+       // The defaults of the parameters a mesher starts with (see the properties of the same names)
+       const DefaultSharpFeatures=true;
+             DefaultCrossingInterpolation=TCrossingInterpolation.Linear;
+             DefaultFoldSampling=TFoldSampling.Physical;
+             DefaultSurfaceProjection=true;
+
+       type
+
             // Four corner indices, as the grid keys of the corners of a square
             TSquareCorners=array[0..SquareCorners-1] of TpvUInt32;
 
@@ -283,6 +291,9 @@ type { TpvScene3DPlanetVolumeMesher }
 
             // Coordinates along one axis
             TCoordinates=array of TpvInt32;
+
+            // Fine columns by their coordinates
+            TColumnCoordinates=array of TpvInt32;
 
       private
        type // The state of a square, cached: band, special and cut
@@ -394,9 +405,6 @@ type { TpvScene3DPlanetVolumeMesher }
             PMergedPair=^TMergedPair;
             TMergedPairs=array of TMergedPair;
 
-            // Fine columns by their coordinates
-            TColumnCoordinates=array of TpvInt32;
-
       private
        fData:TpvScene3DPlanetVolumeData;
        fStep:TpvInt32;
@@ -495,6 +503,7 @@ type { TpvScene3DPlanetVolumeMesher }
        function FineFieldAt(const aPosition:TpvVector3D):TpvDouble;
        function SquaresAroundCorner(const aKey:TpvUInt32;out aSquares:TSquareKeys):TpvInt32;
        function SquareBand(const aX,aY:TpvInt32;out aLow,aHigh:TpvInt32):Boolean;
+       function BandColumns(const aSquare:TSquare;out aColumnsX,aColumnsY:TColumnCoordinates):TpvInt32;
        function SquareSpecial(const aX,aY:TpvInt32):Boolean;
        function SquareCut(const aX,aY:TpvInt32):Boolean;
        procedure ClearCaches;
@@ -669,10 +678,10 @@ begin
  fCellTable:=TKeyTable.Create;
  fBlockTable:=TKeyTable.Create;
  fMeshletTable:=TKeyTable.Create;
- fSharpFeatures:=true;
- fCrossingInterpolation:=TCrossingInterpolation.Linear;
- fFoldSampling:=TFoldSampling.Physical;
- fSurfaceProjection:=true;
+ fSharpFeatures:=DefaultSharpFeatures;
+ fCrossingInterpolation:=DefaultCrossingInterpolation;
+ fFoldSampling:=DefaultFoldSampling;
+ fSurfaceProjection:=DefaultSurfaceProjection;
  fSmoothSheetCosine:=DefaultSmoothSheetCosine;
 
  // The squares merged in pairs, and the mesher of the grid of the fine columns that the physical sampling of a
@@ -1579,24 +1588,18 @@ begin
  result:=@fSquareStates[Index];
 end;
 
-// The band of a square in fine levels: from one level under the lowest ground of its columns to two levels over the
-// highest (the cell with the crossing of the bare height map and one more on each side), and whether the composed
-// field differs from the bare height map anywhere within it
-procedure TpvScene3DPlanetVolumeMesher.ComputeBand(const aSquare:TSquare;const aState:PSquareState);
-var ColumnsX,ColumnsY:TColumnCoordinates;
-    CountColumns,Index,OffsetX,OffsetY,ColumnX,ColumnY,Level,Ground,CornerIndex,PartIndex:TpvInt32;
-    CornerX,CornerY:TpvInt32;
+// The fine columns whose grounds give the band of a square: for a physically sampled square every fine column it
+// covers, else the fine columns of each of its parts from their lowest corners on; and its four corners. Their count.
+function TpvScene3DPlanetVolumeMesher.BandColumns(const aSquare:TSquare;out aColumnsX,aColumnsY:TColumnCoordinates):TpvInt32;
+var OffsetX,OffsetY,CornerIndex,PartIndex,CornerX,CornerY:TpvInt32;
 begin
- ColumnsX:=nil;
- ColumnsY:=nil;
- SetLength(ColumnsX,(((fStep*fStep)+4)*MaximumSquareParts)+16);
- SetLength(ColumnsY,(((fStep*fStep)+4)*MaximumSquareParts)+16);
- CountColumns:=0;
-
- // For a physically sampled square every fine column it covers; else the fine columns of each of its parts from
- // their lowest corners on, and its four corners
+ aColumnsX:=nil;
+ aColumnsY:=nil;
+ SetLength(aColumnsX,(((fStep*fStep)+4)*MaximumSquareParts)+16);
+ SetLength(aColumnsY,(((fStep*fStep)+4)*MaximumSquareParts)+16);
+ result:=0;
  if aSquare.Physical and (fFoldSampling=TFoldSampling.Physical) then begin
-  PhysicalColumns(aSquare,ColumnsX,ColumnsY,CountColumns);
+  PhysicalColumns(aSquare,aColumnsX,aColumnsY,result);
  end else begin
   for PartIndex:=0 to aSquare.CountParts-1 do begin
    for OffsetY:=0 to fStep-1 do begin
@@ -1604,8 +1607,8 @@ begin
      TpvScene3DPlanetVolumeData.WrapColumn((aSquare.PartsX[PartIndex]*fStep)+OffsetX,
                                           (aSquare.PartsY[PartIndex]*fStep)+OffsetY,
                                           fFineResolution,
-                                          ColumnsX[CountColumns],ColumnsY[CountColumns]);
-     inc(CountColumns);
+                                          aColumnsX[result],aColumnsY[result]);
+     inc(result);
     end;
    end;
   end;
@@ -1613,14 +1616,24 @@ begin
  for CornerIndex:=0 to SquareCorners-1 do begin
   CornerX:=TpvInt32(aSquare.Corners[CornerIndex] mod TpvUInt32(fResolution));
   CornerY:=TpvInt32(aSquare.Corners[CornerIndex] div TpvUInt32(fResolution));
-  if length(ColumnsX)<=CountColumns then begin
-   SetLength(ColumnsX,(CountColumns*2)+16);
-   SetLength(ColumnsY,(CountColumns*2)+16);
+  if length(aColumnsX)<=result then begin
+   SetLength(aColumnsX,(result*2)+16);
+   SetLength(aColumnsY,(result*2)+16);
   end;
-  ColumnsX[CountColumns]:=CornerX*fStep;
-  ColumnsY[CountColumns]:=CornerY*fStep;
-  inc(CountColumns);
+  aColumnsX[result]:=CornerX*fStep;
+  aColumnsY[result]:=CornerY*fStep;
+  inc(result);
  end;
+end;
+
+// The band of a square in fine levels: from one level under the lowest ground of its columns to two levels over the
+// highest (the cell with the crossing of the bare height map and one more on each side), and whether the composed
+// field differs from the bare height map anywhere within it
+procedure TpvScene3DPlanetVolumeMesher.ComputeBand(const aSquare:TSquare;const aState:PSquareState);
+var ColumnsX,ColumnsY:TColumnCoordinates;
+    CountColumns,Index,ColumnX,ColumnY,Level,Ground:TpvInt32;
+begin
+ CountColumns:=BandColumns(aSquare,ColumnsX,ColumnsY);
 
  // The band from the grounds of all these columns
  aState^.BandLow:=High(TpvInt32);

@@ -1890,7 +1890,8 @@ type TpvScene3DPlanets=class;
               // around them, their angles and the ordered cells (later the corners of the polygons, one word each), the
               // ring vertices and the center vertices (two vectors each) and the triangles (one vector each: three
               // references and the sub-block); then the counts of the triangles of each sub-block, their cursors, the
-              // new meshlets of the block and the triangles ordered by sub-block
+              // new meshlets of the block and the triangles ordered by sub-block; last the edge of each cell around an
+              // owned edge that the owned edge is
               const CellBlockSlots=2048;
                     CellBlockCells=1024;
                     CellBlockVertices=4096;
@@ -1917,7 +1918,8 @@ type TpvScene3DPlanets=class;
                     CellBlockSubBlocks=8;
                     CellBlockSubBlockWord=CellBlockTrianglesWord+(CellBlockTriangles*4);
                     CellBlockOrderedTrianglesWord=CellBlockSubBlockWord+24;
-                    CellBlockBytes=(CellBlockOrderedTrianglesWord+CellBlockTriangles)*4;
+                    CellBlockIncidentEdgesWord=CellBlockOrderedTrianglesWord+CellBlockTriangles;
+                    CellBlockBytes=(CellBlockIncidentEdgesWord+CellBlockIncident)*4;
                     // The counts of the polygon part, in words from CellBlockCountsWord
                     CellBlockCountRings=0;
                     CellBlockCountOwnedEdges=1;
@@ -2187,6 +2189,16 @@ type TpvScene3DPlanets=class;
                    // ever handed out, the free ones, those of blocks, what overflowed since it was last handled
                    // (MeshletOverflow*), and how many batches ran out of meshlets and how many cell tables overflowed
                    // in all; Valid where a batch has copied them back at all
+                   // The parameters of the meshing (see the properties of the same names of the mesher): the cosine of
+                   // the angle up to which a sheet counts as smooth (the vertex then moved onto the fine surface), and
+                   // the modes kept for comparisons
+                   TMeshParameters=record
+                    SmoothSheetCosine:TpvDouble;
+                    SurfaceProjection:Boolean;
+                    SharpFeatures:Boolean;
+                    FoldSampling:TpvScene3DPlanetVolumeMesher.TFoldSampling;
+                    CrossingInterpolation:TpvScene3DPlanetVolumeMesher.TCrossingInterpolation;
+                   end;
                    TMeshletStatus=record
                     Capacity:TpvUInt32;
                     HighWater:TpvUInt32;
@@ -2365,6 +2377,10 @@ type TpvScene3DPlanets=class;
               // Every block ever meshed, sorted and each once (the CPU knows nothing of their meshlets)
               fMeshedBlockKeys:TReadbackKeys;
               fCountMeshedBlockKeys:TpvSizeInt;
+              // The blocks to mesh: those whose mesh the pages changed since can have changed, each once after
+              // TakePendingMeshBlocks sorted them; meshed a budget per batch, the rest in the next ones
+              fPendingMeshBlockKeys:TReadbackKeys;
+              fCountPendingMeshBlockKeys:TpvSizeInt;
               procedure CreateStrokePasses;
               procedure CreateMeshPasses;
               function SquareTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
@@ -2378,6 +2394,9 @@ type TpvScene3DPlanets=class;
               procedure EnsureBlockTable(const aTileIndex:TpvInt32);
               procedure ResizeMeshletPool(const aCapacity:TpvUInt32);
               procedure ReadMeshletStatus;
+              procedure UpdateMeshInfoParameters;
+              procedure AddPendingMeshBlock(const aBlockKey:TpvUInt32);
+              procedure AddDirtyBlocksOfPage(const aKey:TpvUInt32);
               procedure PrepareCells;
               procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
               class function SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt; static;
@@ -2421,6 +2440,16 @@ type TpvScene3DPlanets=class;
               // The location of the entry of a block in the block tables: its table buffer and its byte offset there;
               // false where its tile has no table
               function BlockEntryLocation(const aBlockKey:TpvUInt32;out aBuffer:TpvVulkanBuffer;out aOffset:TVkDeviceSize):Boolean;
+              // Lists up to aBudget of the pending blocks for the cell pass of the batch (the rest stay pending); their
+              // count
+              function TakePendingMeshBlocks(const aBudget:TpvSizeInt):TpvSizeInt;
+              // Every block ever meshed pending again (after the parameters of the meshing changed)
+              procedure QueueAllMeshedBlocks;
+              // The parameters of the meshing; others mesh every block ever meshed again
+              procedure SetMeshParameters(const aParameters:TMeshParameters);
+              function GetMeshParameters:TMeshParameters;
+              // The blocks of every page of the volume pending (a new GPU side, a new planet at another graphics level)
+              procedure QueueAllPages;
               function MeshBlockKey(const aBlockX,aBlockY,aBlockZ:TpvInt32):TpvUInt32;
               // The measured batches of the square pass since the last call with aReset (times in seconds), see
               // GPUTimingEnabled
@@ -2441,6 +2470,8 @@ type TpvScene3DPlanets=class;
               // Every block ever meshed, sorted and each once
               property MeshedBlockKeys:TReadbackKeys read fMeshedBlockKeys;
               property CountMeshedBlockKeys:TpvSizeInt read fCountMeshedBlockKeys;
+              // How many blocks are pending (each once only after TakePendingMeshBlocks)
+              property CountPendingMeshBlocks:TpvSizeInt read fCountPendingMeshBlockKeys;
              public
               property InfoBuffer:TpvVulkanBuffer read fInfoBuffer;
               property Mesher:TpvScene3DPlanetVolumeMesher read fMesher;
@@ -5419,6 +5450,13 @@ type TpvScene3DPlanets=class;
        fVolume:TpvScene3DPlanetVolumeData; // the CPU side of the volume, nil until the planet first has volume
        fVolumeLock:TPasMPCriticalSection; // guards the creation of fVolume and its data
        fVolumeUpdate:TVolumeUpdate; // the GPU side of the volume, nil while there is none to keep
+       fVolumeMeshCommandPool:TpvVulkanCommandPool; // of its own, as the batches of the meshing are recorded apart
+       fVolumeMeshCommandBuffer:TpvVulkanCommandBuffer; // the batches of the meshing, submitted without waiting
+       fVolumeMeshFence:TpvVulkanFence; // signalled when such a batch is done
+       fVolumeMeshInFlight:Boolean; // such a batch is submitted and not yet finished (see WaitVolumeMeshBatch)
+       fVolumePipelineWarmUp:TThread; // makes the pipelines of the volume once in the background, see TVolumePipelineWarmUp
+       fVolumeMeshParameters:TVolumeUpdate.TMeshParameters; // set through SetVolumeMeshParameters, see there
+       fVolumeMeshParametersSet:Boolean; // whether they were set (else the GPU side keeps the defaults of its mesher)
        fVolumeGPUTimingEnabled:Boolean; // see VolumeGPUTimingEnabled
        fVolumeStrokes:TpvScene3DPlanetVolumeStrokes; // plans the strokes for the GPU, made with the volume
        fVolumeOperationLock:TPasMPCriticalSection; // guards the queues of volume operations
@@ -5588,6 +5626,8 @@ type TpvScene3DPlanets=class;
        // the CPU side; the GPU side is made on first need and given up once the planet has no volume left
        function AddVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TVolumeOperationKind):PVolumeOperation;
        procedure ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
+       procedure WaitVolumeMeshBatch;
+       procedure ProcessVolumeMeshing;
        function GetMaskMapBitsUnlocked(const aNormal:TpvVector3):TpvUInt32;
       public
        constructor Create(const aScene3D:TObject;
@@ -5742,6 +5782,14 @@ type TpvScene3DPlanets=class;
        // Asks for another capacity of the pool of meshlets with the next batch that meshes (for the self test, which
        // forces an overflow with it); false where the volume has no GPU side
        function RequestVolumeMeshletCapacity(const aCapacity:TpvUInt32):Boolean;
+       // How many blocks wait to be meshed, plus one while a batch of the meshing is on the GPU (zero once the meshing
+       // has caught up with every change)
+       function GetVolumeMeshingBacklog:TpvSizeInt;
+       // The parameters of the meshing of the volume: the angle up to which a sheet counts as smooth and the modes;
+       // others mesh every block ever meshed again (in the frames), and a GPU side made later takes them over.
+       // GetVolumeMeshParameters gives those in use (the defaults of the mesher until they are set).
+       procedure SetVolumeMeshParameters(const aParameters:TVolumeUpdate.TMeshParameters);
+       function GetVolumeMeshParameters:TVolumeUpdate.TMeshParameters;
        // The CPU mesher of the grid the GPU meshes on, nil where the volume has no GPU side
        function VolumeMesher:TpvScene3DPlanetVolumeMesher;
        // Whether the GPU time of the meshing passes of the volume is measured (off unless asked for), and the
@@ -6209,6 +6257,155 @@ uses PasVulkan.Scene3D,
 
 type TVector3Array=TpvDynamicArray<TpvVector3>;
      TIndexArray=TpvDynamicArray<TpvUInt32>;
+
+     // The shaders of the passes of the volume: of the strokes, of the square pass and of the cell pass
+     TVolumeStrokeShaderNames=array[TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline] of TpvUTF8String;
+     TVolumeCellShaderNames=array[0..TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1] of TpvUTF8String;
+
+     // Creates every pipeline of the volume once against the pipeline cache of the application and frees it again, in
+     // the background while a planet is made, so that the GPU side of the volume, made with the first stroke or the
+     // first volume loaded, finds them in the cache instead of waiting seconds for the driver (once per machine and
+     // driver; afterwards the cache on disk knows them already). Nothing of it stays.
+     TVolumePipelineWarmUp=class(TThread)
+      private
+       type TStreams=array of TMemoryStream;
+      private
+       fDevice:TpvVulkanDevice;
+       fStreams:TStreams;
+      protected
+       procedure Execute; override;
+      public
+       constructor Create(const aDevice:TpvVulkanDevice); reintroduce;
+       destructor Destroy; override;
+     end;
+
+const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pages_comp.spv',
+                                                        'planet_volume_stroke_columns_comp.spv',
+                                                        'planet_volume_wall_cells_comp.spv',
+                                                        'planet_volume_normals_comp.spv',
+                                                        'planet_volume_undo_comp.spv');
+      VolumeSquareShaderName='planet_volume_squares_comp.spv';
+      VolumeCellShaderNames:TVolumeCellShaderNames=('planet_volume_cells_clear_comp.spv',
+                                                    'planet_volume_cells_gather_comp.spv',
+                                                    'planet_volume_cells_rings_comp.spv',
+                                                    'planet_volume_cells_list_comp.spv',
+                                                    'planet_volume_cells_around_comp.spv',
+                                                    'planet_volume_cells_faces_comp.spv',
+                                                    'planet_volume_cells_edges_comp.spv',
+                                                    'planet_volume_cells_vertices_comp.spv',
+                                                    'planet_volume_cells_finish_comp.spv',
+                                                    'planet_volume_cells_polygons_comp.spv',
+                                                    'planet_volume_cells_count_comp.spv',
+                                                    'planet_volume_cells_order_comp.spv',
+                                                    'planet_volume_cells_meshlets_comp.spv',
+                                                    'planet_volume_cells_blocks_comp.spv');
+
+// The shaders read from the shader file system here (in the thread that makes the planet), the pipelines made in the
+// background
+constructor TVolumePipelineWarmUp.Create(const aDevice:TpvVulkanDevice);
+var StrokePipeline:TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline;
+    Index:TpvSizeInt;
+
+ // Copies a shader into a stream of its own
+ procedure AddShader(const aName:TpvUTF8String);
+ var Stream:TStream;
+     Copy:TMemoryStream;
+ begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(aName);
+  try
+   Copy:=TMemoryStream.Create;
+   Copy.CopyFrom(Stream,0);
+   Copy.Seek(0,soBeginning);
+   SetLength(fStreams,length(fStreams)+1);
+   fStreams[length(fStreams)-1]:=Copy;
+  finally
+   FreeAndNil(Stream);
+  end;
+ end;
+
+begin
+ fDevice:=aDevice;
+ fStreams:=nil;
+ for StrokePipeline:=Low(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) to High(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) do begin
+  AddShader(VolumeStrokeShaderNames[StrokePipeline]);
+ end;
+ AddShader(VolumeSquareShaderName);
+ for Index:=0 to TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1 do begin
+  AddShader(VolumeCellShaderNames[Index]);
+ end;
+ inherited Create(false);
+end;
+
+destructor TVolumePipelineWarmUp.Destroy;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to length(fStreams)-1 do begin
+  FreeAndNil(fStreams[Index]);
+ end;
+ fStreams:=nil;
+ inherited Destroy;
+end;
+
+// The pipelines with the layout of the passes of the volume (see CreateStrokePasses), each made and freed again
+procedure TVolumePipelineWarmUp.Execute;
+var DescriptorSetLayout:TpvVulkanDescriptorSetLayout;
+    PipelineLayout:TpvVulkanPipelineLayout;
+    ShaderModule:TpvVulkanShaderModule;
+    ShaderStage:TpvVulkanPipelineShaderStage;
+    Pipeline:TpvVulkanComputePipeline;
+    Index:TpvSizeInt;
+begin
+ try
+  DescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fDevice);
+  try
+   DescriptorSetLayout.AddBinding(0,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),1,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+   DescriptorSetLayout.AddBinding(1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+   DescriptorSetLayout.AddBinding(2,TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),4,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],0);
+   DescriptorSetLayout.Initialize;
+   PipelineLayout:=TpvVulkanPipelineLayout.Create(fDevice);
+   try
+    PipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                        0,SizeOf(TpvScene3DPlanet.TVolumeUpdate.TPagesPushConstants));
+    PipelineLayout.AddDescriptorSetLayout(DescriptorSetLayout);
+    PipelineLayout.Initialize;
+    for Index:=0 to length(fStreams)-1 do begin
+     if Terminated then begin
+      break;
+     end;
+     ShaderModule:=TpvVulkanShaderModule.Create(fDevice,fStreams[Index]);
+     try
+      ShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,ShaderModule,'main');
+      try
+       Pipeline:=TpvVulkanComputePipeline.Create(fDevice,
+                                                 pvApplication.VulkanPipelineCache,
+                                                 TVkPipelineCreateFlags(0),
+                                                 ShaderStage,
+                                                 PipelineLayout,
+                                                 nil,
+                                                 0);
+       FreeAndNil(Pipeline);
+      finally
+       FreeAndNil(ShaderStage);
+      end;
+     finally
+      FreeAndNil(ShaderModule);
+     end;
+    end;
+   finally
+    FreeAndNil(PipelineLayout);
+   end;
+  finally
+   FreeAndNil(DescriptorSetLayout);
+  end;
+ except
+  on e:Exception do begin
+   pvApplication.Log(LOG_ERROR,'TVolumePipelineWarmUp.Execute',e.Message);
+  end;
+ end;
+end;
 
 // --- Global illumination helpers for the planet pipelines -----------------------------------------------------------
 // The planet pipelines wire a dedicated set 4 + a 'kind' frag-variant segment for the volume-based GI modes. These helpers
@@ -20137,27 +20334,9 @@ begin
  fMeshInfo.SurfaceResolution:=fMesher.SurfaceResolution;
  fMeshInfo.SurfaceSub:=fMesher.SurfaceSub;
  fMeshInfo.CountCells:=fMesher.CountCells;
- fMeshInfo.Flags:=0;
- if fMesher.FoldSampling=TpvScene3DPlanetVolumeMesher.TFoldSampling.Physical then begin
-  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagPhysicalSampling;
- end;
- if fMesher.SurfaceProjection then begin
-  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagSurfaceProjection;
- end;
- if fMesher.SharpFeatures then begin
-  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagSharpFeatures;
- end;
- case fMesher.CrossingInterpolation of
-  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.CatmullRom:begin
-   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingCatmullRom;
-  end;
-  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.MonotoneHermite:begin
-   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingMonotone;
-  end;
- end;
+ UpdateMeshInfoParameters;
  fMeshInfo.TileColumns:=fData.ColumnResolution div fData.TileMapResolution;
  fMeshInfo.SquaresPerTileAxis:=Max(1,fMeshInfo.TileColumns div fMesher.Step);
- fMeshInfo.SmoothSheetCosine:=fMesher.SmoothSheetCosine;
  fMeshInfo.EditThreshold:=TpvScene3DPlanetVolumeMesher.EditThreshold;
  fSquaresPerTile:=sqr(fMeshInfo.SquaresPerTileAxis);
 
@@ -20241,6 +20420,8 @@ begin
  fOldMeshletCapacity:=0;
  fLastBatchBlockKeys:=nil;
  fCountLastBatchBlockKeys:=0;
+ fPendingMeshBlockKeys:=nil;
+ fCountPendingMeshBlockKeys:=0;
 
 end;
 
@@ -20583,6 +20764,7 @@ begin
  AddUpload(fBlockDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
  fMeshletControlCleared:=false;
  fCountMeshedBlockKeys:=0;
+ fCountPendingMeshBlockKeys:=0;
 end;
 
 // The device address of a square table
@@ -20777,6 +20959,195 @@ begin
  end;
 end;
 
+// The parameters of the meshing in the mesh info, from the mesher of the grid: the flags of the modes and the cosine
+// of the angle up to which a sheet counts as smooth
+procedure TpvScene3DPlanet.TVolumeUpdate.UpdateMeshInfoParameters;
+begin
+ fMeshInfo.Flags:=0;
+ if fMesher.FoldSampling=TpvScene3DPlanetVolumeMesher.TFoldSampling.Physical then begin
+  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagPhysicalSampling;
+ end;
+ if fMesher.SurfaceProjection then begin
+  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagSurfaceProjection;
+ end;
+ if fMesher.SharpFeatures then begin
+  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagSharpFeatures;
+ end;
+ case fMesher.CrossingInterpolation of
+  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.CatmullRom:begin
+   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingCatmullRom;
+  end;
+  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.MonotoneHermite:begin
+   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingMonotone;
+  end;
+ end;
+ fMeshInfo.SmoothSheetCosine:=fMesher.SmoothSheetCosine;
+end;
+
+// Other parameters of the meshing: the mesher of the grid and the mesh info take them, every block ever meshed is
+// meshed again
+procedure TpvScene3DPlanet.TVolumeUpdate.SetMeshParameters(const aParameters:TMeshParameters);
+begin
+ fMesher.SmoothSheetCosine:=aParameters.SmoothSheetCosine;
+ fMesher.SurfaceProjection:=aParameters.SurfaceProjection;
+ fMesher.SharpFeatures:=aParameters.SharpFeatures;
+ fMesher.FoldSampling:=aParameters.FoldSampling;
+ fMesher.CrossingInterpolation:=aParameters.CrossingInterpolation;
+ UpdateMeshInfoParameters;
+ fMeshInfoChanged:=true;
+ QueueAllMeshedBlocks;
+end;
+
+// The parameters of the meshing as the mesher of the grid has them
+function TpvScene3DPlanet.TVolumeUpdate.GetMeshParameters:TMeshParameters;
+begin
+ result.SmoothSheetCosine:=fMesher.SmoothSheetCosine;
+ result.SurfaceProjection:=fMesher.SurfaceProjection;
+ result.SharpFeatures:=fMesher.SharpFeatures;
+ result.FoldSampling:=fMesher.FoldSampling;
+ result.CrossingInterpolation:=fMesher.CrossingInterpolation;
+end;
+
+// A block to mesh (each once only after TakePendingMeshBlocks)
+procedure TpvScene3DPlanet.TVolumeUpdate.AddPendingMeshBlock(const aBlockKey:TpvUInt32);
+begin
+ if length(fPendingMeshBlockKeys)<=fCountPendingMeshBlockKeys then begin
+  SetLength(fPendingMeshBlockKeys,(fCountPendingMeshBlockKeys*2)+16);
+ end;
+ fPendingMeshBlockKeys[fCountPendingMeshBlockKeys]:=aBlockKey;
+ inc(fCountPendingMeshBlockKeys);
+end;
+
+// The blocks whose mesh a changed page can change, pending: those whose cells or the cells around their owned edges
+// have a sample in the page, take a vertex from its fine samples or normals, or lie on a square whose band, cut or
+// special state the columns of the page decide; around the squares of the columns of the page three squares (the
+// cells around the edges reach one square, the cut state of a square the squares around its corners, a physically
+// sampled cell a fine column beyond its corners) and around its levels two cells (the cells around the edges reach
+// one level, the fine field of a cell its level above). Near the edges of the map the squares are found around their
+// canonical corners, so that the folds bring in the squares on the other side.
+procedure TpvScene3DPlanet.TVolumeUpdate.AddDirtyBlocksOfPage(const aKey:TpvUInt32);
+const SquareMargin=3;
+      CellMargin=2;
+type TBlockColumns=array of TpvUInt32;
+var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,X,Y,Z,
+    CountSquares,SquareIndex,SquareX,SquareY:TpvInt32;
+    BlockColumns:TBlockColumns;
+    CountBlockColumns,Index,Other:TpvSizeInt;
+    Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
+    Column:TpvUInt32;
+    Known:Boolean;
+begin
+ fData.KeyToPage(aKey,PageX,PageY,PageZ);
+ Resolution:=fMesher.Resolution;
+ BlocksPerAxis:=fMesher.BlocksPerAxis;
+ FirstX:=((PageX shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)-SquareMargin;
+ FirstY:=((PageY shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)-SquareMargin;
+ LastX:=(((PageX+1) shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)+SquareMargin;
+ LastY:=(((PageY+1) shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)+SquareMargin;
+ FirstZ:=Min(Max(((PageZ shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)-CellMargin,0),fMesher.CountCells-1) div
+         TpvScene3DPlanetVolumeMesher.BlockCells;
+ LastZ:=Min(Max((((PageZ+1) shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)+CellMargin,0),fMesher.CountCells-1) div
+        TpvScene3DPlanetVolumeMesher.BlockCells;
+
+ // The columns of blocks: directly within the map, else through the squares around the canonical corners
+ BlockColumns:=nil;
+ CountBlockColumns:=0;
+ if (FirstX>=2) and (FirstY>=2) and (LastX<=(Resolution-3)) and (LastY<=(Resolution-3)) then begin
+  SetLength(BlockColumns,(((LastX div TpvScene3DPlanetVolumeMesher.BlockCells)-(FirstX div TpvScene3DPlanetVolumeMesher.BlockCells))+1)*
+                         (((LastY div TpvScene3DPlanetVolumeMesher.BlockCells)-(FirstY div TpvScene3DPlanetVolumeMesher.BlockCells))+1));
+  for Y:=FirstY div TpvScene3DPlanetVolumeMesher.BlockCells to LastY div TpvScene3DPlanetVolumeMesher.BlockCells do begin
+   for X:=FirstX div TpvScene3DPlanetVolumeMesher.BlockCells to LastX div TpvScene3DPlanetVolumeMesher.BlockCells do begin
+    BlockColumns[CountBlockColumns]:=TpvUInt32((Y*BlocksPerAxis)+X);
+    inc(CountBlockColumns);
+   end;
+  end;
+ end else begin
+  Squares:=nil;
+  for Y:=FirstY to LastY+1 do begin
+   for X:=FirstX to LastX+1 do begin
+    CountSquares:=fMesher.SquaresAroundCorner(fMesher.CornerKey(X,Y),Squares);
+    for SquareIndex:=0 to CountSquares-1 do begin
+     SquareX:=TpvInt32(Squares[SquareIndex] mod TpvUInt32(Resolution));
+     SquareY:=TpvInt32(Squares[SquareIndex] div TpvUInt32(Resolution));
+     Column:=TpvUInt32(((SquareY div TpvScene3DPlanetVolumeMesher.BlockCells)*BlocksPerAxis)+
+                       (SquareX div TpvScene3DPlanetVolumeMesher.BlockCells));
+     Known:=false;
+     for Other:=0 to CountBlockColumns-1 do begin
+      if BlockColumns[Other]=Column then begin
+       Known:=true;
+       break;
+      end;
+     end;
+     if not Known then begin
+      if length(BlockColumns)<=CountBlockColumns then begin
+       SetLength(BlockColumns,(CountBlockColumns*2)+16);
+      end;
+      BlockColumns[CountBlockColumns]:=Column;
+      inc(CountBlockColumns);
+     end;
+    end;
+   end;
+  end;
+ end;
+
+ // Each column of blocks over the levels
+ for Index:=0 to CountBlockColumns-1 do begin
+  for Z:=FirstZ to LastZ do begin
+   AddPendingMeshBlock(BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis)));
+  end;
+ end;
+end;
+
+// Lists up to aBudget of the pending blocks for the cell pass of the batch, the rest stay pending
+function TpvScene3DPlanet.TVolumeUpdate.TakePendingMeshBlocks(const aBudget:TpvSizeInt):TpvSizeInt;
+var Index:TpvSizeInt;
+begin
+ fCountPendingMeshBlockKeys:=SortUniqueKeys(fPendingMeshBlockKeys,fCountPendingMeshBlockKeys);
+ result:=Min(aBudget,fCountPendingMeshBlockKeys);
+ for Index:=0 to result-1 do begin
+  AddMeshBlock(fPendingMeshBlockKeys[Index]);
+ end;
+ for Index:=result to fCountPendingMeshBlockKeys-1 do begin
+  fPendingMeshBlockKeys[Index-result]:=fPendingMeshBlockKeys[Index];
+ end;
+ dec(fCountPendingMeshBlockKeys,result);
+end;
+
+// Every block ever meshed pending again
+procedure TpvScene3DPlanet.TVolumeUpdate.QueueAllMeshedBlocks;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to fCountMeshedBlockKeys-1 do begin
+  AddPendingMeshBlock(fMeshedBlockKeys[Index]);
+ end;
+end;
+
+// The blocks of every page of the volume pending: each entry of a tile table that is not the bare height map (a page,
+// or a page of one value)
+procedure TpvScene3DPlanet.TVolumeUpdate.QueueAllPages;
+var TileIndex,EntryIndex:TpvSizeInt;
+    Table:TpvScene3DPlanetVolumeData.PTileTable;
+    TileX,TileY,LocalX,LocalY,PageZ:TpvInt32;
+begin
+ for TileIndex:=0 to (fData.TileMapResolution*fData.TileMapResolution)-1 do begin
+  Table:=fData.GetTileTableByIndex(TileIndex);
+  if not assigned(Table) then begin
+   continue;
+  end;
+  TileX:=TileIndex mod fData.TileMapResolution;
+  TileY:=TileIndex div fData.TileMapResolution;
+  for EntryIndex:=0 to fData.EntriesPerTile-1 do begin
+   if (Table^.Entries[EntryIndex] and TpvScene3DPlanetVolumeData.EntryPageMask)=TpvScene3DPlanetVolumeData.EntryUntouched then begin
+    continue;
+   end;
+   LocalX:=EntryIndex mod fData.PagesPerTileAxis;
+   LocalY:=(EntryIndex div fData.PagesPerTileAxis) mod fData.PagesPerTileAxis;
+   PageZ:=EntryIndex div (fData.PagesPerTileAxis*fData.PagesPerTileAxis);
+   AddDirtyBlocksOfPage(fData.PageKey((TileX*fData.PagesPerTileAxis)+LocalX,(TileY*fData.PagesPerTileAxis)+LocalY,PageZ));
+  end;
+ end;
+end;
+
 // The pool of meshlets with its counts and free list at a capacity: at the first block to mesh a new one (its counts
 // cleared and the capacity set before their first use), later a new one into which RecordCells copies the old one
 // with its counts and free list (the meshlets keep their indices, so that the block tables stay as they are) before
@@ -20895,13 +21266,13 @@ var Index,CountColumnKeys:TpvSizeInt;
     ColumnKeys:TReadbackKeys;
     Capacity:TpvUInt32;
 begin
- // Where the last batch ran out of meshlets, its blocks (which kept their previous meshlets) again with a pool twice as
- // large; a pool more than three quarters full grows before it runs out
+ // Where the last batch ran out of meshlets, its blocks (which kept their previous meshlets) pending again for a pool
+ // twice as large; a pool more than three quarters full grows before it runs out
  if assigned(fMeshletPoolBuffer) and fMeshletStatus.Valid then begin
   if (fMeshletStatus.Overflow and MeshletOverflowPool)<>0 then begin
    fRequestedMeshletCapacity:=Max(fRequestedMeshletCapacity,fMeshletCapacity*2);
    for Index:=0 to fCountLastBatchBlockKeys-1 do begin
-    AddMeshBlock(fLastBatchBlockKeys[Index]);
+    AddPendingMeshBlock(fLastBatchBlockKeys[Index]);
    end;
   end else if (fRequestedMeshletCapacity=0) and (fMeshletStatus.CountLive>((fMeshletCapacity div 4)*3)) then begin
    fRequestedMeshletCapacity:=fMeshletCapacity*2;
@@ -21281,21 +21652,6 @@ end;
 
 // The square pass and the cell pass, with the descriptor set and the layout of the stroke passes (the height map)
 procedure TpvScene3DPlanet.TVolumeUpdate.CreateMeshPasses;
-type TCellShaderFileNames=array[0..CountCellPasses-1] of TpvUTF8String;
-const CellShaderFileNames:TCellShaderFileNames=('planet_volume_cells_clear_comp.spv',
-                                                'planet_volume_cells_gather_comp.spv',
-                                                'planet_volume_cells_rings_comp.spv',
-                                                'planet_volume_cells_list_comp.spv',
-                                                'planet_volume_cells_around_comp.spv',
-                                                'planet_volume_cells_faces_comp.spv',
-                                                'planet_volume_cells_edges_comp.spv',
-                                                'planet_volume_cells_vertices_comp.spv',
-                                                'planet_volume_cells_finish_comp.spv',
-                                                'planet_volume_cells_polygons_comp.spv',
-                                                'planet_volume_cells_count_comp.spv',
-                                                'planet_volume_cells_order_comp.spv',
-                                                'planet_volume_cells_meshlets_comp.spv',
-                                                'planet_volume_cells_blocks_comp.spv');
 var Stream:TStream;
     Pass:TpvSizeInt;
     StartTime:TpvHighResolutionTime;
@@ -21305,7 +21661,7 @@ begin
  end;
  StartTime:=pvApplication.HighResolutionTimer.GetTime;
  CreateStrokePasses;
- Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_volume_squares_comp.spv');
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeSquareShaderName);
  try
   fSquareShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
  finally
@@ -21322,7 +21678,7 @@ begin
                                                   nil,
                                                   0);
  for Pass:=0 to CountCellPasses-1 do begin
-  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(CellShaderFileNames[Pass]);
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeCellShaderNames[Pass]);
   try
    fCellShaderModules[Pass]:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
   finally
@@ -21418,6 +21774,8 @@ begin
     UploadTile(TileIndex);
    end;
   end;
+  // Everything the volume holds meshed (a new GPU side: the volume loaded, or a new planet at another graphics level)
+  QueueAllPages;
  end;
 
  // The tables of new tiles, whole
@@ -21447,6 +21805,7 @@ begin
              SizeOf(TpvUInt32));
   end;
   AddSquaresOfPage(DirtyPage^.Key);
+  AddDirtyBlocksOfPage(DirtyPage^.Key);
   if DirtyPage^.WithData then begin
    PageSlot:=DirtyPage^.Entry-TpvScene3DPlanetVolumeData.EntryFirstPage;
    Page:=fData.GetSlotPage(PageSlot)^;
@@ -21468,6 +21827,7 @@ begin
    Item.Previous:=GPUInitialization^.Previous;
    Item.Unused0:=0;
    AddSquaresOfPage(GPUInitialization^.Key);
+   AddDirtyBlocksOfPage(GPUInitialization^.Key);
    if Index=0 then begin
     fInitializationsOffset:=Stage(Item,SizeOf(TInitializationItem));
    end else begin
@@ -21688,15 +22048,9 @@ end;
 
 // The descriptor set and the pipelines of the stroke passes, made with the first stroke
 procedure TpvScene3DPlanet.TVolumeUpdate.CreateStrokePasses;
-type TShaderNames=array[TStrokePipeline] of TpvUTF8String;
-     TBrushLevels=array[0..3] of TpvSizeInt;
+type TBrushLevels=array[0..3] of TpvSizeInt;
      TBrushImageInfos=array[0..3] of TVkDescriptorImageInfo;
-const ShaderNames:TShaderNames=('planet_volume_stroke_pages_comp.spv',
-                                'planet_volume_stroke_columns_comp.spv',
-                                'planet_volume_wall_cells_comp.spv',
-                                'planet_volume_normals_comp.spv',
-                                'planet_volume_undo_comp.spv');
-      BrushLevels:TBrushLevels=(0,5,10,15);
+const BrushLevels:TBrushLevels=(0,5,10,15);
 var StrokePipeline:TStrokePipeline;
     Stream:TStream;
     HeightMapImageView:TVkImageView;
@@ -21759,14 +22113,14 @@ begin
 
  // The pipelines
  for StrokePipeline:=Low(TStrokePipeline) to High(TStrokePipeline) do begin
-  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(ShaderNames[StrokePipeline]);
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeStrokeShaderNames[StrokePipeline]);
   try
    fStrokeShaderModules[StrokePipeline]:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
   finally
    FreeAndNil(Stream);
   end;
   fVulkanDevice.DebugUtils.SetObjectName(fStrokeShaderModules[StrokePipeline].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
-                                         'TpvScene3DPlanet.TVolumeUpdate.'+ShaderNames[StrokePipeline]);
+                                         'TpvScene3DPlanet.TVolumeUpdate.'+VolumeStrokeShaderNames[StrokePipeline]);
   fStrokeShaderStages[StrokePipeline]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,
                                                                            fStrokeShaderModules[StrokePipeline],'main');
   fStrokePipelines[StrokePipeline]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
@@ -22091,6 +22445,8 @@ begin
  fCountNormalsPages:=CountNormalsKeys;
  for Index:=0 to CountNormalsKeys-1 do begin
   Key:=NormalsKeys[Index];
+  // The blocks the page reaches into pending: its samples and its normals change
+  AddDirtyBlocksOfPage(Key);
   fData.KeyToPage(Key,PageX,PageY,PageZ);
   Item.Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
              TpvScene3DPlanetVolumeData.EntryFirstPage;
@@ -46422,6 +46778,9 @@ begin
   fVulkanUpdateFence:=TpvVulkanFence.Create(fVulkanDevice);
   fVulkanDevice.DebugUtils.SetObjectName(fVulkanUpdateFence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.fVulkanUpdateFence');
 
+  // The pipelines of the volume made once in the background, so that its first stroke does not wait for the driver
+  fVolumePipelineWarmUp:=TVolumePipelineWarmUp.Create(fVulkanDevice);
+
   for Index:=0 to 1 do begin
    fVulkanTransferDataCommandBuffers[Index]:=TpvVulkanCommandBuffer.Create(fVulkanUpdateCommandPool);
    fVulkanTransferDataFences[Index]:=TpvVulkanFence.Create(fVulkanDevice);
@@ -47006,6 +47365,12 @@ destructor TpvScene3DPlanet.Destroy;
 var InFlightFrameIndex,Index:TpvSizeInt;
 begin
 
+ if assigned(fVolumePipelineWarmUp) then begin
+  fVolumePipelineWarmUp.Terminate;
+  fVolumePipelineWarmUp.WaitFor;
+  FreeAndNil(fVolumePipelineWarmUp);
+ end;
+
  fBrushesTexturesDescriptorImageInfos:=nil;
 
  for Index:=0 to 15 do begin
@@ -47197,7 +47562,11 @@ begin
 
  FreeAndNil(fMaskMapDataLock);
 
+ WaitVolumeMeshBatch;
  FreeAndNil(fVolumeUpdate);
+ FreeAndNil(fVolumeMeshFence);
+ FreeAndNil(fVolumeMeshCommandBuffer);
+ FreeAndNil(fVolumeMeshCommandPool);
  FreeAndNil(fVolumeStrokes);
  FreeAndNil(fVolume);
  FreeAndNil(fVolumeLock);
@@ -51398,6 +51767,7 @@ begin
  end;
  fVolumeLock.Acquire;
  try
+  WaitVolumeMeshBatch;
   Size:=TVkDeviceSize(length(aBlockKeys))*TVkDeviceSize(TVolumeUpdate.CellBlockBytes);
   HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
                                      Size,
@@ -51466,6 +51836,7 @@ begin
  end;
  fVolumeLock.Acquire;
  try
+  WaitVolumeMeshBatch;
   StartTime:=pvApplication.HighResolutionTimer.GetTime;
   fVolumeUpdate.BeginBatch;
   for Index:=0 to length(aBlockKeys)-1 do begin
@@ -51507,6 +51878,7 @@ begin
  end;
  fVolumeLock.Acquire;
  try
+  WaitVolumeMeshBatch;
   Sizes[0]:=Max(1,length(aBlockKeys))*TVolumeUpdate.BlockEntryWords*SizeOf(TpvUInt32);
   Sizes[1]:=TVkDeviceSize(fVolumeUpdate.MeshletCapacity)*TVolumeUpdate.MeshletBytes;
   Sizes[2]:=(TVolumeUpdate.MeshletControlWords+TVkDeviceSize(fVolumeUpdate.MeshletCapacity))*SizeOf(TpvUInt32);
@@ -51612,6 +51984,57 @@ begin
  end;
 end;
 
+// How many blocks wait to be meshed, plus one while a batch of the meshing is on the GPU
+function TpvScene3DPlanet.GetVolumeMeshingBacklog:TpvSizeInt;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=Ord(fVolumeMeshInFlight) and 1;
+  if assigned(fVolumeUpdate) then begin
+   inc(result,fVolumeUpdate.CountPendingMeshBlocks);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The parameters of the meshing of the volume
+procedure TpvScene3DPlanet.SetVolumeMeshParameters(const aParameters:TVolumeUpdate.TMeshParameters);
+begin
+ fVolumeLock.Acquire;
+ try
+  fVolumeMeshParameters:=aParameters;
+  fVolumeMeshParametersSet:=true;
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.SetMeshParameters(aParameters);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The parameters of the meshing of the volume in use
+function TpvScene3DPlanet.GetVolumeMeshParameters:TVolumeUpdate.TMeshParameters;
+begin
+ fVolumeLock.Acquire;
+ try
+  if fVolumeMeshParametersSet then begin
+   result:=fVolumeMeshParameters;
+  end else if assigned(fVolumeUpdate) then begin
+   result:=fVolumeUpdate.GetMeshParameters;
+  end else begin
+   // The defaults of a mesher, as a GPU side made now would have them
+   result.SmoothSheetCosine:=TpvScene3DPlanetVolumeMesher.DefaultSmoothSheetCosine;
+   result.SurfaceProjection:=TpvScene3DPlanetVolumeMesher.DefaultSurfaceProjection;
+   result.SharpFeatures:=TpvScene3DPlanetVolumeMesher.DefaultSharpFeatures;
+   result.FoldSampling:=TpvScene3DPlanetVolumeMesher.DefaultFoldSampling;
+   result.CrossingInterpolation:=TpvScene3DPlanetVolumeMesher.DefaultCrossingInterpolation;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
 // Asks for another capacity of the pool of meshlets with the next batch that meshes
 function TpvScene3DPlanet.RequestVolumeMeshletCapacity(const aCapacity:TpvUInt32):Boolean;
 begin
@@ -51701,6 +52124,7 @@ begin
  end;
  fVolumeLock.Acquire;
  try
+  WaitVolumeMeshBatch;
   aSquaresPerTile:=fVolumeUpdate.SquaresPerTile;
   SetLength(aTileSlots,length(fVolumeUpdate.TileSquareSlots));
   for Index:=0 to length(aTileSlots)-1 do begin
@@ -51774,6 +52198,76 @@ begin
  end;
 end;
 
+// Finishes the batch of the meshing submitted last, waiting for it where it is not done yet (it was submitted a frame
+// before, so that it nearly always is); bounded, so that a lost device cannot hang the update for ever
+procedure TpvScene3DPlanet.WaitVolumeMeshBatch;
+const WaitSteps=100;
+      WaitStepNanoseconds=100000000;
+var Step:TpvSizeInt;
+    Signalled:Boolean;
+begin
+ if not fVolumeMeshInFlight then begin
+  exit;
+ end;
+ Signalled:=false;
+ for Step:=1 to WaitSteps do begin
+  if fVolumeMeshFence.WaitFor(WaitStepNanoseconds)=VK_SUCCESS then begin
+   Signalled:=true;
+   break;
+  end;
+ end;
+ if not Signalled then begin
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing did not finish within ten seconds');
+ end;
+ fVolumeMeshFence.Reset;
+ fVolumeMeshInFlight:=false;
+ if assigned(fVolumeUpdate) then begin
+  fVolumeUpdate.FinishBatch;
+  fVolumeUpdate.BeginBatch;
+ end;
+end;
+
+// Meshes up to a budget of the pending blocks in a batch of their own, submitted without waiting: the GPU works on it
+// while the frame goes on, the next frame finishes it (WaitVolumeMeshBatch). Every other batch of the volume waits for
+// it first, as it shares the staging bytes, the work buffer and the pool. A block keeps its previous mesh until its new
+// one is done.
+procedure TpvScene3DPlanet.ProcessVolumeMeshing;
+const MeshBlocksPerBatch=32;
+begin
+ if (not assigned(fVolumeUpdate)) or (fVolumeUpdate.CountPendingMeshBlocks=0) then begin
+  exit;
+ end;
+ WaitVolumeMeshBatch;
+ fVolumeUpdate.BeginBatch;
+ if fVolumeUpdate.TakePendingMeshBlocks(MeshBlocksPerBatch)=0 then begin
+  exit;
+ end;
+ fVolumeUpdate.PrepareBatch;
+ if not fVolumeUpdate.HasWork then begin
+  fVolumeUpdate.BeginBatch;
+  exit;
+ end;
+ if not assigned(fVolumeMeshCommandBuffer) then begin
+  fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                                      fVulkanDevice.UpdateQueueFamilyIndex,
+                                                      TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+  fVolumeMeshCommandBuffer:=TpvVulkanCommandBuffer.Create(fVolumeMeshCommandPool);
+  fVolumeMeshFence:=TpvVulkanFence.Create(fVulkanDevice);
+  fVulkanDevice.DebugUtils.SetObjectName(fVolumeMeshFence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.fVolumeMeshFence');
+ end;
+ fVolumeMeshCommandBuffer.Reset(TVkCommandBufferResetFlags(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
+ fVolumeMeshCommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+ fVolumeUpdate.RecordBatch(fVolumeMeshCommandBuffer);
+ fVolumeMeshCommandBuffer.EndRecording;
+ TPasMPMultipleReaderSingleWriterSpinLock.AcquireWrite(fCommandBufferLock);
+ try
+  SubmitOnUpdateQueue(fVolumeMeshCommandBuffer,fVolumeMeshFence,false);
+ finally
+  TPasMPMultipleReaderSingleWriterSpinLock.ReleaseWrite(fCommandBufferLock);
+ end;
+ fVolumeMeshInFlight:=true;
+end;
+
 // Works off the volume operations queued for the in-flight frame on the GPU, in batches, and takes the results over
 procedure TpvScene3DPlanet.ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
 var CountOperations,Index:TpvSizeInt;
@@ -51830,7 +52324,13 @@ begin
    end;
    fVolumeUpdate:=TVolumeUpdate.Create(self,fVolume);
    fVolumeUpdate.GPUTimingEnabled:=fVolumeGPUTimingEnabled;
+   if fVolumeMeshParametersSet then begin
+    fVolumeUpdate.SetMeshParameters(fVolumeMeshParameters);
+   end;
   end;
+
+  // The batch of the meshing of the last frame finished first (it shares the staging bytes with the batches below)
+  WaitVolumeMeshBatch;
 
   // The operations in order, in batches; a batch is submitted before a stroke whose pages depend on the data (so that
   // its plan sees what the strokes before it did), before an undo, and after a journaled stroke (so that its journal
@@ -51869,6 +52369,9 @@ begin
   // Without volume left nothing of the GPU side stays; the update command buffer that last used it has completed
   if (not fVolume.HasContent) and (fVolume.CountDirtyKeys=0) and (fVolume.CountGPUInitializations=0) then begin
    FreeAndNil(fVolumeUpdate);
+  end else begin
+   // The blocks the batches made pending meshed, a budget of them, without waiting
+   ProcessVolumeMeshing;
   end;
 
  finally

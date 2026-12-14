@@ -85,7 +85,7 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 #define CELL_BLOCK_RINGS 1024u
 #define CELL_BLOCK_CENTERS 2048u
 #define CELL_BLOCK_TRIANGLES 8192u
-#define CELL_BLOCK_BYTES 798864u
+#define CELL_BLOCK_BYTES 831632u
 #define CELL_SUB_BLOCKS 8u
 #define CELL_BLOCK_EDGES_OFFSET 77840u // the byte offset of the crossings within the cell table
 #define CELL_EMPTY 0xffffffffu
@@ -123,13 +123,15 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 // with the count of the cells around it, the first of them and whether its first sample is the earth end, and its two
 // samples as corner keys (with their levels relative to the owner in .y); the cells around the owned edges (their keys
 // in the hash table with CELL_INCIDENT_RING for one that takes the ring vertex of its square), then their angles
-// around the edge, then ordered by those with the edge of each that the owned edge is (CELL_INCIDENT_EDGE_SHIFT) and
-// in pass 9 the corners of the polygon in their place; per ring vertex its position and its normal; per center vertex
+// around the edge, then in their order by those each as its index among them with the edge of it that the owned edge
+// is (CELL_ORDERED_EDGE_SHIFT), in pass 9 the corners of the polygon in their place; per ring vertex its position and
+// its normal; per center vertex
 // its position with the square key of the owner, and its normal with the level of the owner and the edge; per
 // triangle the references of its three corners and its sub-block.
 // Behind these, for the meshlets, the count of the triangles of each sub-block and the cursors to order them, the
 // first and the count of the new meshlets of the block (a chain through their next), whether the pool ran out for
-// them, and the triangles ordered by sub-block.
+// them, and the triangles ordered by sub-block. Last per cell around an owned edge the edge of it that the owned edge
+// is, worked out in pass 4 before the cells are ordered.
 layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshCellBlock {
   uint countVertices;
   uint countCells;
@@ -167,13 +169,16 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
   uint unused4;
   uint unused5;
   uint orderedTriangles[CELL_BLOCK_TRIANGLES];
+  uint incidentEdges[CELL_BLOCK_INCIDENT];
 };
 
 // A cell around an owned edge: its key in the hash table (the square key shifted by 4 over the level relative to the
-// block), the edge of it that the owned edge is from pass 4 on, and whether it takes the ring vertex of its square
-#define CELL_INCIDENT_KEY_MASK 0x03ffffffu
-#define CELL_INCIDENT_EDGE_SHIFT 26u
+// block, up to 28 bits for the 4096 squares per axis of the finest grid), and whether it takes the ring vertex of its
+// square; in its order around the edge its index among the cells around it with the edge of it that the owned edge is
+#define CELL_INCIDENT_KEY_MASK 0x0fffffffu
 #define CELL_INCIDENT_RING 0x80000000u
+#define CELL_ORDERED_INDEX_MASK 0xffffu
+#define CELL_ORDERED_EDGE_SHIFT 16u
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer MeshBlockList {
   uint keys[];
@@ -578,8 +583,7 @@ void main(){
       cellBlock.countFolded = 0u;
       cellBlock.newHead = MESH_MESHLET_NONE;
       cellBlock.newCount = 0u;
-      cellBlock.meshletOverflow = 0u;
-    }
+      cellBlock.meshletOverflow = 0u;    }
     if(item < CELL_SUB_BLOCKS){
       cellBlock.subBlockCounts[item] = 0u;
       cellBlock.subBlockCursors[item] = 0u;
@@ -886,7 +890,7 @@ void main(){
             break;
           }
         }
-        cellBlock.incident[first + uint(index)] = entry | (localEdge << CELL_INCIDENT_EDGE_SHIFT);
+        cellBlock.incidentEdges[first + uint(index)] = localEdge;
       }
       for(int index = 0; index < countCells; index++){
         float angle = cellBlock.incidentAngles[first + uint(index)];
@@ -897,7 +901,7 @@ void main(){
             rank++;
           }
         }
-        cellBlock.incidentOrdered[first + rank] = cellBlock.incident[first + uint(index)];
+        cellBlock.incidentOrdered[first + rank] = uint(index) | (cellBlock.incidentEdges[first + uint(index)] << CELL_ORDERED_EDGE_SHIFT);
       }
     }
 
@@ -973,8 +977,7 @@ void main(){
       MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
       vec3 position;
       vec3 normal;
-      meshFinishCellVertex(cell, stored.xyz, (bits & 0x100u) != 0u, forNormal, position, normal);
-      if(forNormal){
+      meshFinishCellVertex(cell, stored.xyz, (bits & 0x100u) != 0u, forNormal, position, normal);      if(forNormal){
         cellBlock.vertices[vectorIndex] = vec4(normal, 0.0);
       }else{
         if((pushConstants.flags & CELL_FLAG_KEEP_SOLUTIONS) != 0u){
@@ -1000,7 +1003,8 @@ void main(){
       bool complete = true;
       int count = 0;
       for(int index = 0; index < countCells; index++){
-        uint entry = cellBlock.incidentOrdered[first + uint(index)];
+        uint ordered = cellBlock.incidentOrdered[first + uint(index)];
+        uint entry = cellBlock.incident[first + (ordered & CELL_ORDERED_INDEX_MASK)];
         uint reference;
         if((entry & CELL_INCIDENT_RING) != 0u){
           uint slot = findCell(cellBlock, (((entry & CELL_INCIDENT_KEY_MASK) >> 4u) << 4u) | CELL_RING_LEVEL);
@@ -1008,7 +1012,7 @@ void main(){
           reference = (CELL_REFERENCE_RING << 30u) | (slot & CELL_REFERENCE_INDEX_MASK);
         }else{
           uint slot = findCell(cellBlock, entry & CELL_INCIDENT_KEY_MASK);
-          uint localEdge = (entry >> CELL_INCIDENT_EDGE_SHIFT) & 15u;
+          uint localEdge = (ordered >> CELL_ORDERED_EDGE_SHIFT) & 15u;
           uint vertex = uint(CELL_NO_VERTEX);
           if((slot != CELL_EMPTY) && (localEdge < uint(CELL_EDGES))){
             uvec4 data = cellBlock.cells[slot];

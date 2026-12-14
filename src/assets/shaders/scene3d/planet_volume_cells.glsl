@@ -510,8 +510,13 @@ bool meshLocateFine(const in vec3 position, out ivec2 columns[MESH_SQUARE_CORNER
   // in, round 0 the squares around the nearest corner, rounds 1 to 24 those around the corners within two columns of
   // it, in the order of the CPU, while the point lies outside of all so far. The squares around a corner are those
   // with their lowest corner one step down and left of an alias of it, each tried as it comes (one tried twice where
-  // aliases share it changes nothing).
-  for(int round = -1; (round < 25) && (bestOutside > inside); round++){
+  // aliases share it changes nothing). After round 0 a square the point lies outside of by no more than nearlyInside is
+  // the square it lies in but for the rounding of float: a direction at the radius of the planet is good to a few
+  // micrometers, a fine square some centimeters wide, so that the coordinates within it are good to about 1e-4 and a
+  // point on an edge between squares can lie just outside of all of them; the rounds after that are for points the
+  // coordinates of the map put far off (at the folds), and would otherwise run through all of them for such a point.
+  const float nearlyInside = 1e-3;
+  for(int round = -1; (round < 25) && (bestOutside > inside) && ((round < 1) || (bestOutside > nearlyInside)); round++){
     ivec2 aliases[MESH_MAXIMUM_ALIASES];
     int countCandidates;
     if(round < 0){
