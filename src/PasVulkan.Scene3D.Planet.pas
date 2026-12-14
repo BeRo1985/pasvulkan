@@ -1885,21 +1885,54 @@ type TpvScene3DPlanets=class;
                     MeshFlagCrossingMonotone=16;
               // The cell table of a block in the work buffer of the cell pass (CELL_BLOCK_* of planet_volume_cells.comp):
               // the counts, the keys and the data of its slots, the list of its cells with the values of their corners
-              // (two vectors each), the crossings of their edges (one vector each) and its vertices (two vectors each)
+              // (two vectors each), the crossings of their edges (one vector each) and its vertices (two vectors each);
+              // then the counts of the polygon part (CellBlockCount*), the owned edges (one vector each), the cells
+              // around them, their angles and the ordered cells (later the corners of the polygons, one word each), the
+              // ring vertices and the center vertices (two vectors each) and the triangles (one vector each: three
+              // references and the sub-block)
               const CellBlockSlots=2048;
                     CellBlockCells=1024;
                     CellBlockVertices=4096;
                     CellBlockCellEdges=12;
+                    CellBlockOwnedEdges=2048;
+                    CellBlockIncident=8192;
+                    CellBlockRings=1024;
+                    CellBlockCenters=2048;
+                    CellBlockTriangles=8192;
                     CellBlockKeysWord=4;
                     CellBlockCellsWord=CellBlockKeysWord+CellBlockSlots;
                     CellBlockListWord=CellBlockCellsWord+(CellBlockSlots*4);
                     CellBlockValuesWord=CellBlockListWord+CellBlockCells;
                     CellBlockEdgesWord=CellBlockValuesWord+(CellBlockCells*8);
                     CellBlockVerticesWord=CellBlockEdgesWord+(CellBlockCells*CellBlockCellEdges*4);
-                    CellBlockBytes=(CellBlockVerticesWord+(CellBlockVertices*8))*4;
-              // The passes of the cell pass (CELL_PASS of planet_volume_cells.comp): clear, gather, list, faces, edges,
-              // vertices, finish; each dispatched with the blocks along x and its chunks of 64 items of a block along y
-              const CountCellPasses=7;
+                    CellBlockCountsWord=CellBlockVerticesWord+(CellBlockVertices*8);
+                    CellBlockOwnedEdgesWord=CellBlockCountsWord+8;
+                    CellBlockIncidentWord=CellBlockOwnedEdgesWord+(CellBlockOwnedEdges*4);
+                    CellBlockAnglesWord=CellBlockIncidentWord+CellBlockIncident;
+                    CellBlockOrderedWord=CellBlockAnglesWord+CellBlockIncident;
+                    CellBlockRingsWord=CellBlockOrderedWord+CellBlockIncident;
+                    CellBlockCentersWord=CellBlockRingsWord+(CellBlockRings*8);
+                    CellBlockTrianglesWord=CellBlockCentersWord+(CellBlockCenters*8);
+                    CellBlockBytes=(CellBlockTrianglesWord+(CellBlockTriangles*4))*4;
+                    // The counts of the polygon part, in words from CellBlockCountsWord
+                    CellBlockCountRings=0;
+                    CellBlockCountOwnedEdges=1;
+                    CellBlockCountIncident=2;
+                    CellBlockCountCenters=3;
+                    CellBlockCountTriangles=4;
+                    CellBlockCountQuartered=5;
+                    CellBlockCountFolded=6;
+                    // The kinds of references of the corners of triangles, in their two highest bits
+                    // (CELL_REFERENCE_*), and the level of a key that stands for a ring vertex (CELL_RING_LEVEL)
+                    CellReferenceCell=0;
+                    CellReferenceRing=1;
+                    CellReferenceCenter=2;
+                    CellReferenceSurface=3;
+                    CellRingLevel=15;
+              // The passes of the cell pass (CELL_PASS of planet_volume_cells.comp): clear, gather, rings, list, around,
+              // faces, edges, vertices, finish, polygons; each dispatched with the blocks along x and its chunks of 64
+              // items of a block along y
+              const CountCellPasses=10;
                     CellPassItemsPerChunk=64;
               // The flags of the cell pass (CELL_FLAG_* of planet_volume_cells.comp)
               const CellFlagKeepSolutions=1;
@@ -20563,11 +20596,15 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,                             
                                     TpvScene3DPlanetVolumeMesher.BlockCells*
                                     TpvScene3DPlanetVolumeMesher.BlockCells*
                                     TpvScene3DPlanetVolumeMesher.BlockCells,          // gather: the cells of the block
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*8,        // rings: the squares of the block, each side and corner
                                     CellBlockSlots,                                   // list: the slots
+                                    CellBlockOwnedEdges,                              // around: the owned edges
                                     CellBlockCells,                                   // faces: the listed cells
                                     CellBlockCells*CellBlockCellEdges,                // edges: their edges
                                     CellBlockCells,                                   // vertices: the listed cells
-                                    CellBlockVertices*2);                             // finish: position and normal of each vertex
+                                    CellBlockVertices*2,                              // finish: position and normal of each vertex
+                                    CellBlockOwnedEdges);                             // polygons: the owned edges
 var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
     Pass:TpvSizeInt;
@@ -20810,11 +20847,14 @@ procedure TpvScene3DPlanet.TVolumeUpdate.CreateMeshPasses;
 type TCellShaderFileNames=array[0..CountCellPasses-1] of TpvUTF8String;
 const CellShaderFileNames:TCellShaderFileNames=('planet_volume_cells_clear_comp.spv',
                                                 'planet_volume_cells_gather_comp.spv',
+                                                'planet_volume_cells_rings_comp.spv',
                                                 'planet_volume_cells_list_comp.spv',
+                                                'planet_volume_cells_around_comp.spv',
                                                 'planet_volume_cells_faces_comp.spv',
                                                 'planet_volume_cells_edges_comp.spv',
                                                 'planet_volume_cells_vertices_comp.spv',
-                                                'planet_volume_cells_finish_comp.spv');
+                                                'planet_volume_cells_finish_comp.spv',
+                                                'planet_volume_cells_polygons_comp.spv');
 var Stream:TStream;
     Pass:TpvSizeInt;
     StartTime:TpvHighResolutionTime;
