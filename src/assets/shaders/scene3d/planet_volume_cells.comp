@@ -41,8 +41,9 @@
 // 11 (order): per triangle its place among the triangles ordered by sub-block.
 // 12 (meshlets): per sub-block its triangles into meshlets of the pool (BuildMeshlets: greedily, a new meshlet where the
 //   next triangle would bring more vertices or triangles than a meshlet holds), each with its bounds and sphere.
-// 13 (finish): per block its new meshlets in place of its old ones (freed) in the block table with the bounds of the
-//   block; where anything of the block overflowed, its new meshlets freed and its old ones kept instead.
+// 13 (finish): per block its new meshlets in place of its old ones in the block table with the bounds of the block, the
+//   new ones live and the old ones retired (given back by the release pass of a later batch, once no frame can draw
+//   them any more); where anything of the block overflowed, its new meshlets freed and its old ones kept instead.
 //
 // A corner of a triangle is a reference: the index of a vertex of a cell, the slot of a ring vertex in the hash table,
 // the index of a center vertex (of a polygon of more than four corners) or the index of a vertex of the surface of the
@@ -191,6 +192,8 @@ layout(push_constant) uniform PushConstants {
   uvec2 cellBlocks;
   uint countBlocks;
   uint flags; // CELL_FLAG_*
+  uint retireNumber; // the number of the next snapshot of the render data, which the old meshlets of a block are no longer in
+  uint unused0;
 } pushConstants;
 
 // Pass 6 keeps the point of least error in cell coordinates and the flag to project of each vertex in place of the
@@ -298,35 +301,170 @@ ivec2 meshSquareCornerCoordinates(const in MeshSquare square, const in int corne
   return square.coordinates;
 }
 
-// The coordinates of both corners of a side of a square on the grid as seen from the part that has both, unwrapped
-// (SideCoordinates)
-void meshSquareSideCoordinates(const in MeshSquare square, const in int cornerA, const in int cornerB, out ivec2 a, out ivec2 b){
-  for(int part = 0; part < square.countParts; part++){
-    int indexA = square.partCorners[part][cornerA];
-    int indexB = square.partCorners[part][cornerB];
+// The coordinates of both corners of a side of a square on the grid as seen from the part that has both, unwrapped,
+// and the lowest corner of that part (SideCoordinates)
+void meshSquareSideCoordinates(const in MeshSquare square, const in int cornerA, const in int cornerB, out ivec2 a, out ivec2 b,
+                               out ivec2 part){
+  for(int partIndex = 0; partIndex < square.countParts; partIndex++){
+    int indexA = square.partCorners[partIndex][cornerA];
+    int indexB = square.partCorners[partIndex][cornerB];
     if((indexA >= 0) && (indexB >= 0)){
-      a = square.parts[part] + ivec2(indexA & 1, indexA >> 1);
-      b = square.parts[part] + ivec2(indexB & 1, indexB >> 1);
+      part = square.parts[partIndex];
+      a = part + ivec2(indexA & 1, indexA >> 1);
+      b = part + ivec2(indexB & 1, indexB >> 1);
       return;
     }
   }
+  part = square.coordinates;
   a = meshSquareCornerCoordinates(square, cornerA);
   b = meshSquareCornerCoordinates(square, cornerB);
 }
 
-// The ring vertex of a square (RingVertex): the middle of its four surface corners, with the mean of their normals
+// The ring vertex of a square (RingVertex): the middle of its four surface corners (each at surfaceSub times the
+// coordinates of its corner within the map), with the mean of their normals
 void meshRingVertex(const in MeshSquare square, out vec3 position, out vec3 normal){
   position = vec3(0.0);
   normal = vec3(0.0);
   for(int corner = 0; corner < MESH_SQUARE_CORNERS; corner++){
     vec3 surfacePosition;
     vec3 surfaceNormal;
-    meshSurfaceVertex(meshSurfaceIndex(meshSquareCornerCoordinates(square, corner) * mesh.surfaceSub), surfacePosition, surfaceNormal);
+    meshSurfaceVertex(meshSurfaceIndex(meshCornerCoordinates(square.corners[corner]) * mesh.surfaceSub), surfacePosition, surfaceNormal);
     position += surfacePosition;
     normal += surfaceNormal;
   }
   position *= 0.25;
   normal = normalize(normal);
+}
+
+// The grid coordinates of the surface of a corner of the grid at unwrapped coordinates within [0, resolution] on both
+// axes (SurfaceCorner): surfaceSub times its coordinates, beyond an odd number of folds moved by surfaceSub - 1 on both
+// axes, so that it wraps to the vertex at surfaceSub times its coordinates within the map
+ivec2 meshSurfaceCorner(const in ivec2 corner){
+  int shift = ((corner.x >= meshGridResolution) != (corner.y >= meshGridResolution)) ? (mesh.surfaceSub - 1) : 0;
+  return (corner * mesh.surfaceSub) + ivec2(shift);
+}
+
+// A side of a square along the surface (SurfaceSidePath): straight between the vertices of its corners, or over a fold
+// of the last column or row as a staircase from its corner within the map (inside) along that line to the line of the
+// surface stair, by the rows between both to the line of its corner beyond the fold, and along that to it (along k,
+// across j); count vertices, from the first corner of the side, or from the second where reversed
+struct MeshSurfaceSide {
+  ivec2 inside;
+  ivec2 beyond;
+  int stair;
+  int count;
+  bool crossing;
+  bool alongX;
+  bool reversed;
+};
+
+MeshSurfaceSide meshSurfaceSide(const in MeshSquare square, const in int cornerA, const in int cornerB){
+  MeshSurfaceSide side;
+  ivec2 a;
+  ivec2 b;
+  ivec2 part;
+  meshSquareSideCoordinates(square, cornerA, cornerB, a, b, part);
+  int resolution = meshGridResolution;
+  side.crossing = ((a.x >= resolution) != (a.y >= resolution)) != ((b.x >= resolution) != (b.y >= resolution));
+  side.alongX = true;
+  side.reversed = false;
+  side.inside = a;
+  side.beyond = b;
+  int interior = 1;
+  if(side.crossing){
+    // Over a fold: the corner within the map, the corner beyond, and the side of the square across the side
+    side.alongX = a.x != b.x;
+    side.reversed = side.alongX ? (a.x > b.x) : (a.y > b.y);
+    interior = (side.alongX ? (a.y == part.y) : (a.x == part.x)) ? 1 : -1;
+    if(side.reversed){
+      side.inside = b;
+      side.beyond = a;
+    }
+  }else if((a.x == (resolution - 1)) && (b.x == a.x) && (abs(a.y - b.y) == 1) && (max(a.y, b.y) < resolution) &&
+           (meshCornerKey(ivec2(resolution, min(a.y, b.y))) == meshCornerKey(ivec2(resolution - 1, max(a.y, b.y))))){
+    // Between the two corners in the middle of a folded edge: the side over the fold that it is (from the lower corner
+    // to its alias over the fold, the squares of the surface between them on the side of the higher one)
+    side.crossing = true;
+    side.reversed = a.y > b.y;
+    side.inside = ivec2(resolution - 1, min(a.y, b.y));
+    side.beyond = ivec2(resolution, side.inside.y);
+  }else if((a.y == (resolution - 1)) && (b.y == a.y) && (abs(a.x - b.x) == 1) && (max(a.x, b.x) < resolution) &&
+           (meshCornerKey(ivec2(min(a.x, b.x), resolution)) == meshCornerKey(ivec2(max(a.x, b.x), resolution - 1)))){
+    side.crossing = true;
+    side.alongX = false;
+    side.reversed = a.x > b.x;
+    side.inside = ivec2(min(a.x, b.x), resolution - 1);
+    side.beyond = ivec2(side.inside.x, resolution);
+  }
+  side.inside = meshSurfaceCorner(side.inside);
+  side.beyond = meshSurfaceCorner(side.beyond);
+  if(side.crossing){
+    // Along k and across j; the line to step across at puts the squares of the surface in the last column between both
+    // rows towards the interior of the square
+    if(!side.alongX){
+      side.inside = side.inside.yx;
+      side.beyond = side.beyond.yx;
+    }
+    side.stair = ((side.beyond.y > side.inside.y) == (interior > 0)) ? mesh.surfaceResolution : (mesh.surfaceResolution - 1);
+    side.count = (side.stair - side.inside.x) + 1 + abs(side.beyond.y - side.inside.y) + (side.beyond.x - side.stair);
+  }else{
+    side.stair = 0;
+    side.count = mesh.surfaceSub + 1;
+  }
+  return side;
+}
+
+// The index of the surface of a vertex of a side by its position along it from its first corner
+uint meshSurfaceSideVertex(const in MeshSurfaceSide side, const in int index){
+  if(!side.crossing){
+    return meshSurfaceIndex(side.inside + (((side.beyond - side.inside) * index) / mesh.surfaceSub));
+  }
+  int at = side.reversed ? ((side.count - 1) - index) : index;
+  int first = (side.stair - side.inside.x) + 1;
+  int across = abs(side.beyond.y - side.inside.y);
+  ivec2 kj;
+  if(at < first){
+    kj = ivec2(side.inside.x + at, side.inside.y);
+  }else if(at < (first + across)){
+    kj = ivec2(side.stair, side.inside.y + (((side.beyond.y > side.inside.y) ? 1 : -1) * ((at - first) + 1)));
+  }else{
+    kj = ivec2(side.stair + 1 + (at - (first + across)), side.beyond.y);
+  }
+  return meshSurfaceIndex(side.alongX ? kj : kj.yx);
+}
+
+// Whether a square has a corner on the last column or row of corners of the map (SquareAtFold), where the triangles of
+// its ring take their orientation from the order of its corners
+bool meshSquareAtFold(const in MeshSquare square){
+  for(int corner = 0; corner < MESH_SQUARE_CORNERS; corner++){
+    ivec2 coordinates = meshCornerCoordinates(square.corners[corner]);
+    if((coordinates.x == (meshGridResolution - 1)) || (coordinates.y == (meshGridResolution - 1))){
+      return true;
+    }
+  }
+  return false;
+}
+
+// The orientation of the corner triangle of two squares that share a side at a corner from the order of the corners
+// of the first (CornerOrientation): 1 the first ring first, -1 the second ring first, 0 both (by the direction up)
+int meshCornerOrientation(const in uint firstCorners[MESH_SQUARE_CORNERS], const in uint secondCorners[MESH_SQUARE_CORNERS],
+                          const in uint corner){
+  bool towards = false;
+  bool away = false;
+  for(int sideIndex = 0; sideIndex < 4; sideIndex++){
+    ivec2 sideCorners = ivec2[4](ivec2(0, 1), ivec2(1, 3), ivec2(3, 2), ivec2(2, 0))[sideIndex];
+    uint from = firstCorners[sideCorners.x];
+    uint target = firstCorners[sideCorners.y];
+    bool fromShared = false;
+    bool targetShared = false;
+    for(int other = 0; other < MESH_SQUARE_CORNERS; other++){
+      fromShared = fromShared || (secondCorners[other] == from);
+      targetShared = targetShared || (secondCorners[other] == target);
+    }
+    towards = towards || ((target == corner) && fromShared);
+    away = away || ((from == corner) && targetShared);
+  }
+  return (towards && !away) ? 1 : ((away && !towards) ? -1 : 0);
 }
 
 // The band of a square in levels of cells (BandCells) from its state; false where it has none
@@ -455,6 +593,7 @@ uint allocateMeshlet(const in MeshCellBlock cellBlock, const in uint blockKey){
   MeshMeshlet meshlet = meshMeshlet(index);
   meshlet.blockKey = blockKey;
   meshlet.counts = 0u;
+  meshlet.countBorder = 0u;
   meshlet.next = atomicExchange(cellBlock.newHead, index);
   atomicAdd(cellBlock.newCount, 1u);
   return index;
@@ -464,35 +603,8 @@ uint allocateMeshlet(const in MeshCellBlock cellBlock, const in uint blockKey){
 // CPU)
 void finishMeshlet(const in uint index, const in uint countVertices, const in uint countTriangles, const in uint subBlock){
   MeshMeshlet meshlet = meshMeshlet(index);
-  vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
-  vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
-  for(uint vertexIndex = 0u; vertexIndex < countVertices; vertexIndex++){
-    vec3 position = uintBitsToFloat(meshlet.vertices[vertexIndex].xyz);
-    boundsMin = min(boundsMin, position);
-    boundsMax = max(boundsMax, position);
-  }
-  vec3 center = (boundsMin + boundsMax) * 0.5;
-  float radius = 0.0;
-  for(uint vertexIndex = 0u; vertexIndex < countVertices; vertexIndex++){
-    radius = max(radius, length(uintBitsToFloat(meshlet.vertices[vertexIndex].xyz) - center));
-  }
   meshlet.counts = countVertices | (countTriangles << 8u) | (subBlock << 20u);
-  meshlet.boundsMin = vec4(boundsMin, radius);
-  meshlet.boundsMax = vec4(boundsMax, 0.0);
-  meshlet.sphereCenter = vec4(center, 0.0);
-}
-
-// Gives a chain of meshlets back to the pool
-void freeMeshletChain(const in MeshMeshletControl control, const in uint head, const in uint count){
-  uint index = head;
-  for(uint step = 0u; (step < count) && (index != MESH_MESHLET_NONE) && (index < control.capacity); step++){
-    MeshMeshlet meshlet = meshMeshlet(index);
-    uint next = meshlet.next;
-    meshlet.blockKey = MESH_MESHLET_FREE;
-    meshlet.next = MESH_MESHLET_NONE;
-    control.freeList[atomicAdd(control.countFree, 1u)] = index;
-    index = next;
-  }
+  meshMeshletBounds(meshlet, countVertices);
 }
 
 #if CELL_PASS == 12
@@ -736,25 +848,30 @@ void main(){
 
         if(side){
 
-          // The fan along the side towards a square that is not cut, to the exact vertices of the surface
+          // The fan along the side towards a square that is not cut, to the exact vertices of the surface along the
+          // side (in the order of the corners around the square, which faces outwards, where the square is at a fold)
           if(!hasNeighbor){
-            ivec2 surfaceA;
-            ivec2 surfaceB;
-            meshSquareSideCoordinates(square, sideCorners.x, sideCorners.y, surfaceA, surfaceB);
-            surfaceA *= mesh.surfaceSub;
-            surfaceB *= mesh.surfaceSub;
-            for(int index = 0; index < mesh.surfaceSub; index++){
-              uint firstSurface = meshSurfaceIndex(surfaceA + (((surfaceB - surfaceA) * index) / mesh.surfaceSub));
-              uint secondSurface = meshSurfaceIndex(surfaceA + (((surfaceB - surfaceA) * (index + 1)) / mesh.surfaceSub));
-              vec3 firstPosition;
-              vec3 firstNormal;
-              vec3 secondPosition;
-              vec3 secondNormal;
-              meshSurfaceVertex(firstSurface, firstPosition, firstNormal);
+            MeshSurfaceSide surfaceSide = meshSurfaceSide(square, sideCorners.x, sideCorners.y);
+            bool atFold = meshSquareAtFold(square);
+            uint secondSurface = meshSurfaceSideVertex(surfaceSide, 0);
+            vec3 secondPosition;
+            vec3 secondNormal;
+            meshSurfaceVertex(secondSurface, secondPosition, secondNormal);
+            for(int index = 0; index < (surfaceSide.count - 1); index++){
+              uint firstSurface = secondSurface;
+              vec3 firstPosition = secondPosition;
+              vec3 firstNormal = secondNormal;
+              secondSurface = meshSurfaceSideVertex(surfaceSide, index + 1);
               meshSurfaceVertex(secondSurface, secondPosition, secondNormal);
-              addUpward(cellBlock, (CELL_REFERENCE_SURFACE << 30u) | firstSurface, (CELL_REFERENCE_SURFACE << 30u) | secondSurface,
-                        (CELL_REFERENCE_RING << 30u) | ringSlot, firstPosition, secondPosition, ringPosition,
-                        firstNormal, secondNormal, ringNormal, up, subBlock);
+              if(atFold){
+                addTriangle(cellBlock, (CELL_REFERENCE_SURFACE << 30u) | firstSurface, (CELL_REFERENCE_SURFACE << 30u) | secondSurface,
+                            (CELL_REFERENCE_RING << 30u) | ringSlot, subBlock,
+                            cellIsFolded(firstPosition, secondPosition, ringPosition, firstNormal, secondNormal, ringNormal));
+              }else{
+                addUpward(cellBlock, (CELL_REFERENCE_SURFACE << 30u) | firstSurface, (CELL_REFERENCE_SURFACE << 30u) | secondSurface,
+                          (CELL_REFERENCE_RING << 30u) | ringSlot, firstPosition, secondPosition, ringPosition,
+                          firstNormal, secondNormal, ringNormal, up, subBlock);
+              }
             }
           }
 
@@ -780,6 +897,7 @@ void main(){
           int countPairs = (countSquares == 2) ? 1 : countSquares;
           uint previousKey = 0u;
           uint previousCorners[MESH_SQUARE_CORNERS];
+          bool previousAtFold = false;
           vec3 previousPosition = vec3(0.0);
           vec3 previousNormal = vec3(0.0);
           bool previousCut = false;
@@ -801,17 +919,32 @@ void main(){
                   }
                 }
               }
-              // The ring vertices of both, as the CPU makes them only for the pairs that get a triangle
+              // The ring vertices of both, as the CPU makes them only for the pairs that get a triangle; oriented by
+              // the order of the corners of the first where either is at a fold, else (or where that leaves it open)
+              // by the direction up
               if(sharedCorners >= 2){
                 uint previousSlot = insertCell(cellBlock, (previousKey << 4u) | CELL_RING_LEVEL);
                 uint slot = insertCell(cellBlock, (around.key << 4u) | CELL_RING_LEVEL);
-                addUpward(cellBlock, (CELL_REFERENCE_RING << 30u) | previousSlot, (CELL_REFERENCE_RING << 30u) | slot,
-                          (CELL_REFERENCE_SURFACE << 30u) | surfaceIndex, previousPosition, position, surfacePosition,
-                          previousNormal, normal, surfaceNormal, up, subBlock);
+                int orientation = (previousAtFold || meshSquareAtFold(around)) ?
+                                  meshCornerOrientation(previousCorners, around.corners, cornerKey) : 0;
+                if(orientation > 0){
+                  addTriangle(cellBlock, (CELL_REFERENCE_RING << 30u) | previousSlot, (CELL_REFERENCE_RING << 30u) | slot,
+                              (CELL_REFERENCE_SURFACE << 30u) | surfaceIndex, subBlock,
+                              cellIsFolded(previousPosition, position, surfacePosition, previousNormal, normal, surfaceNormal));
+                }else if(orientation < 0){
+                  addTriangle(cellBlock, (CELL_REFERENCE_RING << 30u) | slot, (CELL_REFERENCE_RING << 30u) | previousSlot,
+                              (CELL_REFERENCE_SURFACE << 30u) | surfaceIndex, subBlock,
+                              cellIsFolded(position, previousPosition, surfacePosition, normal, previousNormal, surfaceNormal));
+                }else{
+                  addUpward(cellBlock, (CELL_REFERENCE_RING << 30u) | previousSlot, (CELL_REFERENCE_RING << 30u) | slot,
+                            (CELL_REFERENCE_SURFACE << 30u) | surfaceIndex, previousPosition, position, surfacePosition,
+                            previousNormal, normal, surfaceNormal, up, subBlock);
+                }
               }
             }
             previousKey = around.key;
             previousCorners = around.corners;
+            previousAtFold = meshSquareAtFold(around);
             previousPosition = position;
             previousNormal = normal;
             previousCut = cut;
@@ -1195,6 +1328,13 @@ void main(){
             meshletVertexOf(cellBlock, triangle[corner], position, normal);
             meshlet.vertices[countMeshletVertices] = uvec4(floatBitsToUint(position), packSnorm2x16(octSignedEncode(normal)));
             meshlet.sources[countMeshletVertices] = triangle[corner];
+            if((triangle[corner] >> 30u) == CELL_REFERENCE_SURFACE){
+              // A vertex of the surface on the list of the border vertices
+              uint border = meshlet.countBorder;
+              uint shift = (border & 3u) << 3u;
+              meshlet.border[border >> 2u] = ((shift == 0u) ? 0u : meshlet.border[border >> 2u]) | (countMeshletVertices << shift);
+              meshlet.countBorder = border + 1u;
+            }
             meshletHashInsert(hashBase, generation, triangle[corner], countMeshletVertices);
             local[corner] = countMeshletVertices;
             countMeshletVertices++;
@@ -1210,8 +1350,11 @@ void main(){
 
 #else
 
-    // The new meshlets of the block in the block table in place of its old ones, which go back to the pool, with the
-    // bounds of the block; where anything of the block overflowed its new meshlets go back instead and it keeps its old
+    // The new meshlets of the block in the block table in place of its old ones, with the bounds of the block; where
+    // anything of the block overflowed its new meshlets go back instead (no frame has seen them) and it keeps its old.
+    // The new meshlets are live from now on, the old ones are not, but frames may still draw them until the render data
+    // of a snapshot without them is published: they are retired with the number of the next snapshot, and the release
+    // pass of a later batch gives them back to the pool once that is safe.
     if(item == 0u){
       MeshMeshletControl control = MeshMeshletControl(mesh.meshletControl);
       uvec2 table;
@@ -1221,15 +1364,27 @@ void main(){
         atomicOr(control.overflow, (cellBlock.meshletOverflow != 0u) ? MESH_OVERFLOW_POOL : MESH_OVERFLOW_CELLS);
       }else{
         MeshWords entry = MeshWords(table);
+        MeshWords live = MeshWords(mesh.meshletLive);
+        uint oldHead = entry.words[entryWord];
         uint oldCount = entry.words[entryWord + 1];
-        freeMeshletChain(control, entry.words[entryWord], oldCount);
+        uint meshletIndex = oldHead;
+        for(uint index = 0u; (index < oldCount) && (meshletIndex != MESH_MESHLET_NONE) && (meshletIndex < control.capacity); index++){
+          atomicAnd(live.words[meshletIndex >> 5u], ~(1u << (meshletIndex & 31u)));
+          meshletIndex = meshMeshlet(meshletIndex).next;
+        }
+        if((oldCount > 0u) && (oldHead != MESH_MESHLET_NONE)){
+          MeshMeshletRetired retired = MeshMeshletRetired(mesh.meshletRetired);
+          retired.entries[atomicAdd(retired.count, 1u)] = uvec4(oldHead, oldCount, pushConstants.retireNumber, 0u);
+          atomicAdd(control.countRetired, oldCount);
+        }
         vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
         vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
-        uint meshletIndex = cellBlock.newHead;
+        meshletIndex = cellBlock.newHead;
         for(uint index = 0u; (index < cellBlock.newCount) && (meshletIndex != MESH_MESHLET_NONE); index++){
           MeshMeshlet meshlet = meshMeshlet(meshletIndex);
           boundsMin = min(boundsMin, meshlet.boundsMin.xyz);
           boundsMax = max(boundsMax, meshlet.boundsMax.xyz);
+          atomicOr(live.words[meshletIndex >> 5u], 1u << (meshletIndex & 31u));
           meshletIndex = meshlet.next;
         }
         entry.words[entryWord] = cellBlock.newHead;

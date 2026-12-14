@@ -20,6 +20,7 @@ layout(triangles, max_vertices = 81, max_primitives = 128) out;
 #include "bufferreference_definitions.glsl"
 #include "planet_terrain.glsl"
 #include "octahedral.glsl"
+#include "planet_volume_cut.glsl"
 
 #if defined(RAYTRACING)
 layout(set = 0, binding = 10) uniform sampler2D u2DTextures[];
@@ -50,6 +51,7 @@ layout(set = TERRAIN_MESH_DESCRIPTOR_SET, binding = 0, std430) readonly buffer V
 struct TaskData {
   uint tileIndex;
   uint lodLevel; // 0=full detail, 1=half, 2=quarter; stride = 1<<lodLevel
+  uint cut; // non-zero where the volume cuts the tile (see planet_volume_cut.glsl)
 };
 taskPayloadSharedEXT TaskData taskData;
 
@@ -211,11 +213,16 @@ void main() {
     uint i10 = (qy * MESHLET_K_PLUS_1) + (qx + 1u);
     uint i01 = ((qy + 1u) * MESHLET_K_PLUS_1) + qx;
     uint i11 = ((qy + 1u) * MESHLET_K_PLUS_1) + (qx + 1u);
-    if (second) {
-      gl_PrimitiveTriangleIndicesEXT[primIdx] = uvec3(i10, i11, i01);
-    } else {
-      gl_PrimitiveTriangleIndicesEXT[primIdx] = uvec3(i00, i10, i01);
+    uvec3 indices = second ? uvec3(i10, i11, i01) : uvec3(i00, i10, i01);
+    // Where the volume cuts the square (only in a tile it cuts, which is at full detail then): a degenerate triangle,
+    // three times the same valid vertex, which the rasterizer drops (all pipelines of this shader rasterize normally,
+    // the voxelization has a shader of its own)
+    if ((taskData.cut != 0u) &&
+        planetVolumeSquareCut(uvec2((tileX * tileRes) + meshletBaseX + (qx * lodStride), (tileY * tileRes) + meshletBaseY + (qy * lodStride)),
+                              totalRes)) {
+      indices = uvec3(0u);
     }
+    gl_PrimitiveTriangleIndicesEXT[primIdx] = indices;
   }
 
 }

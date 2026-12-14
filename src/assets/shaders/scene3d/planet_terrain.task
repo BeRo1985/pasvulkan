@@ -15,6 +15,7 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
 #include "planet_terrain.glsl"
 #include "octahedral.glsl"
+#include "planet_volume_cut.glsl"
 
 #define PASS_DESCRIPTOR_SET 1
 #define TERRAIN_MESH_DESCRIPTOR_SET 3
@@ -38,6 +39,7 @@ layout(set = TERRAIN_MESH_DESCRIPTOR_SET, binding = 1, std430) readonly buffer V
 struct TaskData {
   uint tileIndex;
   uint lodLevel; // 0=full detail, 1=half, 2=quarter; stride = 1<<lodLevel
+  uint cut; // non-zero where the volume cuts the tile (see planet_volume_cut.glsl)
 };
 
 taskPayloadSharedEXT TaskData taskData;
@@ -59,8 +61,12 @@ void main() {
 
   uint lodLevel = 0u;
 
+  // A tile the volume cuts stays at full detail: the volume meets the vertices of the surface at its finest step, and a
+  // coarser tile would leave out the vertices the seam is made of
+  bool tileCut = planetVolumeTileCut(tileIndex, tileRes, tileMapRes);
+
   // Distance-based LOD: only active when bit PLANET_TERRAIN_FLAG_TASK_LOD is set
-  if ((pushConstants.flags & (1u << PLANET_TERRAIN_FLAG_TASK_LOD)) != 0u) {
+  if (((pushConstants.flags & (1u << PLANET_TERRAIN_FLAG_TASK_LOD)) != 0u) && !tileCut) {
     uint tileX = tileIndex % tileMapRes;
     uint tileY = tileIndex / tileMapRes;
     // Tile center in octahedral UV space -> unit sphere direction
@@ -89,5 +95,6 @@ void main() {
   uint meshletsPerSide = tileRes / (MESHLET_K * lodStride);
   taskData.tileIndex = tileIndex;
   taskData.lodLevel = lodLevel;
+  taskData.cut = tileCut ? 1u : 0u;
   EmitMeshTasksEXT(meshletsPerSide * meshletsPerSide, 1u, 1u);
 }

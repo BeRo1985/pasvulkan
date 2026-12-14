@@ -14,6 +14,7 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 #include "bufferreference_definitions.glsl"
 #include "planet_terrain.glsl"
 #include "octahedral.glsl"
+#include "planet_volume_cut.glsl"
 
 // Voxel grid data (only countCascades is needed here) at the planet's dedicated voxelization descriptor set.
 #define VOXELIZATION
@@ -28,6 +29,7 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 struct TaskData {
   uint tileIndex;
   uint lodLevel;
+  uint cut; // non-zero where the volume cuts the tile (see planet_volume_cut.glsl)
 };
 
 taskPayloadSharedEXT TaskData taskData;
@@ -78,14 +80,18 @@ void main() {
     return;
   }
 
-  // Voxelization covers the cascade volumes; the voxel grid is coarse, so the coarsest tile LOD (one meshlet per tile) suffices.
+  // Voxelization covers the cascade volumes; the voxel grid is coarse, so the coarsest tile LOD (one meshlet per tile)
+  // suffices, except in a tile the volume cuts: there the surface is drawn at full detail, without its cut squares,
+  // which the volume replaces with its own triangles meeting the vertices of the surface at its finest step
+  bool tileCut = planetVolumeTileCut(tileIndex, tileRes, tileMapRes);
   uint maxLodLevel = uint(findMSB(tileRes / MESHLET_K));
-  uint lodLevel = maxLodLevel;
+  uint lodLevel = tileCut ? 0u : maxLodLevel;
   uint lodStride = 1u << lodLevel;
   uint meshletsPerSide = tileRes / (MESHLET_K * lodStride);
 
   taskData.tileIndex = tileIndex;
   taskData.lodLevel = lodLevel;
+  taskData.cut = tileCut ? 1u : 0u;
 
   // One mesh workgroup per (meshlet, cascade, chunk).
   EmitMeshTasksEXT(meshletsPerSide * meshletsPerSide * countCascades * VOXEL_MESHLET_PRIM_CHUNKS, 1u, 1u);

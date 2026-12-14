@@ -1,0 +1,68 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The border pass of the volume, every frame on the universal queue before the frame draws: per meshlet drawn (live in
+// the render data) its border vertices (the vertices of the surface it shares, on its list of border vertices) copied
+// from the vertex buffer of the surface this frame draws, position and normal as they are, so that the seam between
+// the surface and the volume is made of the same vertices on both sides; then the bounds and the bounding sphere of
+// the meshlet from all its vertices again. One invocation per meshlet of the pool.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_volume.glsl"
+#include "planet_volume_mesh.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+  uvec2 live;             // one bit per meshlet of the pool, set for those drawn
+  uvec2 pool;             // the meshlets
+  uvec2 surfaceVertices;  // the vertices of the surface the frame draws (TMeshVertex, four words each)
+  uint capacity;          // the meshlets of the pool
+  uint tileResolution;    // vertices of the surface per tile and axis
+  uint tileMapResolution; // tiles per axis
+  uint unused0;
+} pushConstants;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer SurfaceVertices {
+  uvec4 vertices[];
+};
+
+void main(){
+  uint index = gl_GlobalInvocationID.x;
+  if(index >= pushConstants.capacity){
+    return;
+  }
+  if((MeshWords(pushConstants.live).words[index >> 5u] & (1u << (index & 31u))) == 0u){
+    return;
+  }
+  MeshMeshlet meshlet = MeshMeshlet(volumeAddressOffset(pushConstants.pool, index * MESH_MESHLET_BYTES));
+  uint countBorder = min(meshlet.countBorder, uint(MESH_MESHLET_VERTICES));
+  if(countBorder == 0u){
+    return;
+  }
+  // The source of a vertex of the surface is its place on the map (y times the vertices per axis plus x); the vertex
+  // buffer of the surface holds the vertices tile after tile, each tile row after row
+  SurfaceVertices surface = SurfaceVertices(pushConstants.surfaceVertices);
+  uint tileResolution = pushConstants.tileResolution;
+  uint surfaceResolution = tileResolution * pushConstants.tileMapResolution;
+  for(uint border = 0u; border < countBorder; border++){
+    uint local = (meshlet.border[border >> 2u] >> ((border & 3u) << 3u)) & 0xffu;
+    uint source = meshlet.sources[local] & MESH_MESHLET_SOURCE_INDEX_MASK;
+    uvec2 coordinates = uvec2(source % surfaceResolution, source / surfaceResolution);
+    uvec2 tile = coordinates / tileResolution;
+    uvec2 within = coordinates - (tile * tileResolution);
+    meshlet.vertices[local] = surface.vertices[(((tile.y * pushConstants.tileMapResolution) + tile.x) * (tileResolution * tileResolution)) +
+                                               ((within.y * tileResolution) + within.x)];
+  }
+  meshMeshletBounds(meshlet, meshlet.counts & 0xffu);
+}

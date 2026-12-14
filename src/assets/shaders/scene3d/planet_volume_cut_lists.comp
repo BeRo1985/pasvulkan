@@ -1,0 +1,241 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The cut lists of the volume, with each publication of its render data on the universal queue: for the vertex path
+// of the surface, per tile the volume cuts the index list of its finest step without the triangles of the cut squares
+// (in a slot of the cut index buffer), and per tile its draw commands for the paths that draw every tile without the
+// cull pass (the finest step, the coarsest step and the cut list, each zero where it does not apply). The triangles of
+// a tile are those of GenerateMeshIndices at its finest step: per square two triangles, for the squares of the first
+// column and the first row of the map also the square before them over the fold, each triangle left out where two of
+// its corners are the same vertex. One workgroup per tile.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CutWords {
+  uint words[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer CutUVec4s {
+  uvec4 items[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 cutMask;           // one bit per square of the fine columns
+  uvec2 tileCutCounts;     // the cut fine squares of each tile
+  uvec2 tileGroups;        // per tile (first and count of indices at the finest step, the same at the coarsest step)
+  uvec2 cutGroups;         // a header (the slots handed out, whether they ran out) and per tile (first, count, cut, slot)
+  uvec2 cutIndices;        // the slots of the cut index lists
+  uvec2 tileCommands;      // three lists of a VkDrawIndexedIndirectCommand per tile: finest step, coarsest step, cut list
+  uint tileResolution;     // vertices of the surface per tile and axis
+  uint tileMapResolution;  // tiles per axis
+  uint cutResolution;      // fine columns per axis of the cut mask
+  uint countSlots;         // the slots of the cut index buffer
+  uint slotIndices;        // the indices of a slot
+  uint cutStep;            // fine columns per square of the meshing grid and axis
+} pushConstants;
+
+shared uint sharedCut;
+shared uint sharedSlot;
+shared uint sharedCount;
+
+uint totalResolution;
+
+// The index of a vertex of the surface at coordinates that may lie one beyond the map (GetVertexIndex of
+// GenerateMeshIndices): wrapped, and mirrored where it went over an odd number of folds
+uint vertexIndex(const in int aX, const in int aY){
+  int resolution = int(totalResolution);
+  int x = ((aX % resolution) + resolution) % resolution;
+  int y = ((aY % resolution) + resolution) % resolution;
+  int foldsX = (abs(aX) / resolution) + ((aX < 0) ? 1 : 0);
+  int foldsY = (abs(aY) / resolution) + ((aY < 0) ? 1 : 0);
+  if(((foldsX ^ foldsY) & 1) != 0){
+    x = (resolution - (x + 1)) % resolution;
+    y = (resolution - (y + 1)) % resolution;
+  }
+  uint tileResolution = pushConstants.tileResolution;
+  uint tileX = uint(x) / tileResolution;
+  uint tileY = uint(y) / tileResolution;
+  return (((tileY * pushConstants.tileMapResolution) + tileX) * (tileResolution * tileResolution)) +
+         (((uint(y) - (tileY * tileResolution)) * tileResolution) + (uint(x) - (tileX * tileResolution)));
+}
+
+// The coordinates of a vertex of the surface within the map
+ivec2 vertexCoordinates(const in uint aIndex){
+  uint tileResolution = pushConstants.tileResolution;
+  uint tile = aIndex / (tileResolution * tileResolution);
+  uint local = aIndex - (tile * (tileResolution * tileResolution));
+  return ivec2(int(((tile % pushConstants.tileMapResolution) * tileResolution) + (local % tileResolution)),
+               int(((tile / pushConstants.tileMapResolution) * tileResolution) + (local / tileResolution)));
+}
+
+// Whether a fine square is set in the cut mask, the square of the meshing grid that falls together in the middle of a
+// folded edge read from the square next to it within the map (planetVolumeFineCut of planet_volume_cut.glsl)
+bool fineCut(in uvec2 fine){
+  uint fineResolution = pushConstants.cutResolution;
+  uint step = pushConstants.cutStep;
+  uint resolution = fineResolution / step;
+  uvec2 square = fine / step;
+  if((square.x == (resolution - 1u)) && ((square.y * 2u) == (resolution - 2u))){
+    fine.x -= step;
+  }else if((square.y == (resolution - 1u)) && ((square.x * 2u) == (resolution - 2u))){
+    fine.y -= step;
+  }
+  uint index = (fine.y * fineResolution) + fine.x;
+  return (CutWords(pushConstants.cutMask).words[index >> 5u] & (1u << (index & 31u))) != 0u;
+}
+
+// Whether the square of the surface with its lowest corner at coordinates within the map is cut, with both coordinates
+// of a square in the last column or row (planetVolumeSquareCut of planet_volume_cut.glsl)
+bool squareCut(const in ivec2 aSquare){
+  if(any(lessThan(aSquare, ivec2(0))) || any(greaterThanEqual(aSquare, ivec2(int(totalResolution))))){
+    return false;
+  }
+  uint fineResolution = pushConstants.cutResolution;
+  uint last = totalResolution - 1u;
+  uvec2 square = uvec2(aSquare);
+  bool cut = fineCut((square * fineResolution) / totalResolution);
+  if((!cut) && (square.x == last) && (square.y != last)){
+    cut = fineCut((uvec2(last, (last - 1u) - square.y) * fineResolution) / totalResolution);
+  }
+  if((!cut) && (square.y == last) && (square.x != last)){
+    cut = fineCut((uvec2((last - 1u) - square.x, last) * fineResolution) / totalResolution);
+  }
+  return cut;
+}
+
+// Whether a tile has a cut at all (planetVolumeTileCut of planet_volume_cut.glsl): a cut fine square of its own, or
+// the first square of a tile in the last column (or row), or a square of the square of the meshing grid that falls
+// together in the middle of a folded edge, cut from another tile
+bool tileCut(const in uint aTile){
+  if(CutWords(pushConstants.tileCutCounts).words[aTile] != 0u){
+    return true;
+  }
+  uint tileResolution = pushConstants.tileResolution;
+  uint tileMapResolution = pushConstants.tileMapResolution;
+  uvec2 tile = uvec2(aTile % tileMapResolution, aTile / tileMapResolution);
+  uint last = totalResolution - 1u;
+  uint resolution = pushConstants.cutResolution / pushConstants.cutStep;
+  uint middle = (((resolution - 2u) / 2u) * totalResolution) / resolution;
+  bool cut = false;
+  if(tile.x == (tileMapResolution - 1u)){
+    cut = squareCut(ivec2(int(last), int(tile.y * tileResolution))) ||
+          (((middle / tileResolution) == tile.y) && squareCut(ivec2(int(last - 1u), int(middle))));
+  }
+  if((!cut) && (tile.y == (tileMapResolution - 1u))){
+    cut = squareCut(ivec2(int(tile.x * tileResolution), int(last))) ||
+          (((middle / tileResolution) == tile.x) && squareCut(ivec2(int(middle), int(last - 1u))));
+  }
+  return cut;
+}
+
+// The two triangles of a quadrilateral of four vertices (v0 v1 v2, v0 v2 v3), each where its corners differ, into the
+// slot of the tile
+void emitQuad(const in uint aV0, const in uint aV1, const in uint aV2, const in uint aV3){
+  CutWords indices = CutWords(pushConstants.cutIndices);
+  uint base = sharedSlot * pushConstants.slotIndices;
+  if((aV0 != aV1) && (aV0 != aV2) && (aV1 != aV2)){
+    uint at = base + atomicAdd(sharedCount, 3u);
+    indices.words[at + 0u] = aV0;
+    indices.words[at + 1u] = aV1;
+    indices.words[at + 2u] = aV2;
+  }
+  if((aV0 != aV2) && (aV0 != aV3) && (aV2 != aV3)){
+    uint at = base + atomicAdd(sharedCount, 3u);
+    indices.words[at + 0u] = aV0;
+    indices.words[at + 1u] = aV2;
+    indices.words[at + 2u] = aV3;
+  }
+}
+
+// A draw command of a list of the tile commands
+void writeCommand(const in uint aList, const in uint aTile, const in uint aCount, const in uint aFirst){
+  CutWords commands = CutWords(pushConstants.tileCommands);
+  uint at = ((aList * (pushConstants.tileMapResolution * pushConstants.tileMapResolution)) + aTile) * 5u;
+  commands.words[at + 0u] = aCount; // indexCount
+  commands.words[at + 1u] = 1u;     // instanceCount
+  commands.words[at + 2u] = aFirst; // firstIndex
+  commands.words[at + 3u] = 0u;     // vertexOffset
+  commands.words[at + 4u] = 0u;     // firstInstance
+}
+
+void main(){
+  uint tile = gl_WorkGroupID.x;
+  uint tileResolution = pushConstants.tileResolution;
+  uint tileMapResolution = pushConstants.tileMapResolution;
+  totalResolution = tileResolution * tileMapResolution;
+  uint invocation = gl_LocalInvocationIndex;
+  CutUVec4s cutGroups = CutUVec4s(pushConstants.cutGroups);
+  uvec4 groups = CutUVec4s(pushConstants.tileGroups).items[tile];
+
+  // Whether the volume cuts the tile, and its slot (where the slots ran out, the tile is drawn as without volume and
+  // the header says so)
+  if(invocation == 0u){
+    sharedCut = 0u;
+    sharedSlot = 0xffffffffu;
+    sharedCount = 0u;
+    if(tileCut(tile)){
+      uint slot = atomicAdd(cutGroups.items[0].x, 1u);
+      if(slot < pushConstants.countSlots){
+        sharedCut = 1u;
+        sharedSlot = slot;
+      }else{
+        atomicOr(cutGroups.items[0].y, 1u);
+      }
+    }
+  }
+  barrier();
+
+  if(sharedCut == 0u){
+    if(invocation == 0u){
+      cutGroups.items[1u + tile] = uvec4(0u, 0u, 0u, 0xffffffffu);
+      writeCommand(0u, tile, groups.y, groups.x);
+      writeCommand(1u, tile, groups.w, groups.z);
+      writeCommand(2u, tile, 0u, 0u);
+    }
+    return;
+  }
+
+  // The triangles of the squares of the tile that are not cut; for a square of the first column or the first row of
+  // the map also those of the square before it over the fold, left out where any square of the map at one of its corners
+  // is cut (it lies along the fold, between squares that meet there)
+  ivec2 tileOrigin = ivec2(int((tile % tileMapResolution) * tileResolution), int((tile / tileMapResolution) * tileResolution));
+  for(uint square = invocation; square < (tileResolution * tileResolution); square += gl_WorkGroupSize.x){
+    ivec2 local = ivec2(int(square % tileResolution), int(square / tileResolution));
+    ivec2 global = tileOrigin + local;
+    if((global.x == 0) || (global.y == 0)){
+      uint v0 = vertexIndex(global.x - 1, global.y - 1);
+      uint v1 = vertexIndex(global.x, global.y - 1);
+      uint v2 = vertexIndex(global.x, global.y);
+      uint v3 = vertexIndex(global.x - 1, global.y);
+      if(!(squareCut(vertexCoordinates(v0)) || squareCut(vertexCoordinates(v1)) ||
+           squareCut(vertexCoordinates(v2)) || squareCut(vertexCoordinates(v3)))){
+        emitQuad(v0, v1, v2, v3);
+      }
+    }
+    if(!squareCut(global)){
+      emitQuad(vertexIndex(global.x, global.y),
+               vertexIndex(global.x + 1, global.y),
+               vertexIndex(global.x + 1, global.y + 1),
+               vertexIndex(global.x, global.y + 1));
+    }
+  }
+  barrier();
+
+  // Its commands: not drawn at the finest or the coarsest step, but from its cut list
+  if(invocation == 0u){
+    uint first = sharedSlot * pushConstants.slotIndices;
+    cutGroups.items[1u + tile] = uvec4(first, sharedCount, 1u, sharedSlot);
+    writeCommand(0u, tile, 0u, groups.x);
+    writeCommand(1u, tile, 0u, groups.z);
+    writeCommand(2u, tile, sharedCount, first);
+  }
+}

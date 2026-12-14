@@ -6,6 +6,8 @@
 #extension GL_ARB_shading_language_420pack : enable
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_buffer_reference_uvec2 : enable
 
 /* clang-format off */
 
@@ -23,6 +25,8 @@ layout(push_constant) uniform PushConstants {
   float topRadius;
   uint minimumLODLevel;
   uint flags;
+  uvec2 volumeCutGroups;   // the cut groups of the volume (a header, then per tile first, count, cut, slot), zero without volume
+  uvec2 volumeCutCommands; // the draw commands of the cut tiles, laid out as outputDrawIndexedIndirectCommands, zero without volume
 } pushConstants;
 
 struct View {
@@ -84,6 +88,17 @@ struct DrawIndexedIndirectCommand {
 layout(set = 1, binding = 4, std430) buffer OutputDrawIndexedIndirectCommands {
   DrawIndexedIndirectCommand data[]; // 1-based, since 0 is used for counters and the like
 } outputDrawIndexedIndirectCommands;
+
+// The cut of the surface by the volume (see planet_volume_cut_lists.comp): a tile the volume cuts is drawn at its finest
+// step from its cut list, without the triangles of the cut squares, by a command in the cut commands (drawn from the
+// cut index buffer) instead of one in outputDrawIndexedIndirectCommands
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VolumeCutGroups {
+  uvec4 items[]; // [0] the header, [1 + tile] first, count, cut, slot
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer VolumeCutCommands {
+  DrawIndexedIndirectCommand data[]; // 1-based as outputDrawIndexedIndirectCommands, data[0].cmd0.x and .y the counters
+};
 
 layout(set = 1, binding = 5, std430) readonly buffer TileVertexIndexGroups {
   uvec2 data[]; // x = first vertex index, y = count of indices, and the data count is the same as the tile map size multiplied by LOD levels    
@@ -417,28 +432,62 @@ void main(){
         const uint outputVisibleTileIndex = atomicAdd(visibleTileList.data[1], 1u) + 3u; // 3-based, see above
         visibleTileList.data[outputVisibleTileIndex] = tileMapIndex;
 
-        const uint outputDrawIndexedIndirectCommandIndex = atomicAdd(outputDrawIndexedIndirectCommands.data[0].cmd0.x, 1u) + 1u; // 1-based, since 0 is used for counters and the like
+        // A tile the volume cuts: its cut list, into the cut commands
+        uvec4 volumeCutGroup = uvec4(0u);
+        if(any(notEqual(pushConstants.volumeCutGroups, uvec2(0u))) && any(notEqual(pushConstants.volumeCutCommands, uvec2(0u)))){
+          volumeCutGroup = VolumeCutGroups(pushConstants.volumeCutGroups).items[1u + tileMapIndex];
+        }
 
-#if defined(PASS1)  
-        const uint outputDrawIndexedIndirectCommandDisocclusionIndex = atomicAdd(outputDrawIndexedIndirectCommands.data[0].cmd0.y, 1u) + tileMapSize + 1u; // 1-based, since 0 is used for counters and the like
-        outputDrawIndexedIndirectCommands.data[outputDrawIndexedIndirectCommandDisocclusionIndex] = 
+        if(volumeCutGroup.z != 0u){
+
+          VolumeCutCommands volumeCutCommands = VolumeCutCommands(pushConstants.volumeCutCommands);
+
+          const uint outputCutCommandIndex = atomicAdd(volumeCutCommands.data[0].cmd0.x, 1u) + 1u; // 1-based, as above
+
+          DrawIndexedIndirectCommand cutCommand = DrawIndexedIndirectCommand(
+            uvec4(
+              volumeCutGroup.y, // indexCount
+              1u, // instanceCount
+              volumeCutGroup.x, // firstIndex
+              0u  // vertexOffset
+            ),
+            uvec4(0u),
+            worldSpaceBoundingSphere,
+            uvec4(0u) // padding/unused
+          );
+
+#if defined(PASS1)
+          const uint outputCutCommandDisocclusionIndex = atomicAdd(volumeCutCommands.data[0].cmd0.y, 1u) + tileMapSize + 1u; // 1-based, as above
+          volumeCutCommands.data[outputCutCommandDisocclusionIndex] = cutCommand;
 #endif
-        outputDrawIndexedIndirectCommands.data[outputDrawIndexedIndirectCommandIndex] = DrawIndexedIndirectCommand(
-          uvec4(
-            countTileIndices, // indexCount
-            1u, // instanceCount
-            tileIndexOffset, // firstIndex
-            0u  // vertexOffset
-          ),
-          uvec4(
-            0u, // firstInstance
-            0u, // padding/unused
-            0u, // padding/unused
-            0u  // padding/unused
-          ),
-          worldSpaceBoundingSphere,
-          uvec4(0u) // padding/unused
-        );      
+          volumeCutCommands.data[outputCutCommandIndex] = cutCommand;
+
+        }else{
+
+          const uint outputDrawIndexedIndirectCommandIndex = atomicAdd(outputDrawIndexedIndirectCommands.data[0].cmd0.x, 1u) + 1u; // 1-based, since 0 is used for counters and the like
+
+#if defined(PASS1)
+          const uint outputDrawIndexedIndirectCommandDisocclusionIndex = atomicAdd(outputDrawIndexedIndirectCommands.data[0].cmd0.y, 1u) + tileMapSize + 1u; // 1-based, since 0 is used for counters and the like
+          outputDrawIndexedIndirectCommands.data[outputDrawIndexedIndirectCommandDisocclusionIndex] =
+#endif
+          outputDrawIndexedIndirectCommands.data[outputDrawIndexedIndirectCommandIndex] = DrawIndexedIndirectCommand(
+            uvec4(
+              countTileIndices, // indexCount
+              1u, // instanceCount
+              tileIndexOffset, // firstIndex
+              0u  // vertexOffset
+            ),
+            uvec4(
+              0u, // firstInstance
+              0u, // padding/unused
+              0u, // padding/unused
+              0u  // padding/unused
+            ),
+            worldSpaceBoundingSphere,
+            uvec4(0u) // padding/unused
+          );
+
+        }
 
       }
 

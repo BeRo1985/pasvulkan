@@ -119,6 +119,10 @@ layout(set = 2, binding = 1, std430) readonly buffer PlanetData
   uvec4 additionalBrushCount; // x = count of brushes
   uvec4 additionalBrushes[PLANET_MAX_ADDITIONAL_BRUSHES * 5];
 
+  // The cut of the surface by the volume (the render data of TpvScene3DPlanet.TVolumeRender), all zero without volume
+  uvec4 volumeCut; // xy = cut mask device address (one bit per square of the fine columns), zw = cut fine squares of each tile device address
+  uvec4 volumeCutParameters; // x = fine columns per axis of the cut mask, y = fine columns per square of the meshing grid and axis, zw = unused
+
   PlanetMaterial materials[16];
 
   // Great circle arcs drawn on the ground (TpvScene3DPlanet.SetSurfaceArcs), three uvec4 per arc:

@@ -376,6 +376,9 @@ type { TpvScene3DPlanetVolumeMesher }
             TPolygon=array of TpvInt32;
             TAngles=array of TpvDouble;
 
+            // The vertices of the surface along a side of a square, as indices of the surface
+            TSurfacePath=array of TpvInt32;
+
             // An open addressed table from 64 bit keys to indices
             TKeyTable=class
              private
@@ -434,6 +437,7 @@ type { TpvScene3DPlanetVolumeMesher }
        fMergedPairs:TMergedPairs;
        fCountMergedPairs:TpvInt32;
        fFine:TpvScene3DPlanetVolumeMesher;
+       fSurfacePath:TSurfacePath;
        procedure SetFoldSampling(const aFoldSampling:TFoldSampling);
        function PlainSquareAt(const aX,aY:TpvInt32):TSquare;
        procedure FindMergedSquares;
@@ -452,7 +456,7 @@ type { TpvScene3DPlanetVolumeMesher }
        function CornerValue(const aCornerKey:TpvUInt32;const aLevel:TpvInt32):TpvDouble;
        procedure CornerCoordinates(const aSquare:TSquare;const aCorner:TpvInt32;out aX,aY:TpvInt32);
        procedure SideCoordinates(const aSquare:TSquare;const aCornerA,aCornerB:TpvInt32;
-                                 out aAX,aAY,aBX,aBY:TpvInt32);
+                                 out aAX,aAY,aBX,aBY,aPartX,aPartY:TpvInt32);
        procedure PhysicalColumns(const aSquare:TSquare;var aColumnsX,aColumnsY:TColumnCoordinates;
                                  var aCount:TpvInt32);
        function CanonicalCorner(const aX,aY:TpvInt32;out aCanonicalX,aCanonicalY:TpvInt32):TpvUInt32;
@@ -481,6 +485,11 @@ type { TpvScene3DPlanetVolumeMesher }
        procedure ComputeCellVertices(const aCell:PCell);
        function AddVertex(const aKey:TpvUInt64;const aPosition,aNormal:TpvVector3D):TpvInt32;
        function RingVertex(const aSquare:TSquare):TpvInt32;
+       procedure SurfaceCorner(const aX,aY:TpvInt32;out aSurfaceX,aSurfaceY:TpvInt32);
+       function SurfaceSidePath(const aSquare:TSquare;const aCornerA,aCornerB:TpvInt32):TpvInt32;
+       function SquareAtFold(const aSquare:TSquare):Boolean;
+       function CornerOrientation(const aFirst,aSecond:TSquare;const aCorner:TpvUInt32):TpvInt32;
+       function VolumeSquareCutForSurface(const aX,aY:TpvInt32):Boolean;
        function CellVertexForEdge(const aCell:PCell;const aSampleA,aSampleB:TpvUInt64):TpvInt32;
        function IncidentCells(const aSampleA,aSampleB:TpvUInt64;out aCells:TCellKeys):TpvInt32;
        procedure CornerPosition(const aIndex:TpvInt32;out aPosition,aNormal:TpvVector3D);
@@ -506,6 +515,7 @@ type { TpvScene3DPlanetVolumeMesher }
        function BandColumns(const aSquare:TSquare;out aColumnsX,aColumnsY:TColumnCoordinates):TpvInt32;
        function SquareSpecial(const aX,aY:TpvInt32):Boolean;
        function SquareCut(const aX,aY:TpvInt32):Boolean;
+       function SurfaceSquareCut(const aX,aY:TpvInt32):Boolean;
        procedure ClearCaches;
        function SurfaceIndex(const aX,aY:TpvInt32):TpvInt32;
        procedure MeshBlock(const aBlockX,aBlockY,aBlockZ:TpvInt32;out aBlock:TBlock);
@@ -683,6 +693,7 @@ begin
  fFoldSampling:=DefaultFoldSampling;
  fSurfaceProjection:=DefaultSurfaceProjection;
  fSmoothSheetCosine:=DefaultSmoothSheetCosine;
+ fSurfacePath:=nil;
 
  // The squares merged in pairs, and the mesher of the grid of the fine columns that the physical sampling of a
  // coarser grid locates its points in
@@ -702,6 +713,7 @@ var Index:TpvInt32;
 begin
  FreeAndNil(fFine);
  fMergedPairs:=nil;
+ fSurfacePath:=nil;
  FreeAndNil(fMeshletTable);
  FreeAndNil(fBlockTable);
  FreeAndNil(fCellTable);
@@ -1192,22 +1204,27 @@ begin
  aY:=aSquare.Y;
 end;
 
-// The coordinates of both corners of a side of a square on the grid as seen from the part that has both, unwrapped
+// The coordinates of both corners of a side of a square on the grid as seen from the part that has both, unwrapped,
+// and the lowest corner of that part
 procedure TpvScene3DPlanetVolumeMesher.SideCoordinates(const aSquare:TSquare;const aCornerA,aCornerB:TpvInt32;
-                                                       out aAX,aAY,aBX,aBY:TpvInt32);
+                                                       out aAX,aAY,aBX,aBY,aPartX,aPartY:TpvInt32);
 var PartIndex,IndexA,IndexB:TpvInt32;
 begin
  for PartIndex:=0 to aSquare.CountParts-1 do begin
   IndexA:=aSquare.PartCorners[PartIndex][aCornerA];
   IndexB:=aSquare.PartCorners[PartIndex][aCornerB];
   if (IndexA>=0) and (IndexB>=0) then begin
-   aAX:=aSquare.PartsX[PartIndex]+(IndexA and 1);
-   aAY:=aSquare.PartsY[PartIndex]+(IndexA shr 1);
-   aBX:=aSquare.PartsX[PartIndex]+(IndexB and 1);
-   aBY:=aSquare.PartsY[PartIndex]+(IndexB shr 1);
+   aPartX:=aSquare.PartsX[PartIndex];
+   aPartY:=aSquare.PartsY[PartIndex];
+   aAX:=aPartX+(IndexA and 1);
+   aAY:=aPartY+(IndexA shr 1);
+   aBX:=aPartX+(IndexB and 1);
+   aBY:=aPartY+(IndexB shr 1);
    exit;
   end;
  end;
+ aPartX:=aSquare.X;
+ aPartY:=aSquare.Y;
  CornerCoordinates(aSquare,aCornerA,aAX,aAY);
  CornerCoordinates(aSquare,aCornerB,aBX,aBY);
 end;
@@ -1737,6 +1754,40 @@ begin
   State^.Inside:=Inside;
   State^.InsideKnown:=true;
   result:=Inside;
+ end;
+end;
+
+// Whether the square of the grid at coordinates within the map is cut, as the cut of the surface takes it: the square
+// that falls together in the middle of a folded edge of the map (no area) goes to its neighbor within the map, whose
+// side towards it runs over the fold (SurfaceSidePath)
+function TpvScene3DPlanetVolumeMesher.VolumeSquareCutForSurface(const aX,aY:TpvInt32):Boolean;
+var X,Y:TpvInt32;
+begin
+ X:=aX;
+ Y:=aY;
+ if (X=(fResolution-1)) and ((Y*2)=(fResolution-2)) then begin
+  dec(X);
+ end else if (Y=(fResolution-1)) and ((X*2)=(fResolution-2)) then begin
+  dec(Y);
+ end;
+ result:=SquareCut(X,Y);
+end;
+
+// Whether the square of the surface with its lowest corner at coordinates within the map is cut, the reference of the
+// cut of the drawn surface: where the square of the grid it lies in is cut. A square of the surface in the last column
+// (or row) of the map is there twice, with the same corners (the second at the row mirrored over the fold), and lies
+// over the fold between two squares of the grid where both grids differ in parity; it is cut where the square of the
+// grid of either of its coordinates is (the side of a cut square runs around it, see SurfaceSidePath).
+function TpvScene3DPlanetVolumeMesher.SurfaceSquareCut(const aX,aY:TpvInt32):Boolean;
+var Last:TpvInt32;
+begin
+ Last:=fSurfaceResolution-1;
+ result:=VolumeSquareCutForSurface(Min(aX div fSurfaceSub,fResolution-1),Min(aY div fSurfaceSub,fResolution-1));
+ if (not result) and (aX=Last) and (aY<>Last) then begin
+  result:=VolumeSquareCutForSurface(fResolution-1,Min((Last-1-aY) div fSurfaceSub,fResolution-1));
+ end;
+ if (not result) and (aY=Last) and (aX<>Last) then begin
+  result:=VolumeSquareCutForSurface(Min((Last-1-aX) div fSurfaceSub,fResolution-1),fResolution-1);
  end;
 end;
 
@@ -2667,7 +2718,8 @@ begin
  end;
 end;
 
-// The ring vertex of a square: the middle of its four surface corners, with the mean of their normals
+// The ring vertex of a square: the middle of its four surface corners (each at SurfaceSub times the coordinates of
+// its corner within the map, see SurfaceCorner), with the mean of their normals
 function TpvScene3DPlanetVolumeMesher.RingVertex(const aSquare:TSquare):TpvInt32;
 var Key:TpvUInt64;
     CornerIndex,CornerX,CornerY:TpvInt32;
@@ -2681,7 +2733,8 @@ begin
  Position:=TpvVector3D.Create(0.0,0.0,0.0);
  Normal:=TpvVector3D.Create(0.0,0.0,0.0);
  for CornerIndex:=0 to SquareCorners-1 do begin
-  CornerCoordinates(aSquare,CornerIndex,CornerX,CornerY);
+  CornerX:=TpvInt32(aSquare.Corners[CornerIndex] mod TpvUInt32(fResolution));
+  CornerY:=TpvInt32(aSquare.Corners[CornerIndex] div TpvUInt32(fResolution));
   CornerPosition(-(SurfaceIndex(CornerX*fSurfaceSub,CornerY*fSurfaceSub)+1),SurfacePosition,SurfaceNormal);
   Position:=Position+SurfacePosition;
   Normal:=Normal+SurfaceNormal;
@@ -2702,6 +2755,229 @@ begin
   X:=fSurfaceResolution-X;
  end;
  result:=(Y*fSurfaceResolution)+X;
+end;
+
+// The grid coordinates of the surface of a corner of the grid at unwrapped coordinates within [0, Resolution] on both
+// axes: SurfaceSub times its coordinates, and beyond an odd number of folds of the map moved by SurfaceSub - 1 on both
+// axes, so that it wraps to the vertex at SurfaceSub times its coordinates within the map (both grids mirror over the
+// folds of the last column and row, each in its own resolution)
+procedure TpvScene3DPlanetVolumeMesher.SurfaceCorner(const aX,aY:TpvInt32;out aSurfaceX,aSurfaceY:TpvInt32);
+var Shift:TpvInt32;
+begin
+ Shift:=((ord(aX>=fResolution) xor ord(aY>=fResolution)) and 1)*(fSurfaceSub-1);
+ aSurfaceX:=(aX*fSurfaceSub)+Shift;
+ aSurfaceY:=(aY*fSurfaceSub)+Shift;
+end;
+
+// The vertices of the surface along a side of a square from its corner aCornerA to its corner aCornerB into
+// fSurfacePath, as indices of the surface (SurfaceIndex); their count. A side whose corners lie on the same side of the
+// folds of the last column and row runs straight between their vertices (SurfaceCorner). A side over such a fold runs
+// as a staircase: along the line of its corner within the map to a line of the surface in the last column, there by
+// the rows between both corners, and along the line of its corner beyond the fold; the squares of the surface in the
+// last column between both rows (which the cut takes for either of the two squares of the grid that share the side,
+// see SurfaceSquareCut) lie on the side of the square itself, as its side runs only where it is cut and its neighbor
+// is not. The side between the two corners in the middle of a folded edge, where the square of the grid between them
+// falls together (no area), is the side over the fold that the square next to it shares with it, and runs so.
+function TpvScene3DPlanetVolumeMesher.SurfaceSidePath(const aSquare:TSquare;const aCornerA,aCornerB:TpvInt32):TpvInt32;
+var PartX,PartY,AX,AY,BX,BY,InsideX,InsideY,BeyondX,BeyondY,SurfaceAX,SurfaceAY,SurfaceBX,SurfaceBY,InsideK,InsideJ,
+    BeyondK,BeyondJ,Stair,Interior,Index,K,J,Swap:TpvInt32;
+    Crossing,AlongX,Reverse:Boolean;
+
+ // Appends the vertex at grid coordinates along (aK) and across (aJ) the side
+ procedure Append(const aK,aJ:TpvInt32);
+ begin
+  if length(fSurfacePath)<=result then begin
+   SetLength(fSurfacePath,(result*2)+16);
+  end;
+  if AlongX then begin
+   fSurfacePath[result]:=SurfaceIndex(aK,aJ);
+  end else begin
+   fSurfacePath[result]:=SurfaceIndex(aJ,aK);
+  end;
+  inc(result);
+ end;
+
+begin
+ result:=0;
+
+ // The corners in the coordinates of the part that has both
+ SideCoordinates(aSquare,aCornerA,aCornerB,AX,AY,BX,BY,PartX,PartY);
+
+ // Over a fold where the corners lie on different sides of the folds, or between the two corners in the middle of a
+ // folded edge (the inside corner the lower one, the beyond corner its alias over the fold, the squares of the surface
+ // between them on the side of the higher one, where the square is): the corner within the map, the corner beyond the
+ // fold, and the side of the square across the side
+ Crossing:=((ord(AX>=fResolution) xor ord(AY>=fResolution)) and 1)<>((ord(BX>=fResolution) xor ord(BY>=fResolution)) and 1);
+ AlongX:=true;
+ Reverse:=false;
+ Interior:=1;
+ InsideX:=AX;
+ InsideY:=AY;
+ BeyondX:=BX;
+ BeyondY:=BY;
+ if Crossing then begin
+  AlongX:=AX<>BX;
+  if AlongX then begin
+   Reverse:=AX>BX;
+   if AY=PartY then begin
+    Interior:=1;
+   end else begin
+    Interior:=-1;
+   end;
+  end else begin
+   Reverse:=AY>BY;
+   if AX=PartX then begin
+    Interior:=1;
+   end else begin
+    Interior:=-1;
+   end;
+  end;
+  if Reverse then begin
+   InsideX:=BX;
+   InsideY:=BY;
+   BeyondX:=AX;
+   BeyondY:=AY;
+  end;
+ end else if (AX=(fResolution-1)) and (BX=AX) and (abs(AY-BY)=1) and (Max(AY,BY)<fResolution) and
+             (CornerKey(fResolution,Min(AY,BY))=CornerKey(fResolution-1,Max(AY,BY))) then begin
+  Crossing:=true;
+  AlongX:=true;
+  Reverse:=AY>BY;
+  InsideX:=fResolution-1;
+  InsideY:=Min(AY,BY);
+  BeyondX:=fResolution;
+  BeyondY:=InsideY;
+  Interior:=1;
+ end else if (AY=(fResolution-1)) and (BY=AY) and (abs(AX-BX)=1) and (Max(AX,BX)<fResolution) and
+             (CornerKey(Min(AX,BX),fResolution)=CornerKey(Max(AX,BX),fResolution-1)) then begin
+  Crossing:=true;
+  AlongX:=false;
+  Reverse:=AX>BX;
+  InsideX:=Min(AX,BX);
+  InsideY:=fResolution-1;
+  BeyondX:=InsideX;
+  BeyondY:=fResolution;
+  Interior:=1;
+ end;
+
+ if not Crossing then begin
+
+  // Straight
+  SurfaceCorner(AX,AY,SurfaceAX,SurfaceAY);
+  SurfaceCorner(BX,BY,SurfaceBX,SurfaceBY);
+  AlongX:=true;
+  for Index:=0 to fSurfaceSub do begin
+   Append(SurfaceAX+(((SurfaceBX-SurfaceAX)*Index) div fSurfaceSub),
+          SurfaceAY+(((SurfaceBY-SurfaceAY)*Index) div fSurfaceSub));
+  end;
+
+ end else begin
+
+  // The staircase from the corner within the map to the corner beyond the fold, stepping across at the line of the
+  // surface (the last within the map or its alias over the fold) that puts the squares of the surface in the last
+  // column between both rows towards the interior of the square
+  SurfaceCorner(InsideX,InsideY,SurfaceAX,SurfaceAY);
+  SurfaceCorner(BeyondX,BeyondY,SurfaceBX,SurfaceBY);
+  if AlongX then begin
+   InsideK:=SurfaceAX;
+   InsideJ:=SurfaceAY;
+   BeyondK:=SurfaceBX;
+   BeyondJ:=SurfaceBY;
+  end else begin
+   InsideK:=SurfaceAY;
+   InsideJ:=SurfaceAX;
+   BeyondK:=SurfaceBY;
+   BeyondJ:=SurfaceBX;
+  end;
+  if (BeyondJ>InsideJ)=(Interior>0) then begin
+   Stair:=fSurfaceResolution;
+  end else begin
+   Stair:=fSurfaceResolution-1;
+  end;
+  for K:=InsideK to Stair do begin
+   Append(K,InsideJ);
+  end;
+  J:=InsideJ;
+  while J<>BeyondJ do begin
+   if BeyondJ>J then begin
+    inc(J);
+   end else begin
+    dec(J);
+   end;
+   Append(Stair,J);
+  end;
+  for K:=Stair+1 to BeyondK do begin
+   Append(K,BeyondJ);
+  end;
+  if Reverse then begin
+   for Index:=0 to (result div 2)-1 do begin
+    Swap:=fSurfacePath[Index];
+    fSurfacePath[Index]:=fSurfacePath[result-1-Index];
+    fSurfacePath[result-1-Index]:=Swap;
+   end;
+  end;
+
+ end;
+end;
+
+// Whether a square has a corner on the last column or the last row of corners of the map: its ring meets the surface
+// over the folds there, where the triangles of its ring take their orientation from the order of its corners (which
+// runs around it facing outwards in the coordinates of each of its parts, also over the folds) rather than from their
+// positions, as a staircase of the surface around the squares in the last column may turn against the direction up
+function TpvScene3DPlanetVolumeMesher.SquareAtFold(const aSquare:TSquare):Boolean;
+var CornerIndex:TpvInt32;
+begin
+ result:=false;
+ for CornerIndex:=0 to SquareCorners-1 do begin
+  if ((aSquare.Corners[CornerIndex] mod TpvUInt32(fResolution))=TpvUInt32(fResolution-1)) or
+     ((aSquare.Corners[CornerIndex] div TpvUInt32(fResolution))=TpvUInt32(fResolution-1)) then begin
+   result:=true;
+   exit;
+  end;
+ end;
+end;
+
+// The orientation of the corner triangle of two squares that share a side at a corner, from the order of the corners
+// of the first (around it facing outwards): 1 where the first runs along the side towards the corner (the triangle is
+// the ring of the first, the ring of the second, the corner), -1 where it runs along it away from the corner (the ring
+// of the second, the ring of the first, the corner), 0 where it does both (two squares that share two sides at it)
+function TpvScene3DPlanetVolumeMesher.CornerOrientation(const aFirst,aSecond:TSquare;const aCorner:TpvUInt32):TpvInt32;
+type TSide=array[0..1] of TpvInt32;
+     TSides=array[0..SquareSides-1] of TSide;
+const Sides:TSides=((0,1),(1,3),(3,2),(2,0));
+var SideIndex,Other:TpvInt32;
+    From,Target:TpvUInt32;
+    Towards,Away,FromShared,TargetShared:Boolean;
+begin
+ Towards:=false;
+ Away:=false;
+ for SideIndex:=0 to SquareSides-1 do begin
+  From:=aFirst.Corners[Sides[SideIndex][0]];
+  Target:=aFirst.Corners[Sides[SideIndex][1]];
+  FromShared:=false;
+  TargetShared:=false;
+  for Other:=0 to SquareCorners-1 do begin
+   if aSecond.Corners[Other]=From then begin
+    FromShared:=true;
+   end;
+   if aSecond.Corners[Other]=Target then begin
+    TargetShared:=true;
+   end;
+  end;
+  if (Target=aCorner) and FromShared then begin
+   Towards:=true;
+  end;
+  if (From=aCorner) and TargetShared then begin
+   Away:=true;
+  end;
+ end;
+ if Towards and (not Away) then begin
+  result:=1;
+ end else if Away and (not Towards) then begin
+  result:=-1;
+ end else begin
+  result:=0;
+ end;
 end;
 
 // The position and the normal of a corner of a triangle: a vertex of the block, or a vertex of the surface as the
@@ -3077,14 +3353,14 @@ type TSide=array[0..1] of TpvInt32;
      TSides=array[0..SquareSides-1] of TSide;
 const Sides:TSides=((0,1),(1,3),(3,2),(2,0));
 var SideIndex,CornerA,CornerB,CountSquares,SquareIndex,Other,Index,BandLow,BandHigh,SubBlock,Ring,CountCut:TpvInt32;
-    SurfaceAX,SurfaceAY,SurfaceBX,SurfaceBY,First,Second,CornerIndex,Owner:TpvInt32;
+    CountPath,First,Second,CornerIndex,Owner,RingA,RingB,Surface,Orientation:TpvInt32;
     Squares:TSquareKeys;
     Around:TSquareKeys;
     Angles:TAngles;
     Square,Neighbor,SquareA,SquareB:TSquare;
     Up,Position,PositionA,PositionB,PositionC,Offset,FirstAxis,SecondAxis,Center:TpvVector3D;
     Directions:TSquareDirections;
-    HasNeighbor,AllCut:Boolean;
+    HasNeighbor,AllCut,AtFold:Boolean;
     SwapKey:TpvUInt32;
     SwapAngle:TpvDouble;
 
@@ -3123,8 +3399,10 @@ begin
  Ring:=RingVertex(aSquare);
  Directions:=SquareDirections(aSquare);
  Up:=(Directions[0]+Directions[1]+Directions[2]+Directions[3]).Normalize;
+ AtFold:=SquareAtFold(aSquare);
 
- // The fan along each side towards a square that is not cut
+ // The fan along each side towards a square that is not cut, along the vertices of the surface of the side (in the
+ // order of the corners around the square, so that its triangles face outwards where they take that order)
  for SideIndex:=0 to SquareSides-1 do begin
   CornerA:=Sides[SideIndex][0];
   CornerB:=Sides[SideIndex][1];
@@ -3149,17 +3427,15 @@ begin
   if HasNeighbor then begin
    continue;
   end;
-  SideCoordinates(aSquare,CornerA,CornerB,SurfaceAX,SurfaceAY,SurfaceBX,SurfaceBY);
-  SurfaceAX:=SurfaceAX*fSurfaceSub;
-  SurfaceAY:=SurfaceAY*fSurfaceSub;
-  SurfaceBX:=SurfaceBX*fSurfaceSub;
-  SurfaceBY:=SurfaceBY*fSurfaceSub;
-  for Index:=0 to fSurfaceSub-1 do begin
-   First:=SurfaceIndex(SurfaceAX+(((SurfaceBX-SurfaceAX)*Index) div fSurfaceSub),
-                       SurfaceAY+(((SurfaceBY-SurfaceAY)*Index) div fSurfaceSub));
-   Second:=SurfaceIndex(SurfaceAX+(((SurfaceBX-SurfaceAX)*(Index+1)) div fSurfaceSub),
-                        SurfaceAY+(((SurfaceBY-SurfaceAY)*(Index+1)) div fSurfaceSub));
-   AddUpward(-(First+1),-(Second+1),Ring);
+  CountPath:=SurfaceSidePath(aSquare,CornerA,CornerB);
+  for Index:=0 to CountPath-2 do begin
+   First:=fSurfacePath[Index];
+   Second:=fSurfacePath[Index+1];
+   if AtFold then begin
+    AddTriangle(-(First+1),-(Second+1),Ring,SubBlock);
+   end else begin
+    AddUpward(-(First+1),-(Second+1),Ring);
+   end;
   end;
  end;
 
@@ -3231,9 +3507,22 @@ begin
    SquareB:=SquareAt(TpvInt32(Around[(SquareIndex+1) mod CountSquares] mod TpvUInt32(fResolution)),
                      TpvInt32(Around[(SquareIndex+1) mod CountSquares] div TpvUInt32(fResolution)));
    if SquareCut(SquareA.X,SquareA.Y) and SquareCut(SquareB.X,SquareB.Y) and ShareSide(SquareA,SquareB) then begin
-    AddUpward(RingVertex(SquareA),RingVertex(SquareB),
-              -(SurfaceIndex(TpvInt32(aSquare.Corners[CornerIndex] mod TpvUInt32(fResolution))*fSurfaceSub,
-                             TpvInt32(aSquare.Corners[CornerIndex] div TpvUInt32(fResolution))*fSurfaceSub)+1));
+    RingA:=RingVertex(SquareA);
+    RingB:=RingVertex(SquareB);
+    Surface:=-(SurfaceIndex(TpvInt32(aSquare.Corners[CornerIndex] mod TpvUInt32(fResolution))*fSurfaceSub,
+                            TpvInt32(aSquare.Corners[CornerIndex] div TpvUInt32(fResolution))*fSurfaceSub)+1);
+    if SquareAtFold(SquareA) or SquareAtFold(SquareB) then begin
+     Orientation:=CornerOrientation(SquareA,SquareB,aSquare.Corners[CornerIndex]);
+    end else begin
+     Orientation:=0;
+    end;
+    if Orientation>0 then begin
+     AddTriangle(RingA,RingB,Surface,SubBlock);
+    end else if Orientation<0 then begin
+     AddTriangle(RingB,RingA,Surface,SubBlock);
+    end else begin
+     AddUpward(RingA,RingB,Surface);
+    end;
    end;
   end;
  end;

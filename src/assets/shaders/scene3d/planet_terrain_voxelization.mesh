@@ -17,6 +17,7 @@ layout(triangles, max_vertices = 126, max_primitives = 42) out;
 #include "bufferreference_definitions.glsl"
 #include "planet_terrain.glsl"
 #include "octahedral.glsl"
+#include "planet_volume_cut.glsl"
 
 #if defined(RAYTRACING)
 layout(set = 0, binding = 10) uniform sampler2D u2DTextures[];
@@ -55,8 +56,12 @@ layout(set = TERRAIN_MESH_DESCRIPTOR_SET, binding = 0, std430) readonly buffer V
 struct TaskData {
   uint tileIndex;
   uint lodLevel;
+  uint cut; // non-zero where the volume cuts the tile (see planet_volume_cut.glsl)
 };
 taskPayloadSharedEXT TaskData taskData;
+
+// The triangles of the chunk kept where the volume cuts the tile, one bit each
+shared uint sharedKeep[2];
 
 // Output block must match the VOXELIZATION input of planet_renderpass.frag (planet block at locations 0..8 + extras).
 layout(location = 0) out PlanetVertexBlock {
@@ -192,11 +197,43 @@ void main() {
   uint chunkPrimStart = chunkIndex * VOXEL_CHUNK_PRIM_COUNT;
   uint chunkPrimCount = (chunkPrimStart < MESHLET_PRIM_COUNT) ? min(VOXEL_CHUNK_PRIM_COUNT, MESHLET_PRIM_COUNT - chunkPrimStart) : 0u;
 
-  SetMeshOutputsEXT(chunkPrimCount * 3u, chunkPrimCount);
-
   uint threadIdx = gl_LocalInvocationIndex;
 
-  if (threadIdx < chunkPrimCount) {
+  // Where the volume cuts the tile (at full detail then), the triangles of the cut squares are not output at all: the
+  // triangles kept are counted first and packed without gaps (a degenerate triangle is no way here, as this pass
+  // rasterizes conservatively without culling, and without hardware support moves the corners of each triangle along
+  // its normalized sides, which a degenerate one does not have). Elsewhere every triangle of the chunk, as it was.
+  uint outputIndex = threadIdx;
+  uint countOutput = chunkPrimCount;
+  if (taskData.cut != 0u) {
+    if (threadIdx == 0u) {
+      sharedKeep[0] = 0u;
+      sharedKeep[1] = 0u;
+    }
+    barrier();
+    if (threadIdx < chunkPrimCount) {
+      uint quad = (chunkPrimStart + threadIdx) >> 1u;
+      uvec2 square = uvec2((tileX * tileRes) + meshletBaseX + ((quad % MESHLET_K) * lodStride),
+                           (tileY * tileRes) + meshletBaseY + ((quad / MESHLET_K) * lodStride));
+      if (!planetVolumeSquareCut(square, tileRes * tileMapRes)) {
+        atomicOr(sharedKeep[threadIdx >> 5u], 1u << (threadIdx & 31u));
+      }
+    }
+    barrier();
+    uint keepLow = sharedKeep[0];
+    uint keepHigh = sharedKeep[1];
+    countOutput = uint(bitCount(keepLow) + bitCount(keepHigh));
+    if ((threadIdx < chunkPrimCount) && (((sharedKeep[threadIdx >> 5u] >> (threadIdx & 31u)) & 1u) != 0u)) {
+      outputIndex = (threadIdx < 32u) ? uint(bitCount(keepLow & ((1u << threadIdx) - 1u)))
+                                      : uint(bitCount(keepLow) + bitCount(keepHigh & ((1u << (threadIdx - 32u)) - 1u)));
+    } else {
+      outputIndex = 0xffffffffu;
+    }
+  }
+
+  SetMeshOutputsEXT(countOutput * 3u, countOutput);
+
+  if ((threadIdx < chunkPrimCount) && (outputIndex < countOutput)) {
 
     mat4 viewMatrix = uView.views[viewIndex].viewMatrix;
     vec3 cameraPosition = uView.views[viewIndex].inverseViewMatrix[3].xyz;
@@ -262,7 +299,7 @@ void main() {
       proj[vertexIndexOrder[2]].xy += normalize(sides[1] - sides[2]) * texelSize;
     }
 
-    uint baseVertex = threadIdx * 3u;
+    uint baseVertex = outputIndex * 3u;
     [[unroll]] for (int v = 0; v < 3; v++) {
       int ci = vertexIndexOrder[v];
       uint outIdx = baseVertex + uint(v);
@@ -280,7 +317,7 @@ void main() {
       gl_MeshVerticesEXT[outIdx].gl_Position = vec4(proj[ci].xy, fma(proj[ci].z, 0.5, 0.5), 1.0);
     }
 
-    gl_PrimitiveTriangleIndicesEXT[threadIdx] = uvec3(baseVertex, baseVertex + 1u, baseVertex + 2u);
+    gl_PrimitiveTriangleIndicesEXT[outputIndex] = uvec3(baseVertex, baseVertex + 1u, baseVertex + 2u);
 
   }
 

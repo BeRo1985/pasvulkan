@@ -1,0 +1,79 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The release pass of the meshing of the volume, at the start of a batch: the retired chains of meshlets whose number
+// (the first snapshot of the render data they are no longer in) is at most the safe number (the newest snapshot whose
+// render data is published, with no frame left that draws an older one) go back to the pool; the others stay in the
+// list, which is compacted in place. One workgroup goes through the list in chunks of its size: a chunk is read whole
+// before any entry is written, and an entry kept only ever moves to a place that is read already, so that the order
+// of the list does not matter and nothing is overwritten before it is read.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_volume.glsl"
+#include "planet_volume_mesh.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 meshInfo;
+  uint safeNumber;
+  uint unused0;
+} pushConstants;
+
+shared uint sharedKept;
+shared uint sharedChunkKept;
+shared uint sharedFreed;
+
+void main(){
+  volume = VolumeInfo(pushConstants.info);
+  mesh = MeshInfo(pushConstants.meshInfo);
+  MeshMeshletControl control = MeshMeshletControl(mesh.meshletControl);
+  MeshMeshletRetired retired = MeshMeshletRetired(mesh.meshletRetired);
+  uint invocation = gl_LocalInvocationIndex;
+  uint count = retired.count;
+  if(invocation == 0u){
+    sharedKept = 0u;
+    sharedFreed = 0u;
+  }
+  barrier();
+  for(uint chunk = 0u; chunk < count; chunk += gl_WorkGroupSize.x){
+    uint index = chunk + invocation;
+    uvec4 entry = uvec4(0u);
+    bool valid = index < count;
+    if(valid){
+      entry = retired.entries[index];
+    }
+    if(invocation == 0u){
+      sharedChunkKept = 0u;
+    }
+    barrier();
+    if(valid){
+      if(int(entry.z - pushConstants.safeNumber) <= 0){ // at most the safe number, also across a wrap of the numbers
+        freeMeshletChain(control, entry.x, entry.y);
+        atomicAdd(sharedFreed, entry.y);
+      }else{
+        retired.entries[sharedKept + atomicAdd(sharedChunkKept, 1u)] = entry;
+      }
+    }
+    barrier();
+    if(invocation == 0u){
+      sharedKept += sharedChunkKept;
+    }
+    barrier();
+  }
+  if(invocation == 0u){
+    retired.count = sharedKept;
+    control.countRetired -= sharedFreed;
+  }
+}

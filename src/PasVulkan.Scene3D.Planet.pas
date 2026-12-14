@@ -407,6 +407,14 @@ type TpvScene3DPlanets=class;
              AdditionalBrushesUnused2:TpvUInt32;
              AdditionalBrushes:array[0..MaxAdditionalBrushes-1] of TAdditionalBrushData;
 
+             // The cut of the surface by the volume (the render data, see TVolumeRender), all zero without volume
+             VolumeCutMask:TVkDeviceAddress; // one bit per square of the fine columns
+             VolumeTileCutCounts:TVkDeviceAddress; // the cut fine squares of each tile
+             VolumeCutResolution:TpvUInt32; // fine columns per axis of the cut mask
+             VolumeCutStep:TpvUInt32; // fine columns per square of the meshing grid and axis
+             VolumeCutUnused1:TpvUInt32;
+             VolumeCutUnused2:TpvUInt32;
+
              Textures:array[0..15,0..3] of TpvUInt32;
 
              // Kept at the end, so that only the used part of the arcs has to be uploaded each frame
@@ -1940,17 +1948,24 @@ type TpvScene3DPlanets=class;
               // along x and its chunks of 64 items of a block along y
               const CountCellPasses=14;
                     CellPassItemsPerChunk=64;
+              // The blocks the meshing in the frames works on per chunk of the cell pass (one after the other in the
+              // same work buffer), and the most chunks of one batch
+              const MeshBlocksPerChunk=32;
+                    MaximumMeshChunks=8;
               // The meshlets of the volume in a pool of meshlets of a fixed size (MESH_MESHLET_* of
-              // planet_volume_mesh.glsl): their words (a header of 16 words: block key, counts, next, bounds and
-              // sphere; 128 vertices of 4 words, 128 sources, 256 triangles), their limits, the words of the counts
-              // before the free list of the pool (MeshMeshletControl), the capacity the pool starts with, and the
-              // block tables: entries of 8 words (first meshlet, count, bounds), one table per tile, in buffers
-              const MeshletWords=912;
+              // planet_volume_mesh.glsl): their words (a header of 16 words: block key, counts, next, count of border
+              // vertices, bounds and sphere; 128 vertices of 4 words, 128 sources, 256 triangles, the border vertices
+              // as bytes), their limits, the words of the counts before the free list of the pool (MeshMeshletControl),
+              // the capacity the pool starts with, and the block tables: entries of 8 words (first meshlet, count,
+              // bounds), one table per tile, in buffers
+              const MeshletWords=944;
                     MeshletBytes=MeshletWords*4;
                     MeshletHeaderWords=16;
+                    MeshletCountBorderWord=3;
                     MeshletVerticesWord=16;
                     MeshletSourcesWord=MeshletVerticesWord+(128*4);
                     MeshletTrianglesWord=MeshletSourcesWord+128;
+                    MeshletBorderWord=MeshletTrianglesWord+256;
                     MeshletMaximumVertices=128;
                     MeshletMaximumTriangles=256;
                     MeshletFree=TpvUInt32($ffffffff);
@@ -1961,6 +1976,9 @@ type TpvScene3DPlanets=class;
                     MeshletControlFree=2;
                     MeshletControlLive=3;
                     MeshletControlOverflow=4;
+                    MeshletControlRetired=5;
+                    MeshletRetiredHeaderWords=4;
+                    MeshletRetiredEntryWords=4;
                     MeshletOverflowPool=1;
                     MeshletOverflowCells=2;
                     InitialMeshletCapacity=2048;
@@ -2167,6 +2185,8 @@ type TpvScene3DPlanets=class;
                     MeshletCapacity:TpvUInt32;
                     MeshletControl:TVkDeviceAddress;
                     BlockDirectory:TVkDeviceAddress;
+                    MeshletLive:TVkDeviceAddress;
+                    MeshletRetired:TVkDeviceAddress;
                    end;
                    // The push constants of the square pass
                    TSquaresPushConstants=packed record
@@ -2184,11 +2204,16 @@ type TpvScene3DPlanets=class;
                     CellBlocks:TVkDeviceAddress;
                     CountBlocks:TpvUInt32;
                     Flags:TpvUInt32;
+                    RetireNumber:TpvUInt32;
+                    Unused0:TpvUInt32;
                    end;
-                   // The counts of the pool of meshlets as last copied back after a batch: its capacity, the meshlets
-                   // ever handed out, the free ones, those of blocks, what overflowed since it was last handled
-                   // (MeshletOverflow*), and how many batches ran out of meshlets and how many cell tables overflowed
-                   // in all; Valid where a batch has copied them back at all
+                   // The push constants of the release pass
+                   TReleasePushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    MeshInfo:TVkDeviceAddress;
+                    SafeNumber:TpvUInt32;
+                    Unused0:TpvUInt32;
+                   end;
                    // The parameters of the meshing (see the properties of the same names of the mesher): the cosine of
                    // the angle up to which a sheet counts as smooth (the vertex then moved onto the fine surface), and
                    // the modes kept for comparisons
@@ -2199,11 +2224,16 @@ type TpvScene3DPlanets=class;
                     FoldSampling:TpvScene3DPlanetVolumeMesher.TFoldSampling;
                     CrossingInterpolation:TpvScene3DPlanetVolumeMesher.TCrossingInterpolation;
                    end;
+                   // The counts of the pool of meshlets as last copied back after a batch: its capacity, the meshlets
+                   // ever handed out, the free ones, those of blocks, those retired (still drawn perhaps), what
+                   // overflowed since it was last handled (MeshletOverflow*), and how many batches ran out of meshlets
+                   // and how many cell tables overflowed in all; Valid where a batch has copied them back at all
                    TMeshletStatus=record
                     Capacity:TpvUInt32;
                     HighWater:TpvUInt32;
                     CountFree:TpvUInt32;
                     CountLive:TpvUInt32;
+                    CountRetired:TpvUInt32;
                     Overflow:TpvUInt32;
                     PoolOverflows:TpvUInt32;
                     CellOverflows:TpvUInt32;
@@ -2381,6 +2411,23 @@ type TpvScene3DPlanets=class;
               // TakePendingMeshBlocks sorted them; meshed a budget per batch, the rest in the next ones
               fPendingMeshBlockKeys:TReadbackKeys;
               fCountPendingMeshBlockKeys:TpvSizeInt;
+              // The live meshlets of the update side (one bit each) and the retired chains (see MeshMeshletRetired),
+              // with the old ones while a batch copies them into those of a new pool, and the number from which on the
+              // old pool is no longer in any snapshot
+              fMeshletLiveBuffer:TpvVulkanBuffer;
+              fMeshletRetiredBuffer:TpvVulkanBuffer;
+              fOldMeshletLiveBuffer:TpvVulkanBuffer;
+              fOldMeshletRetiredBuffer:TpvVulkanBuffer;
+              fOldMeshletPoolFreeNumber:TpvUInt64;
+              // The release pass
+              fReleaseShaderModule:TpvVulkanShaderModule;
+              fReleaseShaderStage:TpvVulkanPipelineShaderStage;
+              fReleasePipeline:TpvVulkanComputePipeline;
+              // The blocks of the cell pass per chunk (zero for all at once), and the snapshot slot the batch writes
+              // (-1 for none)
+              fMeshChunkBlocks:TpvSizeInt;
+              fSnapshotSlot:TpvSizeInt;
+              fLastBatchOverflow:TpvUInt32; // what the last batch that meshed overflowed (MeshletOverflow*)
               procedure CreateStrokePasses;
               procedure CreateMeshPasses;
               function SquareTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
@@ -2400,6 +2447,9 @@ type TpvScene3DPlanets=class;
               procedure PrepareCells;
               procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
               class function SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt; static;
+              class function MeshletLiveBytes(const aCapacity:TpvUInt32):TVkDeviceSize; static;
+              procedure RecordRelease(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure RecordSnapshot(const aCommandBuffer:TpvVulkanCommandBuffer);
               function GrowDeviceBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String):Boolean;
               function CreateDeviceBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
               function CreateHostBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -2437,6 +2487,9 @@ type TpvScene3DPlanets=class;
               // test, which waits for it)
               procedure DownloadMeshlets(const aCommandBuffer:TpvVulkanCommandBuffer;const aBlockKeys:array of TpvUInt32;
                                          const aEntries,aPool,aControl:TpvVulkanBuffer);
+              // Records copies of the live meshlets and the retired chains into the given buffers (for the self test,
+              // which waits for it); false where there is no pool yet
+              function DownloadMeshletLife(const aCommandBuffer:TpvVulkanCommandBuffer;const aLive,aRetired:TpvVulkanBuffer):Boolean;
               // The location of the entry of a block in the block tables: its table buffer and its byte offset there;
               // false where its tile has no table
               function BlockEntryLocation(const aBlockKey:TpvUInt32;out aBuffer:TpvVulkanBuffer;out aOffset:TVkDeviceSize):Boolean;
@@ -2472,12 +2525,212 @@ type TpvScene3DPlanets=class;
               property CountMeshedBlockKeys:TpvSizeInt read fCountMeshedBlockKeys;
               // How many blocks are pending (each once only after TakePendingMeshBlocks)
               property CountPendingMeshBlocks:TpvSizeInt read fCountPendingMeshBlockKeys;
+              // The pending blocks sorted and each once; their count
+              function CountUniquePendingMeshBlocks:TpvSizeInt;
+              // Takes a snapshot of the render data into a slot of the render data at the end of the batch (after
+              // PrepareBatch); false where no slot is free
+              function TakeSnapshot:Boolean;
+              // The most tiles that can be cut: those with a square table; for each of them in the last column and in
+              // the last row of the tile map the two tiles each its folded twins of squares can lie in, and the two
+              // tiles next to those and to itself whose first square of the surface in the last column (or row) the
+              // cut takes from its squares as well (planetVolumeTileCut); for each of them in the column (or row)
+              // before, the tile of the square that falls together in the middle of a folded edge, cut from its
+              // neighbor
+              function CutSlotBound:TpvUInt32;
+              // The blocks of the cell pass per chunk, one after the other in the same work buffer (zero for all at
+              // once, as one chunk)
+              property MeshChunkBlocks:TpvSizeInt read fMeshChunkBlocks write fMeshChunkBlocks;
+              // The snapshot slot the batch writes, -1 for none; FinishBatch hands it on as ready or dropped
+              property SnapshotSlot:TpvSizeInt read fSnapshotSlot;
              public
               property InfoBuffer:TpvVulkanBuffer read fInfoBuffer;
               property Mesher:TpvScene3DPlanetVolumeMesher read fMesher;
               property TileSquareSlots:TTileTableSlots read fTileSquareSlots;
               property CountSquareSlots:TpvSizeInt read fCountSquareSlots;
               property SquaresPerTile:TpvSizeInt read fSquaresPerTile;
+            end;
+            { TVolumeRender }
+            // The render data of the volume, what the frames read of it, apart from the update side the meshing works
+            // on (on the update queue beside the frames, or on the universal queue before them). A batch of the
+            // meshing that meshed every pending block takes a snapshot of the cut mask, the cut counts of the tiles and
+            // the live meshlets at its end into a snapshot slot; the first frame after its fence publishes the newest
+            // such snapshot (where the pool did not overflow) into the render data, on the universal queue before the
+            // frame draws, behind a barrier against every frame before. Only that queue writes the render data, so a
+            // frame sees one whole state. Every snapshot has a number; a snapshot is safe once its publication has run
+            // (MaxInFlightFrames+1 frames later), and with it every frame that drew an older state. What the meshing
+            // retires (old meshlets, an old pool, replaced buffers of the render data) waits for the safe number to
+            // reach the number of the first snapshot without it. Nothing of it exists without volume.
+            TVolumeRender=class
+             public
+              // The snapshot slots: one being written, one ready, and those whose publication may not have run yet
+              const SnapshotSlots=MaxInFlightFrames+2;
+              type TSnapshotState=(Free,Written,Ready,Published);
+                   // A snapshot slot: its buffers, the number of its snapshot, the pool and capacity it belongs to,
+                   // its state, and the frame its publication was recorded in
+                   TSnapshot=record
+                    CutMask:TpvVulkanBuffer;
+                    TileCutCounts:TpvVulkanBuffer;
+                    Live:TpvVulkanBuffer;
+                    CutMaskSize:TVkDeviceSize;
+                    TileCutCountsSize:TVkDeviceSize;
+                    LiveSize:TVkDeviceSize;
+                    CutResolution:TpvUInt32;
+                    CutStep:TpvUInt32;
+                    CountCutSlots:TpvUInt32;
+                    Number:TpvUInt64;
+                    Pool:TpvVulkanBuffer;
+                    Capacity:TpvUInt32;
+                    State:TSnapshotState;
+                    PublishFrame:TpvUInt64;
+                   end;
+                   PSnapshot=^TSnapshot;
+                   TSnapshots=array[0..SnapshotSlots-1] of TSnapshot;
+                   // A buffer given up while frames may still read it: freed once the safe number reaches FreeNumber
+                   // (where not zero), or once the frame counter reaches FreeFrame (where not zero); one that waits for
+                   // the render data to be cleared has neither yet
+                   TGarbage=record
+                    Buffer:TpvVulkanBuffer;
+                    FreeNumber:TpvUInt64;
+                    FreeFrame:TpvUInt64;
+                   end;
+                   TGarbages=array of TGarbage;
+                   // A recorded publication: the number of its snapshot and the frame it was recorded in
+                   TPublication=record
+                    Number:TpvUInt64;
+                    Frame:TpvUInt64;
+                   end;
+                   TPublications=array[0..SnapshotSlots-1] of TPublication;
+                   // The push constants of the pass of the cut lists (planet_volume_cut_lists.comp)
+                   TCutListsPushConstants=packed record
+                    CutMask:TVkDeviceAddress;
+                    TileCutCounts:TVkDeviceAddress;
+                    TileGroups:TVkDeviceAddress;
+                    CutGroups:TVkDeviceAddress;
+                    CutIndices:TVkDeviceAddress;
+                    TileCommands:TVkDeviceAddress;
+                    TileResolution:TpvUInt32;
+                    TileMapResolution:TpvUInt32;
+                    CutResolution:TpvUInt32;
+                    CountSlots:TpvUInt32;
+                    SlotIndices:TpvUInt32;
+                    CutStep:TpvUInt32;
+                   end;
+                   // The draw commands of the tile commands (VkDrawIndexedIndirectCommand), a list each
+                   TTileCommandList=(Finest,Coarsest,Cut);
+                   // The push constants of the border pass (planet_volume_border.comp)
+                   TBorderPushConstants=packed record
+                    Live:TVkDeviceAddress;
+                    Pool:TVkDeviceAddress;
+                    SurfaceVertices:TVkDeviceAddress;
+                    Capacity:TpvUInt32;
+                    TileResolution:TpvUInt32;
+                    TileMapResolution:TpvUInt32;
+                    Unused0:TpvUInt32;
+                   end;
+             private
+              fPlanet:TpvScene3DPlanet;
+              fVulkanDevice:TpvVulkanDevice;
+              fLock:TPasMPCriticalSection;
+              fSnapshots:TSnapshots;
+              // The border pass, made with the first render data
+              fBorderShaderModule:TpvVulkanShaderModule;
+              fBorderShaderStage:TpvVulkanPipelineShaderStage;
+              fBorderPipelineLayout:TpvVulkanPipelineLayout;
+              fBorderPipeline:TpvVulkanComputePipeline;
+              // The pass of the cut lists, made with the first render data
+              fCutListsShaderModule:TpvVulkanShaderModule;
+              fCutListsShaderStage:TpvVulkanPipelineShaderStage;
+              fCutListsPipelineLayout:TpvVulkanPipelineLayout;
+              fCutListsPipeline:TpvVulkanComputePipeline;
+              // The number the next snapshot gets (from one on), the frames recorded so far, the newest safe number
+              // and the publications not yet safe, oldest first
+              fNextNumber:TpvUInt64;
+              fFrameCounter:TpvUInt64;
+              fSafeNumber:TpvUInt64;
+              fPublications:TPublications;
+              fCountPublications:TpvSizeInt;
+              // The render data: the published number (zero for none), the buffers, the pool and its capacity
+              fPublishedNumber:TpvUInt64;
+              fCutMask:TpvVulkanBuffer;
+              fTileCutCounts:TpvVulkanBuffer;
+              fLive:TpvVulkanBuffer;
+              fPool:TpvVulkanBuffer;
+              fCapacity:TpvUInt32;
+              fCutResolution:TpvUInt32;
+              fCutStep:TpvUInt32;
+              // The cut lists of the vertex path of the surface (see planet_volume_cut_lists.comp): the index lists of
+              // the cut tiles in slots, per tile its group in them, the tile commands of the paths that draw every
+              // tile, the index groups of every tile at the finest and the coarsest step (made once), and the slots
+              fCutIndices:TpvVulkanBuffer;
+              fCutGroups:TpvVulkanBuffer;
+              fTileCommands:TpvVulkanBuffer;
+              fTileGroups:TpvVulkanBuffer;
+              fCountCutSlots:TpvUInt32;
+              // Whether the update side was given up (the render data cleared with the next frame)
+              fClearRequested:Boolean;
+              fGarbage:TGarbages;
+              fCountGarbage:TpvSizeInt;
+              function CreateBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;const aUsage:TVkBufferUsageFlags=0):TpvVulkanBuffer;
+              procedure AddGarbage(const aBuffer:TpvVulkanBuffer;const aFreeNumber,aFreeFrame:TpvUInt64);
+              procedure EnsureBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String;const aInUse:Boolean;
+                                     const aUsage:TVkBufferUsageFlags=0);
+              procedure CreateBorderPass;
+              procedure CreateCutListsPass;
+              procedure RecordCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCountCutSlots:TpvUInt32);
+              class function CutSlotIndices(const aTileResolution:TpvInt32):TpvUInt32; static;
+             public
+              constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
+              destructor Destroy; override;
+              // Whether a snapshot slot is free for a batch to write (the update side, before it prepares a batch that
+              // would take a snapshot)
+              function SnapshotSlotAvailable:Boolean;
+              // A free snapshot slot for a batch, with buffers of at least the given sizes, its number given and the
+              // pool and capacity noted; -1 for none
+              function AcquireSnapshot(const aCutMaskSize,aTileCutCountsSize,aLiveSize:TVkDeviceSize;const aCutResolution,aCutStep,aCountCutSlots:TpvUInt32;
+                                       const aPool:TpvVulkanBuffer;const aCapacity:TpvUInt32):TpvSizeInt;
+              // The snapshot of a finished batch ready to be published, or dropped (where the pool overflowed)
+              procedure SetSnapshotReady(const aSlot:TpvSizeInt);
+              procedure DropSnapshot(const aSlot:TpvSizeInt);
+              // A slot of a snapshot (its buffers stay as they are while the batch writes it)
+              function Snapshot(const aSlot:TpvSizeInt):PSnapshot;
+              // A buffer frames may still read, freed once the safe number reaches aFreeNumber, or with a number of
+              // zero once the render data is cleared (see RequestClear) and no frame reads it any more
+              procedure RetireBuffer(const aBuffer:TpvVulkanBuffer;const aFreeNumber:TpvUInt64);
+              // The update side is given up: the render data is cleared with the next frame
+              procedure RequestClear;
+              // A buffer of a frame (as the cut commands of a view) given up, freed once the frames recorded so far
+              // are done
+              procedure RetireFrameBuffer(const aBuffer:TpvVulkanBuffer);
+              // The number the next snapshot gets, and the newest safe number
+              function NextNumber:TpvUInt64;
+              function SafeNumber:TpvUInt64;
+              // Once per frame on the universal queue before the frame draws: the safe number advanced, retired buffers
+              // freed, the render data cleared where asked for, the newest ready snapshot published, and the border
+              // vertices of the meshlets drawn copied from the vertices of the surface the frame draws
+              procedure RecordFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aSurfaceVertices:TVkDeviceAddress);
+              // Records copies of the render data into the given buffers (for the self test, which waits for them);
+              // false where nothing is published
+              function DownloadRenderData(const aCommandBuffer:TpvVulkanCommandBuffer;const aCutMask,aTileCutCounts,aLive:TpvVulkanBuffer;
+                                          out aPublishedNumber:TpvUInt64;out aCapacity:TpvUInt32):Boolean;
+              // The sizes of the buffers of the render data; false where nothing is published
+              function RenderDataSizes(out aCutMaskSize,aTileCutCountsSize,aLiveSize:TVkDeviceSize):Boolean;
+              // The sizes of the cut groups and of the cut index lists; false where nothing is published
+              function CutListSizes(out aCutGroupsSize,aCutIndicesSize:TVkDeviceSize):Boolean;
+              // Records copies of the cut groups and of the cut index lists into the given buffers (for the self test,
+              // which waits for them); false where nothing is published
+              function DownloadCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCutGroups,aCutIndices:TpvVulkanBuffer):Boolean;
+              // Whether a snapshot is written or ready and not yet published, or its publication has not run yet
+              function HasUnpublished:Boolean;
+              // The cut of the surface as published: the addresses of the cut mask and of the cut counts of the tiles,
+              // and the fine columns per axis of the cut mask; all zero where nothing is published
+              procedure GetCut(out aCutMask,aTileCutCounts:TVkDeviceAddress;out aCutResolution,aCutStep:TpvUInt32);
+              // The cut lists of the vertex path as published: the buffer of the cut index lists, the address of the cut
+              // groups (a header, then per tile first, count, cut and slot) and the buffer of the tile commands (the
+              // lists of TTileCommandList, a VkDrawIndexedIndirectCommand per tile each); false where nothing is
+              // published (the surface is drawn as without volume then)
+              function GetCutLists(out aCutIndices:TpvVulkanBuffer;out aCutGroups:TVkDeviceAddress;out aTileCommands:TpvVulkanBuffer):Boolean;
+             public
+              property PublishedNumber:TpvUInt64 read fPublishedNumber;
             end;
             { TGrassFlagsMapFlagsUpdate }
             TGrassFlagsMapFlagsUpdate=class
@@ -4356,6 +4609,10 @@ type TpvScene3DPlanets=class;
                     TopRadius:TpvFloat;
                     MinimumLODLevel:TpvUInt32;
                     Flags:TpvUInt32;
+                    // The cut groups of the volume and the cut commands of the view, zero without volume (see
+                    // planet_cull.comp and TVolumeRender)
+                    VolumeCutGroups:TVkDeviceAddress;
+                    VolumeCutCommands:TVkDeviceAddress;
                    end;
                    PPlanetPushConstants=^TPlanetPushConstants;
                    TGrassPushConstants=packed record
@@ -5077,6 +5334,9 @@ type TpvScene3DPlanets=class;
               fKey:TKey;
               fVulkanVisiblityBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
               fNotYetRendered:Boolean;
+              // The draw commands of the tiles the volume cuts, laid out as fVulkanDrawIndexedIndirectCommandBuffer
+              // (see planet_cull.comp), made only while the volume has render data
+              fVolumeCutCommandBuffer:TpvVulkanBuffer;
               fVulkanDrawIndexedIndirectCommandBuffer:TpvVulkanBuffer;
               fVulkanVisibleTileListBuffer:TpvVulkanBuffer;
               fVulkanGrassTaskIndicesBuffer:TpvVulkanBuffer;
@@ -5452,8 +5712,11 @@ type TpvScene3DPlanets=class;
        fVolumeUpdate:TVolumeUpdate; // the GPU side of the volume, nil while there is none to keep
        fVolumeMeshCommandPool:TpvVulkanCommandPool; // of its own, as the batches of the meshing are recorded apart
        fVolumeMeshCommandBuffer:TpvVulkanCommandBuffer; // the batches of the meshing, submitted without waiting
+       fVolumeMeshCommandPoolInFrame:Boolean; // whether the pool is of the universal queue family (else of the update queue)
        fVolumeMeshFence:TpvVulkanFence; // signalled when such a batch is done
        fVolumeMeshInFlight:Boolean; // such a batch is submitted and not yet finished (see WaitVolumeMeshBatch)
+       fVolumeMeshingInFrame:Boolean; // see VolumeMeshingInFrame
+       fVolumeRender:TVolumeRender; // the render data of the volume, what the frames read of it
        fVolumePipelineWarmUp:TThread; // makes the pipelines of the volume once in the background, see TVolumePipelineWarmUp
        fVolumeMeshParameters:TVolumeUpdate.TMeshParameters; // set through SetVolumeMeshParameters, see there
        fVolumeMeshParametersSet:Boolean; // whether they were set (else the GPU side keeps the defaults of its mesher)
@@ -5628,6 +5891,8 @@ type TpvScene3DPlanets=class;
        procedure ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
        procedure WaitVolumeMeshBatch;
        procedure ProcessVolumeMeshing;
+       function CreateVolumeReadbackBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
+       function ReadVolumeReadbackBuffer(const aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;out aWords:TVolumeWords):Boolean;
        function GetMaskMapBitsUnlocked(const aNormal:TpvVector3):TpvUInt32;
       public
        constructor Create(const aScene3D:TObject;
@@ -5785,6 +6050,29 @@ type TpvScene3DPlanets=class;
        // How many blocks wait to be meshed, plus one while a batch of the meshing is on the GPU (zero once the meshing
        // has caught up with every change)
        function GetVolumeMeshingBacklog:TpvSizeInt;
+       // The render data of the volume for a frame, recorded into the command buffer of the frame's preparation on the
+       // universal queue before the frame draws (by TpvScene3D.ProcessFrame)
+       procedure ProcessVolumeFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+       // Whether a snapshot of the render data waits to be published, or the frame that published it has not run yet
+       // (for the self test, which waits for it)
+       function VolumeRenderPending:Boolean;
+       // Vertices of the surface the frames draw now by their indices read back and waited for (for the self test): four
+       // words each (position and normal as TMeshVertex); false where the planet has no surface on the GPU
+       function DownloadVolumeSurfaceVertices(const aIndices:TVolumeWords;out aVertices:TVolumeWords):Boolean;
+       // The cut lists of the vertex path as published, read back and waited for (for the self test): the cut groups (a
+       // header of four words, then per tile first, count, cut and slot) and the cut index lists; false where nothing is
+       // published
+       function DownloadVolumeCutLists(out aCutGroups,aCutIndices:TVolumeWords):Boolean;
+       // The render data of the volume read back and waited for (for the self test): the cut mask, the cut counts of
+       // the tiles and the live meshlets as published, the number of the published snapshot and its capacity; false
+       // where nothing is published
+       function DownloadVolumeRenderData(out aCutMask,aTileCutCounts,aLive:TVolumeWords;out aPublishedNumber:TpvUInt64;
+                                         out aCapacity:TpvUInt32):Boolean;
+       // The live meshlets of the update side and the retired chains read back and waited for (for the self test):
+       // one bit per meshlet, and per retired chain its first meshlet, its count and its number; false where the
+       // volume has no pool yet
+       function DownloadVolumeMeshletLife(out aLive,aRetired:TVolumeWords):Boolean;
+       procedure SetVolumeMeshingInFrame(const aInFrame:Boolean);
        // The parameters of the meshing of the volume: the angle up to which a sheet counts as smooth and the modes;
        // others mesh every block ever meshed again (in the frames), and a GPU side made later takes them over.
        // GetVolumeMeshParameters gives those in use (the defaults of the mesher until they are set).
@@ -5963,6 +6251,9 @@ type TpvScene3DPlanets=class;
        property Volume:TpvScene3DPlanetVolumeData read GetVolume;
        property ExistingVolume:TpvScene3DPlanetVolumeData read fVolume;
        property VolumeLock:TPasMPCriticalSection read fVolumeLock;
+       // Whether the meshing of the volume runs on the universal queue before the frames (else on the update queue
+       // beside them, the default); switched once the batch on the GPU is done
+       property VolumeMeshingInFrame:Boolean read fVolumeMeshingInFrame write SetVolumeMeshingInFrame;
        // Raised whenever the CPU side copy of the mask map has changed.
        property MaskMapDataGeneration:TpvUInt64 read fMaskMapDataGeneration;
        property DecalGroupMask:TpvUInt32 read fDecalGroupMask write fDecalGroupMask;
@@ -6258,7 +6549,8 @@ uses PasVulkan.Scene3D,
 type TVector3Array=TpvDynamicArray<TpvVector3>;
      TIndexArray=TpvDynamicArray<TpvUInt32>;
 
-     // The shaders of the passes of the volume: of the strokes, of the square pass and of the cell pass
+     // The shaders of the passes of the volume: of the strokes, of the square pass, of the release pass and of the cell
+     // pass
      TVolumeStrokeShaderNames=array[TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline] of TpvUTF8String;
      TVolumeCellShaderNames=array[0..TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1] of TpvUTF8String;
 
@@ -6272,6 +6564,9 @@ type TVector3Array=TpvDynamicArray<TpvVector3>;
       private
        fDevice:TpvVulkanDevice;
        fStreams:TStreams;
+       fBorderStream:TMemoryStream; // the border pass, which has a layout of its own (push constants only)
+       fCutListsStream:TMemoryStream; // the pass of the cut lists, which has a layout of its own (push constants only)
+       procedure WarmUpOwnLayout(const aStream:TMemoryStream;const aPushConstantsSize:TpvUInt32);
       protected
        procedure Execute; override;
       public
@@ -6285,6 +6580,9 @@ const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pa
                                                         'planet_volume_normals_comp.spv',
                                                         'planet_volume_undo_comp.spv');
       VolumeSquareShaderName='planet_volume_squares_comp.spv';
+      VolumeReleaseShaderName='planet_volume_release_comp.spv';
+      VolumeBorderShaderName='planet_volume_border_comp.spv';
+      VolumeCutListsShaderName='planet_volume_cut_lists_comp.spv';
       VolumeCellShaderNames:TVolumeCellShaderNames=('planet_volume_cells_clear_comp.spv',
                                                     'planet_volume_cells_gather_comp.spv',
                                                     'planet_volume_cells_rings_comp.spv',
@@ -6330,9 +6628,17 @@ begin
   AddShader(VolumeStrokeShaderNames[StrokePipeline]);
  end;
  AddShader(VolumeSquareShaderName);
+ AddShader(VolumeReleaseShaderName);
  for Index:=0 to TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1 do begin
   AddShader(VolumeCellShaderNames[Index]);
  end;
+ // The border pass and the pass of the cut lists last, apart from the others
+ AddShader(VolumeBorderShaderName);
+ fBorderStream:=fStreams[length(fStreams)-1];
+ SetLength(fStreams,length(fStreams)-1);
+ AddShader(VolumeCutListsShaderName);
+ fCutListsStream:=fStreams[length(fStreams)-1];
+ SetLength(fStreams,length(fStreams)-1);
  inherited Create(false);
 end;
 
@@ -6343,7 +6649,46 @@ begin
   FreeAndNil(fStreams[Index]);
  end;
  fStreams:=nil;
+ FreeAndNil(fBorderStream);
+ FreeAndNil(fCutListsStream);
  inherited Destroy;
+end;
+
+// A pipeline of a pass with a layout of its own (push constants only) made and freed again
+procedure TVolumePipelineWarmUp.WarmUpOwnLayout(const aStream:TMemoryStream;const aPushConstantsSize:TpvUInt32);
+var PipelineLayout:TpvVulkanPipelineLayout;
+    ShaderModule:TpvVulkanShaderModule;
+    ShaderStage:TpvVulkanPipelineShaderStage;
+    Pipeline:TpvVulkanComputePipeline;
+begin
+ if Terminated or not assigned(aStream) then begin
+  exit;
+ end;
+ PipelineLayout:=TpvVulkanPipelineLayout.Create(fDevice);
+ try
+  PipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,aPushConstantsSize);
+  PipelineLayout.Initialize;
+  ShaderModule:=TpvVulkanShaderModule.Create(fDevice,aStream);
+  try
+   ShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,ShaderModule,'main');
+   try
+    Pipeline:=TpvVulkanComputePipeline.Create(fDevice,
+                                              pvApplication.VulkanPipelineCache,
+                                              TVkPipelineCreateFlags(0),
+                                              ShaderStage,
+                                              PipelineLayout,
+                                              nil,
+                                              0);
+    FreeAndNil(Pipeline);
+   finally
+    FreeAndNil(ShaderStage);
+   end;
+  finally
+   FreeAndNil(ShaderModule);
+  end;
+ finally
+  FreeAndNil(PipelineLayout);
+ end;
 end;
 
 // The pipelines with the layout of the passes of the volume (see CreateStrokePasses), each made and freed again
@@ -6400,6 +6745,9 @@ begin
   finally
    FreeAndNil(DescriptorSetLayout);
   end;
+  // The passes with layouts of their own (see TpvScene3DPlanet.TVolumeRender.CreateBorderPass and CreateCutListsPass)
+  WarmUpOwnLayout(fBorderStream,SizeOf(TpvScene3DPlanet.TVolumeRender.TBorderPushConstants));
+  WarmUpOwnLayout(fCutListsStream,SizeOf(TpvScene3DPlanet.TVolumeRender.TCutListsPushConstants));
  except
   on e:Exception do begin
    pvApplication.Log(LOG_ERROR,'TVolumePipelineWarmUp.Execute',e.Message);
@@ -8386,7 +8734,9 @@ begin
 
     fVisualMeshVertexBuffers[1]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                         (fPlanet.fTileMapResolution*fPlanet.fTileMapResolution*fPlanet.fVisualTileResolution*fPlanet.fVisualTileResolution)*SizeOf(TpvScene3DPlanet.TMeshVertex),
-                                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags,
+                                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                                        TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags or
+                                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
                                                         fPlanet.fGlobalBufferSharingMode,
                                                         fPlanet.fGlobalBufferQueueFamilyIndices,
                                                         0,
@@ -20418,6 +20768,17 @@ begin
  fOldMeshletPoolBuffer:=nil;
  fOldMeshletControlBuffer:=nil;
  fOldMeshletCapacity:=0;
+ fMeshletLiveBuffer:=nil;
+ fMeshletRetiredBuffer:=nil;
+ fOldMeshletLiveBuffer:=nil;
+ fOldMeshletRetiredBuffer:=nil;
+ fOldMeshletPoolFreeNumber:=0;
+ fReleaseShaderModule:=nil;
+ fReleaseShaderStage:=nil;
+ fReleasePipeline:=nil;
+ fMeshChunkBlocks:=0;
+ fSnapshotSlot:=-1;
+ fLastBatchOverflow:=0;
  fLastBatchBlockKeys:=nil;
  fCountLastBatchBlockKeys:=0;
  fPendingMeshBlockKeys:=nil;
@@ -20435,12 +20796,32 @@ begin
   FreeAndNil(fCellShaderStages[Index]);
   FreeAndNil(fCellShaderModules[Index]);
  end;
+ FreeAndNil(fReleasePipeline);
+ FreeAndNil(fReleaseShaderStage);
+ FreeAndNil(fReleaseShaderModule);
  FreeAndNil(fCellBlocksBuffer);
  FreeAndNil(fMeshletStatusBuffer);
  FreeAndNil(fOldMeshletControlBuffer);
- FreeAndNil(fOldMeshletPoolBuffer);
+ FreeAndNil(fOldMeshletLiveBuffer);
+ FreeAndNil(fOldMeshletRetiredBuffer);
  FreeAndNil(fMeshletControlBuffer);
- FreeAndNil(fMeshletPoolBuffer);
+ FreeAndNil(fMeshletLiveBuffer);
+ FreeAndNil(fMeshletRetiredBuffer);
+ // The pools frames may still draw go to the render data, which is cleared with the next frame and frees them once no
+ // frame reads them any more; a snapshot not yet handed on is dropped
+ if fSnapshotSlot>=0 then begin
+  fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
+  fSnapshotSlot:=-1;
+ end;
+ if assigned(fOldMeshletPoolBuffer) then begin
+  fPlanet.fVolumeRender.RetireBuffer(fOldMeshletPoolBuffer,0);
+  fOldMeshletPoolBuffer:=nil;
+ end;
+ if assigned(fMeshletPoolBuffer) then begin
+  fPlanet.fVolumeRender.RetireBuffer(fMeshletPoolBuffer,0);
+  fMeshletPoolBuffer:=nil;
+ end;
+ fPlanet.fVolumeRender.RequestClear;
  for Index:=0 to length(fBlockTableBuffers)-1 do begin
   FreeAndNil(fBlockTableBuffers[Index]);
  end;
@@ -21158,11 +21539,21 @@ begin
   if aCapacity=fMeshletCapacity then begin
    exit;
   end;
-  FreeAndNil(fOldMeshletPoolBuffer);
+  // An old pool still waiting for its batch goes to the render data at once (frames may draw it until a snapshot of
+  // the newest pool is safe), the rest of it is no longer needed
+  if assigned(fOldMeshletPoolBuffer) then begin
+   fPlanet.fVolumeRender.RetireBuffer(fOldMeshletPoolBuffer,fPlanet.fVolumeRender.NextNumber);
+   fOldMeshletPoolBuffer:=nil;
+  end;
   FreeAndNil(fOldMeshletControlBuffer);
+  FreeAndNil(fOldMeshletLiveBuffer);
+  FreeAndNil(fOldMeshletRetiredBuffer);
   fOldMeshletPoolBuffer:=fMeshletPoolBuffer;
   fOldMeshletControlBuffer:=fMeshletControlBuffer;
+  fOldMeshletLiveBuffer:=fMeshletLiveBuffer;
+  fOldMeshletRetiredBuffer:=fMeshletRetiredBuffer;
   fOldMeshletCapacity:=fMeshletCapacity;
+  fOldMeshletPoolFreeNumber:=fPlanet.fVolumeRender.NextNumber;
  end else begin
   fOldMeshletCapacity:=0;
   fMeshletControlCleared:=false;
@@ -21172,6 +21563,12 @@ begin
                                         'TpvScene3DPlanet.TVolumeUpdate.fMeshletPoolBuffer');
  fMeshletControlBuffer:=CreateDeviceBuffer((MeshletControlWords+TVkDeviceSize(fMeshletCapacity))*SizeOf(TpvUInt32),
                                            'TpvScene3DPlanet.TVolumeUpdate.fMeshletControlBuffer');
+ fMeshletLiveBuffer:=CreateDeviceBuffer(MeshletLiveBytes(fMeshletCapacity),
+                                        'TpvScene3DPlanet.TVolumeUpdate.fMeshletLiveBuffer');
+ fMeshletRetiredBuffer:=CreateDeviceBuffer((MeshletRetiredHeaderWords+(TVkDeviceSize(fMeshletCapacity)*MeshletRetiredEntryWords))*SizeOf(TpvUInt32),
+                                           'TpvScene3DPlanet.TVolumeUpdate.fMeshletRetiredBuffer');
+ fMeshInfo.MeshletLive:=fMeshletLiveBuffer.DeviceAddress;
+ fMeshInfo.MeshletRetired:=fMeshletRetiredBuffer.DeviceAddress;
  if not assigned(fMeshletStatusBuffer) then begin
   fMeshletStatusBuffer:=CreateHostBuffer(MeshletControlWords*SizeOf(TpvUInt32),
                                          TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
@@ -21183,6 +21580,12 @@ begin
  fMeshInfoChanged:=true;
 end;
 
+// The bytes of the bits of the live meshlets of a pool of a capacity (at least one word)
+class function TpvScene3DPlanet.TVolumeUpdate.MeshletLiveBytes(const aCapacity:TpvUInt32):TVkDeviceSize;
+begin
+ result:=TVkDeviceSize(Max(1,(TpvInt64(aCapacity)+31) shr 5))*SizeOf(TpvUInt32);
+end;
+
 // The counts of the pool as the last batch copied them back (the batch is finished when this is called, no waiting)
 procedure TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus;
 type TStatusWords=array[0..MeshletControlWords-1] of TpvUInt32;
@@ -21190,6 +21593,7 @@ type TStatusWords=array[0..MeshletControlWords-1] of TpvUInt32;
 var MappedPointer:Pointer;
     Words:PStatusWords;
 begin
+ fLastBatchOverflow:=0;
  if (not fMeshletStatusCopied) or (not assigned(fMeshletStatusBuffer)) then begin
   exit;
  end;
@@ -21203,6 +21607,8 @@ begin
    fMeshletStatus.HighWater:=Words^[MeshletControlHighWater];
    fMeshletStatus.CountFree:=Words^[MeshletControlFree];
    fMeshletStatus.CountLive:=Words^[MeshletControlLive];
+   fMeshletStatus.CountRetired:=Words^[MeshletControlRetired];
+   fLastBatchOverflow:=Words^[MeshletControlOverflow];
    fMeshletStatus.Overflow:=fMeshletStatus.Overflow or Words^[MeshletControlOverflow];
    if (Words^[MeshletControlOverflow] and MeshletOverflowPool)<>0 then begin
     inc(fMeshletStatus.PoolOverflows);
@@ -21256,6 +21662,28 @@ begin
                                    0,1,@MemoryBarrier,0,nil,0,nil);
 end;
 
+// Records copies of the live meshlets and the retired chains for the self test
+function TpvScene3DPlanet.TVolumeUpdate.DownloadMeshletLife(const aCommandBuffer:TpvVulkanCommandBuffer;const aLive,aRetired:TpvVulkanBuffer):Boolean;
+var BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ result:=assigned(fMeshletLiveBuffer) and assigned(fMeshletRetiredBuffer) and fMeshletControlCleared;
+ if not result then begin
+  exit;
+ end;
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=Min(fMeshletLiveBuffer.Size,aLive.Size);
+ aCommandBuffer.CmdCopyBuffer(fMeshletLiveBuffer.Handle,aLive.Handle,1,@BufferCopy);
+ BufferCopy.size:=Min(fMeshletRetiredBuffer.Size,aRetired.Size);
+ aCommandBuffer.CmdCopyBuffer(fMeshletRetiredBuffer.Handle,aRetired.Handle,1,@BufferCopy);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+end;
+
 // The blocks listed for the batch, each once and sorted, staged for the cell pass, with the work buffer as large as
 // they need; each column of blocks lists the corners of its columns for the square pass before it (once for all
 // blocks above each other), so that the cell pass knows the states of every square it meets (those of the block and
@@ -21267,14 +21695,15 @@ var Index,CountColumnKeys:TpvSizeInt;
     Capacity:TpvUInt32;
 begin
  // Where the last batch ran out of meshlets, its blocks (which kept their previous meshlets) pending again for a pool
- // twice as large; a pool more than three quarters full grows before it runs out
+ // twice as large; a pool more than three quarters full (live and retired meshlets) grows before it runs out
  if assigned(fMeshletPoolBuffer) and fMeshletStatus.Valid then begin
   if (fMeshletStatus.Overflow and MeshletOverflowPool)<>0 then begin
    fRequestedMeshletCapacity:=Max(fRequestedMeshletCapacity,fMeshletCapacity*2);
    for Index:=0 to fCountLastBatchBlockKeys-1 do begin
     AddPendingMeshBlock(fLastBatchBlockKeys[Index]);
    end;
-  end else if (fRequestedMeshletCapacity=0) and (fMeshletStatus.CountLive>((fMeshletCapacity div 4)*3)) then begin
+  end else if (fRequestedMeshletCapacity=0) and
+              ((TpvInt64(fMeshletStatus.CountLive)+TpvInt64(fMeshletStatus.CountRetired))>((fMeshletCapacity div 4)*3)) then begin
    fRequestedMeshletCapacity:=fMeshletCapacity*2;
   end;
   fMeshletStatus.Overflow:=0;
@@ -21331,9 +21760,15 @@ begin
   AddCornersOfColumns(BlockX*Columns,BlockY*Columns,Columns);
  end;
  fMeshBlockListOffset:=Stage(fMeshBlockKeys[0],fCountMeshBlockKeys*SizeOf(TpvUInt32));
- GrowDeviceBuffer(fCellBlocksBuffer,
-                  TVkDeviceSize(fCountMeshBlockKeys)*TVkDeviceSize(CellBlockBytes),
-                  'TpvScene3DPlanet.TVolumeUpdate.fCellBlocksBuffer');
+ if (fMeshChunkBlocks>0) and (fMeshChunkBlocks<fCountMeshBlockKeys) then begin
+  GrowDeviceBuffer(fCellBlocksBuffer,
+                   TVkDeviceSize(fMeshChunkBlocks)*TVkDeviceSize(CellBlockBytes),
+                   'TpvScene3DPlanet.TVolumeUpdate.fCellBlocksBuffer');
+ end else begin
+  GrowDeviceBuffer(fCellBlocksBuffer,
+                   TVkDeviceSize(fCountMeshBlockKeys)*TVkDeviceSize(CellBlockBytes),
+                   'TpvScene3DPlanet.TVolumeUpdate.fCellBlocksBuffer');
+ end;
 end;
 
 // Records the cell pass over the listed blocks, after the square pass, with the barrier what comes after it needs
@@ -21359,7 +21794,7 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,                             
                                     1);                                               // blocks: the block
 var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
-    Pass:TpvSizeInt;
+    Pass,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
     BufferCopy:TVkBufferCopy;
 begin
  if fCountMeshBlockKeys=0 then begin
@@ -21383,6 +21818,17 @@ begin
   aCommandBuffer.CmdCopyBuffer(fOldMeshletPoolBuffer.Handle,fMeshletPoolBuffer.Handle,1,@BufferCopy);
   BufferCopy.size:=(MeshletControlWords+TVkDeviceSize(Min(fOldMeshletCapacity,fMeshletCapacity)))*SizeOf(TpvUInt32);
   aCommandBuffer.CmdCopyBuffer(fOldMeshletControlBuffer.Handle,fMeshletControlBuffer.Handle,1,@BufferCopy);
+  // The live meshlets and the retired chains as well (the new buffers are cleared first where they are larger)
+  aCommandBuffer.CmdFillBuffer(fMeshletLiveBuffer.Handle,0,VK_WHOLE_SIZE,0);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  BufferCopy.size:=Min(fOldMeshletLiveBuffer.Size,fMeshletLiveBuffer.Size);
+  aCommandBuffer.CmdCopyBuffer(fOldMeshletLiveBuffer.Handle,fMeshletLiveBuffer.Handle,1,@BufferCopy);
+  BufferCopy.size:=Min(fOldMeshletRetiredBuffer.Size,fMeshletRetiredBuffer.Size);
+  aCommandBuffer.CmdCopyBuffer(fOldMeshletRetiredBuffer.Handle,fMeshletRetiredBuffer.Handle,1,@BufferCopy);
   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                          TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
@@ -21394,6 +21840,8 @@ begin
   aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,0,MeshletControlWords*SizeOf(TpvUInt32),0);
   aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlCapacity*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
                                fMeshletCapacity);
+  aCommandBuffer.CmdFillBuffer(fMeshletLiveBuffer.Handle,0,VK_WHOLE_SIZE,0);
+  aCommandBuffer.CmdFillBuffer(fMeshletRetiredBuffer.Handle,0,MeshletRetiredHeaderWords*SizeOf(TpvUInt32),0);
   fMeshletControlCleared:=true;
  end;
 
@@ -21407,39 +21855,60 @@ begin
                                    0,1,@MemoryBarrier,0,nil,0,nil);
  aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
                                       0,1,@fStrokeDescriptorSet.Handle,0,nil);
+ // The retired meshlets no frame can draw any more back to the pool, before the passes hand out new ones
+ RecordRelease(aCommandBuffer);
+
  FillChar(PushConstants,SizeOf(TCellsPushConstants),#0);
  PushConstants.Info:=fInfoBuffer.DeviceAddress;
  PushConstants.MeshInfo:=fMeshInfoBuffer.DeviceAddress;
- PushConstants.BlockList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fMeshBlockListOffset);
  PushConstants.CellBlocks:=fCellBlocksBuffer.DeviceAddress;
- PushConstants.CountBlocks:=fCountMeshBlockKeys;
+ // The old meshlets the batch retires are in no snapshot from the one it takes on (or else the next one taken)
+ if fSnapshotSlot>=0 then begin
+  PushConstants.RetireNumber:=TpvUInt32(fPlanet.fVolumeRender.Snapshot(fSnapshotSlot)^.Number and $ffffffff);
+ end else begin
+  PushConstants.RetireNumber:=TpvUInt32(fPlanet.fVolumeRender.NextNumber and $ffffffff);
+ end;
  if fKeepCellSolutions then begin
   PushConstants.Flags:=CellFlagKeepSolutions;
  end;
- // The passes, one workgroup per block each, within the limit of a dispatch (the shader strides over the rest), each
- // finished before the next, each measured where asked for
+ // The blocks in chunks one after the other in the same work buffer, and per chunk the passes, one workgroup per
+ // block each, within the limit of a dispatch (the shader strides over the rest), each finished before the next, each
+ // measured where asked for
+ if (fMeshChunkBlocks>0) and (fMeshChunkBlocks<fCountMeshBlockKeys) then begin
+  ChunkBlocks:=fMeshChunkBlocks;
+ end else begin
+  ChunkBlocks:=fCountMeshBlockKeys;
+ end;
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
- for Pass:=0 to CountCellPasses-1 do begin
-  if fSquareTimerQueryStarted then begin
-   fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeCells'+IntToStr(Pass));
+ FirstBlock:=0;
+ while FirstBlock<fCountMeshBlockKeys do begin
+  CountChunkBlocks:=Min(ChunkBlocks,fCountMeshBlockKeys-FirstBlock);
+  PushConstants.BlockList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fMeshBlockListOffset)+
+                           (TVkDeviceAddress(FirstBlock)*SizeOf(TpvUInt32));
+  PushConstants.CountBlocks:=CountChunkBlocks;
+  for Pass:=0 to CountCellPasses-1 do begin
+   if fSquareTimerQueryStarted then begin
+    fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeCells'+IntToStr(Pass));
+   end;
+   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fCellPipelines[Pass].Handle);
+   aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TCellsPushConstants),@PushConstants);
+   aCommandBuffer.CmdDispatch(Max(1,Min(TpvInt64(CountChunkBlocks),
+                                        TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]))),
+                              (CellPassItems[Pass]+(CellPassItemsPerChunk-1)) div CellPassItemsPerChunk,
+                              1);
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                     0,1,@MemoryBarrier,0,nil,0,nil);
+   if fSquareTimerQueryStarted then begin
+    fSquareTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
+   end;
   end;
-  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fCellPipelines[Pass].Handle);
-  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
-                                  0,SizeOf(TCellsPushConstants),@PushConstants);
-  aCommandBuffer.CmdDispatch(Max(1,Min(TpvInt64(fCountMeshBlockKeys),
-                                       TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]))),
-                             (CellPassItems[Pass]+(CellPassItemsPerChunk-1)) div CellPassItemsPerChunk,
-                             1);
-  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
-                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                    0,1,@MemoryBarrier,0,nil,0,nil);
-  if fSquareTimerQueryStarted then begin
-   fSquareTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
-  end;
+  inc(FirstBlock,CountChunkBlocks);
  end;
 
  // The counts of the pool copied back for the CPU to read after the batch without waiting (see ReadMeshletStatus),
@@ -21466,8 +21935,125 @@ begin
                                    0,1,@MemoryBarrier,0,nil,0,nil);
  fMeshletStatusCopied:=true;
 
+ // The snapshot of the render data, where the batch takes one
+ RecordSnapshot(aCommandBuffer);
+
  fCountMeshBlockKeys:=0;
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+end;
+
+// Records the release pass: the retired chains whose number the safe number has reached back to the pool, with the
+// barrier the passes after it need
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordRelease(const aCommandBuffer:TpvVulkanCommandBuffer);
+var PushConstants:TReleasePushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ if not (assigned(fMeshletRetiredBuffer) and assigned(fReleasePipeline)) then begin
+  exit;
+ end;
+ FillChar(PushConstants,SizeOf(TReleasePushConstants),#0);
+ PushConstants.Info:=fInfoBuffer.DeviceAddress;
+ PushConstants.MeshInfo:=fMeshInfoBuffer.DeviceAddress;
+ PushConstants.SafeNumber:=TpvUInt32(fPlanet.fVolumeRender.SafeNumber and $ffffffff);
+ aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fReleasePipeline.Handle);
+ aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                 0,SizeOf(TReleasePushConstants),@PushConstants);
+ aCommandBuffer.CmdDispatch(1,1,1);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+end;
+
+// Records the snapshot of the render data into the slot the batch writes, where it takes one: the cut mask, the cut
+// counts of the tiles and the live meshlets as they are at the end of the batch
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordSnapshot(const aCommandBuffer:TpvVulkanCommandBuffer);
+var Snapshot:TVolumeRender.PSnapshot;
+    BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ if fSnapshotSlot<0 then begin
+  exit;
+ end;
+ Snapshot:=fPlanet.fVolumeRender.Snapshot(fSnapshotSlot);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=Snapshot^.CutMaskSize;
+ aCommandBuffer.CmdCopyBuffer(fCutMaskBuffer.Handle,Snapshot^.CutMask.Handle,1,@BufferCopy);
+ BufferCopy.size:=Snapshot^.TileCutCountsSize;
+ aCommandBuffer.CmdCopyBuffer(fTileCutCountsBuffer.Handle,Snapshot^.TileCutCounts.Handle,1,@BufferCopy);
+ BufferCopy.size:=Snapshot^.LiveSize;
+ aCommandBuffer.CmdCopyBuffer(fMeshletLiveBuffer.Handle,Snapshot^.Live.Handle,1,@BufferCopy);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+end;
+
+// The most tiles that can be cut (see the declaration)
+function TpvScene3DPlanet.TVolumeUpdate.CutSlotBound:TpvUInt32;
+var TileIndex,TileMapResolution:TpvSizeInt;
+begin
+ result:=0;
+ TileMapResolution:=fPlanet.fTileMapResolution;
+ for TileIndex:=0 to length(fTileSquareSlots)-1 do begin
+  if fTileSquareSlots[TileIndex]>=0 then begin
+   inc(result);
+   if (TileIndex mod TileMapResolution)=(TileMapResolution-1) then begin
+    inc(result,4);
+   end else if (TileIndex mod TileMapResolution)=(TileMapResolution-2) then begin
+    inc(result);
+   end;
+   if (TileIndex div TileMapResolution)=(TileMapResolution-1) then begin
+    inc(result,4);
+   end else if (TileIndex div TileMapResolution)=(TileMapResolution-2) then begin
+    inc(result);
+   end;
+  end;
+ end;
+ result:=Min(result,TpvUInt32(TileMapResolution*TileMapResolution));
+end;
+
+// The pending blocks sorted and each once; their count
+function TpvScene3DPlanet.TVolumeUpdate.CountUniquePendingMeshBlocks:TpvSizeInt;
+begin
+ fCountPendingMeshBlockKeys:=SortUniqueKeys(fPendingMeshBlockKeys,fCountPendingMeshBlockKeys);
+ result:=fCountPendingMeshBlockKeys;
+end;
+
+// A snapshot of the render data at the end of the batch, into a free slot of the render data with buffers as large as
+// the update side has them now (after PrepareBatch, which sizes the pool)
+function TpvScene3DPlanet.TVolumeUpdate.TakeSnapshot:Boolean;
+begin
+ result:=false;
+ if (fCountMeshBlockKeys=0) or (not assigned(fMeshletLiveBuffer)) or (not assigned(fCutMaskBuffer)) or
+    (not assigned(fTileCutCountsBuffer)) then begin
+  exit;
+ end;
+ fSnapshotSlot:=fPlanet.fVolumeRender.AcquireSnapshot(fCutMaskBuffer.Size,
+                                                      fTileCutCountsBuffer.Size,
+                                                      fMeshletLiveBuffer.Size,
+                                                      fMeshInfo.FineResolution,
+                                                      fMeshInfo.Step,
+                                                      CutSlotBound,
+                                                      fMeshletPoolBuffer,
+                                                      fMeshletCapacity);
+ result:=fSnapshotSlot>=0;
 end;
 
 // Records a copy of the cell tables of the first blocks of the last cell pass into the given buffer (for the self
@@ -21554,7 +22140,7 @@ begin
  fSquareTimerQueryStarted:=false;
  if fGPUTimingEnabled then begin
   if not assigned(fSquareTimerQuery) then begin
-   fSquareTimerQuery:=TpvTimerQuery.Create(fVulkanDevice,CountGPUTimingSections);
+   fSquareTimerQuery:=TpvTimerQuery.Create(fVulkanDevice,FirstCellTimingSection+(CountCellPasses*MaximumMeshChunks));
   end;
   fSquareTimerQuery.Reset;
   if fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeSquaresClears')>=0 then begin
@@ -21677,6 +22263,22 @@ begin
                                                   fStrokePipelineLayout,
                                                   nil,
                                                   0);
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeReleaseShaderName);
+ try
+  fReleaseShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fReleaseShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fReleaseShaderModule');
+ fReleaseShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fReleaseShaderModule,'main');
+ fReleasePipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                   pvApplication.VulkanPipelineCache,
+                                                   TVkPipelineCreateFlags(0),
+                                                   fReleaseShaderStage,
+                                                   fStrokePipelineLayout,
+                                                   nil,
+                                                   0);
  for Pass:=0 to CountCellPasses-1 do begin
   Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeCellShaderNames[Pass]);
   try
@@ -22810,17 +23412,23 @@ var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
     SampleIndex:TpvInt32;
     BeforeSample,AfterSample:TpvScene3DPlanetVolumeData.TSample;
     Duration:TpvDouble;
-    Section:TpvSizeInt;
+    Section,ResultIndex:TpvSizeInt;
 begin
  // The GPU time of the square pass of the batch, where measured
  if fSquareTimerQueryStarted then begin
   fSquareTimerQueryStarted:=false;
   if fSquareTimerQuery.Update and (fSquareTimerQuery.Results.Count>=CountGPUTimingSections) then begin
+   // The cell passes of every chunk measured one after the other, each added to the section of its pass
    Duration:=0.0;
-   for Section:=0 to CountGPUTimingSections-1 do begin
-    if fSquareTimerQuery.Results[Section].Valid then begin
-     fGPUTimingSections[Section]:=fGPUTimingSections[Section]+fSquareTimerQuery.Results[Section].Duration;
-     Duration:=Duration+fSquareTimerQuery.Results[Section].Duration;
+   for ResultIndex:=0 to fSquareTimerQuery.Results.Count-1 do begin
+    if ResultIndex<FirstCellTimingSection then begin
+     Section:=ResultIndex;
+    end else begin
+     Section:=FirstCellTimingSection+((ResultIndex-FirstCellTimingSection) mod CountCellPasses);
+    end;
+    if fSquareTimerQuery.Results[ResultIndex].Valid then begin
+     fGPUTimingSections[Section]:=fGPUTimingSections[Section]+fSquareTimerQuery.Results[ResultIndex].Duration;
+     Duration:=Duration+fSquareTimerQuery.Results[ResultIndex].Duration;
     end;
    end;
    inc(fGPUTimingBatches);
@@ -22832,11 +23440,29 @@ begin
   end;
  end;
 
- // The counts of the pool of meshlets the batch copied back, and the old pool it copied from freed
+ // The counts of the pool of meshlets the batch copied back; the old pool it copied from goes to the render data
+ // (frames may still draw it until a snapshot of the new one is safe), the rest of the old one is freed
  ReadMeshletStatus;
- FreeAndNil(fOldMeshletPoolBuffer);
+ if assigned(fOldMeshletPoolBuffer) then begin
+  fPlanet.fVolumeRender.RetireBuffer(fOldMeshletPoolBuffer,fOldMeshletPoolFreeNumber);
+  fOldMeshletPoolBuffer:=nil;
+ end;
  FreeAndNil(fOldMeshletControlBuffer);
+ FreeAndNil(fOldMeshletLiveBuffer);
+ FreeAndNil(fOldMeshletRetiredBuffer);
  fOldMeshletCapacity:=0;
+
+ // The snapshot of the batch ready to be published, or dropped where the batch ran out of meshlets (its blocks then
+ // kept their previous meshes and are meshed again with a larger pool; a block whose cell table overflowed keeps its
+ // previous mesh for good, which meshing it again would not change)
+ if fSnapshotSlot>=0 then begin
+  if (fLastBatchOverflow and MeshletOverflowPool)<>0 then begin
+   fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
+  end else begin
+   fPlanet.fVolumeRender.SetSnapshotReady(fSnapshotSlot);
+  end;
+  fSnapshotSlot:=-1;
+ end;
 
  if (fCountJournalPages>0) and assigned(fJournalBuffer) and assigned(fReadbackBuffer) then begin
   JournalPointer:=fJournalBuffer.Memory.MapMemory;
@@ -22949,6 +23575,800 @@ begin
   fReadbackBuffer.Memory.UnmapMemory;
  end;
  fCountReadbackKeys:=0;
+end;
+
+{ TpvScene3DPlanet.TVolumeRender }
+
+constructor TpvScene3DPlanet.TVolumeRender.Create(const aPlanet:TpvScene3DPlanet);
+begin
+ inherited Create;
+ fPlanet:=aPlanet;
+ fVulkanDevice:=nil;
+ fLock:=TPasMPCriticalSection.Create;
+ FillChar(fSnapshots,SizeOf(TSnapshots),#0);
+ fNextNumber:=1;
+ fFrameCounter:=0;
+ fSafeNumber:=0;
+ FillChar(fPublications,SizeOf(TPublications),#0);
+ fCountPublications:=0;
+ fPublishedNumber:=0;
+ fCutMask:=nil;
+ fTileCutCounts:=nil;
+ fLive:=nil;
+ fPool:=nil;
+ fCapacity:=0;
+ fCutResolution:=0;
+ fCutStep:=1;
+ fClearRequested:=false;
+ fGarbage:=nil;
+ fCountGarbage:=0;
+ fBorderShaderModule:=nil;
+ fBorderShaderStage:=nil;
+ fBorderPipelineLayout:=nil;
+ fBorderPipeline:=nil;
+ fCutListsShaderModule:=nil;
+ fCutListsShaderStage:=nil;
+ fCutListsPipelineLayout:=nil;
+ fCutListsPipeline:=nil;
+ fCutIndices:=nil;
+ fCutGroups:=nil;
+ fTileCommands:=nil;
+ fTileGroups:=nil;
+ fCountCutSlots:=0;
+end;
+
+// Everything frees at once (the planet is given up, nothing of the GPU uses it any more); the pools retired here are
+// the last references to them
+destructor TpvScene3DPlanet.TVolumeRender.Destroy;
+var Index:TpvSizeInt;
+begin
+ FreeAndNil(fBorderPipeline);
+ FreeAndNil(fBorderPipelineLayout);
+ FreeAndNil(fBorderShaderStage);
+ FreeAndNil(fBorderShaderModule);
+ FreeAndNil(fCutListsPipeline);
+ FreeAndNil(fCutListsPipelineLayout);
+ FreeAndNil(fCutListsShaderStage);
+ FreeAndNil(fCutListsShaderModule);
+ FreeAndNil(fCutIndices);
+ FreeAndNil(fCutGroups);
+ FreeAndNil(fTileCommands);
+ FreeAndNil(fTileGroups);
+ for Index:=0 to SnapshotSlots-1 do begin
+  FreeAndNil(fSnapshots[Index].CutMask);
+  FreeAndNil(fSnapshots[Index].TileCutCounts);
+  FreeAndNil(fSnapshots[Index].Live);
+ end;
+ for Index:=0 to fCountGarbage-1 do begin
+  FreeAndNil(fGarbage[Index].Buffer);
+ end;
+ fGarbage:=nil;
+ FreeAndNil(fCutMask);
+ FreeAndNil(fTileCutCounts);
+ FreeAndNil(fLive);
+ FreeAndNil(fLock);
+ inherited Destroy;
+end;
+
+// A device local storage buffer with a device address, for copies to and from
+function TpvScene3DPlanet.TVolumeRender.CreateBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;const aUsage:TVkBufferUsageFlags):TpvVulkanBuffer;
+begin
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                aSize,
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR) or
+                                aUsage,
+                                fPlanet.fGlobalBufferSharingMode,
+                                fPlanet.fGlobalBufferQueueFamilyIndices,
+                                0,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                0,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                0,
+                                0,
+                                0,
+                                0,
+                                [],
+                                0,
+                                pvAllocationGroupIDScene3DPlanetStatic,
+                                aName);
+ fVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_BUFFER,aName);
+end;
+
+// A buffer given up, freed later (see TGarbage); called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.AddGarbage(const aBuffer:TpvVulkanBuffer;const aFreeNumber,aFreeFrame:TpvUInt64);
+begin
+ if not assigned(aBuffer) then begin
+  exit;
+ end;
+ if length(fGarbage)<=fCountGarbage then begin
+  SetLength(fGarbage,(fCountGarbage*2)+16);
+ end;
+ fGarbage[fCountGarbage].Buffer:=aBuffer;
+ fGarbage[fCountGarbage].FreeNumber:=aFreeNumber;
+ fGarbage[fCountGarbage].FreeFrame:=aFreeFrame;
+ inc(fCountGarbage);
+end;
+
+// A buffer of at least a size: a smaller one replaced, freed at once where nothing uses it (aInUse false) or else
+// once the frames recorded so far are done; called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.EnsureBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;
+                                                      const aName:TpvUTF8String;const aInUse:Boolean;
+                                                      const aUsage:TVkBufferUsageFlags);
+begin
+ if assigned(aBuffer) and (aBuffer.Size>=aSize) then begin
+  exit;
+ end;
+ if assigned(aBuffer) then begin
+  if aInUse then begin
+   AddGarbage(aBuffer,0,fFrameCounter+MaxInFlightFrames+1);
+  end else begin
+   aBuffer.Free;
+  end;
+  aBuffer:=nil;
+ end;
+ aBuffer:=CreateBuffer(aSize,aName,aUsage);
+end;
+
+// The border pass: its pipeline with push constants only, against the pipeline cache (see TVolumePipelineWarmUp)
+procedure TpvScene3DPlanet.TVolumeRender.CreateBorderPass;
+var Stream:TStream;
+begin
+ if assigned(fBorderPipeline) then begin
+  exit;
+ end;
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeBorderShaderName);
+ try
+  fBorderShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fBorderShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                        'TpvScene3DPlanet.TVolumeRender.fBorderShaderModule');
+ fBorderShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fBorderShaderModule,'main');
+ fBorderPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fBorderPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TBorderPushConstants));
+ fBorderPipelineLayout.Initialize;
+ fBorderPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                  pvApplication.VulkanPipelineCache,
+                                                  TVkPipelineCreateFlags(0),
+                                                  fBorderShaderStage,
+                                                  fBorderPipelineLayout,
+                                                  nil,
+                                                  0);
+end;
+
+// The pass of the cut lists: its pipeline with push constants only, against the pipeline cache (see
+// TVolumePipelineWarmUp)
+procedure TpvScene3DPlanet.TVolumeRender.CreateCutListsPass;
+var Stream:TStream;
+begin
+ if assigned(fCutListsPipeline) then begin
+  exit;
+ end;
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeCutListsShaderName);
+ try
+  fCutListsShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fCutListsShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                        'TpvScene3DPlanet.TVolumeRender.fCutListsShaderModule');
+ fCutListsShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fCutListsShaderModule,'main');
+ fCutListsPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fCutListsPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TCutListsPushConstants));
+ fCutListsPipelineLayout.Initialize;
+ fCutListsPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                    pvApplication.VulkanPipelineCache,
+                                                    TVkPipelineCreateFlags(0),
+                                                    fCutListsShaderStage,
+                                                    fCutListsPipelineLayout,
+                                                    nil,
+                                                    0);
+end;
+
+// The indices of a slot of the cut index lists: per square of a tile two triangles, and for the first column and the
+// first row of the map one square more each
+class function TpvScene3DPlanet.TVolumeRender.CutSlotIndices(const aTileResolution:TpvInt32):TpvUInt32;
+begin
+ result:=TpvUInt32(((aTileResolution*aTileResolution)+(aTileResolution*2))*6);
+end;
+
+// Records the pass of the cut lists from the cut mask just published, with the barriers before and after it: the cut
+// index lists, the cut groups and the tile commands made anew for every tile (called with the lock held)
+procedure TpvScene3DPlanet.TVolumeRender.RecordCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCountCutSlots:TpvUInt32);
+type TTileGroupWords=array of TpvUInt32;
+var TileMapSize,TileIndex,CoarsestBase,Offset,Count:TpvSizeInt;
+    SlotIndices,CountSlots:TpvUInt32;
+    TileGroupWords:TTileGroupWords;
+    Group:TpvScene3DPlanet.PTiledMeshIndexGroup;
+    PushConstants:TCutListsPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ CreateCutListsPass;
+ TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+ SlotIndices:=CutSlotIndices(fPlanet.fVisualTileResolution);
+ CountSlots:=Max(1,aCountCutSlots);
+
+ // The buffers, as large as the slots asked for need (the old ones to the garbage, frames before may still read them)
+ EnsureBuffer(fCutIndices,TVkDeviceSize(CountSlots)*SlotIndices*SizeOf(TpvUInt32),'TpvScene3DPlanet.TVolumeRender.fCutIndices',true,
+              TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT));
+ EnsureBuffer(fCutGroups,TVkDeviceSize(TileMapSize+1)*4*SizeOf(TpvUInt32),'TpvScene3DPlanet.TVolumeRender.fCutGroups',true);
+ EnsureBuffer(fTileCommands,TVkDeviceSize(TileMapSize)*(Ord(High(TTileCommandList))+1)*5*SizeOf(TpvUInt32),
+              'TpvScene3DPlanet.TVolumeRender.fTileCommands',true,TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
+ fCountCutSlots:=CountSlots;
+
+ // The index groups of every tile at the finest and the coarsest step, once (they never change)
+ if not assigned(fTileGroups) then begin
+  fTileGroups:=CreateBuffer(TVkDeviceSize(TileMapSize)*4*SizeOf(TpvUInt32),'TpvScene3DPlanet.TVolumeRender.fTileGroups');
+  TileGroupWords:=nil;
+  SetLength(TileGroupWords,TileMapSize*4);
+  CoarsestBase:=(Max(1,fPlanet.fCountVisualMeshLODLevels)-1)*TileMapSize;
+  for TileIndex:=0 to TileMapSize-1 do begin
+   Group:=@fPlanet.fTiledVisualMeshIndexGroups.ItemArray[TileIndex];
+   TileGroupWords[(TileIndex*4)+0]:=Group^.FirstIndex;
+   TileGroupWords[(TileIndex*4)+1]:=Group^.CountIndices;
+   Group:=@fPlanet.fTiledVisualMeshIndexGroups.ItemArray[CoarsestBase+TileIndex];
+   TileGroupWords[(TileIndex*4)+2]:=Group^.FirstIndex;
+   TileGroupWords[(TileIndex*4)+3]:=Group^.CountIndices;
+  end;
+  // In parts of at most 65536 bytes, the most an update of a buffer takes
+  Offset:=0;
+  while Offset<length(TileGroupWords) do begin
+   Count:=Min(length(TileGroupWords)-Offset,65536 div SizeOf(TpvUInt32));
+   aCommandBuffer.CmdUpdateBuffer(fTileGroups.Handle,Offset*SizeOf(TpvUInt32),Count*SizeOf(TpvUInt32),@TileGroupWords[Offset]);
+   inc(Offset,Count);
+  end;
+ end;
+
+ // The header of the cut groups cleared (the slots handed out, whether they ran out), behind every frame before
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ aCommandBuffer.CmdFillBuffer(fCutGroups.Handle,0,4*SizeOf(TpvUInt32),0);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+
+ FillChar(PushConstants,SizeOf(TCutListsPushConstants),#0);
+ PushConstants.CutMask:=fCutMask.DeviceAddress;
+ PushConstants.TileCutCounts:=fTileCutCounts.DeviceAddress;
+ PushConstants.TileGroups:=fTileGroups.DeviceAddress;
+ PushConstants.CutGroups:=fCutGroups.DeviceAddress;
+ PushConstants.CutIndices:=fCutIndices.DeviceAddress;
+ PushConstants.TileCommands:=fTileCommands.DeviceAddress;
+ PushConstants.TileResolution:=fPlanet.fVisualTileResolution;
+ PushConstants.TileMapResolution:=fPlanet.fTileMapResolution;
+ PushConstants.CutResolution:=fCutResolution;
+ PushConstants.CountSlots:=CountSlots;
+ PushConstants.SlotIndices:=SlotIndices;
+ PushConstants.CutStep:=fCutStep;
+ aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fCutListsPipeline.Handle);
+ aCommandBuffer.CmdPushConstants(fCutListsPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                 0,SizeOf(TCutListsPushConstants),@PushConstants);
+ aCommandBuffer.CmdDispatch(TileMapSize,1,1);
+
+ // Before everything after, which reads them as indices, draw commands and in shaders
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+end;
+
+function TpvScene3DPlanet.TVolumeRender.GetCutLists(out aCutIndices:TpvVulkanBuffer;out aCutGroups:TVkDeviceAddress;
+                                                     out aTileCommands:TpvVulkanBuffer):Boolean;
+begin
+ fLock.Acquire;
+ try
+  result:=(fPublishedNumber<>0) and assigned(fCutIndices) and assigned(fCutGroups) and assigned(fTileCommands);
+  if result then begin
+   aCutIndices:=fCutIndices;
+   aCutGroups:=fCutGroups.DeviceAddress;
+   aTileCommands:=fTileCommands;
+  end else begin
+   aCutIndices:=nil;
+   aCutGroups:=0;
+   aTileCommands:=nil;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Whether a snapshot slot is free: one that is free, whose snapshot was passed over by a newer publication (no frame
+// reads it), or whose publication has run
+function TpvScene3DPlanet.TVolumeRender.SnapshotSlotAvailable:Boolean;
+var Index:TpvSizeInt;
+    Snapshot:PSnapshot;
+begin
+ result:=false;
+ fLock.Acquire;
+ try
+  for Index:=0 to SnapshotSlots-1 do begin
+   Snapshot:=@fSnapshots[Index];
+   case Snapshot^.State of
+    TSnapshotState.Free:begin
+     result:=true;
+    end;
+    TSnapshotState.Ready:begin
+     result:=Snapshot^.Number<fPublishedNumber;
+    end;
+    TSnapshotState.Published:begin
+     result:=(fFrameCounter>=(Snapshot^.PublishFrame+MaxInFlightFrames+1));
+    end;
+    else begin
+    end;
+   end;
+   if result then begin
+    break;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// A free snapshot slot (see SnapshotSlotAvailable) with buffers of at least the given sizes, its snapshot numbered
+function TpvScene3DPlanet.TVolumeRender.AcquireSnapshot(const aCutMaskSize,aTileCutCountsSize,aLiveSize:TVkDeviceSize;
+                                                         const aCutResolution,aCutStep,aCountCutSlots:TpvUInt32;
+                                                         const aPool:TpvVulkanBuffer;const aCapacity:TpvUInt32):TpvSizeInt;
+var Index:TpvSizeInt;
+    Snapshot:PSnapshot;
+    Usable:Boolean;
+begin
+ result:=-1;
+ fLock.Acquire;
+ try
+  for Index:=0 to SnapshotSlots-1 do begin
+   Snapshot:=@fSnapshots[Index];
+   case Snapshot^.State of
+    TSnapshotState.Free:begin
+     Usable:=true;
+    end;
+    TSnapshotState.Ready:begin
+     Usable:=Snapshot^.Number<fPublishedNumber;
+    end;
+    TSnapshotState.Published:begin
+     Usable:=(fFrameCounter>=(Snapshot^.PublishFrame+MaxInFlightFrames+1));
+    end;
+    else begin
+     Usable:=false;
+    end;
+   end;
+   if Usable then begin
+    EnsureBuffer(Snapshot^.CutMask,aCutMaskSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].CutMask',false);
+    EnsureBuffer(Snapshot^.TileCutCounts,aTileCutCountsSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].TileCutCounts',false);
+    EnsureBuffer(Snapshot^.Live,aLiveSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].Live',false);
+    Snapshot^.CutMaskSize:=aCutMaskSize;
+    Snapshot^.TileCutCountsSize:=aTileCutCountsSize;
+    Snapshot^.LiveSize:=aLiveSize;
+    Snapshot^.CutResolution:=aCutResolution;
+    Snapshot^.CutStep:=aCutStep;
+    Snapshot^.CountCutSlots:=aCountCutSlots;
+    Snapshot^.Number:=fNextNumber;
+    inc(fNextNumber);
+    Snapshot^.Pool:=aPool;
+    Snapshot^.Capacity:=aCapacity;
+    Snapshot^.State:=TSnapshotState.Written;
+    Snapshot^.PublishFrame:=0;
+    result:=Index;
+    break;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.SetSnapshotReady(const aSlot:TpvSizeInt);
+begin
+ fLock.Acquire;
+ try
+  if (aSlot>=0) and (aSlot<SnapshotSlots) and (fSnapshots[aSlot].State=TSnapshotState.Written) then begin
+   fSnapshots[aSlot].State:=TSnapshotState.Ready;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.DropSnapshot(const aSlot:TpvSizeInt);
+begin
+ fLock.Acquire;
+ try
+  if (aSlot>=0) and (aSlot<SnapshotSlots) and (fSnapshots[aSlot].State in [TSnapshotState.Written,TSnapshotState.Ready]) then begin
+   fSnapshots[aSlot].State:=TSnapshotState.Free;
+   fSnapshots[aSlot].Pool:=nil;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// A slot, whose buffers stay as they are while it is written (only AcquireSnapshot changes them, for a slot nothing
+// uses)
+function TpvScene3DPlanet.TVolumeRender.Snapshot(const aSlot:TpvSizeInt):PSnapshot;
+begin
+ result:=@fSnapshots[aSlot];
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.RetireBuffer(const aBuffer:TpvVulkanBuffer;const aFreeNumber:TpvUInt64);
+begin
+ fLock.Acquire;
+ try
+  AddGarbage(aBuffer,aFreeNumber,0);
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.RetireFrameBuffer(const aBuffer:TpvVulkanBuffer);
+begin
+ fLock.Acquire;
+ try
+  AddGarbage(aBuffer,0,fFrameCounter+MaxInFlightFrames+1);
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.RequestClear;
+begin
+ fLock.Acquire;
+ try
+  fClearRequested:=true;
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.NextNumber:TpvUInt64;
+begin
+ fLock.Acquire;
+ try
+  result:=fNextNumber;
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.SafeNumber:TpvUInt64;
+begin
+ fLock.Acquire;
+ try
+  result:=fSafeNumber;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Once per frame, on the universal queue before the frame draws (the command buffer of the frame's preparation, see
+// TpvScene3D.ProcessFrame): a frame recorded MaxInFlightFrames+1 frames ago is done, and with it every publication
+// recorded then or before (its frames before it as well, which are ahead of it on the same queue)
+procedure TpvScene3DPlanet.TVolumeRender.RecordFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aSurfaceVertices:TVkDeviceAddress);
+var Index,NewestIndex,CountKept:TpvSizeInt;
+    Snapshot:PSnapshot;
+    BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+    BorderPushConstants:TBorderPushConstants;
+begin
+ fLock.Acquire;
+ try
+
+  inc(fFrameCounter);
+
+  // The safe number: the newest publication that has run
+  while (fCountPublications>0) and (fFrameCounter>=(fPublications[0].Frame+MaxInFlightFrames+1)) do begin
+   fSafeNumber:=fPublications[0].Number;
+   for Index:=1 to fCountPublications-1 do begin
+    fPublications[Index-1]:=fPublications[Index];
+   end;
+   dec(fCountPublications);
+  end;
+
+  // The render data cleared where the update side was given up: its buffers, and those that waited for it, freed once
+  // the frames recorded so far are done; the snapshots not yet published dropped
+  if fClearRequested then begin
+   fClearRequested:=false;
+   AddGarbage(fCutMask,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(fTileCutCounts,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(fLive,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(fCutIndices,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(fCutGroups,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(fTileCommands,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(fTileGroups,0,fFrameCounter+MaxInFlightFrames+1);
+   fCutMask:=nil;
+   fTileCutCounts:=nil;
+   fLive:=nil;
+   fCutIndices:=nil;
+   fCutGroups:=nil;
+   fTileCommands:=nil;
+   fTileGroups:=nil;
+   fCountCutSlots:=0;
+   fPool:=nil;
+   fCapacity:=0;
+   fCutResolution:=0;
+   fCutStep:=1;
+   fPublishedNumber:=0;
+   for Index:=0 to fCountGarbage-1 do begin
+    if (fGarbage[Index].FreeNumber=0) and (fGarbage[Index].FreeFrame=0) then begin
+     fGarbage[Index].FreeFrame:=fFrameCounter+MaxInFlightFrames+1;
+    end;
+   end;
+   for Index:=0 to SnapshotSlots-1 do begin
+    if fSnapshots[Index].State=TSnapshotState.Ready then begin
+     fSnapshots[Index].State:=TSnapshotState.Free;
+     fSnapshots[Index].Pool:=nil;
+    end;
+   end;
+  end;
+
+  // The buffers no frame reads any more freed
+  CountKept:=0;
+  for Index:=0 to fCountGarbage-1 do begin
+   if ((fGarbage[Index].FreeNumber<>0) and (fSafeNumber>=fGarbage[Index].FreeNumber)) or
+      ((fGarbage[Index].FreeFrame<>0) and (fFrameCounter>=fGarbage[Index].FreeFrame)) then begin
+    FreeAndNil(fGarbage[Index].Buffer);
+   end else begin
+    fGarbage[CountKept]:=fGarbage[Index];
+    inc(CountKept);
+   end;
+  end;
+  fCountGarbage:=CountKept;
+
+  // The newest ready snapshot published; older ready ones are passed over
+  NewestIndex:=-1;
+  for Index:=0 to SnapshotSlots-1 do begin
+   if (fSnapshots[Index].State=TSnapshotState.Ready) and
+      ((NewestIndex<0) or (fSnapshots[Index].Number>fSnapshots[NewestIndex].Number)) then begin
+    NewestIndex:=Index;
+   end;
+  end;
+  if NewestIndex>=0 then begin
+   Snapshot:=@fSnapshots[NewestIndex];
+   fVulkanDevice:=fPlanet.fVulkanDevice;
+   fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumePublish',[0.25,0.5,0.75,1.0]);
+   EnsureBuffer(fCutMask,Snapshot^.CutMaskSize,'TpvScene3DPlanet.TVolumeRender.fCutMask',true);
+   EnsureBuffer(fTileCutCounts,Snapshot^.TileCutCountsSize,'TpvScene3DPlanet.TVolumeRender.fTileCutCounts',true);
+   EnsureBuffer(fLive,Snapshot^.LiveSize,'TpvScene3DPlanet.TVolumeRender.fLive',true);
+   // Behind every frame before, which may still read the render data
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                     0,1,@MemoryBarrier,0,nil,0,nil);
+   BufferCopy.srcOffset:=0;
+   BufferCopy.dstOffset:=0;
+   BufferCopy.size:=Snapshot^.CutMaskSize;
+   aCommandBuffer.CmdCopyBuffer(Snapshot^.CutMask.Handle,fCutMask.Handle,1,@BufferCopy);
+   BufferCopy.size:=Snapshot^.TileCutCountsSize;
+   aCommandBuffer.CmdCopyBuffer(Snapshot^.TileCutCounts.Handle,fTileCutCounts.Handle,1,@BufferCopy);
+   BufferCopy.size:=Snapshot^.LiveSize;
+   aCommandBuffer.CmdCopyBuffer(Snapshot^.Live.Handle,fLive.Handle,1,@BufferCopy);
+   if fLive.Size>Snapshot^.LiveSize then begin
+    aCommandBuffer.CmdFillBuffer(fLive.Handle,Snapshot^.LiveSize,fLive.Size-Snapshot^.LiveSize,0);
+   end;
+   // Before everything after, which reads it
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                     0,1,@MemoryBarrier,0,nil,0,nil);
+   // The cut lists of the vertex path from the cut mask just published
+   fCutResolution:=Snapshot^.CutResolution;
+   fCutStep:=Snapshot^.CutStep;
+   RecordCutLists(aCommandBuffer,Snapshot^.CountCutSlots);
+   fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+   fPool:=Snapshot^.Pool;
+   fCapacity:=Snapshot^.Capacity;
+   fPublishedNumber:=Snapshot^.Number;
+   Snapshot^.State:=TSnapshotState.Published;
+   Snapshot^.PublishFrame:=fFrameCounter;
+   if fCountPublications>=SnapshotSlots then begin
+    for Index:=1 to fCountPublications-1 do begin
+     fPublications[Index-1]:=fPublications[Index];
+    end;
+    dec(fCountPublications);
+   end;
+   fPublications[fCountPublications].Number:=Snapshot^.Number;
+   fPublications[fCountPublications].Frame:=fFrameCounter;
+   inc(fCountPublications);
+   for Index:=0 to SnapshotSlots-1 do begin
+    if (fSnapshots[Index].State=TSnapshotState.Ready) and (fSnapshots[Index].Number<Snapshot^.Number) then begin
+     fSnapshots[Index].State:=TSnapshotState.Free;
+     fSnapshots[Index].Pool:=nil;
+    end;
+   end;
+  end;
+
+  // The border vertices of the meshlets drawn from the vertices of the surface this frame draws, every frame (the
+  // surface changes without the volume, and its vertex buffers alternate), behind every frame before (which may still
+  // draw the meshlets) and before everything after
+  if (fPublishedNumber<>0) and assigned(fLive) and assigned(fPool) and (fCapacity>0) and (aSurfaceVertices<>0) then begin
+   fVulkanDevice:=fPlanet.fVulkanDevice;
+   CreateBorderPass;
+   fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeBorder',[0.25,0.5,0.75,1.0]);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                     0,1,@MemoryBarrier,0,nil,0,nil);
+   FillChar(BorderPushConstants,SizeOf(TBorderPushConstants),#0);
+   BorderPushConstants.Live:=fLive.DeviceAddress;
+   BorderPushConstants.Pool:=fPool.DeviceAddress;
+   BorderPushConstants.SurfaceVertices:=aSurfaceVertices;
+   BorderPushConstants.Capacity:=fCapacity;
+   BorderPushConstants.TileResolution:=fPlanet.fVisualTileResolution;
+   BorderPushConstants.TileMapResolution:=fPlanet.fTileMapResolution;
+   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fBorderPipeline.Handle);
+   aCommandBuffer.CmdPushConstants(fBorderPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TBorderPushConstants),@BorderPushConstants);
+   aCommandBuffer.CmdDispatch((fCapacity+63) shr 6,1,1);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                     0,1,@MemoryBarrier,0,nil,0,nil);
+   fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+  end;
+
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.CutListSizes(out aCutGroupsSize,aCutIndicesSize:TVkDeviceSize):Boolean;
+begin
+ fLock.Acquire;
+ try
+  result:=(fPublishedNumber<>0) and assigned(fCutGroups) and assigned(fCutIndices);
+  if result then begin
+   aCutGroupsSize:=fCutGroups.Size;
+   aCutIndicesSize:=fCutIndices.Size;
+  end else begin
+   aCutGroupsSize:=0;
+   aCutIndicesSize:=0;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.DownloadCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCutGroups,aCutIndices:TpvVulkanBuffer):Boolean;
+var BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ fLock.Acquire;
+ try
+  result:=(fPublishedNumber<>0) and assigned(fCutGroups) and assigned(fCutIndices);
+  if not result then begin
+   exit;
+  end;
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=Min(fCutGroups.Size,aCutGroups.Size);
+  aCommandBuffer.CmdCopyBuffer(fCutGroups.Handle,aCutGroups.Handle,1,@BufferCopy);
+  BufferCopy.size:=Min(fCutIndices.Size,aCutIndices.Size);
+  aCommandBuffer.CmdCopyBuffer(fCutIndices.Handle,aCutIndices.Handle,1,@BufferCopy);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.RenderDataSizes(out aCutMaskSize,aTileCutCountsSize,aLiveSize:TVkDeviceSize):Boolean;
+begin
+ fLock.Acquire;
+ try
+  result:=(fPublishedNumber<>0) and assigned(fCutMask);
+  if result then begin
+   aCutMaskSize:=fCutMask.Size;
+   aTileCutCountsSize:=fTileCutCounts.Size;
+   aLiveSize:=fLive.Size;
+  end else begin
+   aCutMaskSize:=0;
+   aTileCutCountsSize:=0;
+   aLiveSize:=0;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.GetCut(out aCutMask,aTileCutCounts:TVkDeviceAddress;out aCutResolution,aCutStep:TpvUInt32);
+begin
+ fLock.Acquire;
+ try
+  if (fPublishedNumber<>0) and assigned(fCutMask) and assigned(fTileCutCounts) and (fCutResolution>0) then begin
+   aCutMask:=fCutMask.DeviceAddress;
+   aTileCutCounts:=fTileCutCounts.DeviceAddress;
+   aCutResolution:=fCutResolution;
+   aCutStep:=fCutStep;
+  end else begin
+   aCutMask:=0;
+   aTileCutCounts:=0;
+   aCutResolution:=0;
+   aCutStep:=1;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.HasUnpublished:Boolean;
+var Index:TpvSizeInt;
+begin
+ fLock.Acquire;
+ try
+  // The newest publication not yet run counts as well
+  result:=(fPublishedNumber<>0) and (fSafeNumber<fPublishedNumber);
+  for Index:=0 to SnapshotSlots-1 do begin
+   if fSnapshots[Index].State in [TSnapshotState.Written,TSnapshotState.Ready] then begin
+    result:=true;
+    break;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Records copies of the render data for the self test
+function TpvScene3DPlanet.TVolumeRender.DownloadRenderData(const aCommandBuffer:TpvVulkanCommandBuffer;
+                                                           const aCutMask,aTileCutCounts,aLive:TpvVulkanBuffer;
+                                                           out aPublishedNumber:TpvUInt64;out aCapacity:TpvUInt32):Boolean;
+var BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ fLock.Acquire;
+ try
+  aPublishedNumber:=fPublishedNumber;
+  aCapacity:=fCapacity;
+  result:=(fPublishedNumber<>0) and assigned(fCutMask);
+  if not result then begin
+   exit;
+  end;
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=Min(fCutMask.Size,aCutMask.Size);
+  aCommandBuffer.CmdCopyBuffer(fCutMask.Handle,aCutMask.Handle,1,@BufferCopy);
+  BufferCopy.size:=Min(fTileCutCounts.Size,aTileCutCounts.Size);
+  aCommandBuffer.CmdCopyBuffer(fTileCutCounts.Handle,aTileCutCounts.Handle,1,@BufferCopy);
+  BufferCopy.size:=Min(fLive.Size,aLive.Size);
+  aCommandBuffer.CmdCopyBuffer(fLive.Handle,aLive.Handle,1,@BufferCopy);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ finally
+  fLock.Release;
+ end;
 end;
 
 { TpvScene3DPlanet.TGrassFlagsMapFlagsUpdate }
@@ -39017,6 +40437,10 @@ var PlanetIndex,BaseViewIndex,CountViews,CountBufferMemoryBarriers:TpvSizeInt;
     DstPipelineStageFlags:TVkPipelineStageFlags;
     BufferCopy:TVkBufferCopy;
     ModelMatrix:TpvMatrix4x4D;
+    VolumeCutIndices,VolumeTileCommands:TpvVulkanBuffer;
+    VolumeCutGroups:TVkDeviceAddress;
+    VolumeCut:Boolean;
+    MemoryBarrier:TVkMemoryBarrier;
 begin
 
  PreviousInFlightFrameIndex:=aInFlightFrameIndex-1;
@@ -39120,6 +40544,64 @@ begin
          fPlanetPushConstants.TopRadius:=Planet.fTopRadius;
          fPlanetPushConstants.MinimumLODLevel:=RendererInstance.fMinimumLODLevel;
          fPlanetPushConstants.Flags:=(1 shl 0);
+
+         // The cut of the surface by the volume: the cut commands of the view while the volume has render data
+         // (made on first need), given up once it has none (freed when the frames before are done)
+         VolumeCut:=Planet.fVolumeRender.GetCutLists(VolumeCutIndices,VolumeCutGroups,VolumeTileCommands);
+         if VolumeCut then begin
+          if not assigned(RendererViewInstance.fVolumeCutCommandBuffer) then begin
+           RendererViewInstance.fVolumeCutCommandBuffer:=TpvVulkanBuffer.Create(Planet.fVulkanDevice,
+                                                                                RendererViewInstance.fVulkanDrawIndexedIndirectCommandBuffer.Size,
+                                                                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                                                                TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                                                                TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) or
+                                                                                TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                                                                TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                                                                [],
+                                                                                0,
+                                                                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                                                                0,
+                                                                                0,
+                                                                                0,
+                                                                                0,
+                                                                                0,
+                                                                                0,
+                                                                                [],
+                                                                                0,
+                                                                                pvAllocationGroupIDScene3DPlanetStatic,
+                                                                                'TpvScene3DPlanet.VolumeCutCommandBuffer'
+                                                                               );
+           Planet.fVulkanDevice.DebugUtils.SetObjectName(RendererViewInstance.fVolumeCutCommandBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.VolumeCutCommandBuffer');
+          end;
+          fPlanetPushConstants.VolumeCutGroups:=VolumeCutGroups;
+          fPlanetPushConstants.VolumeCutCommands:=RendererViewInstance.fVolumeCutCommandBuffer.DeviceAddress;
+         end else begin
+          if assigned(RendererViewInstance.fVolumeCutCommandBuffer) then begin
+           Planet.fVolumeRender.RetireFrameBuffer(RendererViewInstance.fVolumeCutCommandBuffer);
+           RendererViewInstance.fVolumeCutCommandBuffer:=nil;
+          end;
+          fPlanetPushConstants.VolumeCutGroups:=0;
+          fPlanetPushConstants.VolumeCutCommands:=0;
+         end;
+
+         // Its counters cleared with those of the surface, behind what read them before
+         if VolumeCut and (fPass<=0) then begin
+          MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                                 TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                                 TVkAccessFlags(VK_ACCESS_INDIRECT_COMMAND_READ_BIT),
+                                                 TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+          aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                            0,1,@MemoryBarrier,0,nil,0,nil);
+          aCommandBuffer.CmdFillBuffer(RendererViewInstance.fVolumeCutCommandBuffer.Handle,0,16*SizeOf(TVkUInt32),0);
+          MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                 TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                                 TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+          aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                            0,1,@MemoryBarrier,0,nil,0,nil);
+         end;
 
          begin
 
@@ -39340,6 +40822,18 @@ begin
                                     1);
          if assigned(TpvScene3D(Planet.fScene3D).VulkanDevice.BreadcrumbBuffer) then begin
           TpvScene3D(Planet.fScene3D).VulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
+         end;
+
+         // The cut commands before the draws that read them and the next pass of the cull
+         if VolumeCut then begin
+          MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                 TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                                 TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                                 TVkAccessFlags(VK_ACCESS_INDIRECT_COMMAND_READ_BIT));
+          aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT),
+                                            0,1,@MemoryBarrier,0,nil,0,nil);
          end;
 
          begin
@@ -41605,6 +43099,9 @@ var PlanetIndex,Level:TpvSizeInt;
     vkCmdDrawIndexedIndirectCount:TvkCmdDrawIndexedIndirectCount;
     UseTerrainMeshShader:Boolean;
     ModelMatrix:TpvMatrix4x4D;
+    VolumeCutIndices,VolumeTileCommands:TpvVulkanBuffer;
+    VolumeCutGroups:TVkDeviceAddress;
+    TileCommandList:TpvScene3DPlanet.TVolumeRender.TTileCommandList;
 begin
 
  TpvScene3D(fScene3D).VulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TRenderPass.Draw',[0.25,0.5,0.75,1.0]);
@@ -41909,13 +43406,63 @@ begin
             end;
            end;
           end;
+          // The tiles the volume cuts, from their cut lists in the cut index buffer, by the cut commands the cull pass
+          // wrote for them (laid out as the commands above)
+          if Planet.fVolumeRender.GetCutLists(VolumeCutIndices,VolumeCutGroups,VolumeTileCommands) and
+             assigned(RendererViewInstance.fVolumeCutCommandBuffer) then begin
+           if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
+            Planet.fVulkanDevice.BreadcrumbBuffer.BeginBreadcrumb(aCommandBuffer.Handle,TpvVulkanBreadcrumbType.DrawIndexedIndirectCount,'PlanetVisualMeshVolumeCut');
+           end;
+           aCommandBuffer.CmdBindIndexBuffer(VolumeCutIndices.Handle,0,VK_INDEX_TYPE_UINT32);
+           case fMode of
+            TpvScene3DPlanet.TRenderPass.TMode.ShadowMapDisocclusion,
+            TpvScene3DPlanet.TRenderPass.TMode.DepthPrepassDisocclusion:begin
+             vkCmdDrawIndexedIndirectCount(aCommandBuffer.Handle,
+                                           RendererViewInstance.fVolumeCutCommandBuffer.Handle,
+                                           ((Planet.TileMapResolution*Planet.TileMapResolution)+1)*(16*SizeOf(TVkUInt32)),
+                                           RendererViewInstance.fVolumeCutCommandBuffer.Handle,
+                                           SizeOf(TVkUInt32),
+                                           Planet.TileMapResolution*Planet.TileMapResolution,
+                                           16*SizeOf(TVkUInt32));
+            end;
+            else begin
+             vkCmdDrawIndexedIndirectCount(aCommandBuffer.Handle,
+                                           RendererViewInstance.fVolumeCutCommandBuffer.Handle,
+                                           16*SizeOf(TVkUInt32),
+                                           RendererViewInstance.fVolumeCutCommandBuffer.Handle,
+                                           0,
+                                           Planet.TileMapResolution*Planet.TileMapResolution,
+                                           16*SizeOf(TVkUInt32));
+            end;
+           end;
+           if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
+            Planet.fVulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
+           end;
+          end;
          end else begin
           if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
            Planet.fVulkanDevice.BreadcrumbBuffer.BeginBreadcrumb(aCommandBuffer.Handle,TpvVulkanBreadcrumbType.DrawIndexed,'PlanetVisualMeshFallback');
           end;
           // Voxelization draws the coarsest LOD (the voxel grid is coarse, and this is the non-culled fallback over the whole
           // planet — LOD 0 would be the finest mesh and is far too many vertices/triangles for the geometry-shader path).
-          if fMode=TpvScene3DPlanet.TRenderPass.TMode.Voxelization then begin
+          // Where the volume cuts tiles, every tile is drawn by its own command instead (the tile commands, those the
+          // volume cuts with a count of zero there) and the cut tiles from their cut lists.
+          if Planet.fVolumeRender.GetCutLists(VolumeCutIndices,VolumeCutGroups,VolumeTileCommands) then begin
+           if fMode=TpvScene3DPlanet.TRenderPass.TMode.Voxelization then begin
+            TileCommandList:=TpvScene3DPlanet.TVolumeRender.TTileCommandList.Coarsest;
+           end else begin
+            TileCommandList:=TpvScene3DPlanet.TVolumeRender.TTileCommandList.Finest;
+           end;
+           aCommandBuffer.CmdDrawIndexedIndirect(VolumeTileCommands.Handle,
+                                                 TVkDeviceSize(Ord(TileCommandList))*TVkDeviceSize(Planet.TileMapResolution*Planet.TileMapResolution)*(5*SizeOf(TVkUInt32)),
+                                                 Planet.TileMapResolution*Planet.TileMapResolution,
+                                                 5*SizeOf(TVkUInt32));
+           aCommandBuffer.CmdBindIndexBuffer(VolumeCutIndices.Handle,0,VK_INDEX_TYPE_UINT32);
+           aCommandBuffer.CmdDrawIndexedIndirect(VolumeTileCommands.Handle,
+                                                 TVkDeviceSize(Ord(TpvScene3DPlanet.TVolumeRender.TTileCommandList.Cut))*TVkDeviceSize(Planet.TileMapResolution*Planet.TileMapResolution)*(5*SizeOf(TVkUInt32)),
+                                                 Planet.TileMapResolution*Planet.TileMapResolution,
+                                                 5*SizeOf(TVkUInt32));
+          end else if fMode=TpvScene3DPlanet.TRenderPass.TMode.Voxelization then begin
            aCommandBuffer.CmdDrawIndexed(Planet.fVisualMeshLODCounts[Planet.fCountVisualMeshLODLevels-1],
                                          1,
                                          Planet.fVisualMeshLODOffsets[Planet.fCountVisualMeshLODLevels-1],
@@ -45475,6 +47022,8 @@ begin
 
  fNotYetRendered:=true;
 
+ fVolumeCutCommandBuffer:=nil;
+
  for InFlightFrameIndex:=0 to TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames-1 do begin
   fVulkanVisiblityBuffers[InFlightFrameIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                                       (((fPlanet.TileMapResolution*fPlanet.TileMapResolution)+31) shr 5)*SizeOf(TpvUInt32),
@@ -46080,6 +47629,7 @@ end;
 destructor TpvScene3DPlanet.TRendererViewInstance.Destroy;
 var InFlightFrameIndex,Index:TpvSizeInt;
 begin
+ FreeAndNil(fVolumeCutCommandBuffer);
  FreeAndNil(fWaterPrepassDescriptorSet);
  FreeAndNil(fWaterPrepassDescriptorPool);
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
@@ -46269,6 +47819,9 @@ begin
  fVolume:=nil;
  fVolumeLock:=TPasMPCriticalSection.Create;
  fVolumeUpdate:=nil;
+ fVolumeRender:=TVolumeRender.Create(self);
+ fVolumeMeshingInFrame:=false;
+ fVolumeMeshCommandPoolInFrame:=false;
  fVolumeGPUTimingEnabled:=false;
  fVolumeStrokes:=nil;
  fVolumeOperationLock:=TPasMPCriticalSection.Create;
@@ -47564,6 +49117,7 @@ begin
 
  WaitVolumeMeshBatch;
  FreeAndNil(fVolumeUpdate);
+ FreeAndNil(fVolumeRender);
  FreeAndNil(fVolumeMeshFence);
  FreeAndNil(fVolumeMeshCommandBuffer);
  FreeAndNil(fVolumeMeshCommandPool);
@@ -50744,6 +52298,12 @@ begin
     AdditionalBrushData^.Unused2:=0;
    end;
 
+   // The cut of the surface by the volume, as published for this frame (see ProcessVolumeFrame, before this)
+   fVolumeRender.GetCut(fPlanetData.VolumeCutMask,fPlanetData.VolumeTileCutCounts,fPlanetData.VolumeCutResolution,
+                        fPlanetData.VolumeCutStep);
+   fPlanetData.VolumeCutUnused1:=0;
+   fPlanetData.VolumeCutUnused2:=0;
+
    for MaterialIndex:=Low(TpvScene3DPlanet.TMaterials) to High(TpvScene3DPlanet.TMaterials) do begin
     Material:=@fMaterials[MaterialIndex];
     fPlanetData.Textures[MaterialIndex,0]:=Material^.AlbedoTexture;
@@ -51949,6 +53509,247 @@ begin
  end;
 end;
 
+// Host buffers to read GPU buffers back into, for the self test
+function TpvScene3DPlanet.CreateVolumeReadbackBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
+begin
+ result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                Max(4,aSize),
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                fGlobalBufferSharingMode,
+                                fGlobalBufferQueueFamilyIndices,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                0,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                0,
+                                0,
+                                0,
+                                0,
+                                [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                0,
+                                pvAllocationGroupIDScene3DPlanetStatic,
+                                aName);
+end;
+
+// The words of a host buffer read back
+function TpvScene3DPlanet.ReadVolumeReadbackBuffer(const aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;out aWords:TVolumeWords):Boolean;
+var MappedPointer:Pointer;
+begin
+ aWords:=nil;
+ MappedPointer:=aBuffer.Memory.MapMemory;
+ result:=assigned(MappedPointer);
+ if result then begin
+  try
+   aBuffer.Invalidate(MappedPointer,0,aSize);
+   SetLength(aWords,aSize div SizeOf(TpvUInt32));
+   if length(aWords)>0 then begin
+    Move(MappedPointer^,aWords[0],length(aWords)*SizeOf(TpvUInt32));
+   end;
+  finally
+   aBuffer.Memory.UnmapMemory;
+  end;
+ end;
+end;
+
+// Whether a snapshot of the render data waits to be published
+function TpvScene3DPlanet.VolumeRenderPending:Boolean;
+begin
+ result:=assigned(fVolumeRender) and fVolumeRender.HasUnpublished;
+end;
+
+// Vertices of the surface the frames draw now, read back by their indices
+function TpvScene3DPlanet.DownloadVolumeSurfaceVertices(const aIndices:TVolumeWords;out aVertices:TVolumeWords):Boolean;
+type TBufferCopies=array of TVkBufferCopy;
+var HostBuffer,SurfaceBuffer:TpvVulkanBuffer;
+    Copies:TBufferCopies;
+    Index:TpvSizeInt;
+    Size:TVkDeviceSize;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ aVertices:=nil;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (length(aIndices)=0) then begin
+  exit;
+ end;
+ SurfaceBuffer:=fData.fVisualMeshVertexBuffers[fData.fVisualMeshVertexBufferRenderIndex and 1];
+ if not assigned(SurfaceBuffer) then begin
+  exit;
+ end;
+ Size:=TVkDeviceSize(length(aIndices))*SizeOf(TpvScene3DPlanet.TMeshVertex);
+ Copies:=nil;
+ SetLength(Copies,length(aIndices));
+ for Index:=0 to length(aIndices)-1 do begin
+  Copies[Index].srcOffset:=TVkDeviceSize(aIndices[Index])*SizeOf(TpvScene3DPlanet.TMeshVertex);
+  Copies[Index].dstOffset:=TVkDeviceSize(Index)*SizeOf(TpvScene3DPlanet.TMeshVertex);
+  Copies[Index].size:=SizeOf(TpvScene3DPlanet.TMeshVertex);
+  if (Copies[Index].srcOffset+Copies[Index].size)>SurfaceBuffer.Size then begin
+   exit;
+  end;
+ end;
+ HostBuffer:=CreateVolumeReadbackBuffer(Size,'TpvScene3DPlanet.DownloadVolumeSurfaceVertices.HostBuffer');
+ try
+  BeginUpdate;
+  try
+   fVulkanUpdateCommandBuffer.CmdCopyBuffer(SurfaceBuffer.Handle,HostBuffer.Handle,length(Copies),@Copies[0]);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+  finally
+   EndUpdate;
+  end;
+  result:=ReadVolumeReadbackBuffer(HostBuffer,Size,aVertices);
+ finally
+  FreeAndNil(HostBuffer);
+ end;
+end;
+
+// The cut lists of the vertex path as published, read back
+function TpvScene3DPlanet.DownloadVolumeCutLists(out aCutGroups,aCutIndices:TVolumeWords):Boolean;
+type THostBuffers=array[0..1] of TpvVulkanBuffer;
+     TSizes=array[0..1] of TVkDeviceSize;
+var HostBuffers:THostBuffers;
+    Sizes:TSizes;
+    Index:TpvSizeInt;
+begin
+ aCutGroups:=nil;
+ aCutIndices:=nil;
+ result:=false;
+ if not (assigned(fVulkanDevice) and assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  if not fVolumeRender.CutListSizes(Sizes[0],Sizes[1]) then begin
+   exit;
+  end;
+  for Index:=0 to 1 do begin
+   HostBuffers[Index]:=nil;
+  end;
+  try
+   for Index:=0 to 1 do begin
+    HostBuffers[Index]:=CreateVolumeReadbackBuffer(Sizes[Index],'TpvScene3DPlanet.DownloadVolumeCutLists.HostBuffer'+IntToStr(Index));
+   end;
+   BeginUpdate;
+   try
+    result:=fVolumeRender.DownloadCutLists(fVulkanUpdateCommandBuffer,HostBuffers[0],HostBuffers[1]);
+   finally
+    EndUpdate;
+   end;
+   if result then begin
+    result:=ReadVolumeReadbackBuffer(HostBuffers[0],Sizes[0],aCutGroups) and
+            ReadVolumeReadbackBuffer(HostBuffers[1],Sizes[1],aCutIndices);
+   end;
+  finally
+   for Index:=0 to 1 do begin
+    FreeAndNil(HostBuffers[Index]);
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The render data of the volume as published, read back
+function TpvScene3DPlanet.DownloadVolumeRenderData(out aCutMask,aTileCutCounts,aLive:TVolumeWords;
+                                                   out aPublishedNumber:TpvUInt64;out aCapacity:TpvUInt32):Boolean;
+type THostBuffers=array[0..2] of TpvVulkanBuffer;
+     TSizes=array[0..2] of TVkDeviceSize;
+var HostBuffers:THostBuffers;
+    Sizes:TSizes;
+    Index:TpvSizeInt;
+begin
+ aCutMask:=nil;
+ aTileCutCounts:=nil;
+ aLive:=nil;
+ aPublishedNumber:=0;
+ aCapacity:=0;
+ result:=false;
+ if not (assigned(fVulkanDevice) and assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  if not fVolumeRender.RenderDataSizes(Sizes[0],Sizes[1],Sizes[2]) then begin
+   exit;
+  end;
+  for Index:=0 to 2 do begin
+   HostBuffers[Index]:=nil;
+  end;
+  try
+   for Index:=0 to 2 do begin
+    HostBuffers[Index]:=CreateVolumeReadbackBuffer(Sizes[Index],'TpvScene3DPlanet.DownloadVolumeRenderData.HostBuffer'+IntToStr(Index));
+   end;
+   BeginUpdate;
+   try
+    result:=fVolumeRender.DownloadRenderData(fVulkanUpdateCommandBuffer,HostBuffers[0],HostBuffers[1],HostBuffers[2],
+                                             aPublishedNumber,aCapacity);
+   finally
+    EndUpdate;
+   end;
+   if result then begin
+    result:=ReadVolumeReadbackBuffer(HostBuffers[0],Sizes[0],aCutMask) and
+            ReadVolumeReadbackBuffer(HostBuffers[1],Sizes[1],aTileCutCounts) and
+            ReadVolumeReadbackBuffer(HostBuffers[2],Sizes[2],aLive);
+   end;
+  finally
+   for Index:=0 to 2 do begin
+    FreeAndNil(HostBuffers[Index]);
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The live meshlets of the update side and the retired chains, read back
+function TpvScene3DPlanet.DownloadVolumeMeshletLife(out aLive,aRetired:TVolumeWords):Boolean;
+type THostBuffers=array[0..1] of TpvVulkanBuffer;
+     TSizes=array[0..1] of TVkDeviceSize;
+var HostBuffers:THostBuffers;
+    Sizes:TSizes;
+    Index:TpvSizeInt;
+begin
+ aLive:=nil;
+ aRetired:=nil;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (fVolumeUpdate.MeshletCapacity=0) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  WaitVolumeMeshBatch;
+  Sizes[0]:=TVolumeUpdate.MeshletLiveBytes(fVolumeUpdate.MeshletCapacity);
+  Sizes[1]:=(TVolumeUpdate.MeshletRetiredHeaderWords+(TVkDeviceSize(fVolumeUpdate.MeshletCapacity)*TVolumeUpdate.MeshletRetiredEntryWords))*SizeOf(TpvUInt32);
+  for Index:=0 to 1 do begin
+   HostBuffers[Index]:=nil;
+  end;
+  try
+   for Index:=0 to 1 do begin
+    HostBuffers[Index]:=CreateVolumeReadbackBuffer(Sizes[Index],'TpvScene3DPlanet.DownloadVolumeMeshletLife.HostBuffer'+IntToStr(Index));
+   end;
+   BeginUpdate;
+   try
+    result:=fVolumeUpdate.DownloadMeshletLife(fVulkanUpdateCommandBuffer,HostBuffers[0],HostBuffers[1]);
+   finally
+    EndUpdate;
+   end;
+   if result then begin
+    result:=ReadVolumeReadbackBuffer(HostBuffers[0],Sizes[0],aLive) and
+            ReadVolumeReadbackBuffer(HostBuffers[1],Sizes[1],aRetired);
+   end;
+  finally
+   for Index:=0 to 1 do begin
+    FreeAndNil(HostBuffers[Index]);
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
 // Every block of the volume ever meshed
 function TpvScene3DPlanet.GetVolumeMeshedBlocks(out aBlockKeys:TVolumeWords):Boolean;
 var Index:TpvSizeInt;
@@ -52227,45 +54028,116 @@ begin
  end;
 end;
 
-// Meshes up to a budget of the pending blocks in a batch of their own, submitted without waiting: the GPU works on it
-// while the frame goes on, the next frame finishes it (WaitVolumeMeshBatch). Every other batch of the volume waits for
-// it first, as it shares the staging bytes, the work buffer and the pool. A block keeps its previous mesh until its new
-// one is done.
+// Meshes the pending blocks in a batch of their own, in chunks one after the other, up to MaximumMeshChunks of them,
+// submitted without waiting: on the update queue, where the GPU works on it beside the frames (the default), or on the
+// universal queue before the frame (VolumeMeshingInFrame). A later frame finishes it (WaitVolumeMeshBatch); every
+// other batch of the volume waits for it first, as it shares the staging bytes, the work buffer and the pool. A block
+// keeps its previous mesh until its new one is done. A batch that meshes every pending block takes a snapshot of the
+// render data, which the first frame after it publishes; one that would and finds no snapshot slot free waits for the
+// next frame.
 procedure TpvScene3DPlanet.ProcessVolumeMeshing;
-const MeshBlocksPerBatch=32;
+var CountPending:TpvSizeInt;
+    Complete:Boolean;
 begin
  if (not assigned(fVolumeUpdate)) or (fVolumeUpdate.CountPendingMeshBlocks=0) then begin
   exit;
  end;
  WaitVolumeMeshBatch;
  fVolumeUpdate.BeginBatch;
- if fVolumeUpdate.TakePendingMeshBlocks(MeshBlocksPerBatch)=0 then begin
+ CountPending:=fVolumeUpdate.CountUniquePendingMeshBlocks;
+ Complete:=CountPending<=(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks);
+ if Complete and not fVolumeRender.SnapshotSlotAvailable then begin
   exit;
  end;
- fVolumeUpdate.PrepareBatch;
- if not fVolumeUpdate.HasWork then begin
-  fVolumeUpdate.BeginBatch;
+ if fVolumeUpdate.TakePendingMeshBlocks(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks)=0 then begin
   exit;
  end;
- if not assigned(fVolumeMeshCommandBuffer) then begin
-  fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
-                                                      fVulkanDevice.UpdateQueueFamilyIndex,
-                                                      TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
-  fVolumeMeshCommandBuffer:=TpvVulkanCommandBuffer.Create(fVolumeMeshCommandPool);
-  fVolumeMeshFence:=TpvVulkanFence.Create(fVulkanDevice);
-  fVulkanDevice.DebugUtils.SetObjectName(fVolumeMeshFence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.fVolumeMeshFence');
- end;
- fVolumeMeshCommandBuffer.Reset(TVkCommandBufferResetFlags(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
- fVolumeMeshCommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
- fVolumeUpdate.RecordBatch(fVolumeMeshCommandBuffer);
- fVolumeMeshCommandBuffer.EndRecording;
- TPasMPMultipleReaderSingleWriterSpinLock.AcquireWrite(fCommandBufferLock);
+ fVolumeUpdate.MeshChunkBlocks:=TVolumeUpdate.MeshBlocksPerChunk;
  try
-  SubmitOnUpdateQueue(fVolumeMeshCommandBuffer,fVolumeMeshFence,false);
+  fVolumeUpdate.PrepareBatch;
+  if not fVolumeUpdate.HasWork then begin
+   fVolumeUpdate.BeginBatch;
+   exit;
+  end;
+  if Complete then begin
+   fVolumeUpdate.TakeSnapshot;
+  end;
+  // The command pool of the queue the batch goes to (made anew where the way of the meshing changed)
+  if assigned(fVolumeMeshCommandBuffer) and (fVolumeMeshCommandPoolInFrame<>fVolumeMeshingInFrame) then begin
+   FreeAndNil(fVolumeMeshCommandBuffer);
+   FreeAndNil(fVolumeMeshCommandPool);
+  end;
+  if not assigned(fVolumeMeshCommandBuffer) then begin
+   if fVolumeMeshingInFrame then begin
+    fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                                        fVulkanDevice.UniversalQueueFamilyIndex,
+                                                        TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+   end else begin
+    fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                                        fVulkanDevice.UpdateQueueFamilyIndex,
+                                                        TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+   end;
+   fVolumeMeshCommandPoolInFrame:=fVolumeMeshingInFrame;
+   fVolumeMeshCommandBuffer:=TpvVulkanCommandBuffer.Create(fVolumeMeshCommandPool);
+  end;
+  if not assigned(fVolumeMeshFence) then begin
+   fVolumeMeshFence:=TpvVulkanFence.Create(fVulkanDevice);
+   fVulkanDevice.DebugUtils.SetObjectName(fVolumeMeshFence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.fVolumeMeshFence');
+  end;
+  fVolumeMeshCommandBuffer.Reset(TVkCommandBufferResetFlags(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
+  fVolumeMeshCommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+  fVolumeUpdate.RecordBatch(fVolumeMeshCommandBuffer);
+  fVolumeMeshCommandBuffer.EndRecording;
+  if fVolumeMeshingInFrame then begin
+   fVolumeMeshCommandBuffer.Execute(fVulkanDevice.UniversalQueue,
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                    nil,
+                                    nil,
+                                    fVolumeMeshFence,
+                                    false);
+  end else begin
+   TPasMPMultipleReaderSingleWriterSpinLock.AcquireWrite(fCommandBufferLock);
+   try
+    SubmitOnUpdateQueue(fVolumeMeshCommandBuffer,fVolumeMeshFence,false);
+   finally
+    TPasMPMultipleReaderSingleWriterSpinLock.ReleaseWrite(fCommandBufferLock);
+   end;
+  end;
+  fVolumeMeshInFlight:=true;
  finally
-  TPasMPMultipleReaderSingleWriterSpinLock.ReleaseWrite(fCommandBufferLock);
+  fVolumeUpdate.MeshChunkBlocks:=0;
  end;
- fVolumeMeshInFlight:=true;
+end;
+
+// The render data of the volume for this frame, on the universal queue before the frame draws (see
+// TVolumeRender.RecordFrame)
+procedure TpvScene3DPlanet.ProcessVolumeFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+var SurfaceVertices:TVkDeviceAddress;
+begin
+ if assigned(fVolumeRender) then begin
+  // The vertices of the surface this frame draws (see the planet render pass)
+  if (aInFlightFrameIndex>=0) and assigned(fInFlightFrameDataList[aInFlightFrameIndex]) and
+     assigned(fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1]) then begin
+   SurfaceVertices:=fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1].DeviceAddress;
+  end else begin
+   SurfaceVertices:=0;
+  end;
+  fVolumeRender.RecordFrame(aCommandBuffer,SurfaceVertices);
+ end;
+end;
+
+// Switches the way of the meshing after the batch on the GPU is finished; the next batch goes the new way
+procedure TpvScene3DPlanet.SetVolumeMeshingInFrame(const aInFrame:Boolean);
+begin
+ fVolumeLock.Acquire;
+ try
+  if fVolumeMeshingInFrame<>aInFrame then begin
+   WaitVolumeMeshBatch;
+   fVolumeMeshingInFrame:=aInFrame;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // Works off the volume operations queued for the in-flight frame on the GPU, in batches, and takes the results over

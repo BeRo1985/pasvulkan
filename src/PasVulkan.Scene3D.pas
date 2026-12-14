@@ -5623,6 +5623,8 @@ type EpvScene3D=class(Exception);
                                                        const aInFlightFrameIndex:TpvSizeInt);
        procedure ProcessPlanetGrassTrampleMapUpdates(const aCommandBuffer:TpvVulkanCommandBuffer;
                                                      const aInFlightFrameIndex:TpvSizeInt);
+       procedure ProcessPlanetVolumeFrames(const aCommandBuffer:TpvVulkanCommandBuffer;
+                                           const aInFlightFrameIndex:TpvSizeInt);
        procedure ProcessAtmosphereSimulations(const aCommandBuffer:TpvVulkanCommandBuffer;
                                               const aInFlightFrameIndex:TpvSizeInt;
                                               const aQueueFamilyIndex:TpvInt32=-1);
@@ -38651,11 +38653,14 @@ begin
 
    //////
 
+   // The task and mesh stages wherever mesh shaders can be used at all (fMeshShaderSupport), not only where the meshes
+   // use them (fMeshShaders): the mesh shaders of the planet (terrain, grass, water) have switches of their own and use
+   // this layout as well
    fGlobalVulkanDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fVulkanDevice,TVkDescriptorSetLayoutCreateFlags(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT),true);
    fGlobalVulkanDescriptorSetLayout.AddBinding(0,
                                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                                1,
-                                               TVkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT) or TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT) or TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) or IfThen(fMeshShaders,TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT) or TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
+                                               TVkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT) or TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT) or TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) or IfThen(fMeshShaderSupport,TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT) or TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
                                                []);
    fGlobalVulkanDescriptorSetLayout.AddBinding(1,
                                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -38691,7 +38696,7 @@ begin
                                                TVkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT) or
                                                TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT) or
                                                TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) or
-                                               IfThen(fMeshShaders,TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
+                                               IfThen(fMeshShaderSupport,TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
                                                []);
    // InstanceDataIndexBuffer (binding 7) - REMOVED: now part of DrawInfo SSBO at binding 0
    {fGlobalVulkanDescriptorSetLayout.AddBinding(7,
@@ -38708,7 +38713,7 @@ begin
                                                TVkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT) or
                                                TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT) or
                                                TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) or
-                                               IfThen(fMeshShaders,TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT) or TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
+                                               IfThen(fMeshShaderSupport,TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT) or TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
                                                []);
    // Raytracing (bindings 8-9 if active)
    if fRaytracingActive then begin
@@ -38744,7 +38749,7 @@ begin
                                                TVkShaderStageFlags(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) or
                                                TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT) or
                                                TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) or
-                                               IfThen(fMeshShaders,TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
+                                               IfThen(fMeshShaderSupport,TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT),0),
                                                [],
                                                TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT) or
                                                TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT) or
@@ -45593,6 +45598,9 @@ begin
     fLastProcessFrameCPUTimeValues[length(fLastProcessFrameCPUTimeValues)-1]:=pvApplication.HighResolutionTimer.GetTime;
    end;
 
+   // The render data of the volumes first, before the frame data that refers to it and everything that reads it
+   ProcessPlanetVolumeFrames(CommandBuffer,aInFlightFrameIndex);
+
    fProcessFrameTimerQueryUploadFrameDataIndex:=fProcessFrameTimerQueries[aInFlightFrameIndex].Start(fVulkanProcessFrameQueue,CommandBuffer,'Upload frame data');
    BeginTime:=pvApplication.HighResolutionTimer.GetTime;
    fVulkanDevice.DebugUtils.CmdBufLabelBegin(CommandBuffer,'UploadFrameData',[0.5,0.25,1.0,1.0]);
@@ -48010,6 +48018,25 @@ begin
    Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
    if Planet.Ready then begin
     Planet.ProcessGrassTrampleMapUpdate(aCommandBuffer,aInFlightFrameIndex);
+   end;
+  end;
+ finally
+  TpvScene3DPlanets(fPlanets).Lock.ReleaseRead;
+ end;
+end;
+
+// The render data of the volumes of the planets for the frame, before anything of the frame reads it
+procedure TpvScene3D.ProcessPlanetVolumeFrames(const aCommandBuffer:TpvVulkanCommandBuffer;
+                                               const aInFlightFrameIndex:TpvSizeInt);
+var PlanetIndex:TpvSizeInt;
+    Planet:TpvScene3DPlanet;
+begin
+ TpvScene3DPlanets(fPlanets).Lock.AcquireRead;
+ try
+  for PlanetIndex:=0 to TpvScene3DPlanets(fPlanets).Count-1 do begin
+   Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
+   if Planet.Ready then begin
+    Planet.ProcessVolumeFrame(aCommandBuffer,aInFlightFrameIndex);
    end;
   end;
  finally

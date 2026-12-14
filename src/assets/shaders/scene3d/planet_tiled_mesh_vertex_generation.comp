@@ -105,7 +105,19 @@ void main(){
         tileVertexXY.x = tileVertexIndex - (tileVertexXY.y * pushConstants.tileResolution);
 
         uvec2 quadXY = (tileMapXY * pushConstants.tileResolution) + tileVertexXY;
-        
+
+        // The two vertices the fold along u = 0 (v = 0) brings together, (0, y) and (0, R - y) ((x, 0) and (R - x, 0)), are
+        // one point of the planet: both take the place of the one with the smaller coordinate, as the volume does, so that
+        // they are the same vertex in position and normal. Else each took its own texels (and the one in the last row the
+        // shift of that row), and the surface had a slit along the fold, which the mesh shader path does not close, and
+        // the volume, which meets the surface there with one of them, a gap to the other.
+        ivec2 vertexXY = ivec2(quadXY);
+        if((vertexXY.x == 0) && (vertexXY.y > (totalResolution - vertexXY.y))){
+          vertexXY.y = totalResolution - vertexXY.y;
+        }else if((vertexXY.y == 0) && (vertexXY.x > (totalResolution - vertexXY.x))){
+          vertexXY.x = totalResolution - vertexXY.x;
+        }
+
 #if 1
         // Variant that uses temporary neighbor vertices to calculate the smoothed vertex normal
 
@@ -115,15 +127,15 @@ void main(){
         // d(-1,  0) e( 0,  0) f( 1,  0)
         // g(-1,  1) h( 0,  1) i( 1,  1)
 
-        ivec2 axy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2(-1, -1), ivec2(totalResolution));
-        ivec2 bxy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 0, -1), ivec2(totalResolution));
-        ivec2 cxy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 1, -1), ivec2(totalResolution));
-        ivec2 dxy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2(-1,  0), ivec2(totalResolution));
-        ivec2 exy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 0,  0), ivec2(totalResolution));
-        ivec2 fxy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 1,  0), ivec2(totalResolution));
-        ivec2 gxy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2(-1,  1), ivec2(totalResolution));
-        ivec2 hxy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 0,  1), ivec2(totalResolution));
-        ivec2 ixy = wrapOctahedralTexelCoordinates(ivec2(quadXY) + ivec2( 1,  1), ivec2(totalResolution));
+        ivec2 axy = wrapOctahedralTexelCoordinates(vertexXY + ivec2(-1, -1), ivec2(totalResolution));
+        ivec2 bxy = wrapOctahedralTexelCoordinates(vertexXY + ivec2( 0, -1), ivec2(totalResolution));
+        ivec2 cxy = wrapOctahedralTexelCoordinates(vertexXY + ivec2( 1, -1), ivec2(totalResolution));
+        ivec2 dxy = wrapOctahedralTexelCoordinates(vertexXY + ivec2(-1,  0), ivec2(totalResolution));
+        ivec2 exy = wrapOctahedralTexelCoordinates(vertexXY + ivec2( 0,  0), ivec2(totalResolution));
+        ivec2 fxy = wrapOctahedralTexelCoordinates(vertexXY + ivec2( 1,  0), ivec2(totalResolution));
+        ivec2 gxy = wrapOctahedralTexelCoordinates(vertexXY + ivec2(-1,  1), ivec2(totalResolution));
+        ivec2 hxy = wrapOctahedralTexelCoordinates(vertexXY + ivec2( 0,  1), ivec2(totalResolution));
+        ivec2 ixy = wrapOctahedralTexelCoordinates(vertexXY + ivec2( 1,  1), ivec2(totalResolution));
 
         float ah = getMeshHeightAt(axy);
         float bh = getMeshHeightAt(bxy);

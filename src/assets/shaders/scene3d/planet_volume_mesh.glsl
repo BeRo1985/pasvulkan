@@ -55,6 +55,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Me
   uint meshletCapacity;                         // the meshlets the pool holds
   uvec2 meshletControl;                         // the counts and the free list of the pool (MeshMeshletControl)
   uvec2 blockDirectory;                         // one block table address per tile, zero for a tile without one
+  uvec2 meshletLive;                            // one bit per meshlet of the pool, set for the meshlets of blocks
+  uvec2 meshletRetired;                         // the retired chains of meshlets (MeshMeshletRetired)
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer MeshWords {
@@ -495,10 +497,12 @@ uint meshSquareState(const in MeshSquare square){
 // its bounding sphere; per vertex its position and its octahedral normal (as the vertices of the surface of the planet)
 // and its source (the reference of the cell table it came from, its kind in the two highest bits: a vertex of a cell,
 // a ring vertex, a center vertex, or with MESH_MESHLET_SOURCE_SURFACE a vertex of the surface by its index, which the
-// seam fills from the drawn surface); per triangle its three local vertex indices in a byte each
+// seam fills from the drawn surface); per triangle its three local vertex indices in a byte each; and the list of its
+// border vertices (those of the surface, by their local index in a byte each), which the border pass fills every frame
+// from the vertices of the surface the frame draws, so that the seam is the surface itself
 #define MESH_MESHLET_VERTICES 128
 #define MESH_MESHLET_TRIANGLES 256
-#define MESH_MESHLET_BYTES 3648u
+#define MESH_MESHLET_BYTES 3776u
 #define MESH_MESHLET_FREE 0xffffffffu
 #define MESH_MESHLET_NONE 0xffffffffu
 #define MESH_MESHLET_SOURCE_SURFACE 3u // the kind of a source in its two highest bits
@@ -509,28 +513,41 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
   uint blockKey;
   uint counts;          // vertices | triangles << 8 | sub-block << 20
   uint next;            // the next meshlet of the block, MESH_MESHLET_NONE at the end
-  uint unused0;
+  uint countBorder;     // the border vertices in border
   vec4 boundsMin;       // and the radius of the sphere in .w
   vec4 boundsMax;
   vec4 sphereCenter;
   uvec4 vertices[MESH_MESHLET_VERTICES];
   uint sources[MESH_MESHLET_VERTICES];
   uint triangles[MESH_MESHLET_TRIANGLES];
+  uint border[MESH_MESHLET_VERTICES / 4]; // four local indices per word, the lowest byte first
 };
 
 // The counts and the free list of the pool: its capacity, how many meshlets were ever handed out (the high-water mark,
-// the free ones among them on the free list), how many are free, how many belong to blocks, and what overflowed (1 the
-// pool, 2 a cell table) since the CPU last looked
+// the free ones among them on the free list), how many are free, how many belong to blocks, what overflowed (1 the
+// pool, 2 a cell table) since the CPU last looked, and how many are retired (no longer of a block, but perhaps still
+// drawn by a frame, see MeshMeshletRetired)
 layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshMeshletControl {
   uint capacity;
   uint highWater;
   uint countFree;
   uint countLive;
   uint overflow;
-  uint unused0;
+  uint countRetired;
   uint unused1;
   uint unused2;
   uint freeList[];
+};
+
+// The retired chains of meshlets: per chain its first meshlet, its count and the number of the first snapshot of the
+// render data it is no longer in; given back to the pool by the release pass once the render data of that snapshot or
+// a later one is published and no frame draws an older one any more
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshMeshletRetired {
+  uint count;
+  uint unused0;
+  uint unused1;
+  uint unused2;
+  uvec4 entries[];
 };
 
 #define MESH_OVERFLOW_POOL 1u
@@ -539,6 +556,38 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
 // A meshlet of the pool by its index
 MeshMeshlet meshMeshlet(const in uint index){
   return MeshMeshlet(volumeAddressOffset(mesh.meshletPool, index * MESH_MESHLET_BYTES));
+}
+
+// The bounds of a meshlet from its vertices, and its bounding sphere (around the middle of its bounds, as on the CPU)
+void meshMeshletBounds(const in MeshMeshlet meshlet, const in uint countVertices){
+  vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
+  vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
+  for(uint vertexIndex = 0u; vertexIndex < countVertices; vertexIndex++){
+    vec3 position = uintBitsToFloat(meshlet.vertices[vertexIndex].xyz);
+    boundsMin = min(boundsMin, position);
+    boundsMax = max(boundsMax, position);
+  }
+  vec3 center = (boundsMin + boundsMax) * 0.5;
+  float radius = 0.0;
+  for(uint vertexIndex = 0u; vertexIndex < countVertices; vertexIndex++){
+    radius = max(radius, length(uintBitsToFloat(meshlet.vertices[vertexIndex].xyz) - center));
+  }
+  meshlet.boundsMin = vec4(boundsMin, radius);
+  meshlet.boundsMax = vec4(boundsMax, 0.0);
+  meshlet.sphereCenter = vec4(center, 0.0);
+}
+
+// Gives a chain of meshlets back to the pool
+void freeMeshletChain(const in MeshMeshletControl control, const in uint head, const in uint count){
+  uint index = head;
+  for(uint step = 0u; (step < count) && (index != MESH_MESHLET_NONE) && (index < control.capacity); step++){
+    MeshMeshlet meshlet = meshMeshlet(index);
+    uint next = meshlet.next;
+    meshlet.blockKey = MESH_MESHLET_FREE;
+    meshlet.next = MESH_MESHLET_NONE;
+    control.freeList[atomicAdd(control.countFree, 1u)] = index;
+    index = next;
+  }
 }
 
 // The entry of a block of the meshing in the block table of its tile (the first meshlet of its chain, their count, and
