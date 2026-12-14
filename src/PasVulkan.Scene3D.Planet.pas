@@ -1889,7 +1889,8 @@ type TpvScene3DPlanets=class;
               // then the counts of the polygon part (CellBlockCount*), the owned edges (one vector each), the cells
               // around them, their angles and the ordered cells (later the corners of the polygons, one word each), the
               // ring vertices and the center vertices (two vectors each) and the triangles (one vector each: three
-              // references and the sub-block)
+              // references and the sub-block); then the counts of the triangles of each sub-block, their cursors, the
+              // new meshlets of the block and the triangles ordered by sub-block
               const CellBlockSlots=2048;
                     CellBlockCells=1024;
                     CellBlockVertices=4096;
@@ -1913,7 +1914,10 @@ type TpvScene3DPlanets=class;
                     CellBlockRingsWord=CellBlockOrderedWord+CellBlockIncident;
                     CellBlockCentersWord=CellBlockRingsWord+(CellBlockRings*8);
                     CellBlockTrianglesWord=CellBlockCentersWord+(CellBlockCenters*8);
-                    CellBlockBytes=(CellBlockTrianglesWord+(CellBlockTriangles*4))*4;
+                    CellBlockSubBlocks=8;
+                    CellBlockSubBlockWord=CellBlockTrianglesWord+(CellBlockTriangles*4);
+                    CellBlockOrderedTrianglesWord=CellBlockSubBlockWord+24;
+                    CellBlockBytes=(CellBlockOrderedTrianglesWord+CellBlockTriangles)*4;
                     // The counts of the polygon part, in words from CellBlockCountsWord
                     CellBlockCountRings=0;
                     CellBlockCountOwnedEdges=1;
@@ -1930,10 +1934,36 @@ type TpvScene3DPlanets=class;
                     CellReferenceSurface=3;
                     CellRingLevel=15;
               // The passes of the cell pass (CELL_PASS of planet_volume_cells.comp): clear, gather, rings, list, around,
-              // faces, edges, vertices, finish, polygons; each dispatched with the blocks along x and its chunks of 64
-              // items of a block along y
-              const CountCellPasses=10;
+              // faces, edges, vertices, finish, polygons, count, order, meshlets, blocks; each dispatched with the blocks
+              // along x and its chunks of 64 items of a block along y
+              const CountCellPasses=14;
                     CellPassItemsPerChunk=64;
+              // The meshlets of the volume in a pool of meshlets of a fixed size (MESH_MESHLET_* of
+              // planet_volume_mesh.glsl): their words (a header of 16 words: block key, counts, next, bounds and
+              // sphere; 128 vertices of 4 words, 128 sources, 256 triangles), their limits, the words of the counts
+              // before the free list of the pool (MeshMeshletControl), the capacity the pool starts with, and the
+              // block tables: entries of 8 words (first meshlet, count, bounds), one table per tile, in buffers
+              const MeshletWords=912;
+                    MeshletBytes=MeshletWords*4;
+                    MeshletHeaderWords=16;
+                    MeshletVerticesWord=16;
+                    MeshletSourcesWord=MeshletVerticesWord+(128*4);
+                    MeshletTrianglesWord=MeshletSourcesWord+128;
+                    MeshletMaximumVertices=128;
+                    MeshletMaximumTriangles=256;
+                    MeshletFree=TpvUInt32($ffffffff);
+                    MeshletNone=TpvUInt32($ffffffff);
+                    MeshletControlWords=8;
+                    MeshletControlCapacity=0;
+                    MeshletControlHighWater=1;
+                    MeshletControlFree=2;
+                    MeshletControlLive=3;
+                    MeshletControlOverflow=4;
+                    MeshletOverflowPool=1;
+                    MeshletOverflowCells=2;
+                    InitialMeshletCapacity=2048;
+                    BlockEntryWords=8;
+                    BlockTablesPerBuffer=16;
               // The flags of the cell pass (CELL_FLAG_* of planet_volume_cells.comp)
               const CellFlagKeepSolutions=1;
               type TCellShaderModules=array[0..CountCellPasses-1] of TpvVulkanShaderModule;
@@ -2116,7 +2146,7 @@ type TpvScene3DPlanets=class;
                     SquareDirectory:TVkDeviceAddress;
                     CutMask:TVkDeviceAddress;
                     TileCutCounts:TVkDeviceAddress;
-                    Unused0:TVkDeviceAddress;
+                    MeshletPool:TVkDeviceAddress;
                     Step:TpvInt32;
                     Resolution:TpvInt32;
                     FineResolution:TpvInt32;
@@ -2130,9 +2160,11 @@ type TpvScene3DPlanets=class;
                     SmoothSheetCosine:TpvFloat;
                     EditThreshold:TpvFloat;
                     CountFineMergedPairs:TpvInt32;
-                    Unused1:TpvInt32;
-                    Unused2:TpvInt32;
-                    Unused3:TpvInt32;
+                    BlocksPerTileAxis:TpvInt32;
+                    BlockLayers:TpvInt32;
+                    MeshletCapacity:TpvUInt32;
+                    MeshletControl:TVkDeviceAddress;
+                    BlockDirectory:TVkDeviceAddress;
                    end;
                    // The push constants of the square pass
                    TSquaresPushConstants=packed record
@@ -2150,6 +2182,20 @@ type TpvScene3DPlanets=class;
                     CellBlocks:TVkDeviceAddress;
                     CountBlocks:TpvUInt32;
                     Flags:TpvUInt32;
+                   end;
+                   // The counts of the pool of meshlets as last copied back after a batch: its capacity, the meshlets
+                   // ever handed out, the free ones, those of blocks, what overflowed since it was last handled
+                   // (MeshletOverflow*), and how many batches ran out of meshlets and how many cell tables overflowed
+                   // in all; Valid where a batch has copied them back at all
+                   TMeshletStatus=record
+                    Capacity:TpvUInt32;
+                    HighWater:TpvUInt32;
+                    CountFree:TpvUInt32;
+                    CountLive:TpvUInt32;
+                    Overflow:TpvUInt32;
+                    PoolOverflows:TpvUInt32;
+                    CellOverflows:TpvUInt32;
+                    Valid:Boolean;
                    end;
                    // Pipelines of the stroke passes
                    TStrokePipeline=(Pages,Columns,WallCells,Normals,Undo);
@@ -2289,6 +2335,36 @@ type TpvScene3DPlanets=class;
               fCellShaderModules:TCellShaderModules;
               fCellShaderStages:TCellShaderStages;
               fCellPipelines:TCellPipelines;
+              // The block tables of the meshing: one per tile with a meshed block, in buffers, found through the block
+              // directory; the buffers still to be cleared (no meshlets) before their first use
+              fBlockDirectoryBuffer:TpvVulkanBuffer;
+              fBlockTableBuffers:TBuffers;
+              fCountClearedBlockTableBuffers:TpvSizeInt;
+              fTileBlockSlots:TTileTableSlots;
+              fCountBlockSlots:TpvSizeInt;
+              fBlocksPerTile:TpvSizeInt;
+              // The pool of meshlets and its counts with the free list (created with the first block to mesh, the
+              // counts cleared before their first use), its capacity, and the counts of the pool as last copied back
+              // after a batch (read by the CPU without waiting, see MeshletStatus)
+              fMeshletPoolBuffer:TpvVulkanBuffer;
+              fMeshletControlBuffer:TpvVulkanBuffer;
+              fMeshletControlCleared:Boolean;
+              fMeshletCapacity:TpvUInt32;
+              fMeshletStatusBuffer:TpvVulkanBuffer;
+              fMeshletStatus:TMeshletStatus;
+              fMeshletStatusCopied:Boolean;
+              // A new capacity of the pool asked for (zero for none), the old pool and counts while the batch copies
+              // them into the new ones (freed after it), and the blocks of the last batch (meshed again where it ran
+              // out of meshlets, as they kept their previous ones)
+              fRequestedMeshletCapacity:TpvUInt32;
+              fOldMeshletPoolBuffer:TpvVulkanBuffer;
+              fOldMeshletControlBuffer:TpvVulkanBuffer;
+              fOldMeshletCapacity:TpvUInt32;
+              fLastBatchBlockKeys:TReadbackKeys;
+              fCountLastBatchBlockKeys:TpvSizeInt;
+              // Every block ever meshed, sorted and each once (the CPU knows nothing of their meshlets)
+              fMeshedBlockKeys:TReadbackKeys;
+              fCountMeshedBlockKeys:TpvSizeInt;
               procedure CreateStrokePasses;
               procedure CreateMeshPasses;
               function SquareTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
@@ -2298,6 +2374,10 @@ type TpvScene3DPlanets=class;
               procedure AddSquaresOfPage(const aKey:TpvUInt32);
               procedure PrepareSquares;
               procedure RecordSquares(const aCommandBuffer:TpvVulkanCommandBuffer);
+              function BlockTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
+              procedure EnsureBlockTable(const aTileIndex:TpvInt32);
+              procedure ResizeMeshletPool(const aCapacity:TpvUInt32);
+              procedure ReadMeshletStatus;
               procedure PrepareCells;
               procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
               class function SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt; static;
@@ -2333,6 +2413,14 @@ type TpvScene3DPlanets=class;
               procedure DownloadMeshGrid(const aCommandBuffer:TpvVulkanCommandBuffer;const aSquareStates,aCutMask,aTileCutCounts:TpvVulkanBuffer);
               procedure AddMeshBlock(const aBlockKey:TpvUInt32);
               procedure DownloadCellBlocks(const aCommandBuffer:TpvVulkanCommandBuffer;const aCellBlocks:TpvVulkanBuffer;const aCountBlocks:TpvSizeInt);
+              // Records copies of the counts of the pool with its free list, the whole pool and the entries of blocks
+              // (BlockEntryWords each, zero for a block whose tile has no table) into the given buffers (for the self
+              // test, which waits for it)
+              procedure DownloadMeshlets(const aCommandBuffer:TpvVulkanCommandBuffer;const aBlockKeys:array of TpvUInt32;
+                                         const aEntries,aPool,aControl:TpvVulkanBuffer);
+              // The location of the entry of a block in the block tables: its table buffer and its byte offset there;
+              // false where its tile has no table
+              function BlockEntryLocation(const aBlockKey:TpvUInt32;out aBuffer:TpvVulkanBuffer;out aOffset:TVkDeviceSize):Boolean;
               function MeshBlockKey(const aBlockX,aBlockY,aBlockZ:TpvInt32):TpvUInt32;
               // The measured batches of the square pass since the last call with aReset (times in seconds), see
               // GPUTimingEnabled
@@ -2344,6 +2432,15 @@ type TpvScene3DPlanets=class;
               // Whether the cell pass keeps the point of least error and the flag to project of each vertex in its
               // cell tables (for the self test, off unless asked for)
               property KeepCellSolutions:Boolean read fKeepCellSolutions write fKeepCellSolutions;
+              // The counts of the pool of meshlets as last copied back, and its capacity; a capacity asked for comes with
+              // the next batch that meshes, the meshlets kept (at least as many as were ever handed out, see
+              // MeshletStatus)
+              property MeshletStatus:TMeshletStatus read fMeshletStatus;
+              property MeshletCapacity:TpvUInt32 read fMeshletCapacity;
+              property RequestedMeshletCapacity:TpvUInt32 read fRequestedMeshletCapacity write fRequestedMeshletCapacity;
+              // Every block ever meshed, sorted and each once
+              property MeshedBlockKeys:TReadbackKeys read fMeshedBlockKeys;
+              property CountMeshedBlockKeys:TpvSizeInt read fCountMeshedBlockKeys;
              public
               property InfoBuffer:TpvVulkanBuffer read fInfoBuffer;
               property Mesher:TpvScene3DPlanetVolumeMesher read fMesher;
@@ -5634,6 +5731,17 @@ type TpvScene3DPlanets=class;
        // reading anything back, timed (for the self test): the time on the CPU to prepare the batch and the time from
        // the submission to the fence, in seconds; false where the volume has no GPU side
        function TimeVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aPrepareTime,aWaitTime:TpvDouble):Boolean;
+       // The meshlets of the volume read back and waited for (for the self test): the entries of the given blocks
+       // (BlockEntryWords each, zero where a tile has no block table), the whole pool (MeshletWords per meshlet) and
+       // the counts of the pool with its free list; false where the volume has no GPU side or no pool yet
+       function DownloadVolumeMeshlets(const aBlockKeys:TVolumeWords;out aEntries,aPool,aControl:TVolumeWords):Boolean;
+       // Every block of the volume ever meshed (sorted, each once), and the counts of the pool as last copied back;
+       // false where the volume has no GPU side
+       function GetVolumeMeshedBlocks(out aBlockKeys:TVolumeWords):Boolean;
+       function GetVolumeMeshletStatus(out aStatus:TVolumeUpdate.TMeshletStatus):Boolean;
+       // Asks for another capacity of the pool of meshlets with the next batch that meshes (for the self test, which
+       // forces an overflow with it); false where the volume has no GPU side
+       function RequestVolumeMeshletCapacity(const aCapacity:TpvUInt32):Boolean;
        // The CPU mesher of the grid the GPU meshes on, nil where the volume has no GPU side
        function VolumeMesher:TpvScene3DPlanetVolumeMesher;
        // Whether the GPU time of the meshing passes of the volume is measured (off unless asked for), and the
@@ -20102,6 +20210,38 @@ begin
   fCellPipelines[Index]:=nil;
  end;
 
+ // The block directory (one address per tile, zero for none) and the sizes of the block tables; the pool of meshlets
+ // comes with the first block to mesh
+ fMeshInfo.BlocksPerTileAxis:=Max(1,fMeshInfo.TileColumns div (TpvScene3DPlanetVolumeMesher.BlockCells*fMesher.Step));
+ fMeshInfo.BlockLayers:=fMesher.BlockLayers;
+ fBlocksPerTile:=sqr(fMeshInfo.BlocksPerTileAxis)*fMeshInfo.BlockLayers;
+ fBlockTableBuffers:=nil;
+ fCountClearedBlockTableBuffers:=0;
+ fTileBlockSlots:=nil;
+ SetLength(fTileBlockSlots,fData.TileMapResolution*fData.TileMapResolution);
+ for Index:=0 to length(fTileBlockSlots)-1 do begin
+  fTileBlockSlots[Index]:=-1;
+ end;
+ fCountBlockSlots:=0;
+ fBlockDirectoryBuffer:=CreateDeviceBuffer(TVkDeviceSize(length(fTileBlockSlots))*SizeOf(TVkDeviceAddress),
+                                           'TpvScene3DPlanet.TVolumeUpdate.fBlockDirectoryBuffer');
+ fMeshInfo.BlockDirectory:=fBlockDirectoryBuffer.DeviceAddress;
+ fMeshletPoolBuffer:=nil;
+ fMeshletControlBuffer:=nil;
+ fMeshletControlCleared:=false;
+ fMeshletCapacity:=0;
+ fMeshletStatusBuffer:=nil;
+ FillChar(fMeshletStatus,SizeOf(TMeshletStatus),#0);
+ fMeshletStatusCopied:=false;
+ fMeshedBlockKeys:=nil;
+ fCountMeshedBlockKeys:=0;
+ fRequestedMeshletCapacity:=0;
+ fOldMeshletPoolBuffer:=nil;
+ fOldMeshletControlBuffer:=nil;
+ fOldMeshletCapacity:=0;
+ fLastBatchBlockKeys:=nil;
+ fCountLastBatchBlockKeys:=0;
+
 end;
 
 // Frees every buffer, the initialization pass and the stroke passes
@@ -20115,6 +20255,16 @@ begin
   FreeAndNil(fCellShaderModules[Index]);
  end;
  FreeAndNil(fCellBlocksBuffer);
+ FreeAndNil(fMeshletStatusBuffer);
+ FreeAndNil(fOldMeshletControlBuffer);
+ FreeAndNil(fOldMeshletPoolBuffer);
+ FreeAndNil(fMeshletControlBuffer);
+ FreeAndNil(fMeshletPoolBuffer);
+ for Index:=0 to length(fBlockTableBuffers)-1 do begin
+  FreeAndNil(fBlockTableBuffers[Index]);
+ end;
+ fBlockTableBuffers:=nil;
+ FreeAndNil(fBlockDirectoryBuffer);
  FreeAndNil(fSquareTimerQuery);
  FreeAndNil(fSquarePipeline);
  FreeAndNil(fSquareShaderStage);
@@ -20423,6 +20573,16 @@ begin
  fCutMaskCleared:=false;
  fCountSquareKeys:=0;
  fCountCornerKeys:=0;
+
+ // The block tables with them, and the pool of meshlets empty again
+ for Index:=0 to length(fTileBlockSlots)-1 do begin
+  fTileBlockSlots[Index]:=-1;
+ end;
+ fCountBlockSlots:=0;
+ fCountClearedBlockTableBuffers:=0;
+ AddUpload(fBlockDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+ fMeshletControlCleared:=false;
+ fCountMeshedBlockKeys:=0;
 end;
 
 // The device address of a square table
@@ -20548,12 +20708,181 @@ end;
 
 // Lists a block of the meshing grid for the cell pass of the batch
 procedure TpvScene3DPlanet.TVolumeUpdate.AddMeshBlock(const aBlockKey:TpvUInt32);
+var BlocksPerAxis,BlockX,BlockY:TpvInt32;
 begin
  if length(fMeshBlockKeys)<=fCountMeshBlockKeys then begin
   SetLength(fMeshBlockKeys,(fCountMeshBlockKeys*2)+16);
  end;
  fMeshBlockKeys[fCountMeshBlockKeys]:=aBlockKey;
  inc(fCountMeshBlockKeys);
+ BlocksPerAxis:=fMesher.BlocksPerAxis;
+ BlockX:=TpvInt32(aBlockKey mod TpvUInt32(BlocksPerAxis));
+ BlockY:=TpvInt32((aBlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
+ EnsureBlockTable(((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis));
+end;
+
+// The device address of a block table
+function TpvScene3DPlanet.TVolumeUpdate.BlockTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
+begin
+ result:=fBlockTableBuffers[aSlot div BlockTablesPerBuffer].DeviceAddress+
+         (TVkDeviceAddress(aSlot mod BlockTablesPerBuffer)*TVkDeviceAddress(fBlocksPerTile)*BlockEntryWords*SizeOf(TpvUInt32));
+end;
+
+// Gives a tile its block table where it has none, with a new buffer of block tables where the last one is full
+// (cleared to blocks without meshlets before its first use) and its directory entry
+procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlockTable(const aTileIndex:TpvInt32);
+var Slot,First,Index:TpvSizeInt;
+    Address:TVkDeviceAddress;
+begin
+ if fTileBlockSlots[aTileIndex]>=0 then begin
+  exit;
+ end;
+ Slot:=fCountBlockSlots;
+ inc(fCountBlockSlots);
+ fTileBlockSlots[aTileIndex]:=Slot;
+ First:=length(fBlockTableBuffers);
+ if First<=(Slot div BlockTablesPerBuffer) then begin
+  SetLength(fBlockTableBuffers,(Slot div BlockTablesPerBuffer)+1);
+  for Index:=First to length(fBlockTableBuffers)-1 do begin
+   fBlockTableBuffers[Index]:=CreateDeviceBuffer(TVkDeviceSize(BlockTablesPerBuffer)*TVkDeviceSize(fBlocksPerTile)*
+                                                 BlockEntryWords*SizeOf(TpvUInt32),
+                                                 'TpvScene3DPlanet.TVolumeUpdate.fBlockTableBuffers['+IntToStr(Index)+']');
+  end;
+ end;
+ Address:=BlockTableAddress(Slot);
+ AddUpload(fBlockDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+end;
+
+// The location of the entry of a block in the block tables
+function TpvScene3DPlanet.TVolumeUpdate.BlockEntryLocation(const aBlockKey:TpvUInt32;out aBuffer:TpvVulkanBuffer;
+                                                           out aOffset:TVkDeviceSize):Boolean;
+var BlocksPerAxis,BlockX,BlockY,BlockZ,Slot,LocalX,LocalY:TpvInt32;
+begin
+ BlocksPerAxis:=fMesher.BlocksPerAxis;
+ BlockX:=TpvInt32(aBlockKey mod TpvUInt32(BlocksPerAxis));
+ BlockY:=TpvInt32((aBlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
+ BlockZ:=TpvInt32(aBlockKey div TpvUInt32(BlocksPerAxis*BlocksPerAxis));
+ Slot:=fTileBlockSlots[((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis)];
+ result:=Slot>=0;
+ if result then begin
+  LocalX:=BlockX mod fMeshInfo.BlocksPerTileAxis;
+  LocalY:=BlockY mod fMeshInfo.BlocksPerTileAxis;
+  aBuffer:=fBlockTableBuffers[Slot div BlockTablesPerBuffer];
+  aOffset:=((TVkDeviceSize(Slot mod BlockTablesPerBuffer)*TVkDeviceSize(fBlocksPerTile))+
+            TVkDeviceSize((((BlockZ*fMeshInfo.BlocksPerTileAxis)+LocalY)*fMeshInfo.BlocksPerTileAxis)+LocalX))*
+           BlockEntryWords*SizeOf(TpvUInt32);
+ end else begin
+  aBuffer:=nil;
+  aOffset:=0;
+ end;
+end;
+
+// The pool of meshlets with its counts and free list at a capacity: at the first block to mesh a new one (its counts
+// cleared and the capacity set before their first use), later a new one into which RecordCells copies the old one
+// with its counts and free list (the meshlets keep their indices, so that the block tables stay as they are) before
+// it sets the new capacity; the old one is freed after the batch
+procedure TpvScene3DPlanet.TVolumeUpdate.ResizeMeshletPool(const aCapacity:TpvUInt32);
+begin
+ if assigned(fMeshletPoolBuffer) then begin
+  if aCapacity=fMeshletCapacity then begin
+   exit;
+  end;
+  FreeAndNil(fOldMeshletPoolBuffer);
+  FreeAndNil(fOldMeshletControlBuffer);
+  fOldMeshletPoolBuffer:=fMeshletPoolBuffer;
+  fOldMeshletControlBuffer:=fMeshletControlBuffer;
+  fOldMeshletCapacity:=fMeshletCapacity;
+ end else begin
+  fOldMeshletCapacity:=0;
+  fMeshletControlCleared:=false;
+ end;
+ fMeshletCapacity:=aCapacity;
+ fMeshletPoolBuffer:=CreateDeviceBuffer(TVkDeviceSize(fMeshletCapacity)*MeshletBytes,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fMeshletPoolBuffer');
+ fMeshletControlBuffer:=CreateDeviceBuffer((MeshletControlWords+TVkDeviceSize(fMeshletCapacity))*SizeOf(TpvUInt32),
+                                           'TpvScene3DPlanet.TVolumeUpdate.fMeshletControlBuffer');
+ if not assigned(fMeshletStatusBuffer) then begin
+  fMeshletStatusBuffer:=CreateHostBuffer(MeshletControlWords*SizeOf(TpvUInt32),
+                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                         'TpvScene3DPlanet.TVolumeUpdate.fMeshletStatusBuffer');
+ end;
+ fMeshInfo.MeshletPool:=fMeshletPoolBuffer.DeviceAddress;
+ fMeshInfo.MeshletControl:=fMeshletControlBuffer.DeviceAddress;
+ fMeshInfo.MeshletCapacity:=fMeshletCapacity;
+ fMeshInfoChanged:=true;
+end;
+
+// The counts of the pool as the last batch copied them back (the batch is finished when this is called, no waiting)
+procedure TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus;
+type TStatusWords=array[0..MeshletControlWords-1] of TpvUInt32;
+     PStatusWords=^TStatusWords;
+var MappedPointer:Pointer;
+    Words:PStatusWords;
+begin
+ if (not fMeshletStatusCopied) or (not assigned(fMeshletStatusBuffer)) then begin
+  exit;
+ end;
+ fMeshletStatusCopied:=false;
+ MappedPointer:=fMeshletStatusBuffer.Memory.MapMemory;
+ if assigned(MappedPointer) then begin
+  try
+   fMeshletStatusBuffer.Invalidate(MappedPointer,0,MeshletControlWords*SizeOf(TpvUInt32));
+   Words:=MappedPointer;
+   fMeshletStatus.Capacity:=Words^[MeshletControlCapacity];
+   fMeshletStatus.HighWater:=Words^[MeshletControlHighWater];
+   fMeshletStatus.CountFree:=Words^[MeshletControlFree];
+   fMeshletStatus.CountLive:=Words^[MeshletControlLive];
+   fMeshletStatus.Overflow:=fMeshletStatus.Overflow or Words^[MeshletControlOverflow];
+   if (Words^[MeshletControlOverflow] and MeshletOverflowPool)<>0 then begin
+    inc(fMeshletStatus.PoolOverflows);
+   end;
+   if (Words^[MeshletControlOverflow] and MeshletOverflowCells)<>0 then begin
+    inc(fMeshletStatus.CellOverflows);
+   end;
+   fMeshletStatus.Valid:=true;
+  finally
+   fMeshletStatusBuffer.Memory.UnmapMemory;
+  end;
+ end;
+end;
+
+// Records copies of the counts of the pool, the pool and the entries of blocks for the self test
+procedure TpvScene3DPlanet.TVolumeUpdate.DownloadMeshlets(const aCommandBuffer:TpvVulkanCommandBuffer;
+                                                          const aBlockKeys:array of TpvUInt32;
+                                                          const aEntries,aPool,aControl:TpvVulkanBuffer);
+var Index:TpvSizeInt;
+    BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+    Buffer:TpvVulkanBuffer;
+    Offset:TVkDeviceSize;
+begin
+ aCommandBuffer.CmdFillBuffer(aEntries.Handle,0,VK_WHOLE_SIZE,0);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ for Index:=0 to length(aBlockKeys)-1 do begin
+  if BlockEntryLocation(aBlockKeys[Index],Buffer,Offset) then begin
+   BufferCopy.srcOffset:=Offset;
+   BufferCopy.dstOffset:=TVkDeviceSize(Index)*BlockEntryWords*SizeOf(TpvUInt32);
+   BufferCopy.size:=BlockEntryWords*SizeOf(TpvUInt32);
+   aCommandBuffer.CmdCopyBuffer(Buffer.Handle,aEntries.Handle,1,@BufferCopy);
+  end;
+ end;
+ if assigned(fMeshletPoolBuffer) then begin
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=fMeshletPoolBuffer.Size;
+  aCommandBuffer.CmdCopyBuffer(fMeshletPoolBuffer.Handle,aPool.Handle,1,@BufferCopy);
+  BufferCopy.size:=fMeshletControlBuffer.Size;
+  aCommandBuffer.CmdCopyBuffer(fMeshletControlBuffer.Handle,aControl.Handle,1,@BufferCopy);
+ end;
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
 end;
 
 // The blocks listed for the batch, each once and sorted, staged for the cell pass, with the work buffer as large as
@@ -20564,11 +20893,59 @@ procedure TpvScene3DPlanet.TVolumeUpdate.PrepareCells;
 var Index,CountColumnKeys:TpvSizeInt;
     BlocksPerAxis,BlockX,BlockY,Columns:TpvInt32;
     ColumnKeys:TReadbackKeys;
+    Capacity:TpvUInt32;
 begin
+ // Where the last batch ran out of meshlets, its blocks (which kept their previous meshlets) again with a pool twice as
+ // large; a pool more than three quarters full grows before it runs out
+ if assigned(fMeshletPoolBuffer) and fMeshletStatus.Valid then begin
+  if (fMeshletStatus.Overflow and MeshletOverflowPool)<>0 then begin
+   fRequestedMeshletCapacity:=Max(fRequestedMeshletCapacity,fMeshletCapacity*2);
+   for Index:=0 to fCountLastBatchBlockKeys-1 do begin
+    AddMeshBlock(fLastBatchBlockKeys[Index]);
+   end;
+  end else if (fRequestedMeshletCapacity=0) and (fMeshletStatus.CountLive>((fMeshletCapacity div 4)*3)) then begin
+   fRequestedMeshletCapacity:=fMeshletCapacity*2;
+  end;
+  fMeshletStatus.Overflow:=0;
+ end;
+
  fCountMeshBlockKeys:=SortUniqueKeys(fMeshBlockKeys,fCountMeshBlockKeys);
  if fCountMeshBlockKeys=0 then begin
   exit;
  end;
+
+ // The pool at its first block, or at the capacity asked for (never below the meshlets ever handed out, which keep
+ // their indices)
+ if not assigned(fMeshletPoolBuffer) then begin
+  ResizeMeshletPool(Max(InitialMeshletCapacity,fRequestedMeshletCapacity));
+ end else if fRequestedMeshletCapacity>0 then begin
+  Capacity:=fRequestedMeshletCapacity;
+  if fMeshletStatus.Valid then begin
+   Capacity:=Max(Capacity,fMeshletStatus.HighWater);
+  end else begin
+   Capacity:=Max(Capacity,fMeshletCapacity);
+  end;
+  ResizeMeshletPool(Capacity);
+ end;
+ fRequestedMeshletCapacity:=0;
+
+ // The blocks of this batch, for meshing them again where it runs out of meshlets
+ if length(fLastBatchBlockKeys)<fCountMeshBlockKeys then begin
+  SetLength(fLastBatchBlockKeys,(fCountMeshBlockKeys*2)+16);
+ end;
+ for Index:=0 to fCountMeshBlockKeys-1 do begin
+  fLastBatchBlockKeys[Index]:=fMeshBlockKeys[Index];
+ end;
+ fCountLastBatchBlockKeys:=fCountMeshBlockKeys;
+
+ // The blocks among those ever meshed
+ if length(fMeshedBlockKeys)<(fCountMeshedBlockKeys+fCountMeshBlockKeys) then begin
+  SetLength(fMeshedBlockKeys,((fCountMeshedBlockKeys+fCountMeshBlockKeys)*2)+16);
+ end;
+ for Index:=0 to fCountMeshBlockKeys-1 do begin
+  fMeshedBlockKeys[fCountMeshedBlockKeys+Index]:=fMeshBlockKeys[Index];
+ end;
+ fCountMeshedBlockKeys:=SortUniqueKeys(fMeshedBlockKeys,fCountMeshedBlockKeys+fCountMeshBlockKeys);
  BlocksPerAxis:=fMesher.BlocksPerAxis;
  Columns:=TpvScene3DPlanetVolumeMesher.BlockCells*fMesher.Step;
  ColumnKeys:=nil;
@@ -20604,16 +20981,51 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,                             
                                     CellBlockCells*CellBlockCellEdges,                // edges: their edges
                                     CellBlockCells,                                   // vertices: the listed cells
                                     CellBlockVertices*2,                              // finish: position and normal of each vertex
-                                    CellBlockOwnedEdges);                             // polygons: the owned edges
+                                    CellBlockOwnedEdges,                              // polygons: the owned edges
+                                    CellBlockTriangles,                               // count: the triangles
+                                    CellBlockTriangles,                               // order: the triangles
+                                    CellBlockSubBlocks,                               // meshlets: the sub-blocks
+                                    1);                                               // blocks: the block
 var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
     Pass:TpvSizeInt;
+    BufferCopy:TVkBufferCopy;
 begin
  if fCountMeshBlockKeys=0 then begin
   exit;
  end;
  CreateMeshPasses;
  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeCells',[0.25,0.5,0.25,1.0]);
+
+ // The new block tables without meshlets, the counts of the pool cleared with its capacity at the first time (the
+ // barrier below orders both before the passes)
+ while fCountClearedBlockTableBuffers<length(fBlockTableBuffers) do begin
+  aCommandBuffer.CmdFillBuffer(fBlockTableBuffers[fCountClearedBlockTableBuffers].Handle,0,VK_WHOLE_SIZE,0);
+  inc(fCountClearedBlockTableBuffers);
+ end;
+ if assigned(fOldMeshletPoolBuffer) and fMeshletControlCleared then begin
+  // A pool of another capacity: the meshlets and the counts with the free list copied over (as far as both hold
+  // them; never fewer than were handed out), then the new capacity
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=TVkDeviceSize(Min(fOldMeshletCapacity,fMeshletCapacity))*MeshletBytes;
+  aCommandBuffer.CmdCopyBuffer(fOldMeshletPoolBuffer.Handle,fMeshletPoolBuffer.Handle,1,@BufferCopy);
+  BufferCopy.size:=(MeshletControlWords+TVkDeviceSize(Min(fOldMeshletCapacity,fMeshletCapacity)))*SizeOf(TpvUInt32);
+  aCommandBuffer.CmdCopyBuffer(fOldMeshletControlBuffer.Handle,fMeshletControlBuffer.Handle,1,@BufferCopy);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlCapacity*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
+                               fMeshletCapacity);
+ end else if not fMeshletControlCleared then begin
+  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,0,MeshletControlWords*SizeOf(TpvUInt32),0);
+  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlCapacity*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
+                               fMeshletCapacity);
+  fMeshletControlCleared:=true;
+ end;
+
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
@@ -20658,6 +21070,31 @@ begin
    fSquareTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
   end;
  end;
+
+ // The counts of the pool copied back for the CPU to read after the batch without waiting (see ReadMeshletStatus),
+ // and what overflowed cleared for the next batch
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=MeshletControlWords*SizeOf(TpvUInt32);
+ aCommandBuffer.CmdCopyBuffer(fMeshletControlBuffer.Handle,fMeshletStatusBuffer.Handle,1,@BufferCopy);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlOverflow*SizeOf(TpvUInt32),SizeOf(TpvUInt32),0);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ fMeshletStatusCopied:=true;
+
  fCountMeshBlockKeys:=0;
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 end;
@@ -20854,7 +21291,11 @@ const CellShaderFileNames:TCellShaderFileNames=('planet_volume_cells_clear_comp.
                                                 'planet_volume_cells_edges_comp.spv',
                                                 'planet_volume_cells_vertices_comp.spv',
                                                 'planet_volume_cells_finish_comp.spv',
-                                                'planet_volume_cells_polygons_comp.spv');
+                                                'planet_volume_cells_polygons_comp.spv',
+                                                'planet_volume_cells_count_comp.spv',
+                                                'planet_volume_cells_order_comp.spv',
+                                                'planet_volume_cells_meshlets_comp.spv',
+                                                'planet_volume_cells_blocks_comp.spv');
 var Stream:TStream;
     Pass:TpvSizeInt;
     StartTime:TpvHighResolutionTime;
@@ -22034,6 +22475,12 @@ begin
    end;
   end;
  end;
+
+ // The counts of the pool of meshlets the batch copied back, and the old pool it copied from freed
+ ReadMeshletStatus;
+ FreeAndNil(fOldMeshletPoolBuffer);
+ FreeAndNil(fOldMeshletControlBuffer);
+ fOldMeshletCapacity:=0;
 
  if (fCountJournalPages>0) and assigned(fJournalBuffer) and assigned(fReadbackBuffer) then begin
   JournalPointer:=fJournalBuffer.Memory.MapMemory;
@@ -51037,6 +51484,143 @@ begin
   fVolumeUpdate.FinishBatch;
   fVolumeUpdate.BeginBatch;
   result:=true;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The meshlets of the volume read back, waiting for them
+function TpvScene3DPlanet.DownloadVolumeMeshlets(const aBlockKeys:TVolumeWords;out aEntries,aPool,aControl:TVolumeWords):Boolean;
+type THostBuffers=array[0..2] of TpvVulkanBuffer;
+     TSizes=array[0..2] of TVkDeviceSize;
+var HostBuffers:THostBuffers;
+    Sizes:TSizes;
+    Index:TpvSizeInt;
+    MappedPointer:Pointer;
+begin
+ aEntries:=nil;
+ aPool:=nil;
+ aControl:=nil;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (fVolumeUpdate.MeshletCapacity=0) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  Sizes[0]:=Max(1,length(aBlockKeys))*TVolumeUpdate.BlockEntryWords*SizeOf(TpvUInt32);
+  Sizes[1]:=TVkDeviceSize(fVolumeUpdate.MeshletCapacity)*TVolumeUpdate.MeshletBytes;
+  Sizes[2]:=(TVolumeUpdate.MeshletControlWords+TVkDeviceSize(fVolumeUpdate.MeshletCapacity))*SizeOf(TpvUInt32);
+  for Index:=0 to 2 do begin
+   HostBuffers[Index]:=nil;
+  end;
+  try
+   for Index:=0 to 2 do begin
+    HostBuffers[Index]:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                               Sizes[Index],
+                                               TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                               fGlobalBufferSharingMode,
+                                               fGlobalBufferQueueFamilyIndices,
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                               0,
+                                               TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                               0,
+                                               0,
+                                               0,
+                                               0,
+                                               [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                               0,
+                                               pvAllocationGroupIDScene3DPlanetStatic,
+                                               'TpvScene3DPlanet.DownloadVolumeMeshlets.HostBuffer'+IntToStr(Index));
+   end;
+   BeginUpdate;
+   try
+    fVolumeUpdate.DownloadMeshlets(fVulkanUpdateCommandBuffer,aBlockKeys,HostBuffers[0],HostBuffers[1],HostBuffers[2]);
+   finally
+    EndUpdate;
+   end;
+   result:=true;
+   for Index:=0 to 2 do begin
+    MappedPointer:=HostBuffers[Index].Memory.MapMemory;
+    if not assigned(MappedPointer) then begin
+     result:=false;
+     continue;
+    end;
+    try
+     HostBuffers[Index].Invalidate(MappedPointer,0,Sizes[Index]);
+     case Index of
+      0:begin
+       SetLength(aEntries,Sizes[Index] div SizeOf(TpvUInt32));
+       Move(MappedPointer^,aEntries[0],Sizes[Index]);
+      end;
+      1:begin
+       SetLength(aPool,Sizes[Index] div SizeOf(TpvUInt32));
+       Move(MappedPointer^,aPool[0],Sizes[Index]);
+      end;
+      else begin
+       SetLength(aControl,Sizes[Index] div SizeOf(TpvUInt32));
+       Move(MappedPointer^,aControl[0],Sizes[Index]);
+      end;
+     end;
+    finally
+     HostBuffers[Index].Memory.UnmapMemory;
+    end;
+   end;
+  finally
+   for Index:=0 to 2 do begin
+    FreeAndNil(HostBuffers[Index]);
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// Every block of the volume ever meshed
+function TpvScene3DPlanet.GetVolumeMeshedBlocks(out aBlockKeys:TVolumeWords):Boolean;
+var Index:TpvSizeInt;
+begin
+ aBlockKeys:=nil;
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate);
+  if result then begin
+   SetLength(aBlockKeys,fVolumeUpdate.CountMeshedBlockKeys);
+   for Index:=0 to fVolumeUpdate.CountMeshedBlockKeys-1 do begin
+    aBlockKeys[Index]:=fVolumeUpdate.MeshedBlockKeys[Index];
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The counts of the pool of meshlets as last copied back
+function TpvScene3DPlanet.GetVolumeMeshletStatus(out aStatus:TVolumeUpdate.TMeshletStatus):Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate);
+  if result then begin
+   aStatus:=fVolumeUpdate.MeshletStatus;
+  end else begin
+   FillChar(aStatus,SizeOf(aStatus),#0);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// Asks for another capacity of the pool of meshlets with the next batch that meshes
+function TpvScene3DPlanet.RequestVolumeMeshletCapacity(const aCapacity:TpvUInt32):Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate);
+  if result then begin
+   fVolumeUpdate.RequestedMeshletCapacity:=aCapacity;
+  end;
  finally
   fVolumeLock.Release;
  end;

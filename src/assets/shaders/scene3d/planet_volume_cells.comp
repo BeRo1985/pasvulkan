@@ -9,7 +9,7 @@
 // vertices (one per group of crossed edges, ComputeCellVertices). The triangles are the polygons of the owned edges
 // (AddPolygon) and the rings of the cut squares that are not worked on whose band starts within the block (MeshRing).
 //
-// Ten passes, each its own pipeline (CELL_PASS), so that each stays small for the driver, which inlines every
+// Fourteen passes, each its own pipeline (CELL_PASS), so that each stays small for the driver, which inlines every
 // function at every call, and keeps what it works on in the work buffer rather than in private memory (which large
 // shaders spill to scratch memory). Each pass is dispatched with the blocks along x and the chunks of 64 items of a
 // block along y, one item per invocation, so that the work of a block spreads over the whole GPU and a block takes as
@@ -37,6 +37,12 @@
 // 8 (finish): per vertex its position (moved onto the fine surface where it is to be) and, by another invocation at
 //   the same time, its normal, in place of what pass 7 left there.
 // 9 (polygons): per owned edge its polygon, split into triangles (AddPolygon).
+// 10 (count): per triangle its count for its sub-block.
+// 11 (order): per triangle its place among the triangles ordered by sub-block.
+// 12 (meshlets): per sub-block its triangles into meshlets of the pool (BuildMeshlets: greedily, a new meshlet where the
+//   next triangle would bring more vertices or triangles than a meshlet holds), each with its bounds and sphere.
+// 13 (finish): per block its new meshlets in place of its old ones (freed) in the block table with the bounds of the
+//   block; where anything of the block overflowed, its new meshlets freed and its old ones kept instead.
 //
 // A corner of a triangle is a reference: the index of a vertex of a cell, the slot of a ring vertex in the hash table,
 // the index of a center vertex (of a polygon of more than four corners) or the index of a vertex of the surface of the
@@ -79,7 +85,8 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 #define CELL_BLOCK_RINGS 1024u
 #define CELL_BLOCK_CENTERS 2048u
 #define CELL_BLOCK_TRIANGLES 8192u
-#define CELL_BLOCK_BYTES 766000u
+#define CELL_BLOCK_BYTES 798864u
+#define CELL_SUB_BLOCKS 8u
 #define CELL_BLOCK_EDGES_OFFSET 77840u // the byte offset of the crossings within the cell table
 #define CELL_EMPTY 0xffffffffu
 #define CELL_RING_LEVEL 15u        // the level of a key in the hash table that stands for the ring vertex of its square
@@ -120,6 +127,9 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 // in pass 9 the corners of the polygon in their place; per ring vertex its position and its normal; per center vertex
 // its position with the square key of the owner, and its normal with the level of the owner and the edge; per
 // triangle the references of its three corners and its sub-block.
+// Behind these, for the meshlets, the count of the triangles of each sub-block and the cursors to order them, the
+// first and the count of the new meshlets of the block (a chain through their next), whether the pool ran out for
+// them, and the triangles ordered by sub-block.
 layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshCellBlock {
   uint countVertices;
   uint countCells;
@@ -146,6 +156,17 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
   vec4 rings[CELL_BLOCK_RINGS * 2u];
   vec4 centers[CELL_BLOCK_CENTERS * 2u];
   uvec4 triangles[CELL_BLOCK_TRIANGLES];
+  uint subBlockCounts[CELL_SUB_BLOCKS];
+  uint subBlockCursors[CELL_SUB_BLOCKS];
+  uint newHead;
+  uint newCount;
+  uint meshletOverflow;
+  uint unused1;
+  uint unused2;
+  uint unused3;
+  uint unused4;
+  uint unused5;
+  uint orderedTriangles[CELL_BLOCK_TRIANGLES];
 };
 
 // A cell around an owned edge: its key in the hash table (the square key shifted by 4 over the level relative to the
@@ -367,6 +388,153 @@ void polygonCorner(const in MeshCellBlock cellBlock, const in uint reference, ou
   }
 }
 
+// The position and the normal of a vertex by its reference, after pass 8: a vertex of a cell, a ring vertex, a center
+// vertex, or a vertex of the surface (as the planet would place it, until the seam takes it from the drawn surface)
+void meshletVertexOf(const in MeshCellBlock cellBlock, const in uint reference, out vec3 position, out vec3 normal){
+  uint index = reference & CELL_REFERENCE_INDEX_MASK;
+  switch(reference >> 30u){
+    case CELL_REFERENCE_CELL:{
+      position = cellBlock.vertices[index * 2u].xyz;
+      normal = cellBlock.vertices[(index * 2u) + 1u].xyz;
+      break;
+    }
+    case CELL_REFERENCE_RING:{
+      uint ring = cellBlock.cells[index].x;
+      position = cellBlock.rings[ring * 2u].xyz;
+      normal = cellBlock.rings[(ring * 2u) + 1u].xyz;
+      break;
+    }
+    case CELL_REFERENCE_CENTER:{
+      position = cellBlock.centers[index * 2u].xyz;
+      normal = cellBlock.centers[(index * 2u) + 1u].xyz;
+      break;
+    }
+    default:{
+      meshSurfaceVertex(index, position, normal);
+      break;
+    }
+  }
+}
+
+// A meshlet of the pool for a block: one from the free list, else one never handed out yet, none where the pool is
+// full; linked into the chain of the new meshlets of the block. The free list only shrinks within the pass that hands
+// out meshlets (they go back in pass 13), so that taking from its top by compare and swap is safe.
+uint allocateMeshlet(const in MeshCellBlock cellBlock, const in uint blockKey){
+  MeshMeshletControl control = MeshMeshletControl(mesh.meshletControl);
+  uint index = MESH_MESHLET_NONE;
+  for(uint attempt = 0u; attempt < 65536u; attempt++){
+    uint countFree = control.countFree;
+    if(countFree == 0u){
+      break;
+    }
+    if(atomicCompSwap(control.countFree, countFree, countFree - 1u) == countFree){
+      index = control.freeList[countFree - 1u];
+      break;
+    }
+  }
+  if(index == MESH_MESHLET_NONE){
+    for(uint attempt = 0u; attempt < 65536u; attempt++){
+      uint highWater = control.highWater;
+      if(highWater >= control.capacity){
+        return MESH_MESHLET_NONE;
+      }
+      if(atomicCompSwap(control.highWater, highWater, highWater + 1u) == highWater){
+        index = highWater;
+        break;
+      }
+    }
+    if(index == MESH_MESHLET_NONE){
+      return MESH_MESHLET_NONE;
+    }
+  }
+  MeshMeshlet meshlet = meshMeshlet(index);
+  meshlet.blockKey = blockKey;
+  meshlet.counts = 0u;
+  meshlet.next = atomicExchange(cellBlock.newHead, index);
+  atomicAdd(cellBlock.newCount, 1u);
+  return index;
+}
+
+// The counts of a meshlet that is built, its bounds and its bounding sphere (around the middle of its bounds, as on the
+// CPU)
+void finishMeshlet(const in uint index, const in uint countVertices, const in uint countTriangles, const in uint subBlock){
+  MeshMeshlet meshlet = meshMeshlet(index);
+  vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
+  vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
+  for(uint vertexIndex = 0u; vertexIndex < countVertices; vertexIndex++){
+    vec3 position = uintBitsToFloat(meshlet.vertices[vertexIndex].xyz);
+    boundsMin = min(boundsMin, position);
+    boundsMax = max(boundsMax, position);
+  }
+  vec3 center = (boundsMin + boundsMax) * 0.5;
+  float radius = 0.0;
+  for(uint vertexIndex = 0u; vertexIndex < countVertices; vertexIndex++){
+    radius = max(radius, length(uintBitsToFloat(meshlet.vertices[vertexIndex].xyz) - center));
+  }
+  meshlet.counts = countVertices | (countTriangles << 8u) | (subBlock << 20u);
+  meshlet.boundsMin = vec4(boundsMin, radius);
+  meshlet.boundsMax = vec4(boundsMax, 0.0);
+  meshlet.sphereCenter = vec4(center, 0.0);
+}
+
+// Gives a chain of meshlets back to the pool
+void freeMeshletChain(const in MeshMeshletControl control, const in uint head, const in uint count){
+  uint index = head;
+  for(uint step = 0u; (step < count) && (index != MESH_MESHLET_NONE) && (index < control.capacity); step++){
+    MeshMeshlet meshlet = meshMeshlet(index);
+    uint next = meshlet.next;
+    meshlet.blockKey = MESH_MESHLET_FREE;
+    meshlet.next = MESH_MESHLET_NONE;
+    control.freeList[atomicAdd(control.countFree, 1u)] = index;
+    index = next;
+  }
+}
+
+#if CELL_PASS == 12
+
+// Per invocation (one per sub-block, all in the first workgroup of a block) a hash table of the vertices of the
+// meshlet being built: per slot the reference of a vertex, and its generation (the meshlet it belongs to, counted from
+// one) over its local index; a slot of another generation is empty, so that a new meshlet needs no clearing
+#define MESHLET_HASH_SLOTS 256u
+shared uint meshletHashKeys[CELL_SUB_BLOCKS * MESHLET_HASH_SLOTS];
+shared uint meshletHashValues[CELL_SUB_BLOCKS * MESHLET_HASH_SLOTS];
+
+// The first slot to probe for a reference
+uint meshletHashSlot(const in uint reference){
+  return (reference * 2654435761u) >> 24u;
+}
+
+// The local index of a vertex of the meshlet of a generation by its reference, MESH_MESHLET_NONE where it has none
+uint meshletHashFind(const in uint base, const in uint generation, const in uint reference){
+  uint slot = meshletHashSlot(reference);
+  for(uint probe = 0u; probe < MESHLET_HASH_SLOTS; probe++){
+    uint value = meshletHashValues[base + slot];
+    if((value >> 8u) != generation){
+      return MESH_MESHLET_NONE;
+    }else if(meshletHashKeys[base + slot] == reference){
+      return value & 0xffu;
+    }
+    slot = (slot + 1u) & (MESHLET_HASH_SLOTS - 1u);
+  }
+  return MESH_MESHLET_NONE;
+}
+
+// Puts a vertex of the meshlet of a generation with its local index into the table (at most 128 of a generation in
+// 256 slots, so that there is always room)
+void meshletHashInsert(const in uint base, const in uint generation, const in uint reference, const in uint local){
+  uint slot = meshletHashSlot(reference);
+  for(uint probe = 0u; probe < MESHLET_HASH_SLOTS; probe++){
+    if((meshletHashValues[base + slot] >> 8u) != generation){
+      meshletHashKeys[base + slot] = reference;
+      meshletHashValues[base + slot] = (generation << 8u) | local;
+      return;
+    }
+    slot = (slot + 1u) & (MESHLET_HASH_SLOTS - 1u);
+  }
+}
+
+#endif
+
 // The listed cell of an index, with the values of its corners from the list
 MeshCell listedCell(const in MeshCellBlock cellBlock, const in uint index, const in int lowestZ, out uint slot){
   slot = cellBlock.list[index];
@@ -408,6 +576,13 @@ void main(){
       cellBlock.countTriangles = 0u;
       cellBlock.countQuartered = 0u;
       cellBlock.countFolded = 0u;
+      cellBlock.newHead = MESH_MESHLET_NONE;
+      cellBlock.newCount = 0u;
+      cellBlock.meshletOverflow = 0u;
+    }
+    if(item < CELL_SUB_BLOCKS){
+      cellBlock.subBlockCounts[item] = 0u;
+      cellBlock.subBlockCursors[item] = 0u;
     }
 
 #elif CELL_PASS == 1
@@ -809,7 +984,7 @@ void main(){
       }
     }
 
-#else
+#elif CELL_PASS == 9
 
     // The polygon of an owned edge (MeshEdges, AddPolygon): the vertices of the cells around it in their order as
     // references, in place of the ordered cells, without corners that repeat one after the other; a triangle, a
@@ -929,6 +1104,139 @@ void main(){
             }
           }
         }
+      }
+    }
+
+#elif CELL_PASS == 10
+
+    // The count of the triangles of each sub-block
+    if((cellBlock.overflow == 0u) && (item < min(cellBlock.countTriangles, CELL_BLOCK_TRIANGLES))){
+      atomicAdd(cellBlock.subBlockCounts[cellBlock.triangles[item].w], 1u);
+    }
+
+#elif CELL_PASS == 11
+
+    // The place of a triangle among those ordered by sub-block
+    if((cellBlock.overflow == 0u) && (item < min(cellBlock.countTriangles, CELL_BLOCK_TRIANGLES))){
+      uint subBlock = cellBlock.triangles[item].w;
+      uint first = 0u;
+      for(uint other = 0u; other < subBlock; other++){
+        first += cellBlock.subBlockCounts[other];
+      }
+      cellBlock.orderedTriangles[first + atomicAdd(cellBlock.subBlockCursors[subBlock], 1u)] = item;
+    }
+
+#elif CELL_PASS == 12
+
+    // The meshlets of a sub-block (BuildMeshlets): its triangles in their order, a new meshlet wherever the next
+    // triangle would bring more vertices or triangles than a meshlet holds; the vertices of the meshlet being built in a
+    // hash table in shared memory (references to local indices), each entry valid for the meshlet of its generation
+    if((cellBlock.overflow == 0u) && (item < CELL_SUB_BLOCKS)){
+      uint subBlock = item;
+      uint hashBase = gl_LocalInvocationIndex * MESHLET_HASH_SLOTS;
+      for(uint slot = 0u; slot < MESHLET_HASH_SLOTS; slot++){
+        meshletHashKeys[hashBase + slot] = 0u;
+        meshletHashValues[hashBase + slot] = 0u;
+      }
+      uint generation = 0u;
+      uint first = 0u;
+      for(uint other = 0u; other < subBlock; other++){
+        first += cellBlock.subBlockCounts[other];
+      }
+      uint countTriangles = cellBlock.subBlockCounts[subBlock];
+      uint meshletIndex = MESH_MESHLET_NONE;
+      uint countMeshletVertices = 0u;
+      uint countMeshletTriangles = 0u;
+      for(uint index = 0u; index < countTriangles; index++){
+        uvec4 triangle = cellBlock.triangles[cellBlock.orderedTriangles[first + index]];
+
+        // The vertices of the triangle the meshlet does not have yet
+        uvec3 local = uvec3(MESH_MESHLET_NONE);
+        uint newVertices = 0u;
+        if(meshletIndex != MESH_MESHLET_NONE){
+          for(uint corner = 0u; corner < 3u; corner++){
+            local[corner] = meshletHashFind(hashBase, generation, triangle[corner]);
+          }
+        }
+        for(uint corner = 0u; corner < 3u; corner++){
+          if(local[corner] == MESH_MESHLET_NONE){
+            newVertices++;
+          }
+        }
+
+        // A new meshlet where this one is full (or for the first triangle)
+        if((meshletIndex == MESH_MESHLET_NONE) ||
+           ((countMeshletVertices + newVertices) > uint(MESH_MESHLET_VERTICES)) ||
+           (countMeshletTriangles >= uint(MESH_MESHLET_TRIANGLES))){
+          if(meshletIndex != MESH_MESHLET_NONE){
+            finishMeshlet(meshletIndex, countMeshletVertices, countMeshletTriangles, subBlock);
+          }
+          meshletIndex = allocateMeshlet(cellBlock, blockKey);
+          if(meshletIndex == MESH_MESHLET_NONE){
+            atomicOr(cellBlock.meshletOverflow, 1u);
+            break;
+          }
+          countMeshletVertices = 0u;
+          countMeshletTriangles = 0u;
+          generation++;
+          local = uvec3(MESH_MESHLET_NONE);
+        }
+
+        // Its vertices into the meshlet where they are new (in the order of its corners), then the triangle
+        MeshMeshlet meshlet = meshMeshlet(meshletIndex);
+        for(uint corner = 0u; corner < 3u; corner++){
+          if(local[corner] == MESH_MESHLET_NONE){
+            vec3 position;
+            vec3 normal;
+            meshletVertexOf(cellBlock, triangle[corner], position, normal);
+            meshlet.vertices[countMeshletVertices] = uvec4(floatBitsToUint(position), packSnorm2x16(octSignedEncode(normal)));
+            meshlet.sources[countMeshletVertices] = triangle[corner];
+            meshletHashInsert(hashBase, generation, triangle[corner], countMeshletVertices);
+            local[corner] = countMeshletVertices;
+            countMeshletVertices++;
+          }
+        }
+        meshlet.triangles[countMeshletTriangles] = local.x | (local.y << 8u) | (local.z << 16u);
+        countMeshletTriangles++;
+      }
+      if(meshletIndex != MESH_MESHLET_NONE){
+        finishMeshlet(meshletIndex, countMeshletVertices, countMeshletTriangles, subBlock);
+      }
+    }
+
+#else
+
+    // The new meshlets of the block in the block table in place of its old ones, which go back to the pool, with the
+    // bounds of the block; where anything of the block overflowed its new meshlets go back instead and it keeps its old
+    if(item == 0u){
+      MeshMeshletControl control = MeshMeshletControl(mesh.meshletControl);
+      uvec2 table;
+      int entryWord = meshBlockEntryWord(block, table);
+      if((cellBlock.overflow != 0u) || (cellBlock.meshletOverflow != 0u) || (entryWord < 0)){
+        freeMeshletChain(control, cellBlock.newHead, cellBlock.newCount);
+        atomicOr(control.overflow, (cellBlock.meshletOverflow != 0u) ? MESH_OVERFLOW_POOL : MESH_OVERFLOW_CELLS);
+      }else{
+        MeshWords entry = MeshWords(table);
+        uint oldCount = entry.words[entryWord + 1];
+        freeMeshletChain(control, entry.words[entryWord], oldCount);
+        vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
+        vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
+        uint meshletIndex = cellBlock.newHead;
+        for(uint index = 0u; (index < cellBlock.newCount) && (meshletIndex != MESH_MESHLET_NONE); index++){
+          MeshMeshlet meshlet = meshMeshlet(meshletIndex);
+          boundsMin = min(boundsMin, meshlet.boundsMin.xyz);
+          boundsMax = max(boundsMax, meshlet.boundsMax.xyz);
+          meshletIndex = meshlet.next;
+        }
+        entry.words[entryWord] = cellBlock.newHead;
+        entry.words[entryWord + 1] = cellBlock.newCount;
+        entry.words[entryWord + 2] = floatBitsToUint(boundsMin.x);
+        entry.words[entryWord + 3] = floatBitsToUint(boundsMin.y);
+        entry.words[entryWord + 4] = floatBitsToUint(boundsMin.z);
+        entry.words[entryWord + 5] = floatBitsToUint(boundsMax.x);
+        entry.words[entryWord + 6] = floatBitsToUint(boundsMax.y);
+        entry.words[entryWord + 7] = floatBitsToUint(boundsMax.z);
+        atomicAdd(control.countLive, cellBlock.newCount - oldCount);
       }
     }
 

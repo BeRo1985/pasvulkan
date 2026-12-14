@@ -36,7 +36,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Me
   uvec2 squareDirectory;                        // one square table address per tile, zero for a tile without one
   uvec2 cutMask;                                // one bit per square of the fine columns
   uvec2 tileCutCounts;                          // the cut squares of each tile
-  uvec2 unused0;
+  uvec2 meshletPool;                            // the meshlets of the pool, MESH_MESHLET_BYTES each
   int step;                                     // columns and levels per corner
   int resolution;                               // corners per axis of the map, without the last one
   int fineResolution;                           // columns per axis
@@ -50,9 +50,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Me
   float smoothSheetCosine;
   float editThreshold;
   int countFineMergedPairs;
-  int unused1;
-  int unused2;
-  int unused3;
+  int blocksPerTileAxis;                        // blocks of the meshing per height map tile and axis
+  int blockLayers;                              // blocks of the meshing over the levels
+  uint meshletCapacity;                         // the meshlets the pool holds
+  uvec2 meshletControl;                         // the counts and the free list of the pool (MeshMeshletControl)
+  uvec2 blockDirectory;                         // one block table address per tile, zero for a tile without one
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer MeshWords {
@@ -486,6 +488,69 @@ uint meshSquareState(const in MeshSquare square){
   uvec2 table;
   int word = meshSquareTableWord(square, table);
   return (word < 0) ? 0u : MeshWords(table).words[word];
+}
+
+// The meshlets of the volume in a pool of meshlets of a fixed size. A meshlet: its block key (MESH_MESHLET_FREE for a
+// free one), its counts of vertices and triangles with its sub-block, the next meshlet of its block, its bounds and
+// its bounding sphere; per vertex its position and its octahedral normal (as the vertices of the surface of the planet)
+// and its source (the reference of the cell table it came from, its kind in the two highest bits: a vertex of a cell,
+// a ring vertex, a center vertex, or with MESH_MESHLET_SOURCE_SURFACE a vertex of the surface by its index, which the
+// seam fills from the drawn surface); per triangle its three local vertex indices in a byte each
+#define MESH_MESHLET_VERTICES 128
+#define MESH_MESHLET_TRIANGLES 256
+#define MESH_MESHLET_BYTES 3648u
+#define MESH_MESHLET_FREE 0xffffffffu
+#define MESH_MESHLET_NONE 0xffffffffu
+#define MESH_MESHLET_SOURCE_SURFACE 3u // the kind of a source in its two highest bits
+#define MESH_MESHLET_SOURCE_INDEX_MASK 0x3fffffffu
+#define MESH_BLOCK_ENTRY_WORDS 8
+
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshMeshlet {
+  uint blockKey;
+  uint counts;          // vertices | triangles << 8 | sub-block << 20
+  uint next;            // the next meshlet of the block, MESH_MESHLET_NONE at the end
+  uint unused0;
+  vec4 boundsMin;       // and the radius of the sphere in .w
+  vec4 boundsMax;
+  vec4 sphereCenter;
+  uvec4 vertices[MESH_MESHLET_VERTICES];
+  uint sources[MESH_MESHLET_VERTICES];
+  uint triangles[MESH_MESHLET_TRIANGLES];
+};
+
+// The counts and the free list of the pool: its capacity, how many meshlets were ever handed out (the high-water mark,
+// the free ones among them on the free list), how many are free, how many belong to blocks, and what overflowed (1 the
+// pool, 2 a cell table) since the CPU last looked
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshMeshletControl {
+  uint capacity;
+  uint highWater;
+  uint countFree;
+  uint countLive;
+  uint overflow;
+  uint unused0;
+  uint unused1;
+  uint unused2;
+  uint freeList[];
+};
+
+#define MESH_OVERFLOW_POOL 1u
+#define MESH_OVERFLOW_CELLS 2u
+
+// A meshlet of the pool by its index
+MeshMeshlet meshMeshlet(const in uint index){
+  return MeshMeshlet(volumeAddressOffset(mesh.meshletPool, index * MESH_MESHLET_BYTES));
+}
+
+// The entry of a block of the meshing in the block table of its tile (the first meshlet of its chain, their count, and
+// its bounds), as the index of its first word, or -1 where its tile has no table
+int meshBlockEntryWord(const in ivec3 block, out uvec2 table){
+  ivec2 tile = block.xy / ivec2(mesh.blocksPerTileAxis);
+  table = VolumeAddresses(mesh.blockDirectory).addresses[(tile.y * volume.tileMapResolution) + tile.x];
+  if(all(equal(table, uvec2(0u)))){
+    return -1;
+  }
+  ivec2 local = block.xy - (tile * ivec2(mesh.blocksPerTileAxis));
+  return (((((block.z * mesh.blocksPerTileAxis) + local.y) * mesh.blocksPerTileAxis) + local.x)) * MESH_BLOCK_ENTRY_WORDS;
 }
 
 #endif
