@@ -835,6 +835,13 @@ compileshaderarguments=(
   "-V planet_volume_normals.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_normals_comp.spv"
   "-V planet_volume_undo.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_undo_comp.spv"
   "-V planet_volume_squares.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_squares_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=0 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_clear_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=1 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_gather_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=2 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_list_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=3 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_faces_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=4 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_edges_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=5 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_vertices_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=6 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_finish_comp.spv"
 
   "-V planet_precipitationmap_initialization.comp -o ${tempPath}/planet_precipitationmap_initialization_comp.spv"
 

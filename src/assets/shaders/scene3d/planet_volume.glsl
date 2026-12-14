@@ -250,18 +250,48 @@ float volumeComposeValue(const in float radius, const in float height, const in 
   return value + volumeDecodeSample(fields.z);
 }
 
-// The composed value of a sample: the lowest level earth, the highest air, never exactly zero
-float volumeGetValue(const in texture2D heightMap, const in ivec3 sampleCoordinate){
+// The composed value of a sample as volumeGetValue, with the entry of the page of the last sample kept between the
+// calls of a caller (a page coordinate of -1 for none yet), so that samples of one page look their entry up once
+float volumeGetValueCached(const in texture2D heightMap, const in ivec3 sampleCoordinate, inout ivec3 cachedPage, inout uint cachedEntry){
   if(sampleCoordinate.z <= 0){
     return -1.0;
   }else if(sampleCoordinate.z >= (volume.countLevels - 1)){
     return 1.0;
   }else{
-    float value = volumeComposeValue(volumeLevelRadius(sampleCoordinate.z),
-                                     volumeComposeHeight(heightMap, sampleCoordinate),
-                                     volumeGetSample(sampleCoordinate));
+    // The ground height and the fields from the one entry of the page of the sample (as volumeComposeHeight and
+    // volumeGetSample find it each)
+    ivec2 column = volumeWrapColumn(sampleCoordinate.xy);
+    int level = clamp(sampleCoordinate.z, 0, volume.countLevels - 1);
+    ivec3 page = ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT);
+    if(any(notEqual(page, cachedPage))){
+      cachedPage = page;
+      cachedEntry = volumeEntry(page);
+    }
+    uint entry = cachedEntry;
+    float height;
+    ivec3 fields;
+    if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+      VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
+      ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
+      height = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
+      int index = volumeSampleIndex(ivec3(local, level & VOLUME_PAGE_MASK));
+      fields = ivec3(volumePageField(pageData, VOLUME_PAGE_CARVE, index),
+                     volumePageField(pageData, VOLUME_PAGE_FILL, index),
+                     volumePageField(pageData, VOLUME_PAGE_DELTA, index));
+    }else{
+      height = volumeHeightMapColumnHeight(heightMap, column);
+      fields = volumeUniformSample(entry);
+    }
+    float value = volumeComposeValue(volumeLevelRadius(sampleCoordinate.z), height, fields);
     return (abs(value) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : value;
   }
+}
+
+// The composed value of a sample: the lowest level earth, the highest air, never exactly zero
+float volumeGetValue(const in texture2D heightMap, const in ivec3 sampleCoordinate){
+  ivec3 cachedPage = ivec3(-1);
+  uint cachedEntry = 0u;
+  return volumeGetValueCached(heightMap, sampleCoordinate, cachedPage, cachedEntry);
 }
 
 // The planet-local gradient of the composed field at a sample, from the differences along the three grid directions

@@ -1,0 +1,312 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The cell pass of the meshing of the volume: per listed block the vertices of the cells its polygons need, in the
+// cell table of the block in the work buffer. These are the cells around every crossed edge of a cell of the block
+// that the block owns (MeshEdges: the edge is owned by the lowest of the cells around it, of which there are at least
+// three), except the cells whose vertex for the edge comes from the ring of their square; of each of them all
+// vertices (one per group of crossed edges, ComputeCellVertices).
+//
+// Seven passes, each its own pipeline (CELL_PASS), so that each stays small for the driver, which inlines every
+// function at every call, and keeps what it works on in the work buffer rather than in private memory (which large
+// shaders spill to scratch memory). Each pass is dispatched with the blocks along x and the chunks of 64 items of a
+// block along y, one item per invocation, so that the work of a block spreads over the whole GPU and a block takes as
+// long as its slowest item rather than as its items one after the other; what depends on the items of another chunk
+// is in a later pass:
+//
+// 0 (clear): the hash table of the block emptied and its counts set to zero.
+// 1 (gather): per cell of the block the cells around the crossed edges it owns, into the hash table (keyed by their
+//   square key and their level of cells relative to the block, from one under its lowest to one over its highest).
+// 2 (list): per slot of the hash table its cell listed with the values of the field at its corners.
+// 3 (faces): per listed cell its joined face (JoinedFace).
+// 4 (edges): per listed cell and crossed edge the crossing along the edge and the gradient of the field there in cell
+//   coordinates.
+// 5 (vertices): per listed cell its groups and points of least error from the crossings of its edges, stored behind
+//   each other with the index of the first and the vertex of each edge; per vertex its point in cell coordinates,
+//   whether it is to be moved onto the fine surface, its component and the slot of its cell.
+// 6 (finish): per vertex its position (moved onto the fine surface where it is to be) and, by another invocation at
+//   the same time, its normal, in place of what pass 5 left there.
+//
+// A block whose table overflows (more cells or vertices than it holds) is left after the pass where it overflowed.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_volume.glsl"
+#include "planet_volume_mesh.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D uTextureHeightMap;
+layout(set = 0, binding = 1) uniform usampler2D uMaskMap;
+layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
+
+#include "planet_volume_cells.glsl"
+
+#ifndef CELL_PASS
+#define CELL_PASS 0
+#endif
+
+#define MESH_BLOCK_CELLS 8
+#define CELL_BLOCK_SLOT_BITS 11u
+#define CELL_BLOCK_SLOTS 2048u
+#define CELL_BLOCK_CELLS 1024u
+#define CELL_BLOCK_VERTICES 4096u
+#define CELL_BLOCK_BYTES 405520u
+#define CELL_BLOCK_EDGES_OFFSET 77840u // the byte offset of the crossings within the cell table
+#define CELL_EMPTY 0xffffffffu
+
+// The cell table of a block: the count of its vertices, of its cells, whether it overflowed (1 the hash table, 2 the
+// vertices, 4 the list of cells) and the count of its listed cells; per slot the key of a cell (CELL_EMPTY for none)
+// and its data (the first of its vertices with their count in the high half, the vertex of each of its edges in four
+// bits, edges 0 to 7 and 8 to 11, and its index in the list; until pass 5 the joined face plus one in place of the
+// vertex of edges 8 to 11); the list of the slots of the cells with the values of the field at the corners of each
+// (two vectors); per listed cell and edge its crossing (the gradient there in cell coordinates and the fraction along
+// the edge); the vertices (two vectors each: after pass 5 the point in cell coordinates with the component, the flag
+// to project and the slot as bits; after pass 6 the position with the component as bits, and the normal)
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshCellBlock {
+  uint countVertices;
+  uint countCells;
+  uint overflow;
+  uint countListed;
+  uint keys[CELL_BLOCK_SLOTS];
+  uvec4 cells[CELL_BLOCK_SLOTS];
+  uint list[CELL_BLOCK_CELLS];
+  vec4 cellValues[CELL_BLOCK_CELLS * 2u];
+  vec4 edges[CELL_BLOCK_CELLS * uint(CELL_EDGES)];
+  vec4 vertices[CELL_BLOCK_VERTICES * 2u];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer MeshBlockList {
+  uint keys[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 meshInfo;
+  uvec2 blockList;
+  uvec2 cellBlocks;
+  uint countBlocks;
+  uint flags; // CELL_FLAG_*
+} pushConstants;
+
+// Pass 6 keeps the point of least error in cell coordinates and the flag to project of each vertex in place of the
+// crossings of the edges (which nothing needs any more then), for the self test
+#define CELL_FLAG_KEEP_SOLUTIONS 1u
+
+// Puts a cell into the hash table of the block once
+void insertCell(const in MeshCellBlock cellBlock, const in uint key){
+  uint slot = (key * 2654435761u) >> (32u - CELL_BLOCK_SLOT_BITS);
+  for(uint probe = 0u; probe < CELL_BLOCK_SLOTS; probe++){
+    uint previous = atomicCompSwap(cellBlock.keys[slot], CELL_EMPTY, key);
+    if(previous == CELL_EMPTY){
+      atomicAdd(cellBlock.countCells, 1u);
+      return;
+    }else if(previous == key){
+      return;
+    }
+    slot = (slot + 1u) & (CELL_BLOCK_SLOTS - 1u);
+  }
+  atomicOr(cellBlock.overflow, 1u);
+}
+
+// The listed cell of an index, with the values of its corners from the list
+MeshCell listedCell(const in MeshCellBlock cellBlock, const in uint index, const in int lowestZ, out uint slot){
+  slot = cellBlock.list[index];
+  uint key = cellBlock.keys[slot];
+  return meshCellWithValues(meshSquareOfKey(key >> 4u), lowestZ + int(key & 15u),
+                            cellBlock.cellValues[index * 2u], cellBlock.cellValues[(index * 2u) + 1u]);
+}
+
+void main(){
+  volume = VolumeInfo(pushConstants.info);
+  mesh = MeshInfo(pushConstants.meshInfo);
+  meshSelectGrid(false);
+  uint item = (gl_WorkGroupID.y * gl_WorkGroupSize.x) + gl_LocalInvocationIndex;
+  int blocksPerAxis = (mesh.resolution + (MESH_BLOCK_CELLS - 1)) / MESH_BLOCK_CELLS;
+
+  for(uint blockIndex = gl_WorkGroupID.x; blockIndex < pushConstants.countBlocks; blockIndex += gl_NumWorkGroups.x){
+    MeshCellBlock cellBlock = MeshCellBlock(volumeAddressOffset(pushConstants.cellBlocks, blockIndex * CELL_BLOCK_BYTES));
+    uint blockKey = MeshBlockList(pushConstants.blockList).keys[blockIndex];
+    ivec3 block = ivec3(int(blockKey % uint(blocksPerAxis)),
+                        int((blockKey / uint(blocksPerAxis)) % uint(blocksPerAxis)),
+                        int(blockKey / uint(blocksPerAxis * blocksPerAxis)));
+    int lowestZ = (block.z * MESH_BLOCK_CELLS) - 1;
+
+#if CELL_PASS == 0
+
+    // The table emptied
+    if(item < CELL_BLOCK_SLOTS){
+      cellBlock.keys[item] = CELL_EMPTY;
+    }
+    if(item == 0u){
+      cellBlock.countVertices = 0u;
+      cellBlock.countCells = 0u;
+      cellBlock.overflow = 0u;
+      cellBlock.countListed = 0u;
+    }
+
+#elif CELL_PASS == 1
+
+    // The cells around the crossed edges a cell of the block owns
+    ivec3 coordinates = (block * MESH_BLOCK_CELLS) + ivec3(int(item & 7u), int((item >> 3u) & 7u), int(item >> 6u));
+    if((item < uint(MESH_BLOCK_CELLS * MESH_BLOCK_CELLS * MESH_BLOCK_CELLS)) &&
+       (coordinates.x < mesh.resolution) && (coordinates.y < mesh.resolution) && (coordinates.z < mesh.countCells)){
+      MeshSquare square = meshSquareAt(coordinates.xy);
+      if(square.valid && all(equal(square.coordinates, coordinates.xy))){
+        MeshCell cell = meshCellAt(square, coordinates.z);
+        bool positive = false;
+        bool negative = false;
+        for(int corner = 0; corner < CELL_CORNERS; corner++){
+          if(cell.values[corner] < 0.0){
+            negative = true;
+          }else{
+            positive = true;
+          }
+        }
+        if(positive && negative){
+          uvec2 ownKey = cellKey(cell);
+          for(int edge = 0; edge < CELL_EDGES; edge++){
+            if((cell.values[cellEdgeCorners[edge].x] < 0.0) == (cell.values[cellEdgeCorners[edge].y] < 0.0)){
+              continue;
+            }
+            uvec2 cells[CELL_MAXIMUM_INCIDENT];
+            int countCells = meshIncidentCells(cellSample(cell, cellEdgeCorners[edge].x), cellSample(cell, cellEdgeCorners[edge].y), cells);
+            if(countCells < 3){
+              continue;
+            }
+            uvec2 owner = cells[0];
+            for(int index = 1; index < countCells; index++){
+              if(cellKeyLess(cells[index], owner)){
+                owner = cells[index];
+              }
+            }
+            if(any(notEqual(owner, ownKey))){
+              continue;
+            }
+            for(int index = 0; index < countCells; index++){
+              int z = int(cells[index].y);
+              if(meshCellTakesRing(meshSquareOfKey(cells[index].x), z)){
+                continue;
+              }
+              insertCell(cellBlock, (cells[index].x << 4u) | uint(z - lowestZ));
+            }
+          }
+        }
+      }
+    }
+
+#elif CELL_PASS == 2
+
+    // A gathered cell listed with the values of its corners
+    if(item < CELL_BLOCK_SLOTS){
+      uint key = cellBlock.keys[item];
+      if(key != CELL_EMPTY){
+        uint index = atomicAdd(cellBlock.countListed, 1u);
+        if(index >= CELL_BLOCK_CELLS){
+          atomicOr(cellBlock.overflow, 4u);
+        }else{
+          cellBlock.list[index] = item;
+          cellBlock.cells[item] = uvec4(0u, 0u, 0u, index);
+          MeshCell cell = meshCellAt(meshSquareOfKey(key >> 4u), lowestZ + int(key & 15u));
+          cellBlock.cellValues[index * 2u] = vec4(cell.values[0], cell.values[1], cell.values[2], cell.values[3]);
+          cellBlock.cellValues[(index * 2u) + 1u] = vec4(cell.values[4], cell.values[5], cell.values[6], cell.values[7]);
+        }
+      }
+    }
+
+#elif CELL_PASS == 3
+
+    // The joined face of a listed cell
+    if((cellBlock.overflow == 0u) && (item < min(cellBlock.countListed, CELL_BLOCK_CELLS))){
+      uint slot;
+      MeshCell cell = listedCell(cellBlock, item, lowestZ, slot);
+      cellBlock.cells[slot].z = uint(cellJoinedFace(cell) + 1);
+    }
+
+#elif CELL_PASS == 4
+
+    // The crossing and the gradient of a crossed edge of a listed cell
+    if((cellBlock.overflow == 0u) && (item < (min(cellBlock.countListed, CELL_BLOCK_CELLS) * uint(CELL_EDGES)))){
+      uint index = item / uint(CELL_EDGES);
+      int edge = int(item % uint(CELL_EDGES));
+      uint slot;
+      MeshCell cell = listedCell(cellBlock, index, lowestZ, slot);
+      if((cell.values[cellEdgeCorners[edge].x] < 0.0) != (cell.values[cellEdgeCorners[edge].y] < 0.0)){
+        vec3 gradient;
+        float fraction = cellCrossing(cell, edge, gradient);
+        cellBlock.edges[item] = vec4(gradient, fraction);
+      }
+    }
+
+#elif CELL_PASS == 5
+
+    // The vertices of a listed cell
+    if((cellBlock.overflow == 0u) && (item < min(cellBlock.countListed, CELL_BLOCK_CELLS))){
+      uint slot;
+      MeshCell cell = listedCell(cellBlock, item, lowestZ, slot);
+      MeshCellCrossings crossings = MeshCellCrossings(volumeAddressOffset(pushConstants.cellBlocks,
+                                                                          (blockIndex * CELL_BLOCK_BYTES) + CELL_BLOCK_EDGES_OFFSET +
+                                                                          (item * uint(CELL_EDGES) * 16u)));
+      MeshCellVertices vertices;
+      meshComputeCellVertices(cell, int(cellBlock.cells[slot].z) - 1, crossings, vertices);
+      uint first = atomicAdd(cellBlock.countVertices, uint(vertices.count));
+      if((first + uint(vertices.count)) > CELL_BLOCK_VERTICES){
+        atomicOr(cellBlock.overflow, 2u);
+      }else{
+        uvec2 edgeVertices = uvec2(0u);
+        for(int edge = 0; edge < CELL_EDGES; edge++){
+          uint value = uint(vertices.edgeVertices[edge]) & 15u;
+          if(edge < 8){
+            edgeVertices.x |= value << uint(edge * 4);
+          }else{
+            edgeVertices.y |= value << uint((edge - 8) * 4);
+          }
+        }
+        for(int vertexIndex = 0; vertexIndex < vertices.count; vertexIndex++){
+          uint bits = uint(vertices.components[vertexIndex]) | (vertices.project[vertexIndex] ? 0x100u : 0u) | (slot << 16u);
+          cellBlock.vertices[(first + uint(vertexIndex)) * 2u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
+          cellBlock.vertices[((first + uint(vertexIndex)) * 2u) + 1u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
+        }
+        cellBlock.cells[slot] = uvec4(first | (uint(vertices.count) << 16u), edgeVertices.x, edgeVertices.y, item);
+      }
+    }
+
+#else
+
+    // The position of a vertex (the items of the first half) or its normal (the items of the second half), both at
+    // once; pass 5 left the point and its bits in both vectors of the vertex, each item reads and writes its own
+    uint countVertices = min(cellBlock.countVertices, CELL_BLOCK_VERTICES);
+    if((cellBlock.overflow == 0u) && (item < (countVertices * 2u))){
+      bool forNormal = item >= countVertices;
+      uint vertexIndex = forNormal ? (item - countVertices) : item;
+      uint vectorIndex = (vertexIndex * 2u) + (forNormal ? 1u : 0u);
+      vec4 stored = cellBlock.vertices[vectorIndex];
+      uint bits = floatBitsToUint(stored.w);
+      uint slot;
+      MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
+      vec3 position;
+      vec3 normal;
+      meshFinishCellVertex(cell, stored.xyz, (bits & 0x100u) != 0u, forNormal, position, normal);
+      if(forNormal){
+        cellBlock.vertices[vectorIndex] = vec4(normal, 0.0);
+      }else{
+        if((pushConstants.flags & CELL_FLAG_KEEP_SOLUTIONS) != 0u){
+          cellBlock.edges[vertexIndex] = vec4(stored.xyz, ((bits & 0x100u) != 0u) ? 1.0 : 0.0);
+        }
+        cellBlock.vertices[vectorIndex] = vec4(position, uintBitsToFloat(bits & 0xffu));
+      }
+    }
+
+#endif
+
+  }
+}

@@ -229,6 +229,10 @@ type { TpvScene3DPlanetVolumeMesher }
              Key:TpvUInt64;
              Position:TpvVector3D;
              Normal:TpvVector3D;
+             // Of the vertex of a cell: its point of least error in cell coordinates and whether it was moved onto
+             // the surface of the fine field (for comparisons, as the GPU self test does them)
+             Solution:TpvVector3D;
+             Projected:Boolean;
             end;
             PVertex=^TVertex;
             TVertices=array of TVertex;
@@ -507,6 +511,9 @@ type { TpvScene3DPlanetVolumeMesher }
        property CountCells:TpvInt32 read fCountCells;
        // The pairs of squares merged into one (see the unit comment)
        property CountMergedPairs:TpvInt32 read fCountMergedPairs;
+       // The mesher of the grid of the fine columns, on which points are located for the physical sampling (this one
+       // itself on that grid)
+       property FineGrid:TpvScene3DPlanetVolumeMesher read FineMesher;
        property OnSurfaceVertex:TSurfaceVertexEvent read fOnSurfaceVertex write fOnSurfaceVertex;
        // Whether a vertex is the point of least error (dual contouring, sharp edges and corners) or the mean of the
        // crossings (surface nets); for comparisons, on by default
@@ -2160,6 +2167,8 @@ begin
  Vertex^.Key:=aKey;
  Vertex^.Position:=aPosition;
  Vertex^.Normal:=aNormal;
+ Vertex^.Solution:=TpvVector3D.Create(0.0,0.0,0.0);
+ Vertex^.Projected:=false;
  fBlockTable.Add(aKey,result);
 end;
 
@@ -2410,6 +2419,7 @@ var Groups:TCellEdgeGroups;
     Matrix,Vectors:TMatrix3Values;
     Values,Right:TVector3Values;
     Key:TpvUInt64;
+    Projected:Boolean;
 
  // A component of a vector by index
  function Component3(const aVector:TpvVector3D;const aIndex:TpvInt32):TpvDouble;
@@ -2598,12 +2608,15 @@ begin
   // inside its bend; next to an edge or a corner they spread, and the vertex stays sharp)
   Key:=(TpvUInt64(VertexKindCell) shl 62) or (aCell^.Key shl 4) or TpvUInt64(Component);
   Position:=CellMap(aCell,Solution.x,Solution.y,Solution.z);
-  if fSurfaceProjection and ((fStep>1) or aCell^.Square.Merged or (Spread>=fSmoothSheetCosine)) then begin
+  Projected:=fSurfaceProjection and ((fStep>1) or aCell^.Square.Merged or (Spread>=fSmoothSheetCosine));
+  if Projected then begin
    Position:=ProjectOntoFineSurface(aCell,Position);
   end;
   Root:=AddVertex(Key,
                   Position,
                   CellNormal(aCell,Solution.x,Solution.y,Solution.z));
+  fBlock.Vertices[Root].Solution:=Solution;
+  fBlock.Vertices[Root].Projected:=Projected;
   for Other:=0 to CellEdges-1 do begin
    if Crossed[Other] and (Groups[Other]=Component) then begin
     aCell^.EdgeVertices[Other]:=Root;
@@ -2990,18 +3003,20 @@ begin
    end;
   end;
 
-  // The polygon of their vertices, none if a cell has none for this edge
+  // The polygon of their vertices, none if a cell has none for this edge. The vertices of every cell around the edge
+  // are worked out either way, so that which cells of a block have their vertices worked out does not depend on the
+  // order around the edge (the GPU works them out for the same cells).
   CountCorners:=0;
   for CellIndex:=0 to CountCells-1 do begin
    Square:=SquareAt(TpvInt32((Around[CellIndex] shr 10) mod TpvUInt64(fResolution)),
                     TpvInt32((Around[CellIndex] shr 10) div TpvUInt64(fResolution)));
    Cell:=CellAt(Square,TpvInt32(Around[CellIndex] and $3ff));
-   Corners[CountCorners]:=CellVertexForEdge(Cell,SampleA,SampleB);
-   if Corners[CountCorners]<0 then begin
+   Corners[CellIndex]:=CellVertexForEdge(Cell,SampleA,SampleB);
+   if (CountCorners>=0) and (Corners[CellIndex]>=0) then begin
+    inc(CountCorners);
+   end else begin
     CountCorners:=-1;
-    break;
    end;
-   inc(CountCorners);
   end;
   if CountCorners>=3 then begin
    AddPolygon(Corners,CountCorners,(TpvUInt64(VertexKindCenter) shl 62) or (aCell^.Key shl 4) or TpvUInt64(EdgeIndex),

@@ -214,6 +214,8 @@ type TpvScene3DPlanets=class;
             TVolumeWords=array of TpvUInt32;
             // The tiles of the square tables read back, their slot each, -1 for none
             TVolumeTileSlots=array of TpvInt32;
+            // Times of the passes of the meshing, in seconds
+            TVolumeTimes=array of TpvDouble;
             // What a queued volume operation does
             TVolumeOperationKind=
              (
@@ -1879,8 +1881,35 @@ type TpvScene3DPlanets=class;
               const MeshFlagPhysicalSampling=1;
                     MeshFlagSurfaceProjection=2;
                     MeshFlagSharpFeatures=4;
-              // The measured sections of the square pass: the clears, phase 0 and phase 1
-              const CountGPUTimingSections=3;
+                    MeshFlagCrossingCatmullRom=8;
+                    MeshFlagCrossingMonotone=16;
+              // The cell table of a block in the work buffer of the cell pass (CELL_BLOCK_* of planet_volume_cells.comp):
+              // the counts, the keys and the data of its slots, the list of its cells with the values of their corners
+              // (two vectors each), the crossings of their edges (one vector each) and its vertices (two vectors each)
+              const CellBlockSlots=2048;
+                    CellBlockCells=1024;
+                    CellBlockVertices=4096;
+                    CellBlockCellEdges=12;
+                    CellBlockKeysWord=4;
+                    CellBlockCellsWord=CellBlockKeysWord+CellBlockSlots;
+                    CellBlockListWord=CellBlockCellsWord+(CellBlockSlots*4);
+                    CellBlockValuesWord=CellBlockListWord+CellBlockCells;
+                    CellBlockEdgesWord=CellBlockValuesWord+(CellBlockCells*8);
+                    CellBlockVerticesWord=CellBlockEdgesWord+(CellBlockCells*CellBlockCellEdges*4);
+                    CellBlockBytes=(CellBlockVerticesWord+(CellBlockVertices*8))*4;
+              // The passes of the cell pass (CELL_PASS of planet_volume_cells.comp): clear, gather, list, faces, edges,
+              // vertices, finish; each dispatched with the blocks along x and its chunks of 64 items of a block along y
+              const CountCellPasses=7;
+                    CellPassItemsPerChunk=64;
+              // The flags of the cell pass (CELL_FLAG_* of planet_volume_cells.comp)
+              const CellFlagKeepSolutions=1;
+              type TCellShaderModules=array[0..CountCellPasses-1] of TpvVulkanShaderModule;
+                   TCellShaderStages=array[0..CountCellPasses-1] of TpvVulkanPipelineShaderStage;
+                   TCellPipelines=array[0..CountCellPasses-1] of TpvVulkanComputePipeline;
+              // The measured sections of the meshing passes: the clears, phase 0 and phase 1 of the square pass, and each
+              // pass of the cell pass
+              const FirstCellTimingSection=3;
+                    CountGPUTimingSections=FirstCellTimingSection+CountCellPasses;
               type TGPUTimingSections=array[0..CountGPUTimingSections-1] of TpvDouble;
               // The slots of the table of the flattenings (a power of two)
               const FlattenTableSlots=262144;
@@ -2050,6 +2079,7 @@ type TpvScene3DPlanets=class;
                    // The grid of the meshing as planet_volume_mesh.glsl reads it (MeshInfo)
                    TMeshInfo=packed record
                     MergedPairs:TMergedPairWords;
+                    FineMergedPairs:TMergedPairWords;
                     SquareDirectory:TVkDeviceAddress;
                     CutMask:TVkDeviceAddress;
                     TileCutCounts:TVkDeviceAddress;
@@ -2066,6 +2096,10 @@ type TpvScene3DPlanets=class;
                     TileColumns:TpvInt32;
                     SmoothSheetCosine:TpvFloat;
                     EditThreshold:TpvFloat;
+                    CountFineMergedPairs:TpvInt32;
+                    Unused1:TpvInt32;
+                    Unused2:TpvInt32;
+                    Unused3:TpvInt32;
                    end;
                    // The push constants of the square pass
                    TSquaresPushConstants=packed record
@@ -2074,6 +2108,15 @@ type TpvScene3DPlanets=class;
                     SquareList:TVkDeviceAddress;
                     CountSquares:TpvUInt32;
                     Phase:TpvUInt32;
+                   end;
+                   // The push constants of the cell pass
+                   TCellsPushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    MeshInfo:TVkDeviceAddress;
+                    BlockList:TVkDeviceAddress;
+                    CellBlocks:TVkDeviceAddress;
+                    CountBlocks:TpvUInt32;
+                    Flags:TpvUInt32;
                    end;
                    // Pipelines of the stroke passes
                    TStrokePipeline=(Pages,Columns,WallCells,Normals,Undo);
@@ -2201,6 +2244,16 @@ type TpvScene3DPlanets=class;
               fGPUTimingTotal:TpvDouble;
               fGPUTimingMaximum:TpvDouble;
               fGPUTimingSections:TGPUTimingSections;
+              // The blocks of the meshing grid to work on in the batch (sorted and each once when staged), and the cell
+              // pass with its work buffer
+              fMeshBlockKeys:TReadbackKeys;
+              fCountMeshBlockKeys:TpvSizeInt;
+              fMeshBlockListOffset:TpvSizeInt;
+              fCellBlocksBuffer:TpvVulkanBuffer;
+              fKeepCellSolutions:Boolean; // see KeepCellSolutions
+              fCellShaderModules:TCellShaderModules;
+              fCellShaderStages:TCellShaderStages;
+              fCellPipelines:TCellPipelines;
               procedure CreateStrokePasses;
               procedure CreateMeshPasses;
               function SquareTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
@@ -2210,6 +2263,9 @@ type TpvScene3DPlanets=class;
               procedure AddSquaresOfPage(const aKey:TpvUInt32);
               procedure PrepareSquares;
               procedure RecordSquares(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure PrepareCells;
+              procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
+              class function SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt; static;
               function GrowDeviceBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String):Boolean;
               function CreateDeviceBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
               function CreateHostBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -2240,6 +2296,9 @@ type TpvScene3DPlanets=class;
               procedure FinishBatch;
               function BatchHasJournal:Boolean;
               procedure DownloadMeshGrid(const aCommandBuffer:TpvVulkanCommandBuffer;const aSquareStates,aCutMask,aTileCutCounts:TpvVulkanBuffer);
+              procedure AddMeshBlock(const aBlockKey:TpvUInt32);
+              procedure DownloadCellBlocks(const aCommandBuffer:TpvVulkanCommandBuffer;const aCellBlocks:TpvVulkanBuffer;const aCountBlocks:TpvSizeInt);
+              function MeshBlockKey(const aBlockX,aBlockY,aBlockZ:TpvInt32):TpvUInt32;
               // The measured batches of the square pass since the last call with aReset (times in seconds), see
               // GPUTimingEnabled
               procedure GetGPUTiming(out aBatches,aSquares:TpvInt64;out aTotal,aMaximum:TpvDouble;
@@ -2247,6 +2306,9 @@ type TpvScene3DPlanets=class;
               property CountBatchStrokes:TpvSizeInt read fCountBatchStrokes;
               // Whether the GPU time of the square pass is measured (off unless asked for)
               property GPUTimingEnabled:Boolean read fGPUTimingEnabled write fGPUTimingEnabled;
+              // Whether the cell pass keeps the point of least error and the flag to project of each vertex in its
+              // cell tables (for the self test, off unless asked for)
+              property KeepCellSolutions:Boolean read fKeepCellSolutions write fKeepCellSolutions;
              public
               property InfoBuffer:TpvVulkanBuffer read fInfoBuffer;
               property Mesher:TpvScene3DPlanetVolumeMesher read fMesher;
@@ -5529,12 +5591,18 @@ type TpvScene3DPlanets=class;
        // each tile; false where the volume has no GPU side
        function DownloadVolumeMeshGrid(out aSquareStates:TVolumeWords;out aTileSlots:TVolumeTileSlots;
                                        out aCutMask,aTileCutCounts:TVolumeWords;out aSquaresPerTile:TpvSizeInt):Boolean;
+       // The cell pass over blocks of the meshing grid (keys (z * BlocksPerAxis + y) * BlocksPerAxis + x of the
+       // mesher, sorted and each once) in a batch of its own, its cell tables read back and waited for (for the self
+       // test): CellBlockBytes per block in the order of the keys; false where the volume has no GPU side
+       function DownloadVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aCellBlocks:TVolumeWords):Boolean;
        // The CPU mesher of the grid the GPU meshes on, nil where the volume has no GPU side
        function VolumeMesher:TpvScene3DPlanetVolumeMesher;
        // Whether the GPU time of the meshing passes of the volume is measured (off unless asked for), and the
        // batches measured since the last call with aReset (times in seconds); false where the volume has no GPU side
        procedure SetVolumeGPUTimingEnabled(const aEnabled:Boolean);
-       function GetVolumeGPUTiming(out aBatches,aSquares:TpvInt64;out aTotal,aMaximum,aClears,aPhase0,aPhase1:TpvDouble;
+       function GetVolumeGPUTiming(out aBatches,aSquares:TpvInt64;
+                                   out aTotal,aMaximum,aClears,aPhase0,aPhase1:TpvDouble;
+                                   out aCellPasses:TVolumeTimes;
                                    const aReset:Boolean):Boolean;
        // The share in [0, 1] of the circle around aNormal (radius as chord length on the unit sphere) which any of
        // the layers of aMaskBits covers, sampled on a grid of up to aSamplesPerAxis x aSamplesPerAxis points.
@@ -19908,6 +19976,14 @@ begin
                         fMeshInfo.MergedPairs[(Index*4)+2],
                         fMeshInfo.MergedPairs[(Index*4)+3]);
  end;
+ fMeshInfo.CountFineMergedPairs:=Min(fMesher.FineGrid.CountMergedPairs,MaximumMergedPairs);
+ for Index:=0 to fMeshInfo.CountFineMergedPairs-1 do begin
+  fMesher.FineGrid.GetMergedPair(Index,
+                                 fMeshInfo.FineMergedPairs[(Index*4)+0],
+                                 fMeshInfo.FineMergedPairs[(Index*4)+1],
+                                 fMeshInfo.FineMergedPairs[(Index*4)+2],
+                                 fMeshInfo.FineMergedPairs[(Index*4)+3]);
+ end;
  fMeshInfo.Step:=fMesher.Step;
  fMeshInfo.Resolution:=fMesher.Resolution;
  fMeshInfo.FineResolution:=fData.ColumnResolution;
@@ -19923,6 +19999,14 @@ begin
  end;
  if fMesher.SharpFeatures then begin
   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagSharpFeatures;
+ end;
+ case fMesher.CrossingInterpolation of
+  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.CatmullRom:begin
+   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingCatmullRom;
+  end;
+  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.MonotoneHermite:begin
+   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingMonotone;
+  end;
  end;
  fMeshInfo.TileColumns:=fData.ColumnResolution div fData.TileMapResolution;
  fMeshInfo.SquaresPerTileAxis:=Max(1,fMeshInfo.TileColumns div fMesher.Step);
@@ -19966,6 +20050,16 @@ begin
  for Index:=0 to CountGPUTimingSections-1 do begin
   fGPUTimingSections[Index]:=0.0;
  end;
+ fMeshBlockKeys:=nil;
+ fCountMeshBlockKeys:=0;
+ fMeshBlockListOffset:=0;
+ fCellBlocksBuffer:=nil;
+ fKeepCellSolutions:=false;
+ for Index:=0 to CountCellPasses-1 do begin
+  fCellShaderModules[Index]:=nil;
+  fCellShaderStages[Index]:=nil;
+  fCellPipelines[Index]:=nil;
+ end;
 
 end;
 
@@ -19974,6 +20068,12 @@ destructor TpvScene3DPlanet.TVolumeUpdate.Destroy;
 var Index:TpvSizeInt;
     StrokePipeline:TStrokePipeline;
 begin
+ for Index:=0 to CountCellPasses-1 do begin
+  FreeAndNil(fCellPipelines[Index]);
+  FreeAndNil(fCellShaderStages[Index]);
+  FreeAndNil(fCellShaderModules[Index]);
+ end;
+ FreeAndNil(fCellBlocksBuffer);
  FreeAndNil(fSquareTimerQuery);
  FreeAndNil(fSquarePipeline);
  FreeAndNil(fSquareShaderStage);
@@ -20363,47 +20463,178 @@ begin
                      TpvScene3DPlanetVolumeData.PageSize);
 end;
 
+// Sorts a list of keys (shell sort) and keeps each once; its new count
+class function TpvScene3DPlanet.TVolumeUpdate.SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt;
+var Index,Other,Gap:TpvSizeInt;
+    Key:TpvUInt32;
+begin
+ if aCount<=1 then begin
+  result:=aCount;
+  exit;
+ end;
+ Gap:=1;
+ while Gap<(aCount div 3) do begin
+  Gap:=(Gap*3)+1;
+ end;
+ while Gap>=1 do begin
+  for Index:=Gap to aCount-1 do begin
+   Key:=aKeys[Index];
+   Other:=Index;
+   while (Other>=Gap) and (aKeys[Other-Gap]>Key) do begin
+    aKeys[Other]:=aKeys[Other-Gap];
+    dec(Other,Gap);
+   end;
+   aKeys[Other]:=Key;
+  end;
+  Gap:=Gap div 3;
+ end;
+ result:=1;
+ for Index:=1 to aCount-1 do begin
+  if aKeys[Index]<>aKeys[result-1] then begin
+   aKeys[result]:=aKeys[Index];
+   inc(result);
+  end;
+ end;
+end;
+
+// The key of a block of the meshing grid (as the cell pass decodes it)
+function TpvScene3DPlanet.TVolumeUpdate.MeshBlockKey(const aBlockX,aBlockY,aBlockZ:TpvInt32):TpvUInt32;
+begin
+ result:=TpvUInt32((((aBlockZ*fMesher.BlocksPerAxis)+aBlockY)*fMesher.BlocksPerAxis)+aBlockX);
+end;
+
+// Lists a block of the meshing grid for the cell pass of the batch
+procedure TpvScene3DPlanet.TVolumeUpdate.AddMeshBlock(const aBlockKey:TpvUInt32);
+begin
+ if length(fMeshBlockKeys)<=fCountMeshBlockKeys then begin
+  SetLength(fMeshBlockKeys,(fCountMeshBlockKeys*2)+16);
+ end;
+ fMeshBlockKeys[fCountMeshBlockKeys]:=aBlockKey;
+ inc(fCountMeshBlockKeys);
+end;
+
+// The blocks listed for the batch, each once and sorted, staged for the cell pass, with the work buffer as large as
+// they need; each lists the squares of its columns for the square pass before it, so that the cell pass knows the
+// states of every square it meets (those of the block and those around it, over the folds of the map as well)
+procedure TpvScene3DPlanet.TVolumeUpdate.PrepareCells;
+var Index:TpvSizeInt;
+    BlocksPerAxis,BlockX,BlockY,Columns:TpvInt32;
+begin
+ fCountMeshBlockKeys:=SortUniqueKeys(fMeshBlockKeys,fCountMeshBlockKeys);
+ if fCountMeshBlockKeys=0 then begin
+  exit;
+ end;
+ BlocksPerAxis:=fMesher.BlocksPerAxis;
+ Columns:=TpvScene3DPlanetVolumeMesher.BlockCells*fMesher.Step;
+ for Index:=0 to fCountMeshBlockKeys-1 do begin
+  BlockX:=TpvInt32(fMeshBlockKeys[Index] mod TpvUInt32(BlocksPerAxis));
+  BlockY:=TpvInt32((fMeshBlockKeys[Index] div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
+  AddSquaresOfColumns(BlockX*Columns,BlockY*Columns,Columns);
+ end;
+ fMeshBlockListOffset:=Stage(fMeshBlockKeys[0],fCountMeshBlockKeys*SizeOf(TpvUInt32));
+ GrowDeviceBuffer(fCellBlocksBuffer,
+                  TVkDeviceSize(fCountMeshBlockKeys)*TVkDeviceSize(CellBlockBytes),
+                  'TpvScene3DPlanet.TVolumeUpdate.fCellBlocksBuffer');
+end;
+
+// Records the cell pass over the listed blocks, after the square pass, with the barrier what comes after it needs
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
+type TCellPassItems=array[0..CountCellPasses-1] of TpvInt32;
+     // The items of a block each pass goes over (the most there can be, where they are counted on the GPU)
+const CellPassItems:TCellPassItems=(CellBlockSlots,                                   // clear: the slots
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*
+                                    TpvScene3DPlanetVolumeMesher.BlockCells,          // gather: the cells of the block
+                                    CellBlockSlots,                                   // list: the slots
+                                    CellBlockCells,                                   // faces: the listed cells
+                                    CellBlockCells*CellBlockCellEdges,                // edges: their edges
+                                    CellBlockCells,                                   // vertices: the listed cells
+                                    CellBlockVertices*2);                             // finish: position and normal of each vertex
+var PushConstants:TCellsPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    Pass:TpvSizeInt;
+begin
+ if fCountMeshBlockKeys=0 then begin
+  exit;
+ end;
+ CreateMeshPasses;
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeCells',[0.25,0.5,0.25,1.0]);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
+                                      0,1,@fStrokeDescriptorSet.Handle,0,nil);
+ FillChar(PushConstants,SizeOf(TCellsPushConstants),#0);
+ PushConstants.Info:=fInfoBuffer.DeviceAddress;
+ PushConstants.MeshInfo:=fMeshInfoBuffer.DeviceAddress;
+ PushConstants.BlockList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fMeshBlockListOffset);
+ PushConstants.CellBlocks:=fCellBlocksBuffer.DeviceAddress;
+ PushConstants.CountBlocks:=fCountMeshBlockKeys;
+ if fKeepCellSolutions then begin
+  PushConstants.Flags:=CellFlagKeepSolutions;
+ end;
+ // The passes, one workgroup per block each, within the limit of a dispatch (the shader strides over the rest), each
+ // finished before the next, each measured where asked for
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+ for Pass:=0 to CountCellPasses-1 do begin
+  if fSquareTimerQueryStarted then begin
+   fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeCells'+IntToStr(Pass));
+  end;
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fCellPipelines[Pass].Handle);
+  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TCellsPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(Max(1,Min(TpvInt64(fCountMeshBlockKeys),
+                                       TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]))),
+                             (CellPassItems[Pass]+(CellPassItemsPerChunk-1)) div CellPassItemsPerChunk,
+                             1);
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  if fSquareTimerQueryStarted then begin
+   fSquareTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
+  end;
+ end;
+ fCountMeshBlockKeys:=0;
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+end;
+
+// Records a copy of the cell tables of the first blocks of the last cell pass into the given buffer (for the self
+// test, which waits for it)
+procedure TpvScene3DPlanet.TVolumeUpdate.DownloadCellBlocks(const aCommandBuffer:TpvVulkanCommandBuffer;
+                                                            const aCellBlocks:TpvVulkanBuffer;
+                                                            const aCountBlocks:TpvSizeInt);
+var BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ if (aCountBlocks<=0) or (not assigned(fCellBlocksBuffer)) then begin
+  exit;
+ end;
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=TVkDeviceSize(aCountBlocks)*TVkDeviceSize(CellBlockBytes);
+ aCommandBuffer.CmdCopyBuffer(fCellBlocksBuffer.Handle,aCellBlocks.Handle,1,@BufferCopy);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+end;
+
 // The squares listed for the batch (those of the pages its strokes touched, together with the pages the CPU side
 // changed by itself, listed while preparing), each once and sorted, staged for the square pass
 procedure TpvScene3DPlanet.TVolumeUpdate.PrepareSquares;
 var Index,CountColumns:TpvSizeInt;
     PageX,PageY,PageZ:TpvInt32;
     ColumnKeys:TReadbackKeys;
-
- // Sorts a list of keys (shell sort) and keeps each once; its new count
- function SortUnique(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt;
- var Index,Other,Gap:TpvSizeInt;
-     Key:TpvUInt32;
- begin
-  if aCount<=1 then begin
-   result:=aCount;
-   exit;
-  end;
-  Gap:=1;
-  while Gap<(aCount div 3) do begin
-   Gap:=(Gap*3)+1;
-  end;
-  while Gap>=1 do begin
-   for Index:=Gap to aCount-1 do begin
-    Key:=aKeys[Index];
-    Other:=Index;
-    while (Other>=Gap) and (aKeys[Other-Gap]>Key) do begin
-     aKeys[Other]:=aKeys[Other-Gap];
-     dec(Other,Gap);
-    end;
-    aKeys[Other]:=Key;
-   end;
-   Gap:=Gap div 3;
-  end;
-  result:=1;
-  for Index:=1 to aCount-1 do begin
-   if aKeys[Index]<>aKeys[result-1] then begin
-    aKeys[result]:=aKeys[Index];
-    inc(result);
-   end;
-  end;
- end;
-
 begin
  // The page columns of the touched pages, each once (the pages above each other share their squares)
  ColumnKeys:=nil;
@@ -20412,13 +20643,13 @@ begin
   fData.KeyToPage(fTouchedKeys[Index],PageX,PageY,PageZ);
   ColumnKeys[Index]:=fData.PageKey(PageX,PageY,0);
  end;
- CountColumns:=SortUnique(ColumnKeys,fCountTouchedKeys);
+ CountColumns:=SortUniqueKeys(ColumnKeys,fCountTouchedKeys);
  for Index:=0 to CountColumns-1 do begin
   AddSquaresOfPage(ColumnKeys[Index]);
  end;
 
  // The squares, each once, staged
- fCountSquareKeys:=SortUnique(fSquareKeys,fCountSquareKeys);
+ fCountSquareKeys:=SortUniqueKeys(fSquareKeys,fCountSquareKeys);
  if fCountSquareKeys>0 then begin
   fSquareListOffset:=Stage(fSquareKeys[0],fCountSquareKeys*SizeOf(TpvUInt32));
  end;
@@ -20544,13 +20775,24 @@ begin
  end;
 end;
 
-// The square pass, with the descriptor set and the layout of the stroke passes (the height map)
+// The square pass and the cell pass, with the descriptor set and the layout of the stroke passes (the height map)
 procedure TpvScene3DPlanet.TVolumeUpdate.CreateMeshPasses;
+type TCellShaderFileNames=array[0..CountCellPasses-1] of TpvUTF8String;
+const CellShaderFileNames:TCellShaderFileNames=('planet_volume_cells_clear_comp.spv',
+                                                'planet_volume_cells_gather_comp.spv',
+                                                'planet_volume_cells_list_comp.spv',
+                                                'planet_volume_cells_faces_comp.spv',
+                                                'planet_volume_cells_edges_comp.spv',
+                                                'planet_volume_cells_vertices_comp.spv',
+                                                'planet_volume_cells_finish_comp.spv');
 var Stream:TStream;
+    Pass:TpvSizeInt;
+    StartTime:TpvHighResolutionTime;
 begin
  if assigned(fSquarePipeline) then begin
   exit;
  end;
+ StartTime:=pvApplication.HighResolutionTimer.GetTime;
  CreateStrokePasses;
  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_volume_squares_comp.spv');
  try
@@ -20568,6 +20810,29 @@ begin
                                                   fStrokePipelineLayout,
                                                   nil,
                                                   0);
+ for Pass:=0 to CountCellPasses-1 do begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(CellShaderFileNames[Pass]);
+  try
+   fCellShaderModules[Pass]:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  fVulkanDevice.DebugUtils.SetObjectName(fCellShaderModules[Pass].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                         'TpvScene3DPlanet.TVolumeUpdate.fCellShaderModules['+IntToStr(Pass)+']');
+  fCellShaderStages[Pass]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fCellShaderModules[Pass],'main');
+  fCellPipelines[Pass]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                        pvApplication.VulkanPipelineCache,
+                                                        TVkPipelineCreateFlags(0),
+                                                        fCellShaderStages[Pass],
+                                                        fStrokePipelineLayout,
+                                                        nil,
+                                                        0);
+ end;
+ // How long the driver took for them (once per planet, against a cache that knows them far less)
+ pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.CreateMeshPasses',
+                   'Pipelines of the meshing created in '+
+                   FloatToStrF(pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-StartTime)*1000.0,
+                               ffFixed,10,1)+' ms');
 end;
 
 // Records copies of every square table, the cut mask and the counts of the tiles into the given buffers (for the
@@ -20701,7 +20966,8 @@ begin
   end;
  end;
 
- // The squares whose states may have changed
+ // The blocks to mesh (which list their squares), then the squares whose states may have changed
+ PrepareCells;
  PrepareSquares;
 
  // The info last, as the addresses above may have changed it
@@ -21471,6 +21737,7 @@ begin
  RecordUploadAndInitialization(aCommandBuffer);
  if (fCountBatchStrokes=0) and (fCountUndoItems=0) and (fCountNormalsPages=0) then begin
   RecordSquares(aCommandBuffer);
+  RecordCells(aCommandBuffer);
   RecordReadback(aCommandBuffer);
   exit;
  end;
@@ -21659,8 +21926,9 @@ begin
 
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
- // The states of the squares the batch can have changed
+ // The states of the squares the batch can have changed, then the cells of the blocks to mesh
  RecordSquares(aCommandBuffer);
+ RecordCells(aCommandBuffer);
 
  RecordReadback(aCommandBuffer);
 end;
@@ -21766,7 +22034,8 @@ end;
 // Whether Prepare left anything to record
 function TpvScene3DPlanet.TVolumeUpdate.HasWork:Boolean;
 begin
- result:=(fCountUploads>0) or (fCountInitializations>0) or (fCountReadbackKeys>0) or (fCountSquareKeys>0);
+ result:=(fCountUploads>0) or (fCountInitializations>0) or (fCountReadbackKeys>0) or (fCountSquareKeys>0) or
+         (fCountMeshBlockKeys>0);
 end;
 
 // After the update command buffer has completed: the pages read back into the CPU side, which gives up those that
@@ -50598,6 +50867,75 @@ begin
  end;
 end;
 
+// Runs the cell pass over blocks in a batch of its own and reads their cell tables back, waiting for them
+function TpvScene3DPlanet.DownloadVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aCellBlocks:TVolumeWords):Boolean;
+var HostBuffer:TpvVulkanBuffer;
+    Size:TVkDeviceSize;
+    Index:TpvSizeInt;
+    MappedPointer:Pointer;
+begin
+ aCellBlocks:=nil;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  Size:=TVkDeviceSize(length(aBlockKeys))*TVkDeviceSize(TVolumeUpdate.CellBlockBytes);
+  HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                     Size,
+                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                     fGlobalBufferSharingMode,
+                                     fGlobalBufferQueueFamilyIndices,
+                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                     0,
+                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                     0,
+                                     0,
+                                     0,
+                                     0,
+                                     [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                     0,
+                                     pvAllocationGroupIDScene3DPlanetStatic,
+                                     'TpvScene3DPlanet.DownloadVolumeCellBlocks.HostBuffer');
+  try
+   fVolumeUpdate.BeginBatch;
+   for Index:=0 to length(aBlockKeys)-1 do begin
+    fVolumeUpdate.AddMeshBlock(aBlockKeys[Index]);
+   end;
+   fVolumeUpdate.PrepareBatch;
+   fVolumeUpdate.KeepCellSolutions:=true;
+   BeginUpdate;
+   try
+    fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+    fVolumeUpdate.DownloadCellBlocks(fVulkanUpdateCommandBuffer,HostBuffer,length(aBlockKeys));
+   finally
+    EndUpdate;
+    fVolumeUpdate.KeepCellSolutions:=false;
+   end;
+   fVolumeUpdate.FinishBatch;
+   fVolumeUpdate.BeginBatch;
+   SetLength(aCellBlocks,Size div SizeOf(TpvUInt32));
+   MappedPointer:=HostBuffer.Memory.MapMemory;
+   if assigned(MappedPointer) then begin
+    try
+     HostBuffer.Invalidate(MappedPointer,0,Size);
+     Move(MappedPointer^,aCellBlocks[0],Size);
+    finally
+     HostBuffer.Memory.UnmapMemory;
+    end;
+    result:=true;
+   end;
+  finally
+   FreeAndNil(HostBuffer);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
 // Switches the measuring of the GPU time of the meshing passes on or off, also for a GPU side created later
 procedure TpvScene3DPlanet.SetVolumeGPUTimingEnabled(const aEnabled:Boolean);
 begin
@@ -50615,9 +50953,13 @@ end;
 // The measured batches of the meshing passes
 function TpvScene3DPlanet.GetVolumeGPUTiming(out aBatches,aSquares:TpvInt64;
                                              out aTotal,aMaximum,aClears,aPhase0,aPhase1:TpvDouble;
+                                             out aCellPasses:TVolumeTimes;
                                              const aReset:Boolean):Boolean;
 var Sections:TVolumeUpdate.TGPUTimingSections;
+    Pass:TpvSizeInt;
 begin
+ aCellPasses:=nil;
+ SetLength(aCellPasses,TVolumeUpdate.CountCellPasses);
  fVolumeLock.Acquire;
  try
   result:=assigned(fVolumeUpdate);
@@ -50626,6 +50968,9 @@ begin
    aClears:=Sections[0];
    aPhase0:=Sections[1];
    aPhase1:=Sections[2];
+   for Pass:=0 to TVolumeUpdate.CountCellPasses-1 do begin
+    aCellPasses[Pass]:=Sections[TVolumeUpdate.FirstCellTimingSection+Pass];
+   end;
   end else begin
    aBatches:=0;
    aSquares:=0;
@@ -50634,6 +50979,9 @@ begin
    aClears:=0.0;
    aPhase0:=0.0;
    aPhase1:=0.0;
+   for Pass:=0 to TVolumeUpdate.CountCellPasses-1 do begin
+    aCellPasses[Pass]:=0.0;
+   end;
   end;
  finally
   fVolumeLock.Release;

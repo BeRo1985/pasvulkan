@@ -360,6 +360,7 @@ void squareCut(const in uint listIndex){
 void main(){
   volume = VolumeInfo(pushConstants.info);
   mesh = MeshInfo(pushConstants.meshInfo);
+  meshSelectGrid(false);
   for(uint listIndex = gl_WorkGroupID.x; listIndex < pushConstants.countSquares; listIndex += gl_NumWorkGroups.x){
     if(pushConstants.phase == 0u){
       squareBandAndSpecial(listIndex);
