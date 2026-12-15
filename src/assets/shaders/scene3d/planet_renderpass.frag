@@ -560,6 +560,19 @@ void main(){
     workNormal = normalize(mix(workNormal, normalize((planetData.normalMatrix * vec4(volumeNormal, 0.0)).xyz), volumePixelNormalShare));
     triplanarNormal = normalize(mix(triplanarNormal, normalize((planetData.triplanarNormalMatrix * vec4(volumeNormal, 0.0)).xyz), volumePixelNormalShare));
   }
+  // Where the volume is the surface of the height map (within the band around it and facing about as it does), it is
+  // shaded as that surface, with the normal of its normal map: the normals of the field come from the columns of the
+  // volume, those of the surface from its finer normal map, and the two would otherwise meet in an edge of light along
+  // the cut, clearly seen in low sun
+  {
+    const vec3 surfaceLocalNormal = normalize(fma(texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_NORMALMAP], sphereNormal).xyz, vec3(2.0), vec3(-1.0)));
+    const vec3 surfaceWorkNormal = normalize((planetData.normalMatrix * vec4(surfaceLocalNormal, 0.0)).xyz);
+    const float surfaceNormalShare = volumeAtSurface * smoothstep(0.9, 0.98, dot(workNormal, surfaceWorkNormal));
+    if(surfaceNormalShare > 0.0){
+      workNormal = normalize(mix(workNormal, surfaceWorkNormal, surfaceNormalShare));
+      triplanarNormal = normalize(mix(triplanarNormal, normalize((planetData.triplanarNormalMatrix * vec4(surfaceLocalNormal, 0.0)).xyz), surfaceNormalShare));
+    }
+  }
 #elif defined(EXTERNAL_VERTICES)
   workNormal = inBlock.normal.xyz;
   vec3 triplanarNormal = inBlock.triplanarNormal.xyz;
