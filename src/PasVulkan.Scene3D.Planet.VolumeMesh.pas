@@ -124,7 +124,29 @@ uses SysUtils,
      PasVulkan.Math.Double,
      PasVulkan.Scene3D.Planet.Volume;
 
-type { TpvScene3DPlanetVolumeMesher }
+type // The cut of the surface by the volume as the shaders read it from the cut mask, the twin of
+     // planet_volume_cut_core.glsl: for checking what the GPU draws against the words read back from it. The mask has one
+     // bit per square of the fine columns (FineResolution per axis), a cut square of the meshing grid (Step fine columns
+     // per axis) sets all of its fine squares; TileCutCounts the cut fine squares per tile of the surface. The same rules
+     // as SurfaceSquareCut and SurfaceTriangleCut of the mesher, which take them from the cut squares instead.
+     TpvScene3DPlanetVolumeCut=record
+      public
+       type TWords=array of TpvUInt32;
+      public
+       Mask:TWords;
+       TileCutCounts:TWords;
+       FineResolution:TpvInt32;
+       Step:TpvInt32;
+       SurfaceResolution:TpvInt32;
+       function Fine(const aFineX,aFineY:TpvInt32):Boolean;
+       function Square(const aX,aY:TpvInt32):Boolean;
+       function Band(const aSquare:TpvInt32;const aTransposed:Boolean):Boolean;
+       function FoldFlipped(const aK,aJ,aCornerK,aCornerJ:TpvInt32;const aTransposed:Boolean):Boolean;
+       function Triangle(const aX,aY:TpvInt32;const aSecond:Boolean):Boolean;
+       function Tile(const aTileIndex,aTileResolution,aTileMapResolution:TpvInt32):Boolean;
+     end;
+
+     { TpvScene3DPlanetVolumeMesher }
 
      // The meshing of a planet volume on the CPU, see the unit comment
      TpvScene3DPlanetVolumeMesher=class
@@ -438,8 +460,10 @@ type { TpvScene3DPlanetVolumeMesher }
        fCountMergedPairs:TpvInt32;
        fFine:TpvScene3DPlanetVolumeMesher;
        fSurfacePath:TSurfacePath;
+       fFoldPathIndex:TpvInt32;
        procedure SetFoldSampling(const aFoldSampling:TFoldSampling);
        function PlainSquareAt(const aX,aY:TpvInt32):TSquare;
+       function FoldFlipped(const aK,aJ,aCornerK,aCornerJ:TpvInt32;const aTransposed:Boolean):Boolean;
        procedure FindMergedSquares;
        function MergedSquare(const aPair:TMergedPair):TSquare;
        function FineMesher:TpvScene3DPlanetVolumeMesher; inline;
@@ -516,6 +540,7 @@ type { TpvScene3DPlanetVolumeMesher }
        function SquareSpecial(const aX,aY:TpvInt32):Boolean;
        function SquareCut(const aX,aY:TpvInt32):Boolean;
        function SurfaceSquareCut(const aX,aY:TpvInt32):Boolean;
+       function SurfaceTriangleCut(const aX,aY:TpvInt32;const aSecond:Boolean):Boolean;
        procedure ClearCaches;
        function SurfaceIndex(const aX,aY:TpvInt32):TpvInt32;
        procedure MeshBlock(const aBlockX,aBlockY,aBlockZ:TpvInt32;out aBlock:TBlock);
@@ -554,6 +579,97 @@ type { TpvScene3DPlanetVolumeMesher }
      end;
 
 implementation
+
+uses PasVulkan.Scene3D.Planet.SurfaceGrid;
+
+type // The steps of a side over a fold per number of squares of the surface per square of the grid (1, 2 and 4)
+     TFoldPaths=array[0..2] of TpvRawByteString;
+
+// The side of a square over a fold of the last column (row) of the map, as the vertices of the surface it runs along
+// from its corner within the map to its corner beyond the fold, which lies SurfaceSub - 1 further across (SurfaceCorner):
+// steps along k (towards and over the fold) and across j, r one along, u one across, d one along and one across, n one
+// along and one back across. One way for the side with its square on the side of the higher rows (columns), one for
+// the side with its square on the side of the lower ones, both in the coordinates of the canonical square (the one
+// with the smaller row or column). They take the triangles of the surface the volume cuts towards the fold such that
+// the fan of the ring vertex of the square over every vertex of the side faces outwards and has an area: a straight
+// staircase along the line of the corner would run within the square towards the ring vertex, which there lies on
+// that line (the square over the fold is a parallelogram whose middle lies on the line of its corner), and seen from
+// the ring vertex it would turn back. Every step is an edge of the triangles of the surface (SurfaceGrid); the
+// triangles between the way and the squares of the surface the grid cuts change their cut accordingly, see
+// SurfaceTriangleCut.
+const FoldPathsAbove:TFoldPaths=('r','rdr','rrddurrr');
+      FoldPathsBelow:TFoldPaths=('r','ddn','uddddrnn');
+
+type // A triangle of the surface whose cut a side over the fold changes against the cut of whole squares: its square
+     // at Along columns towards the fold from the column of the inside corner of the side (SurfaceResolution -
+     // SurfaceSub) and Across rows from the row of that corner, the triangle by the corner of its square at its right
+     // angle (CornerAlong, CornerAcross), and by Kind which side and where: 0 the side with its square below (north side),
+     // in the rows of the square; 1 the same side, beyond the fold in the rows of the square mirrored there (Across from
+     // the row of its corner beyond the fold, SurfaceResolution - SurfaceSub - the row of the inside corner); 2 the side
+     // with its square above (south side), in the rows of the square
+     TFoldFlip=record
+      Along:TpvInt8;
+      Across:TpvInt8;
+      CornerAlong:TpvInt8;
+      CornerAcross:TpvInt8;
+      Kind:TpvInt8;
+     end;
+     PFoldFlip=^TFoldFlip;
+     TFoldFlips=array[0..33] of TFoldFlip;
+     TFoldFlipRanges=array[0..2] of TpvInt32;
+
+// The triangles of the surface whose cut the ways of FoldPathsAbove and FoldPathsBelow change, per number of squares of
+// the surface per square of the grid: FoldFlipFirst[i] the first and FoldFlipCount[i] the count in FoldFlips (none for
+// one, where the way is the one step over the fold). Found as the triangles between each way and the squares of the
+// surface the grid cuts; they depend on the cut of the square of the side and of its neighbor across the side alone.
+const FoldFlips:TFoldFlips=(
+       // Two squares of the surface per square of the grid
+       (Along:0;Across:0;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:1;Across:1;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:0;Across:-1;CornerAlong:1;CornerAcross:1;Kind:1),
+       (Along:1;Across:0;CornerAlong:1;CornerAcross:0;Kind:2),
+       // Four squares of the surface per square of the grid
+       (Along:0;Across:0;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:0;Across:0;CornerAlong:0;CornerAcross:1;Kind:0),
+       (Along:0;Across:1;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:1;Across:0;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:1;Across:0;CornerAlong:0;CornerAcross:1;Kind:0),
+       (Along:1;Across:1;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:1;Across:1;CornerAlong:0;CornerAcross:1;Kind:0),
+       (Along:1;Across:2;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:2;Across:0;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:2;Across:0;CornerAlong:0;CornerAcross:1;Kind:0),
+       (Along:2;Across:1;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:2;Across:1;CornerAlong:0;CornerAcross:1;Kind:0),
+       (Along:2;Across:2;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:2;Across:2;CornerAlong:0;CornerAcross:1;Kind:0),
+       (Along:2;Across:3;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:3;Across:3;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:3;Across:3;CornerAlong:0;CornerAcross:1;Kind:0),
+       (Along:3;Across:4;CornerAlong:1;CornerAcross:0;Kind:0),
+       (Along:0;Across:-1;CornerAlong:1;CornerAcross:1;Kind:1),
+       (Along:1;Across:-2;CornerAlong:1;CornerAcross:1;Kind:1),
+       (Along:1;Across:-1;CornerAlong:0;CornerAcross:0;Kind:1),
+       (Along:1;Across:-1;CornerAlong:1;CornerAcross:1;Kind:1),
+       (Along:2;Across:-2;CornerAlong:0;CornerAcross:0;Kind:1),
+       (Along:2;Across:-2;CornerAlong:1;CornerAcross:1;Kind:1),
+       (Along:2;Across:-1;CornerAlong:0;CornerAcross:0;Kind:1),
+       (Along:2;Across:-1;CornerAlong:1;CornerAcross:1;Kind:1),
+       (Along:2;Across:0;CornerAlong:1;CornerAcross:0;Kind:2),
+       (Along:3;Across:0;CornerAlong:1;CornerAcross:0;Kind:2),
+       (Along:3;Across:0;CornerAlong:0;CornerAcross:1;Kind:2),
+       (Along:3;Across:1;CornerAlong:1;CornerAcross:0;Kind:2)
+      );
+      FoldFlipFirst:TFoldFlipRanges=(0,0,4);
+      FoldFlipCount:TFoldFlipRanges=(0,4,30);
+
+// The share of the way from the middle of the four corners of a square towards one of its corners at which its ring
+// vertex lies, where the ring vertex in the middle would leave a corner triangle without area, see RingVertex
+const FoldRingShift=Double(0.25);
+
+// The share of the way from the middle of the corners of the square merged around the pole towards the vertex of the
+// surface at the pole at which its ring vertex lies, see RingVertex
+const FoldPoleRingShift=Double(0.5);
 
 { TpvScene3DPlanetVolumeMesher.TKeyTable }
 
@@ -678,6 +794,20 @@ begin
  fResolution:=fFineResolution div fStep;
  fSurfaceResolution:=aSurfaceResolution;
  fSurfaceSub:=Max(1,fSurfaceResolution div fResolution);
+ case fSurfaceSub of
+  1:begin
+   fFoldPathIndex:=0;
+  end;
+  2:begin
+   fFoldPathIndex:=1;
+  end;
+  4:begin
+   fFoldPathIndex:=2;
+  end;
+  else begin
+   raise EpvScene3DPlanetVolume.Create('Planet volume meshing grid with other than 1, 2 or 4 squares of the surface per square');
+  end;
+ end;
  fCountCells:=(fData.CountLevels-1) div fStep;
  fOnSurfaceVertex:=nil;
  fSquareStates:=nil;
@@ -1791,6 +1921,302 @@ begin
  end;
 end;
 
+// Whether a side over the fold of the last column (aTransposed: row) changes the cut of the triangle of the surface in
+// the square at aK along and aJ across that fold (its column and row, transposed its row and column) with its right
+// angle at the corner (aCornerK, aCornerJ) of its square, an odd number of times (FoldFlips): every side counts whose
+// square of the band is cut and whose neighbor across the side is not
+function TpvScene3DPlanetVolumeMesher.FoldFlipped(const aK,aJ,aCornerK,aCornerJ:TpvInt32;const aTransposed:Boolean):Boolean;
+var Inside,Along,Index,Row,Square,Neighbor:TpvInt32;
+    Flip:PFoldFlip;
+
+ // Whether the square of the band at its row (transposed: column) is cut, as the cut of the surface takes it
+ function BandCut(const aSquare:TpvInt32):Boolean;
+ begin
+  if aTransposed then begin
+   result:=VolumeSquareCutForSurface(aSquare,fResolution-1);
+  end else begin
+   result:=VolumeSquareCutForSurface(fResolution-1,aSquare);
+  end;
+ end;
+
+begin
+ result:=false;
+ Inside:=fSurfaceResolution-fSurfaceSub;
+ Along:=aK-Inside;
+ if Along<0 then begin
+  exit;
+ end;
+ // The side through the middle of the folded edge runs straight along the line of its inside corner (SurfaceSidePath):
+ // the squares of the surface between that line and the fold in the rows before the middle lie on the side of the last
+ // square of the band before the middle, and take its cut alone rather than the cut of the square next to the middle
+ // within the map (VolumeSquareCutForSurface), those of the band (cut by either of their coordinates, SurfaceSquareCut)
+ // included
+ if (aJ>=((fSurfaceResolution shr 1)-fSurfaceSub)) and (aJ<(fSurfaceResolution shr 1)) then begin
+  if Along<=(fSurfaceSub-2) then begin
+   if BandCut((fResolution shr 1)-2)<>BandCut((fResolution shr 1)-1) then begin
+    result:=true;
+   end;
+  end else if BandCut((fResolution shr 1)-1) and not BandCut((fResolution shr 1)-2) then begin
+   result:=true;
+  end;
+ end;
+ for Index:=FoldFlipFirst[fFoldPathIndex] to (FoldFlipFirst[fFoldPathIndex]+FoldFlipCount[fFoldPathIndex])-1 do begin
+  Flip:=@FoldFlips[Index];
+  if (Flip^.Along<>Along) or (Flip^.CornerAlong<>aCornerK) or (Flip^.CornerAcross<>aCornerJ) then begin
+   continue;
+  end;
+  case Flip^.Kind of
+   0:begin
+    // The north side of the square below: the row of its inside corner is SurfaceSub times the next row
+    Row:=aJ-Flip^.Across;
+   end;
+   1:begin
+    // The same side beyond the fold: its corner there lies at SurfaceResolution - SurfaceSub - that row
+    Row:=(Inside+Flip^.Across)-aJ;
+   end;
+   else begin
+    // The south side of the square above: the row of its inside corner is SurfaceSub times its row
+    Row:=(aJ-Flip^.Across)+fSurfaceSub;
+   end;
+  end;
+  if (Row<fSurfaceSub) or ((Row mod fSurfaceSub)<>0) then begin
+   continue;
+  end;
+  if Flip^.Kind=2 then begin
+   Square:=(Row div fSurfaceSub)-1;
+   Neighbor:=Square-1;
+  end else begin
+   Square:=(Row div fSurfaceSub)-1;
+   Neighbor:=Square+1;
+  end;
+  // The canonical squares of the band, which lie before the middle of the folded edge, the side through the middle
+  // aside (see above)
+  if (Square<0) or (Neighbor<0) or ((Square*2)>=(fResolution-2)) or ((Flip^.Kind<>2) and ((Square*2)=(fResolution-4))) then begin
+   continue;
+  end;
+  if BandCut(Square) and not BandCut(Neighbor) then begin
+   result:=not result;
+  end;
+ end;
+end;
+
+{ TpvScene3DPlanetVolumeCut }
+
+// Whether a fine square is set in the mask, by its coordinates within the map; the fine squares of the square of the
+// meshing grid that falls together in the middle of a folded edge stand for the square next to it within the map
+function TpvScene3DPlanetVolumeCut.Fine(const aFineX,aFineY:TpvInt32):Boolean;
+var FineX,FineY,Resolution:TpvInt32;
+    Bit:TpvInt64;
+begin
+ FineX:=aFineX;
+ FineY:=aFineY;
+ Resolution:=FineResolution div Step;
+ if ((FineX div Step)=(Resolution-1)) and (((FineY div Step)*2)=(Resolution-2)) then begin
+  dec(FineX,Step);
+ end else if ((FineY div Step)=(Resolution-1)) and (((FineX div Step)*2)=(Resolution-2)) then begin
+  dec(FineY,Step);
+ end;
+ Bit:=(TpvInt64(FineY)*FineResolution)+FineX;
+ result:=((Bit shr 5)<length(Mask)) and (((Mask[Bit shr 5] shr (Bit and 31)) and 1)<>0);
+end;
+
+// Whether a square of the surface is cut, by its lowest corner within the map, a square in the last column (row) by
+// either of its two coordinates (SurfaceSquareCut)
+function TpvScene3DPlanetVolumeCut.Square(const aX,aY:TpvInt32):Boolean;
+var Last:TpvInt64;
+begin
+ Last:=SurfaceResolution-1;
+ result:=Fine((TpvInt64(aX)*FineResolution) div SurfaceResolution,(TpvInt64(aY)*FineResolution) div SurfaceResolution);
+ if (not result) and (aX=Last) and (aY<>Last) then begin
+  result:=Fine((Last*FineResolution) div SurfaceResolution,(((Last-1)-aY)*FineResolution) div SurfaceResolution);
+ end;
+ if (not result) and (aY=Last) and (aX<>Last) then begin
+  result:=Fine((((Last-1)-aX)*FineResolution) div SurfaceResolution,(Last*FineResolution) div SurfaceResolution);
+ end;
+end;
+
+// Whether the square of the band of the last column (transposed: row) of the meshing grid at its row (column) is cut
+function TpvScene3DPlanetVolumeCut.Band(const aSquare:TpvInt32;const aTransposed:Boolean):Boolean;
+begin
+ if aTransposed then begin
+  result:=Fine(aSquare*Step,FineResolution-Step);
+ end else begin
+  result:=Fine(FineResolution-Step,aSquare*Step);
+ end;
+end;
+
+// Whether the sides over the fold change the cut of a triangle an odd number of times (FoldFlipped of the mesher)
+function TpvScene3DPlanetVolumeCut.FoldFlipped(const aK,aJ,aCornerK,aCornerJ:TpvInt32;const aTransposed:Boolean):Boolean;
+var SurfaceSub,PathIndex,Inside,Along,Index,Row,SquareRow,Neighbor,Resolution:TpvInt32;
+    Flip:PFoldFlip;
+begin
+ result:=false;
+ Resolution:=FineResolution div Step;
+ SurfaceSub:=Max(1,SurfaceResolution div Resolution);
+ case SurfaceSub of
+  2:begin
+   PathIndex:=1;
+  end;
+  4:begin
+   PathIndex:=2;
+  end;
+  else begin
+   PathIndex:=0;
+  end;
+ end;
+ Inside:=SurfaceResolution-SurfaceSub;
+ Along:=aK-Inside;
+ if Along<0 then begin
+  exit;
+ end;
+ if (aJ>=((SurfaceResolution shr 1)-SurfaceSub)) and (aJ<(SurfaceResolution shr 1)) then begin
+  if Along<=(SurfaceSub-2) then begin
+   if Band((Resolution shr 1)-2,aTransposed)<>Band((Resolution shr 1)-1,aTransposed) then begin
+    result:=true;
+   end;
+  end else if Band((Resolution shr 1)-1,aTransposed) and not Band((Resolution shr 1)-2,aTransposed) then begin
+   result:=true;
+  end;
+ end;
+ for Index:=FoldFlipFirst[PathIndex] to (FoldFlipFirst[PathIndex]+FoldFlipCount[PathIndex])-1 do begin
+  Flip:=@FoldFlips[Index];
+  if (Flip^.Along<>Along) or (Flip^.CornerAlong<>aCornerK) or (Flip^.CornerAcross<>aCornerJ) then begin
+   continue;
+  end;
+  case Flip^.Kind of
+   0:begin
+    Row:=aJ-Flip^.Across;
+   end;
+   1:begin
+    Row:=(Inside+Flip^.Across)-aJ;
+   end;
+   else begin
+    Row:=(aJ-Flip^.Across)+SurfaceSub;
+   end;
+  end;
+  if (Row<SurfaceSub) or ((Row mod SurfaceSub)<>0) then begin
+   continue;
+  end;
+  SquareRow:=(Row div SurfaceSub)-1;
+  if Flip^.Kind=2 then begin
+   Neighbor:=SquareRow-1;
+  end else begin
+   Neighbor:=SquareRow+1;
+  end;
+  if (Neighbor<0) or ((SquareRow*2)>=(Resolution-2)) or ((Flip^.Kind<>2) and ((SquareRow*2)=(Resolution-4))) then begin
+   continue;
+  end;
+  if Band(SquareRow,aTransposed) and not Band(Neighbor,aTransposed) then begin
+   result:=not result;
+  end;
+ end;
+end;
+
+// Whether a triangle of the surface is cut, aSecond the second of its square (SurfaceTriangleCut of the mesher)
+function TpvScene3DPlanetVolumeCut.Triangle(const aX,aY:TpvInt32;const aSecond:Boolean):Boolean;
+var CornerX,CornerY:TpvInt32;
+begin
+ if TpvScene3DPlanetSurfaceGrid.SquareDiagonal(aX,aY,1,SurfaceResolution) then begin
+  if aSecond then begin
+   CornerX:=0;
+   CornerY:=1;
+  end else begin
+   CornerX:=1;
+   CornerY:=0;
+  end;
+ end else begin
+  if aSecond then begin
+   CornerX:=1;
+   CornerY:=1;
+  end else begin
+   CornerX:=0;
+   CornerY:=0;
+  end;
+ end;
+ result:=Square(aX,aY);
+ if FoldFlipped(aX,aY,CornerX,CornerY,false) then begin
+  result:=not result;
+ end;
+ if FoldFlipped(aY,aX,CornerY,CornerX,true) then begin
+  result:=not result;
+ end;
+end;
+
+// Whether a tile of the surface has a cut at all (planetVolumeCutTile): a cut fine square of its own, or in the last
+// column (row) of tiles a cut square of the band in its rows or in its rows mirrored over the fold, two squares of the
+// meshing grid beyond them on both sides
+function TpvScene3DPlanetVolumeCut.Tile(const aTileIndex,aTileResolution,aTileMapResolution:TpvInt32):Boolean;
+var TileX,TileY,Axis,Along,Across,Low,High,SquareRow,Resolution,SurfaceSub:TpvInt32;
+begin
+ if (length(TileCutCounts)=0) or (length(Mask)=0) then begin
+  result:=false;
+  exit;
+ end;
+ if (aTileIndex<length(TileCutCounts)) and (TileCutCounts[aTileIndex]<>0) then begin
+  result:=true;
+  exit;
+ end;
+ result:=false;
+ TileX:=aTileIndex mod aTileMapResolution;
+ TileY:=aTileIndex div aTileMapResolution;
+ Resolution:=FineResolution div Step;
+ SurfaceSub:=Max(1,SurfaceResolution div Resolution);
+ for Axis:=0 to 1 do begin
+  if Axis=0 then begin
+   Along:=TileX;
+   Across:=TileY;
+  end else begin
+   Along:=TileY;
+   Across:=TileX;
+  end;
+  if Along<>(aTileMapResolution-1) then begin
+   continue;
+  end;
+  Low:=((Across*aTileResolution) div SurfaceSub)-2;
+  High:=((((Across+1)*aTileResolution)-1) div SurfaceSub)+2;
+  for SquareRow:=Max(Low,0) to Min(High,Resolution-1) do begin
+   if Band(SquareRow,Axis<>0) or
+      ((((Resolution-2)-SquareRow)>=0) and Band((Resolution-2)-SquareRow,Axis<>0)) then begin
+    result:=true;
+    exit;
+   end;
+  end;
+ end;
+end;
+
+// Whether the triangle of the surface in the square at coordinates within the map is cut, aSecond its second triangle
+// (SurfaceGrid): the square cut (SurfaceSquareCut), unless the ways of the sides over the folds (FoldPathsAbove,
+// FoldPathsBelow) run through it on its other side (FoldFlipped)
+function TpvScene3DPlanetVolumeMesher.SurfaceTriangleCut(const aX,aY:TpvInt32;const aSecond:Boolean):Boolean;
+var CornerX,CornerY:TpvInt32;
+begin
+ // The corner of the triangle at its right angle
+ if TpvScene3DPlanetSurfaceGrid.SquareDiagonal(aX,aY,1,fSurfaceResolution) then begin
+  if aSecond then begin
+   CornerX:=0;
+   CornerY:=1;
+  end else begin
+   CornerX:=1;
+   CornerY:=0;
+  end;
+ end else begin
+  if aSecond then begin
+   CornerX:=1;
+   CornerY:=1;
+  end else begin
+   CornerX:=0;
+   CornerY:=0;
+  end;
+ end;
+ result:=SurfaceSquareCut(aX,aY);
+ if FoldFlipped(aX,aY,CornerX,CornerY,false) then begin
+  result:=not result;
+ end;
+ if FoldFlipped(aY,aX,CornerY,CornerX,true) then begin
+  result:=not result;
+ end;
+end;
+
 // The corners of the edges of a cell (corner = x + 2y + 4z; edges 0 to 3 along x, 4 to 7 along y, 8 to 11 along z)
 // and the edges of its faces (x = 0, x = 1, y = 0, y = 1, z = 0, z = 1)
 const EdgeCorners:TpvScene3DPlanetVolumeMesher.TEdgeCorners=((0,1),(2,3),(4,5),(6,7),
@@ -2719,11 +3145,19 @@ begin
 end;
 
 // The ring vertex of a square: the middle of its four surface corners (each at SurfaceSub times the coordinates of
-// its corner within the map, see SurfaceCorner), with the mean of their normals
+// its corner within the map, see SurfaceCorner), with the mean of their normals, moved by FoldRingShift towards one of
+// its corners where its middle and the middle of a neighbor lie on a line through one of their common corners, which
+// would leave the corner triangle there without area (MeshRing): next to the band of the last column (row) of the map
+// towards its corner on that column in its lower row (on that row in its lower column), as the ring vertex of the
+// square of the band lies on the line through its middle and their common corner in its upper row; next to the edges
+// of the octahedron along the grid lines (the columns and rows 0 and R / 2), where the map shears the squares on both
+// sides against each other, towards its corner on that line at the end away from the common corner that line through
+// both middles meets, which depends on the half of the map
 function TpvScene3DPlanetVolumeMesher.RingVertex(const aSquare:TSquare):TpvInt32;
 var Key:TpvUInt64;
-    CornerIndex,CornerX,CornerY:TpvInt32;
+    CornerIndex,CornerX,CornerY,Half:TpvInt32;
     Position,Normal,SurfacePosition,SurfaceNormal:TpvVector3D;
+    Corners:array[0..SquareCorners-1] of TpvVector3D;
 begin
  Key:=(TpvUInt64(VertexKindRing) shl 62) or TpvUInt64(aSquare.Key);
  result:=fBlockTable.Find(Key);
@@ -2736,10 +3170,67 @@ begin
   CornerX:=TpvInt32(aSquare.Corners[CornerIndex] mod TpvUInt32(fResolution));
   CornerY:=TpvInt32(aSquare.Corners[CornerIndex] div TpvUInt32(fResolution));
   CornerPosition(-(SurfaceIndex(CornerX*fSurfaceSub,CornerY*fSurfaceSub)+1),SurfacePosition,SurfaceNormal);
+  Corners[CornerIndex]:=SurfacePosition;
   Position:=Position+SurfacePosition;
   Normal:=Normal+SurfaceNormal;
  end;
- result:=AddVertex(Key,Position*0.25,Normal.Normalize);
+ Position:=Position*0.25;
+ if aSquare.Merged and (aSquare.X=0) and (aSquare.Y=0) then begin
+  // The square merged around the pole, which has the pole within it rather than as a corner: halfway towards the vertex
+  // of the surface at the pole, as its sides over the folds pass the pole close by (the vertices next to it on the folds)
+  CornerPosition(-(SurfaceIndex(0,0)+1),SurfacePosition,SurfaceNormal);
+  Position:=(Position*(1.0-FoldPoleRingShift))+(SurfacePosition*FoldPoleRingShift);
+ end else if not aSquare.Merged then begin
+  Half:=fResolution shr 1;
+  // Next to the band of the last column and row
+  if aSquare.X=(fResolution-2) then begin
+   Position:=(Position*(1.0-FoldRingShift))+(Corners[1]*FoldRingShift);
+  end;
+  if aSquare.Y=(fResolution-2) then begin
+   Position:=(Position*(1.0-FoldRingShift))+(Corners[2]*FoldRingShift);
+  end;
+  // Next to the edges of the octahedron along the columns R / 2 and 0 (the fold along u = 0)
+  if aSquare.X=(Half-1) then begin
+   if aSquare.Y<Half then begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[3]*FoldRingShift);
+   end else begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[1]*FoldRingShift);
+   end;
+  end else if aSquare.X=Half then begin
+   if aSquare.Y<Half then begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[2]*FoldRingShift);
+   end else begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[0]*FoldRingShift);
+   end;
+  end else if aSquare.X=0 then begin
+   if aSquare.Y<Half then begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[0]*FoldRingShift);
+   end else begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[2]*FoldRingShift);
+   end;
+  end;
+  // Next to the edges of the octahedron along the rows R / 2 and 0 (the fold along v = 0)
+  if aSquare.Y=(Half-1) then begin
+   if aSquare.X<Half then begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[3]*FoldRingShift);
+   end else begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[2]*FoldRingShift);
+   end;
+  end else if aSquare.Y=Half then begin
+   if aSquare.X<Half then begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[1]*FoldRingShift);
+   end else begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[0]*FoldRingShift);
+   end;
+  end else if aSquare.Y=0 then begin
+   if aSquare.X<Half then begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[0]*FoldRingShift);
+   end else begin
+    Position:=(Position*(1.0-FoldRingShift))+(Corners[1]*FoldRingShift);
+   end;
+  end;
+ end;
+ result:=AddVertex(Key,Position,Normal.Normalize);
 end;
 
 // The index of a vertex of the surface at grid coordinates of the surface, which may lie outside of the map: wrapped,
@@ -2772,16 +3263,16 @@ end;
 // The vertices of the surface along a side of a square from its corner aCornerA to its corner aCornerB into
 // fSurfacePath, as indices of the surface (SurfaceIndex); their count. A side whose corners lie on the same side of the
 // folds of the last column and row runs straight between their vertices (SurfaceCorner). A side over such a fold runs
-// as a staircase: along the line of its corner within the map to a line of the surface in the last column, there by
-// the rows between both corners, and along the line of its corner beyond the fold; the squares of the surface in the
-// last column between both rows (which the cut takes for either of the two squares of the grid that share the side,
-// see SurfaceSquareCut) lie on the side of the square itself, as its side runs only where it is cut and its neighbor
-// is not. The side between the two corners in the middle of a folded edge, where the square of the grid between them
-// falls together (no area), is the side over the fold that the square next to it shares with it, and runs so.
+// along the way of FoldPathsAbove or FoldPathsBelow (by the side of the square across it) from its corner within the
+// map to its corner beyond the fold, in the coordinates of the canonical square; the triangles of the surface between
+// that way and the squares the grid cuts change their cut with it (SurfaceTriangleCut). The side between the two
+// corners in the middle of a folded edge, where the square of the grid between them falls together (no area), is the
+// side over the fold that the square next to it shares with it, and runs so.
 function TpvScene3DPlanetVolumeMesher.SurfaceSidePath(const aSquare:TSquare;const aCornerA,aCornerB:TpvInt32):TpvInt32;
 var PartX,PartY,AX,AY,BX,BY,InsideX,InsideY,BeyondX,BeyondY,SurfaceAX,SurfaceAY,SurfaceBX,SurfaceBY,InsideK,InsideJ,
-    BeyondK,BeyondJ,Stair,Interior,Index,K,J,Swap:TpvInt32;
+    BeyondK,BeyondJ,Interior,Index,K,J,Swap,Stair:TpvInt32;
     Crossing,AlongX,Reverse:Boolean;
+    Steps:TpvRawByteString;
 
  // Appends the vertex at grid coordinates along (aK) and across (aJ) the side
  procedure Append(const aK,aJ:TpvInt32);
@@ -2873,9 +3364,8 @@ begin
 
  end else begin
 
-  // The staircase from the corner within the map to the corner beyond the fold, stepping across at the line of the
-  // surface (the last within the map or its alias over the fold) that puts the squares of the surface in the last
-  // column between both rows towards the interior of the square
+  // The way of the side over the fold from the corner within the map to the corner beyond it (FoldPathsAbove and
+  // FoldPathsBelow), by the side of the square across the side
   SurfaceCorner(InsideX,InsideY,SurfaceAX,SurfaceAY);
   SurfaceCorner(BeyondX,BeyondY,SurfaceBX,SurfaceBY);
   if AlongX then begin
@@ -2889,25 +3379,65 @@ begin
    BeyondK:=SurfaceBY;
    BeyondJ:=SurfaceBX;
   end;
-  if (BeyondJ>InsideJ)=(Interior>0) then begin
-   Stair:=fSurfaceResolution;
-  end else begin
-   Stair:=fSurfaceResolution-1;
-  end;
-  for K:=InsideK to Stair do begin
-   Append(K,InsideJ);
-  end;
-  J:=InsideJ;
-  while J<>BeyondJ do begin
-   if BeyondJ>J then begin
-    inc(J);
-   end else begin
-    dec(J);
+  if (InsideK=(fSurfaceResolution-fSurfaceSub)) and (InsideJ=((fSurfaceResolution shr 1)-fSurfaceSub)) then begin
+   // The side through the middle of the folded edge, between the last square of the band before it and the square next
+   // to it within the map, from the corner before the middle to its alias after it: straight along the line of the
+   // inside corner, as the squares of the surface towards the middle belong to both halves of the map, whose diagonals
+   // differ (the way of the other sides would need diagonals the surface does not have there)
+   Steps:='';
+   for Index:=1 to fSurfaceSub do begin
+    Steps:=Steps+'u';
    end;
-   Append(Stair,J);
+  end else if (InsideK=(fSurfaceResolution-fSurfaceSub)) and (InsideJ=(fSurfaceResolution-fSurfaceSub)) then begin
+   // A side of the square at the pole from the corner of the map: along the line of the corner to the last line within
+   // the map or its alias over the fold, across to the line of the corner beyond the fold, along that to it, the border
+   // of the squares of the surface the grid cuts (SurfaceSquareCut), whose cut no way changes there
+   if (BeyondJ>InsideJ)=(Interior>0) then begin
+    Stair:=fSurfaceResolution;
+   end else begin
+    Stair:=fSurfaceResolution-1;
+   end;
+   Steps:='';
+   for Index:=InsideK+1 to Stair do begin
+    Steps:=Steps+'r';
+   end;
+   for Index:=InsideJ+1 to BeyondJ do begin
+    Steps:=Steps+'u';
+   end;
+   for Index:=Stair+1 to BeyondK do begin
+    Steps:=Steps+'r';
+   end;
+  end else if Interior>0 then begin
+   Steps:=FoldPathsAbove[fFoldPathIndex];
+  end else begin
+   Steps:=FoldPathsBelow[fFoldPathIndex];
   end;
-  for K:=Stair+1 to BeyondK do begin
-   Append(K,BeyondJ);
+  K:=InsideK;
+  J:=InsideJ;
+  Append(K,J);
+  for Index:=1 to length(Steps) do begin
+   case Steps[Index] of
+    'r':begin
+     inc(K);
+    end;
+    'u':begin
+     inc(J);
+    end;
+    'd':begin
+     inc(K);
+     inc(J);
+    end;
+    else begin
+     inc(K);
+     dec(J);
+    end;
+   end;
+   Append(K,J);
+  end;
+  if AlongX then begin
+   Assert(fSurfacePath[result-1]=SurfaceIndex(BeyondK,BeyondJ));
+  end else begin
+   Assert(fSurfacePath[result-1]=SurfaceIndex(BeyondJ,BeyondK));
   end;
   if Reverse then begin
    for Index:=0 to (result div 2)-1 do begin

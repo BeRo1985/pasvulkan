@@ -102,7 +102,8 @@ uses Classes,
      PasVulkan.Hash.xxHash64,
      PasVulkan.Scene3D.Planet.Volume,
      PasVulkan.Scene3D.Planet.VolumeStrokes,
-     PasVulkan.Scene3D.Planet.VolumeMesh;
+     PasVulkan.Scene3D.Planet.VolumeMesh,
+     PasVulkan.Scene3D.Planet.SurfaceGrid;
 
 type TpvScene3DPlanets=class;
 
@@ -6174,14 +6175,6 @@ type TpvScene3DPlanets=class;
        fQueuedDownloadLastTime:TpvHighResolutionTime;
        fGravity:TpvDouble;
       private
-       procedure GenerateMeshIndices(const aTiledMeshIndices:TpvScene3DPlanet.TMeshIndices;
-                                     const aTiledMeshIndexGroups:TpvScene3DPlanet.TTiledMeshIndexGroups;
-                                     const aTileResolution:TpvInt32;
-                                     const aTileMapResolution:TpvInt32;
-                                     out aCountMeshIndices:TpvSizeInt;
-                                     out aCountMeshLODLevels:TpvSizeInt;
-                                     out aMeshLODOffsets:TpvScene3DPlanet.TSizeIntArray;
-                                     out aMeshLODCounts:TpvScene3DPlanet.TSizeIntArray);
        procedure AddMaskMapModification(const aInFlightFrameIndex:TpvSizeInt;const aItem:TMaskMapModificationItem;const aData:PpvInt32;const aCountData:TpvSizeInt);
        procedure ProcessMaskMapModifications(const aInFlightFrameIndex:TpvSizeInt);
        // The volume on the GPU for this frame: its uploads, the initialization of new pages and the readback into
@@ -6194,6 +6187,18 @@ type TpvScene3DPlanets=class;
        function ReadVolumeReadbackBuffer(const aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;out aWords:TVolumeWords):Boolean;
        function GetMaskMapBitsUnlocked(const aNormal:TpvVector3):TpvUInt32;
       public
+       // The indices of the surface drawn by the vertex path (and of its physics mesh) for every tile and every level of
+       // detail, from the vertices of the tiles (TileMapResolution² tiles of TileResolution² vertices); without an
+       // instance, so that the triangles can be checked on their own
+       class procedure GenerateMeshIndices(const aTiledMeshIndices:TpvScene3DPlanet.TMeshIndices;
+                                           const aTiledMeshIndexGroups:TpvScene3DPlanet.TTiledMeshIndexGroups;
+                                           const aTileResolution:TpvInt32;
+                                           const aTileMapResolution:TpvInt32;
+                                           const aGenerateLODIndices:Boolean;
+                                           out aCountMeshIndices:TpvSizeInt;
+                                           out aCountMeshLODLevels:TpvSizeInt;
+                                           out aMeshLODOffsets:TpvScene3DPlanet.TSizeIntArray;
+                                           out aMeshLODCounts:TpvScene3DPlanet.TSizeIntArray); static;
        constructor Create(const aScene3D:TObject;
                           const aBrushes:TpvScene3DPlanet.TBrushes;
                           const aSmoothedBrushes:TpvScene3DPlanet.TSmoothedBrushes;
@@ -24541,11 +24546,10 @@ begin
                                                     0);
 end;
 
-// The indices of a slot of the cut index lists: per square of a tile two triangles, and for the first column and the
-// first row of the map one square more each
+// The indices of a slot of the cut index lists: per square of a tile two triangles
 class function TpvScene3DPlanet.TVolumeRender.CutSlotIndices(const aTileResolution:TpvInt32):TpvUInt32;
 begin
- result:=TpvUInt32(((aTileResolution*aTileResolution)+(aTileResolution*2))*6);
+ result:=TpvUInt32((aTileResolution*aTileResolution)*6);
 end;
 
 // Records the pass of the cut lists from the cut mask just published, with the barriers before and after it: the cut
@@ -49953,6 +49957,7 @@ begin
                      fTiledVisualMeshIndexGroups,
                      fVisualTileResolution,
                      fTileMapResolution,
+                     fGenerateLODIndices,
                      fCountVisualMeshIndices,
                      fCountVisualMeshLODLevels,
                      fVisualMeshLODOffsets,
@@ -49965,6 +49970,7 @@ begin
                      fTiledPhysicsMeshIndexGroups,
                      fPhysicsTileResolution,
                      fTileMapResolution,
+                     fGenerateLODIndices,
                      fCountPhysicsMeshIndices,
                      fCountPhysicsMeshLODLevels,
                      fPhysicsMeshLODOffsets,
@@ -51311,14 +51317,15 @@ begin
  );
 end;
 
-procedure TpvScene3DPlanet.GenerateMeshIndices(const aTiledMeshIndices:TpvScene3DPlanet.TMeshIndices;
-                                               const aTiledMeshIndexGroups:TpvScene3DPlanet.TTiledMeshIndexGroups;
-                                               const aTileResolution:TpvInt32;
-                                               const aTileMapResolution:TpvInt32;
-                                               out aCountMeshIndices:TpvSizeInt;
-                                               out aCountMeshLODLevels:TpvSizeInt;
-                                               out aMeshLODOffsets:TpvScene3DPlanet.TSizeIntArray;
-                                               out aMeshLODCounts:TpvScene3DPlanet.TSizeIntArray);
+class procedure TpvScene3DPlanet.GenerateMeshIndices(const aTiledMeshIndices:TpvScene3DPlanet.TMeshIndices;
+                                                     const aTiledMeshIndexGroups:TpvScene3DPlanet.TTiledMeshIndexGroups;
+                                                     const aTileResolution:TpvInt32;
+                                                     const aTileMapResolution:TpvInt32;
+                                                     const aGenerateLODIndices:Boolean;
+                                                     out aCountMeshIndices:TpvSizeInt;
+                                                     out aCountMeshLODLevels:TpvSizeInt;
+                                                     out aMeshLODOffsets:TpvScene3DPlanet.TSizeIntArray;
+                                                     out aMeshLODCounts:TpvScene3DPlanet.TSizeIntArray);
 var TotalResolution,TotalResolutionMask,TotalResolutionBits,
     {TileResolutionMask,}TileResolutionBits,
     TileVertexSize:TpvInt32;
@@ -51331,7 +51338,9 @@ var TotalResolution,TotalResolutionMask,TotalResolutionBits,
     TiledMeshIndexGroup:PTiledMeshIndexGroup;
     TileVertices:TpvUInt32DynamicArray;
     x,y,TileQuadMapX,TileQuadMapY,TileQuadX,TileQuadY:TpvInt32;
- function GetVertexIndex(const aX,aY:TpvInt32):TpvUInt32;   
+    SquareIndices:TpvScene3DPlanetSurfaceGrid.TSquareIndices;
+    SquareIndex:TpvInt32;
+ function GetVertexIndex(const aX,aY:TpvInt32):TpvUInt32;
  var x,y:TpvInt32;
  begin
   if (TotalResolution and TotalResolutionMask)<>0 then begin
@@ -51355,7 +51364,7 @@ var TotalResolution,TotalResolutionMask,TotalResolutionBits,
   end;
   TileQuadX:=x-(TileQuadMapX*aTileResolution);
   TileQuadY:=y-(TileQuadMapY*aTileResolution);
-  result:=(((TileQuadMapY*fTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
+  result:=(((TileQuadMapY*aTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
  end;
 begin
 
@@ -51373,7 +51382,7 @@ begin
 
  aCountMeshIndices:=0;
 
- if fGenerateLODIndices then begin
+ if aGenerateLODIndices then begin
   aCountMeshLODLevels:=Max(1,IntLog2(aTileMapResolution));
  end else begin
   aCountMeshLODLevels:=1;
@@ -51425,6 +51434,31 @@ begin
      TiledMeshIndexGroup:=Pointer(aTiledMeshIndexGroups.AddNew);
      TiledMeshIndexGroup^.FirstIndex:=CountIndices;
 
+     if LODIndex=0 then begin
+
+      // The finest step: the squares of the tile by the rule of the surface grid
+      for TileY:=0 to aTileResolution-1 do begin
+       GlobalY:=(TileMapY*aTileResolution)+TileY;
+       for TileX:=0 to aTileResolution-1 do begin
+        GlobalX:=(TileMapX*aTileResolution)+TileX;
+        if TpvScene3DPlanetSurfaceGrid.SquareTriangles(GlobalX,GlobalY,1,aTileResolution,aTileMapResolution,SquareIndices) then begin
+         if aTiledMeshIndices.Allocated<(CountIndices+6) then begin
+          aTiledMeshIndices.Reserve(CountIndices+6);
+         end;
+         for SquareIndex:=0 to 5 do begin
+          aTiledMeshIndices.ItemArray[CountIndices+TpvUInt32(SquareIndex)]:=SquareIndices[SquareIndex];
+         end;
+         inc(CountIndices,6);
+        end;
+       end;
+      end;
+
+      TiledMeshIndexGroup^.CountIndices:=CountIndices-TiledMeshIndexGroup^.FirstIndex;
+
+      continue;
+
+     end;
+
      if (TileMapX=0) or (TileMapY=0) then begin
       Start:=-1;
      end else begin
@@ -51448,7 +51482,7 @@ begin
         TileQuadMapY:=y div aTileResolution;
         TileQuadX:=x-(TileQuadMapX*aTileResolution);
         TileQuadY:=y-(TileQuadMapY*aTileResolution);
-        TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]:=(((TileQuadMapY*fTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
+        TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]:=(((TileQuadMapY*aTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
        end;
       end;
      end else begin
@@ -51468,7 +51502,7 @@ begin
         TileQuadMapY:=y shr TileResolutionBits;
         TileQuadX:=x-(TileQuadMapX*aTileResolution);
         TileQuadY:=y-(TileQuadMapY*aTileResolution);
-        TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]:=(((TileQuadMapY*fTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
+        TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]:=(((TileQuadMapY*aTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
        end;
       end;
      end;
@@ -51485,35 +51519,7 @@ begin
        GlobalX:=(TileMapX*aTileResolution)+TileX;
        GlobalY:=(TileMapY*aTileResolution)+TileY;
 
-       if LODIndex=0 then begin
-        if (GlobalX=0) or (GlobalY=0) then begin
-         v0:=TileVertices[((TileLODY+0)*TileLODResolutionPlusBorder)+(TileLODX+0)]; // -1 -1
-         v1:=TileVertices[((TileLODY+0)*TileLODResolutionPlusBorder)+(TileLODX+1)]; //  0 -1
-         v2:=TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]; //  0  0
-         v3:=TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+0)]; // -1  0
-         if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-          if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-           aTiledMeshIndices.Reserve(CountIndices+3);
-          end;
-          aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-          aTiledMeshIndices.ItemArray[CountIndices+1]:=v1;
-          aTiledMeshIndices.ItemArray[CountIndices+2]:=v2;
-          inc(CountIndices,3);
-         end;
-         if (v0<>v2) and (v0<>v3) and (v2<>v3) then begin
-          if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-           aTiledMeshIndices.Reserve(CountIndices+3);
-          end;
-          aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-          aTiledMeshIndices.ItemArray[CountIndices+1]:=v2;
-          aTiledMeshIndices.ItemArray[CountIndices+2]:=v3;
-          inc(CountIndices,3);
-         end;
-        end;
-       end;//}
-
-       if (LODIndex=0) or
-          (((TileLODX<>0) and (TileLODX<>(TileLODResolution-1)) and (TileLODY<>0) and (TileLODY<>TileLODResolution-1)) or
+       if (((TileLODX<>0) and (TileLODX<>(TileLODResolution-1)) and (TileLODY<>0) and (TileLODY<>TileLODResolution-1)) or
            (((GlobalX=0) or (GlobalY=0)) and ((TileLODX=0) or (TileLODY=0)))) then begin
         v0:=TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]; //  0  0
         v1:=TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+2)]; //  1  0

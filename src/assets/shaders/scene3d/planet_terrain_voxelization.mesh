@@ -18,6 +18,7 @@ layout(triangles, max_vertices = 126, max_primitives = 42) out;
 #include "planet_terrain.glsl"
 #include "octahedral.glsl"
 #include "planet_volume_cut.glsl"
+#include "planet_surface_grid.glsl"
 
 #if defined(RAYTRACING)
 layout(set = 0, binding = 10) uniform sampler2D u2DTextures[];
@@ -91,24 +92,10 @@ struct PlanetVertex {
   vec3 cameraRelativePosition;
 };
 
-PlanetVertex computePlanetVertex(uint globalX, uint globalY, uint tileX, uint tileY, uint tileRes, uint tileMapRes, mat4 viewMatrix, vec3 cameraPosition) {
-  uint totalRes = tileRes * tileMapRes;
-  uint totalResMask = totalRes - 1u;
-  uint absX = (tileX * tileRes) + globalX;
-  uint absY = (tileY * tileRes) + globalY;
-  uint wx = absX & totalResMask;
-  uint wy = absY & totalResMask;
-  uint divX = absX / totalRes;
-  uint divY = absY / totalRes;
-  if (((divX ^ divY) & 1u) != 0u) {
-    wx = (totalRes - (wx + 1u)) & totalResMask;
-    wy = (totalRes - (wy + 1u)) & totalResMask;
-  }
-  uint atX = wx / tileRes;
-  uint atY = wy / tileRes;
-  uint lvX = wx - atX * tileRes;
-  uint lvY = wy - atY * tileRes;
-  uint vtxIdx = (atY * tileMapRes + atX) * tileRes * tileRes + lvY * tileRes + lvX;
+PlanetVertex computePlanetVertex(uint globalX, uint globalY, uint tileX, uint tileY, uint tileRes, uint tileMapRes, uint lodStride, mat4 viewMatrix, vec3 cameraPosition) {
+  // The vertex of the corner, wrapped over the folds of the map in the grid of the stride (planet_surface_grid.glsl)
+  uvec2 wrapped = planetSurfaceGridWrapVertex(uvec2((tileX * tileRes) + globalX, (tileY * tileRes) + globalY), lodStride, tileRes * tileMapRes);
+  uint vtxIdx = planetSurfaceGridVertexIndex(wrapped, tileRes, tileMapRes);
 
   uvec4 vd = visualMeshVertices.vertices[vtxIdx];
   vec3 inVector = uintBitsToFloat(vd.xyz);
@@ -199,13 +186,16 @@ void main() {
 
   uint threadIdx = gl_LocalInvocationIndex;
 
-  // Where the volume cuts the tile (at full detail then), the triangles of the cut squares are not output at all: the
-  // triangles kept are counted first and packed without gaps (a degenerate triangle is no way here, as this pass
-  // rasterizes conservatively without culling, and without hardware support moves the corners of each triangle along
-  // its normalized sides, which a degenerate one does not have). Elsewhere every triangle of the chunk, as it was.
+  // Where the volume cuts the tile (at full detail then), the triangles it cuts are not output at all, nor
+  // in the last column or row of tiles those of the squares the rule of the surface grid does not draw there (the
+  // second place of a square of the band over the fold, planet_surface_grid.glsl): the triangles kept are counted first
+  // and packed without gaps (a degenerate triangle is no way here, as this pass rasterizes conservatively without
+  // culling, and without hardware support moves the corners of each triangle along its normalized sides, which a
+  // degenerate one does not have). Elsewhere every triangle of the chunk.
+  uint totalRes = tileRes * tileMapRes;
   uint outputIndex = threadIdx;
   uint countOutput = chunkPrimCount;
-  if (taskData.cut != 0u) {
+  if ((taskData.cut != 0u) || (tileX == (tileMapRes - 1u)) || (tileY == (tileMapRes - 1u))) {
     if (threadIdx == 0u) {
       sharedKeep[0] = 0u;
       sharedKeep[1] = 0u;
@@ -215,7 +205,8 @@ void main() {
       uint quad = (chunkPrimStart + threadIdx) >> 1u;
       uvec2 square = uvec2((tileX * tileRes) + meshletBaseX + ((quad % MESHLET_K) * lodStride),
                            (tileY * tileRes) + meshletBaseY + ((quad / MESHLET_K) * lodStride));
-      if (!planetVolumeSquareCut(square, tileRes * tileMapRes)) {
+      if (planetSurfaceGridSquareDrawn(square, lodStride, totalRes) &&
+          !((taskData.cut != 0u) && planetVolumeTriangleCut(square, ((chunkPrimStart + threadIdx) & 1u) != 0u, totalRes))) {
         atomicOr(sharedKeep[threadIdx >> 5u], 1u << (threadIdx & 31u));
       }
     }
@@ -248,24 +239,17 @@ void main() {
     uint qy = quadIdx / MESHLET_K;
     bool second = (primIdx & 1u) != 0u;
 
-    // Triangle corner local indices within the (K+1)^2 vertex grid (matches planet_terrain.mesh quad triangulation).
+    // The corners of the triangle within the (K+1)^2 vertex grid, by the rule of the surface grid as planet_terrain.mesh
+    uvec2 square = uvec2((tileX * tileRes) + meshletBaseX + (qx * lodStride), (tileY * tileRes) + meshletBaseY + (qy * lodStride));
     uvec2 corners[3];
-    if (second) {
-      corners[0] = uvec2(qx + 1u, qy);       // i10
-      corners[1] = uvec2(qx + 1u, qy + 1u);  // i11
-      corners[2] = uvec2(qx, qy + 1u);       // i01
-    } else {
-      corners[0] = uvec2(qx, qy);            // i00
-      corners[1] = uvec2(qx + 1u, qy);       // i10
-      corners[2] = uvec2(qx, qy + 1u);       // i01
-    }
+    planetSurfaceGridTriangleCorners(planetSurfaceGridSquareDiagonal(square, lodStride, totalRes), second, corners[0], corners[1], corners[2]);
 
     PlanetVertex pv[3];
     vec3 worldPositions[3];
     [[unroll]] for (int i = 0; i < 3; i++) {
-      uint globalX = meshletBaseX + (corners[i].x * lodStride);
-      uint globalY = meshletBaseY + (corners[i].y * lodStride);
-      pv[i] = computePlanetVertex(globalX, globalY, tileX, tileY, tileRes, tileMapRes, viewMatrix, cameraPosition);
+      uint globalX = meshletBaseX + ((qx + corners[i].x) * lodStride);
+      uint globalY = meshletBaseY + ((qy + corners[i].y) * lodStride);
+      pv[i] = computePlanetVertex(globalX, globalY, tileX, tileY, tileRes, tileMapRes, lodStride, viewMatrix, cameraPosition);
       worldPositions[i] = pv[i].position;
     }
 

@@ -21,6 +21,7 @@ layout(triangles, max_vertices = 81, max_primitives = 128) out;
 #include "planet_terrain.glsl"
 #include "octahedral.glsl"
 #include "planet_volume_cut.glsl"
+#include "planet_surface_grid.glsl"
 
 #if defined(RAYTRACING)
 layout(set = 0, binding = 10) uniform sampler2D u2DTextures[];
@@ -106,7 +107,6 @@ void main() {
   uint tileRes = planetData.flagsResolutions.y & 0xFFFFu;
   uint tileMapRes = (planetData.flagsResolutions.y >> 16u) & 0xFFFFu;
   uint totalRes = tileRes * tileMapRes;
-  uint totalResMask = totalRes - 1u; // valid since totalRes is power-of-2
   uint tileX = taskData.tileIndex % tileMapRes;
   uint tileY = taskData.tileIndex / tileMapRes;
   uint lodStride = 1u << taskData.lodLevel;
@@ -133,22 +133,9 @@ void main() {
     uint localY = threadIdx / MESHLET_K_PLUS_1;
     uint globalX = meshletBaseX + (localX * lodStride);
     uint globalY = meshletBaseY + (localY * lodStride);
-    // GetVertexIndex equivalent: handle tile-seam wrap-around (octahedral sphere)
-    uint absX = (tileX * tileRes) + globalX;
-    uint absY = (tileY * tileRes) + globalY;
-    uint wx = absX & totalResMask;
-    uint wy = absY & totalResMask;
-    uint divX = absX / totalRes; // 0 or 1; 1 only at the seam (last tile wraps)
-    uint divY = absY / totalRes;
-    if (((divX ^ divY) & 1u) != 0u) {
-      wx = (totalRes - (wx + 1u)) & totalResMask;
-      wy = (totalRes - (wy + 1u)) & totalResMask;
-    }
-    uint atX = wx / tileRes;
-    uint atY = wy / tileRes;
-    uint lvX = wx - atX * tileRes;
-    uint lvY = wy - atY * tileRes;
-    uint vtxIdx = (atY * tileMapRes + atX) * tileRes * tileRes + lvY * tileRes + lvX;
+    // The vertex of the corner, wrapped over the folds of the map in the grid of the stride (planet_surface_grid.glsl)
+    uvec2 wrapped = planetSurfaceGridWrapVertex(uvec2((tileX * tileRes) + globalX, (tileY * tileRes) + globalY), lodStride, totalRes);
+    uint vtxIdx = planetSurfaceGridVertexIndex(wrapped, tileRes, tileMapRes);
 
     uvec4 vd = visualMeshVertices.vertices[vtxIdx];
     vec3 inVector = uintBitsToFloat(vd.xyz);
@@ -209,17 +196,19 @@ void main() {
     uint qx = quadIdx % MESHLET_K;
     uint qy = quadIdx / MESHLET_K;
     bool second = (primIdx & 1u) != 0u;
-    uint i00 = (qy * MESHLET_K_PLUS_1) + qx;
-    uint i10 = (qy * MESHLET_K_PLUS_1) + (qx + 1u);
-    uint i01 = ((qy + 1u) * MESHLET_K_PLUS_1) + qx;
-    uint i11 = ((qy + 1u) * MESHLET_K_PLUS_1) + (qx + 1u);
-    uvec3 indices = second ? uvec3(i10, i11, i01) : uvec3(i00, i10, i01);
-    // Where the volume cuts the square (only in a tile it cuts, which is at full detail then): a degenerate triangle,
-    // three times the same valid vertex, which the rasterizer drops (all pipelines of this shader rasterize normally,
-    // the voxelization has a shader of its own)
-    if ((taskData.cut != 0u) &&
-        planetVolumeSquareCut(uvec2((tileX * tileRes) + meshletBaseX + (qx * lodStride), (tileY * tileRes) + meshletBaseY + (qy * lodStride)),
-                              totalRes)) {
+    // The triangle of the square by the rule of the surface grid (planet_surface_grid.glsl): its diagonal, and whether
+    // the square is drawn here at all (the second place of a square of the band over the fold is not)
+    uvec2 square = uvec2((tileX * tileRes) + meshletBaseX + (qx * lodStride), (tileY * tileRes) + meshletBaseY + (qy * lodStride));
+    uvec2 corner0, corner1, corner2;
+    planetSurfaceGridTriangleCorners(planetSurfaceGridSquareDiagonal(square, lodStride, totalRes), second, corner0, corner1, corner2);
+    uvec3 indices = uvec3(((qy + corner0.y) * MESHLET_K_PLUS_1) + (qx + corner0.x),
+                          ((qy + corner1.y) * MESHLET_K_PLUS_1) + (qx + corner1.x),
+                          ((qy + corner2.y) * MESHLET_K_PLUS_1) + (qx + corner2.x));
+    // Where the square is not drawn, or the volume cuts it (only in a tile it cuts, which is at full detail then): a
+    // degenerate triangle, three times the same valid vertex, which the rasterizer drops (all pipelines of this shader
+    // rasterize normally, the voxelization has a shader of its own)
+    if ((!planetSurfaceGridSquareDrawn(square, lodStride, totalRes)) ||
+        ((taskData.cut != 0u) && planetVolumeTriangleCut(square, second, totalRes))) {
       indices = uvec3(0u);
     }
     gl_PrimitiveTriangleIndicesEXT[primIdx] = indices;
