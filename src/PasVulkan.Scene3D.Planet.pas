@@ -2700,6 +2700,25 @@ type TpvScene3DPlanets=class;
                    end;
                    PFrameState=^TFrameState;
                    TFrameStates=array[0..MaxInFlightFrames-1] of TFrameState;
+                   // What the page mirror costs (see GetMirrorStatistics): its memory (the page blocks, the table blocks,
+                   // the directory, the block addresses and the infos) and that of the page and table buffers of the
+                   // snapshots, and per publication measured (with MirrorTimingEnabled, since the last reset) the pages
+                   // and tables copied into the mirror and the GPU time of that copy
+                   TMirrorStatistics=record
+                    MirrorBytes:TVkDeviceSize;
+                    SnapshotBytes:TVkDeviceSize;
+                    CountMirrorPages:TpvSizeInt; // slots the page blocks of the mirror hold
+                    Publications:TpvInt64;
+                    PagesCopied:TpvInt64;
+                    MaximumPagesCopied:TpvInt64;
+                    TablesCopied:TpvInt64;
+                    BytesCopied:TpvInt64;
+                    GPUTimeTotal:TpvDouble; // seconds
+                    GPUTimeMaximum:TpvDouble; // seconds
+                   end;
+                   TMirrorTimerQueries=array[0..MaxInFlightFrames-1] of TpvTimerQuery;
+                   TMirrorTimerQueryFlags=array[0..MaxInFlightFrames-1] of Boolean;
+                   TMirrorTimerQueryCounts=array[0..MaxInFlightFrames-1] of TpvInt64;
                    TMirrorBuffers=array of TpvVulkanBuffer;
                    TSnapshots=array[0..SnapshotSlots-1] of TSnapshot;
                    // A buffer given up while frames may still read it: freed once the safe number reaches FreeNumber
@@ -2806,6 +2825,16 @@ type TpvScene3DPlanets=class;
               fDrawReady:Boolean;
               // What each frame in flight draws, see TFrameState
               fFrameStates:TFrameStates;
+              // The measurement of the copies into the page mirror (see TMirrorStatistics): one timer query per frame in
+              // flight around the copy of a publication, read when its slot comes round again, with the pages, tables
+              // and bytes of that copy
+              fMirrorTimingEnabled:Boolean;
+              fMirrorTimerQueries:TMirrorTimerQueries;
+              fMirrorTimerQueryStarted:TMirrorTimerQueryFlags;
+              fMirrorTimerQueryPages:TMirrorTimerQueryCounts;
+              fMirrorTimerQueryTables:TMirrorTimerQueryCounts;
+              fMirrorTimerQueryBytes:TMirrorTimerQueryCounts;
+              fMirrorStatistics:TMirrorStatistics;
               // Whether the update side was given up (the render data cleared with the next frame)
               fClearRequested:Boolean;
               fGarbage:TGarbages;
@@ -2892,8 +2921,13 @@ type TpvScene3DPlanets=class;
               // likewise (zero for a tile without a table in the mirror); false where there is no mirror
               function DownloadMirror(const aCommandBuffer:TpvVulkanCommandBuffer;const aSlots,aTiles:TVolumeWords;
                                       const aPages,aTables:TpvVulkanBuffer):Boolean;
+              // What the page mirror costs: its memory and that of the snapshot buffers now, and the copies measured
+              // since the last call with aReset
+              procedure GetMirrorStatistics(out aStatistics:TMirrorStatistics;const aReset:Boolean);
               property HoldPublication:Boolean read fHoldPublication write fHoldPublication;
               property DrawReady:Boolean read fDrawReady;
+              // For measurements: the GPU time of the copies into the page mirror, read with GetMirrorStatistics
+              property MirrorTimingEnabled:Boolean read fMirrorTimingEnabled write fMirrorTimingEnabled;
              public
               property PublishedNumber:TpvUInt64 read fPublishedNumber;
             end;
@@ -6362,6 +6396,9 @@ type TpvScene3DPlanets=class;
        // Whether the GPU time of the meshing passes of the volume is measured (off unless asked for), and the
        // batches measured since the last call with aReset (times in seconds); false where the volume has no GPU side
        procedure SetVolumeGPUTimingEnabled(const aEnabled:Boolean);
+       // What the page mirror of the frames costs: its memory now, and the copies into it measured since the last
+       // call with aReset while the GPU timing of the volume is on
+       procedure GetVolumeMirrorStatistics(out aStatistics:TVolumeRender.TMirrorStatistics;const aReset:Boolean);
        function GetVolumeGPUTiming(out aBatches,aSquares:TpvInt64;
                                    out aTotal,aMaximum,aClears,aPhase0,aPhase1:TpvDouble;
                                    out aCellPasses:TVolumeTimes;
@@ -24321,6 +24358,13 @@ begin
  fHoldPublication:=false;
  fDrawReady:=false;
  FillChar(fFrameStates,SizeOf(TFrameStates),#0);
+ fMirrorTimingEnabled:=false;
+ FillChar(fMirrorTimerQueries,SizeOf(TMirrorTimerQueries),#0);
+ FillChar(fMirrorTimerQueryStarted,SizeOf(TMirrorTimerQueryFlags),#0);
+ FillChar(fMirrorTimerQueryPages,SizeOf(TMirrorTimerQueryCounts),#0);
+ FillChar(fMirrorTimerQueryTables,SizeOf(TMirrorTimerQueryCounts),#0);
+ FillChar(fMirrorTimerQueryBytes,SizeOf(TMirrorTimerQueryCounts),#0);
+ FillChar(fMirrorStatistics,SizeOf(TMirrorStatistics),#0);
 end;
 
 // Everything frees at once (the planet is given up, nothing of the GPU uses it any more); the pools retired here are
@@ -24363,6 +24407,9 @@ begin
  FreeAndNil(fMirrorDirectory);
  FreeAndNil(fMirrorInfo);
  FreeAndNil(fMirrorMeshInfo);
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fMirrorTimerQueries[Index]);
+ end;
  FreeAndNil(fCutMask);
  FreeAndNil(fTileCutCounts);
  FreeAndNil(fLive);
@@ -24660,6 +24707,44 @@ begin
    aPool:=0;
    aLive:=0;
    aCapacity:=0;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.GetMirrorStatistics(out aStatistics:TMirrorStatistics;const aReset:Boolean);
+var Index:TpvSizeInt;
+
+ // The size of a buffer, zero for none
+ function BufferBytes(const aBuffer:TpvVulkanBuffer):TVkDeviceSize;
+ begin
+  if assigned(aBuffer) then begin
+   result:=aBuffer.Size;
+  end else begin
+   result:=0;
+  end;
+ end;
+
+begin
+ fLock.Acquire;
+ try
+  aStatistics:=fMirrorStatistics;
+  aStatistics.MirrorBytes:=BufferBytes(fMirrorPageBlockAddresses)+BufferBytes(fMirrorDirectory)+BufferBytes(fMirrorInfo)+
+                           BufferBytes(fMirrorMeshInfo);
+  for Index:=0 to length(fMirrorPageBlocks)-1 do begin
+   inc(aStatistics.MirrorBytes,BufferBytes(fMirrorPageBlocks[Index]));
+  end;
+  for Index:=0 to length(fMirrorTableBlocks)-1 do begin
+   inc(aStatistics.MirrorBytes,BufferBytes(fMirrorTableBlocks[Index]));
+  end;
+  aStatistics.SnapshotBytes:=0;
+  for Index:=0 to SnapshotSlots-1 do begin
+   inc(aStatistics.SnapshotBytes,BufferBytes(fSnapshots[Index].Pages)+BufferBytes(fSnapshots[Index].Tables));
+  end;
+  aStatistics.CountMirrorPages:=length(fMirrorPageBlocks)*TpvScene3DPlanetVolumeData.SlotsPerBlock;
+  if aReset then begin
+   FillChar(fMirrorStatistics,SizeOf(TMirrorStatistics),#0);
   end;
  finally
   fLock.Release;
@@ -25118,11 +25203,26 @@ var Index,NewestIndex,CountKept:TpvSizeInt;
     MemoryBarrier:TVkMemoryBarrier;
     BorderPushConstants:TBorderPushConstants;
     FrameState:PFrameState;
+    MirrorTimed:Boolean;
 begin
  fLock.Acquire;
  try
 
   inc(fFrameCounter);
+
+  // The copy into the page mirror the frame of this slot measured before, done by now (the frame waits for its slot)
+  if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) and fMirrorTimerQueryStarted[aInFlightFrameIndex] then begin
+   fMirrorTimerQueryStarted[aInFlightFrameIndex]:=false;
+   if fMirrorTimerQueries[aInFlightFrameIndex].Update and (fMirrorTimerQueries[aInFlightFrameIndex].Results.Count>0) then begin
+    inc(fMirrorStatistics.Publications);
+    inc(fMirrorStatistics.PagesCopied,fMirrorTimerQueryPages[aInFlightFrameIndex]);
+    fMirrorStatistics.MaximumPagesCopied:=Max(fMirrorStatistics.MaximumPagesCopied,fMirrorTimerQueryPages[aInFlightFrameIndex]);
+    inc(fMirrorStatistics.TablesCopied,fMirrorTimerQueryTables[aInFlightFrameIndex]);
+    inc(fMirrorStatistics.BytesCopied,fMirrorTimerQueryBytes[aInFlightFrameIndex]);
+    fMirrorStatistics.GPUTimeTotal:=fMirrorStatistics.GPUTimeTotal+fMirrorTimerQueries[aInFlightFrameIndex].Results[0].Duration;
+    fMirrorStatistics.GPUTimeMaximum:=Max(fMirrorStatistics.GPUTimeMaximum,fMirrorTimerQueries[aInFlightFrameIndex].Results[0].Duration);
+   end;
+  end;
 
   // The safe number: the newest publication that has run
   while (fCountPublications>0) and (fFrameCounter>=(fPublications[0].Frame+MaxInFlightFrames+1)) do begin
@@ -25220,8 +25320,24 @@ begin
    if fLive.Size>Snapshot^.LiveSize then begin
     aCommandBuffer.CmdFillBuffer(fLive.Handle,Snapshot^.LiveSize,fLive.Size-Snapshot^.LiveSize,0);
    end;
-   // The pages the meshlets of the snapshot were meshed from, into the page mirror
+   // The pages the meshlets of the snapshot were meshed from, into the page mirror (measured where asked for)
+   MirrorTimed:=false;
+   if fMirrorTimingEnabled and (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+    if not assigned(fMirrorTimerQueries[aInFlightFrameIndex]) then begin
+     fMirrorTimerQueries[aInFlightFrameIndex]:=TpvTimerQuery.Create(fVulkanDevice,1);
+    end;
+    fMirrorTimerQueries[aInFlightFrameIndex].Reset;
+    MirrorTimed:=fMirrorTimerQueries[aInFlightFrameIndex].Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeMirror')>=0;
+   end;
    RecordMirror(aCommandBuffer,Snapshot);
+   if MirrorTimed then begin
+    fMirrorTimerQueries[aInFlightFrameIndex].Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
+    fMirrorTimerQueryStarted[aInFlightFrameIndex]:=true;
+    fMirrorTimerQueryPages[aInFlightFrameIndex]:=Snapshot^.CountPageSlots;
+    fMirrorTimerQueryTables[aInFlightFrameIndex]:=Snapshot^.CountTableTiles;
+    fMirrorTimerQueryBytes[aInFlightFrameIndex]:=(TpvInt64(Snapshot^.CountPageSlots)*SizeOf(TpvScene3DPlanetVolumeData.TPage))+
+                                                 (TpvInt64(Snapshot^.CountTableTiles)*TpvInt64(Snapshot^.Info.EntriesPerTile)*SizeOf(TpvUInt32));
+   end;
    // Before everything after, which reads it
    MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                           TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
@@ -55798,9 +55914,16 @@ begin
   if assigned(fVolumeUpdate) then begin
    fVolumeUpdate.GPUTimingEnabled:=aEnabled;
   end;
+  fVolumeRender.MirrorTimingEnabled:=aEnabled;
  finally
   fVolumeLock.Release;
  end;
+end;
+
+// What the page mirror of the frames costs, see TVolumeRender.GetMirrorStatistics
+procedure TpvScene3DPlanet.GetVolumeMirrorStatistics(out aStatistics:TVolumeRender.TMirrorStatistics;const aReset:Boolean);
+begin
+ fVolumeRender.GetMirrorStatistics(aStatistics,aReset);
 end;
 
 // The measured batches of the meshing passes
