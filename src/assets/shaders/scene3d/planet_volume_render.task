@@ -1,0 +1,91 @@
+#version 460
+
+#pragma shader_stage(task)
+
+// The task shader of the meshlets of the volume of a planet in the render pass of the planet: a workgroup per 32
+// places of the list the draw takes (planet_volume_draw.glsl), a mesh workgroup per meshlet found there. The
+// voxelization instead a mesh workgroup per chunk of up to 42 triangles of a meshlet and cascade whose volume the
+// bounding sphere of the meshlet touches, as it gives each triangle its own three vertices (the projection along the
+// dominant axis differs per triangle); the cull pass of the voxelization has kept the meshlets that touch any.
+
+#extension GL_EXT_mesh_shader : enable
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_buffer_reference_uvec2 : enable
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#include "bufferreference_definitions.glsl"
+#include "planet_terrain.glsl"
+#include "planet_volume_meshlet.glsl"
+#include "planet_volume_draw.glsl"
+
+#if defined(VOXELIZATION)
+// Voxel grid data (the cascades) at the dedicated voxelization descriptor set of the planet
+#define VOXELIZATION_DESCRIPTOR_SET 4
+#include "voxelization_globals.glsl"
+#endif
+
+struct TaskData {
+  uint meshlets[VOLUME_DRAW_TASK_MESHLETS];
+#if defined(VOXELIZATION)
+  uint items[VOLUME_DRAW_TASK_MESHLETS * VOLUME_DRAW_MAXIMUM_CASCADES * VOLUME_DRAW_CHUNKS]; // place in meshlets | cascade << 5 | chunk << 8
+#endif
+};
+
+taskPayloadSharedEXT TaskData taskData;
+
+shared uint sharedCount;
+
+void main(){
+
+  uint localIndex = gl_LocalInvocationIndex;
+
+  if(localIndex == 0u){
+    sharedCount = 0u;
+  }
+  barrier();
+
+  uint meshletIndex = volumeDrawListMeshlet((gl_WorkGroupID.x * VOLUME_DRAW_TASK_MESHLETS) + localIndex);
+
+#if defined(VOXELIZATION)
+
+  // The meshlet at the place of this invocation, and a chunk per cascade it touches and per 42 triangles of it
+  taskData.meshlets[localIndex] = meshletIndex;
+  if(meshletIndex != VOLUME_DRAW_NONE){
+    VolumeDrawMeshletHeader meshlet = VolumeDrawMeshletHeader(volumeDrawMeshletAddress(meshletIndex));
+    uint countTriangles = (meshlet.header.counts >> 8u) & 0xfffu;
+    uint countChunks = min((countTriangles + (VOLUME_DRAW_CHUNK_TRIANGLES - 1u)) / VOLUME_DRAW_CHUNK_TRIANGLES, VOLUME_DRAW_CHUNKS);
+    float modelScale = max(length(planetData.modelMatrix[0].xyz), max(length(planetData.modelMatrix[1].xyz), length(planetData.modelMatrix[2].xyz)));
+    vec3 center = (planetData.modelMatrix * vec4(meshlet.header.sphereCenter.xyz, 1.0)).xyz;
+    float radius = meshlet.header.boundsMin.w * modelScale;
+    uint countCascades = min(voxelGridData.countCascades, VOLUME_DRAW_MAXIMUM_CASCADES);
+    for(uint cascadeIndex = 0u; cascadeIndex < countCascades; cascadeIndex++){
+      vec3 delta = center - clamp(center, voxelGridData.cascadeAABBMin[cascadeIndex].xyz, voxelGridData.cascadeAABBMax[cascadeIndex].xyz);
+      if(dot(delta, delta) <= (radius * radius)){
+        uint first = atomicAdd(sharedCount, countChunks);
+        for(uint chunkIndex = 0u; chunkIndex < countChunks; chunkIndex++){
+          taskData.items[first + chunkIndex] = localIndex | (cascadeIndex << 5u) | (chunkIndex << 8u);
+        }
+      }
+    }
+  }
+
+#else
+
+  // The meshlets found, without gaps
+  if(meshletIndex != VOLUME_DRAW_NONE){
+    taskData.meshlets[atomicAdd(sharedCount, 1u)] = meshletIndex;
+  }
+
+#endif
+
+  barrier();
+
+  EmitMeshTasksEXT(sharedCount, 1u, 1u);
+
+}

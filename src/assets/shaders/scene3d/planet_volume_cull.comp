@@ -1,0 +1,222 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The cull pass of the volume of a planet, the twin of planet_cull.comp for the meshlets of its pool: one invocation
+// per meshlet of the published render data (TpvScene3DPlanet.TVolumeRender) that is live. Against the frustum of every
+// view of the pass (the voxelization against the volumes of its cascades instead); the first pass of the two-pass
+// occlusion culling only the meshlets visible in the frame before, the second every meshlet with the hierarchical depth
+// of the view as well, newly visible ones into the disocclusion lists too; the simple pass (no depth pyramid) every
+// meshlet into the main lists. A visible meshlet goes into the list of visible meshlets of the view (for the task
+// shader of the mesh shader path, with the arguments of its dispatch, 32 meshlets per workgroup) and into the draw
+// commands of the vertex path (the pool is its vertex buffer and its index buffer, see planet_volume_meshlet.glsl).
+//
+// The commands: two words of counters (main, disocclusion) in a header of 32 bytes, then the main commands, then the
+// disocclusion commands, a VkDrawIndexedIndirectCommand (20 bytes) each, room for every meshlet of the capacity in both.
+// The list: the dispatch arguments of the main list (x, y, z, count), those of the disocclusion list, then the main
+// list, then the disocclusion list, room for every meshlet of the capacity in both.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_buffer_reference_uvec2 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+  mat4 modelMatrix;
+  uint baseViewIndex;
+  uint countViews;
+  uint capacity;           // the meshlets of the pool
+  uint flags;              // unused
+  uvec2 pool;              // the meshlets of the pool
+  uvec2 live;              // one bit per meshlet of the pool that belongs to a block in the published render data
+  uvec2 previousVisible;   // one bit per meshlet visible in the frame before (the first and second pass)
+  uvec2 visible;           // one bit per meshlet visible in this frame (the first and second pass)
+  uvec2 commands;          // the draw commands of the vertex path with their counters
+  uvec2 list;              // the lists of visible meshlets with the dispatch arguments of the task shader
+} pushConstants;
+
+struct View {
+  mat4 viewMatrix;
+  mat4 projectionMatrix;
+  mat4 inverseViewMatrix;
+  mat4 inverseProjectionMatrix;
+};
+
+layout(set = 0, binding = 0, std140) uniform uboViews {
+  View views[256];
+} uView;
+
+#if defined(PASS1)
+layout(set = 0, binding = 1) uniform sampler2DArray uTextureDepth;
+#endif
+
+#if defined(VOXELIZATION)
+layout(set = 0, binding = 2, std140) readonly uniform VoxelGridDataCull {
+  #include "voxelgriddata_uniforms.glsl"
+} voxelGridDataCull;
+#endif
+
+#include "planet_volume_meshlet.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VolumeCullMeshletHeader {
+  MeshMeshletHeader header;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer VolumeCullWords {
+  uint words[];
+};
+
+#include "frustum.glsl"
+
+#include "aabb.glsl"
+
+#include "projectsphere.glsl"
+
+#define VOLUME_CULL_COMMANDS_HEADER_WORDS 8u
+#define VOLUME_CULL_COMMAND_WORDS 5u
+#define VOLUME_CULL_LIST_HEADER_WORDS 8u
+#define VOLUME_CULL_TASK_MESHLETS 32u
+
+shared Frustum frustums[8];
+
+// The address of an offset of bytes from an address
+uvec2 cullAddressOffset(const in uvec2 address, const in uint offset){
+  uint low = address.x + offset;
+  return uvec2(low, address.y + ((low < address.x) ? 1u : 0u));
+}
+
+// A visible meshlet into one of the lists and the commands (0 the main ones, 1 the disocclusion ones)
+void addMeshlet(const in uint meshletIndex, const in uint countTriangles, const in uint which){
+  VolumeCullWords list = VolumeCullWords(pushConstants.list);
+  VolumeCullWords commands = VolumeCullWords(pushConstants.commands);
+  uint capacity = pushConstants.capacity;
+  uint at = atomicAdd(list.words[(which * 4u) + 3u], 1u);
+  list.words[VOLUME_CULL_LIST_HEADER_WORDS + (which * capacity) + at] = meshletIndex;
+  atomicMax(list.words[which * 4u], (at / VOLUME_CULL_TASK_MESHLETS) + 1u);
+  uint command = atomicAdd(commands.words[which], 1u);
+  uint base = VOLUME_CULL_COMMANDS_HEADER_WORDS + (((which * capacity) + command) * VOLUME_CULL_COMMAND_WORDS);
+  commands.words[base + 0u] = countTriangles * 3u;                                                                // indexCount
+  commands.words[base + 1u] = 1u;                                                                                 // instanceCount
+  commands.words[base + 2u] = ((meshletIndex * MESH_MESHLET_BYTES) + MESH_MESHLET_INDICES_OFFSET) >> 1u;          // firstIndex
+  commands.words[base + 3u] = ((meshletIndex * MESH_MESHLET_BYTES) + MESH_MESHLET_VERTICES_OFFSET) >> 4u;         // vertexOffset
+  commands.words[base + 4u] = meshletIndex;                                                                       // firstInstance
+}
+
+void main(){
+
+  uint localInvocationIndex = gl_LocalInvocationID.x;
+
+  // At most 8 views at once (4 for the cascaded shadow maps, 2 for VR)
+  uint countViews = min(pushConstants.countViews, 8u);
+
+  if(localInvocationIndex < countViews){
+    frustumSetup(frustums[localInvocationIndex], uView.views[pushConstants.baseViewIndex + localInvocationIndex].projectionMatrix);
+  }
+
+  memoryBarrierShared();
+  groupMemoryBarrier();
+  barrier();
+
+  uint meshletIndex = gl_GlobalInvocationID.x;
+  if(meshletIndex >= pushConstants.capacity){
+    return;
+  }
+
+  uint mask = 1u << (meshletIndex & 31u);
+  bool live = (VolumeCullWords(pushConstants.live).words[meshletIndex >> 5u] & mask) != 0u;
+
+#if defined(PASS0)
+  // The first pass: only the meshlets visible in the frame before
+  live = live && ((VolumeCullWords(pushConstants.previousVisible).words[meshletIndex >> 5u] & mask) != 0u);
+#endif
+
+  bool visible = false;
+  uint countTriangles = 0u;
+
+  if(live){
+
+    VolumeCullMeshletHeader meshlet = VolumeCullMeshletHeader(cullAddressOffset(pushConstants.pool, meshletIndex * MESH_MESHLET_BYTES));
+    countTriangles = (meshlet.header.counts >> 8u) & 0x1ffu;
+    vec4 boundingSphere = vec4(meshlet.header.sphereCenter.xyz, meshlet.header.boundsMin.w);
+    vec3 aabbMin = meshlet.header.boundsMin.xyz;
+    vec3 aabbMax = meshlet.header.boundsMax.xyz;
+
+#if defined(VOXELIZATION)
+
+    // Against the volumes of the cascades
+    vec4 worldSpaceBoundingSphere = vec4((pushConstants.modelMatrix * vec4(boundingSphere.xyz, 1.0)).xyz, boundingSphere.w);
+    uint countCascades = min(voxelGridDataCull.countCascades, 8u);
+    for(uint cascadeIndex = 0u; cascadeIndex < countCascades; cascadeIndex++){
+      vec3 cascadeDelta = worldSpaceBoundingSphere.xyz - clamp(worldSpaceBoundingSphere.xyz, voxelGridDataCull.cascadeAABBMin[cascadeIndex].xyz, voxelGridDataCull.cascadeAABBMax[cascadeIndex].xyz);
+      if(dot(cascadeDelta, cascadeDelta) <= (worldSpaceBoundingSphere.w * worldSpaceBoundingSphere.w)){
+        visible = true;
+        break;
+      }
+    }
+
+#else
+
+#if defined(PASS1)
+    vec2 viewPortSize = vec2(textureSize(uTextureDepth, 0).xy);
+    int countLODLevels = textureQueryLevels(uTextureDepth);
+#endif
+
+    for(uint viewIndex = 0u; (viewIndex < countViews) && !visible; viewIndex++){
+      mat4 modelViewMatrix = uView.views[pushConstants.baseViewIndex + viewIndex].viewMatrix * pushConstants.modelMatrix;
+      vec4 viewSpaceBoundingSphere = vec4((modelViewMatrix * vec4(boundingSphere.xyz, 1.0)).xyz, boundingSphere.w);
+      if(frustumCullingSphereTest(frustums[viewIndex], viewSpaceBoundingSphere)){
+        vec3 viewSpaceAABBMin = aabbMin;
+        vec3 viewSpaceAABBMax = aabbMax;
+        aabbTransform(viewSpaceAABBMin, viewSpaceAABBMax, modelViewMatrix);
+        if(frustumCullingAABBTest(frustums[viewIndex], viewSpaceAABBMin, viewSpaceAABBMax)){
+          visible = true;
+#if defined(PASS1)
+          // Hidden behind the hierarchical depth of the view (as planet_cull.comp)
+          vec4 aabb;
+          float zNear = abs(uView.views[pushConstants.baseViewIndex + viewIndex].inverseProjectionMatrix[3][2] / uView.views[pushConstants.baseViewIndex + viewIndex].inverseProjectionMatrix[2][3]);
+          if(projectSphere(viewSpaceBoundingSphere.xyz, viewSpaceBoundingSphere.w, zNear, uView.views[pushConstants.baseViewIndex + viewIndex].projectionMatrix, aabb, true)){
+            vec2 size = vec2(aabb.zw - aabb.xy) * viewPortSize;
+            float level = clamp(floor(log2(max(size.x, size.y))), 0.0, float(countLODLevels - 1));
+            vec2 depthZ = (uView.views[pushConstants.baseViewIndex + viewIndex].inverseProjectionMatrix * vec4(
+              (aabb.xy + aabb.zw) - vec2(1.0),
+              textureLod(uTextureDepth, vec3(mix(aabb.xy, aabb.zw, 0.5), float(viewIndex)), level).x,
+              1.0
+            )).zw;
+            float depth = -(depthZ.x / depthZ.y);
+            visible = (((-viewSpaceBoundingSphere.z) - viewSpaceBoundingSphere.w) <= depth);
+          }
+#endif
+        }
+      }
+    }
+
+#endif
+
+  }
+
+#if defined(PASS0) || defined(PASS1)
+  VolumeCullWords visibleBits = VolumeCullWords(pushConstants.visible);
+  if(visible){
+    // Each meshlet once a frame: the second pass adds only those the first did not, as disocclusions as well
+    if((atomicOr(visibleBits.words[meshletIndex >> 5u], mask) & mask) == 0u){
+      addMeshlet(meshletIndex, countTriangles, 0u);
+#if defined(PASS1)
+      addMeshlet(meshletIndex, countTriangles, 1u);
+#endif
+    }
+  }else{
+#if defined(PASS1)
+    atomicAnd(visibleBits.words[meshletIndex >> 5u], ~mask);
+#endif
+  }
+#else
+  if(visible){
+    addMeshlet(meshletIndex, countTriangles, 0u);
+  }
+#endif
+
+}

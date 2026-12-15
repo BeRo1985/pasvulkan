@@ -115,13 +115,19 @@ layout(set = 2, binding = 1, std430) readonly buffer PlanetData
   //  [2] x = inner radius (float bits, as selectedInnerRadius), y = overlay texture ID plus one (0 = none), z = overlay flow,
   //      w = overlay intensity (float bits) (as brushOverlay)
   //  [3] x = overlay tint (RGBA8), yzw = overlay angular repeats, radial fade exponent, core boost (float bits)
-  //  [4] x = overlay core radius (float bits), yzw = unused
+  //  [4] x = overlay core radius (float bits), y = height of the hit as planet-local radius (float bits, 0 = on the
+  //      height map surface, as volumeParameters.w), zw = unused
   uvec4 additionalBrushCount; // x = count of brushes
   uvec4 additionalBrushes[PLANET_MAX_ADDITIONAL_BRUSHES * 5];
 
   // The cut of the surface by the volume (the render data of TpvScene3DPlanet.TVolumeRender), all zero without volume
   uvec4 volumeCut; // xy = cut mask device address (one bit per square of the fine columns), zw = cut fine squares of each tile device address
   uvec4 volumeCutParameters; // x = fine columns per axis of the cut mask, y = fine columns per square of the meshing grid and axis, zw = unused
+
+  // The volume as the frames draw it (the render data of TpvScene3DPlanet.TVolumeRender), all zero without volume
+  uvec4 volumeInfoMeshInfo; // xy = volume info of the page mirror device address, zw = mesh info device address (for the grid of the fine columns)
+  uvec4 volumePoolLive; // xy = meshlet pool device address, zw = live bits device address (one bit per meshlet of the pool)
+  uvec4 volumeParameters; // x = meshlets of the pool, y = normal mode (planet_volume_render.glsl), z = band around a radius in meters (float bits), w = height of the hit of the selected brush as planet-local radius (float bits, 0 = on the height map surface)
 
   PlanetMaterial materials[16];
 

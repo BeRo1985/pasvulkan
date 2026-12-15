@@ -9,10 +9,18 @@
 #extension GL_EXT_nonuniform_qualifier : enable
 #extension GL_EXT_control_flow_attributes : enable
 
+#if defined(VOLUME_ALL)
+  // Every live meshlet of the volume, pulled from its pool by device address (planet_volume_draw.glsl)
+  #extension GL_EXT_buffer_reference2 : enable
+  #extension GL_EXT_buffer_reference_uvec2 : enable
+#endif
+
 #include "bufferreference_definitions.glsl"
 
+#if !defined(VOLUME_ALL)
 layout(location = 0) in vec3 inVector;
 layout(location = 1) in vec2 inOctahedralEncodedNormal;
+#endif
 
 #if defined(RAYTRACING)
 
@@ -77,14 +85,52 @@ layout(set = 1, binding = 0, std140) uniform uboViews {
 layout(set = 2, binding = 0) uniform sampler2D uTextures[]; // 0 = height map, 1 = normal map, 2 = tangent bitangent map
 
 #include "octahedralmap.glsl"
-#include "tangentspacebasis.glsl" 
+#include "tangentspacebasis.glsl"
+
+#if defined(VOLUME_ALL)
+#include "planet_volume_meshlet.glsl"
+#include "planet_volume_draw.glsl"
+#endif
 
 uint viewIndex = pushConstants.viewBaseIndex + uint(gl_ViewIndex);
 mat4 viewMatrix = uView.views[viewIndex].viewMatrix;
 mat4 projectionMatrix = uView.views[viewIndex].projectionMatrix;
 mat4 inverseViewMatrix = uView.views[viewIndex].inverseViewMatrix;
 
-void main(){          
+void main(){
+
+#if defined(VOLUME_ALL)
+  // Three vertices for each triangle a meshlet of the pool can hold: those of a triangle beyond the count of its
+  // meshlet, or of a meshlet that is not live, all at the same place outside of the clip volume (dropped as degenerate)
+  uint meshletIndex = uint(gl_VertexIndex) / (MESH_MESHLET_TRIANGLES * 3u);
+  uint triangleIndex = (uint(gl_VertexIndex) % (MESH_MESHLET_TRIANGLES * 3u)) / 3u;
+  if((!volumeDrawMeshletLive(meshletIndex)) || (triangleIndex >= volumeDrawMeshletCounts(meshletIndex).y)){
+    outBlock.position = vec3(0.0);
+    outBlock.sphereNormal = vec3(0.0, 0.0, 1.0);
+    outBlock.normal = vec3(0.0, 0.0, 1.0);
+    outBlock.triplanarNormal = vec3(0.0, 0.0, 1.0);
+    outBlock.triplanarPosition = vec3(0.0);
+#if !defined(RAYTRACING)
+    outBlock.worldSpacePosition = vec3(0.0);
+    outBlock.cameraRelativePosition = vec3(0.0);
+#endif
+    outBlock.viewSpacePosition = vec3(0.0);
+    outBlock.meshletID = 0u;
+#ifdef VELOCITY
+    outBlock.currentClipSpace = vec4(0.0, 0.0, 0.0, 1.0);
+    outBlock.previousClipSpace = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
+#if defined(RAYTRACING)
+    outWorldSpacePosition = vec3(0.0);
+    outCameraPosition = vec3(0.0);
+#endif
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  uvec4 vertexData = volumeDrawMeshletVertex(meshletIndex, volumeDrawMeshletTriangle(meshletIndex, triangleIndex)[uint(gl_VertexIndex) % 3u]);
+  vec3 inVector = uintBitsToFloat(vertexData.xyz);
+  vec2 inOctahedralEncodedNormal = unpackSnorm2x16(vertexData.w);
+#endif
 
   vec3 sphereNormal = normalize(inVector);
 

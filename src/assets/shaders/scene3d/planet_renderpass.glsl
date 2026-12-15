@@ -77,6 +77,11 @@ layout(push_constant) uniform PushConstants {
   float unused1;
   float unused2;
 
+  // Seventh uvec4: the meshlets of the volume the draw takes (planet_volume_draw.glsl)
+  uvec2 volumeList; // the lists of the visible meshlets of the view (planet_volume_cull.comp)
+  uint volumeListWhich; // 0 = the main list, 1 = the disocclusion list, 2 = every live meshlet of the pool
+  uint volumeCapacity; // the meshlets of the pool, the room of each list
+
 } pushConstants;
 #endif // defined(PLANET_WATER)
 

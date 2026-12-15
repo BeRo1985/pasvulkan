@@ -497,14 +497,11 @@ uint meshSquareState(const in MeshSquare square){
 // its bounding sphere; per vertex its position and its octahedral normal (as the vertices of the surface of the planet)
 // and its source (the reference of the cell table it came from, its kind in the two highest bits: a vertex of a cell,
 // a ring vertex, a center vertex, or with MESH_MESHLET_SOURCE_SURFACE a vertex of the surface by its index, which the
-// seam fills from the drawn surface); per triangle its three local vertex indices in a byte each; and the list of its
+// seam fills from the drawn surface); per triangle its three local vertex indices as 16 bits each (so that the pool
+// is the index buffer of the vertex path as well, see planet_volume_meshlet.glsl); and the list of its
 // border vertices (those of the surface, by their local index in a byte each), which the border pass fills every frame
 // from the vertices of the surface the frame draws, so that the seam is the surface itself
-#define MESH_MESHLET_VERTICES 128
-#define MESH_MESHLET_TRIANGLES 256
-#define MESH_MESHLET_BYTES 3776u
-#define MESH_MESHLET_FREE 0xffffffffu
-#define MESH_MESHLET_NONE 0xffffffffu
+#include "planet_volume_meshlet.glsl"
 #define MESH_MESHLET_SOURCE_SURFACE 3u // the kind of a source in its two highest bits
 #define MESH_MESHLET_SOURCE_INDEX_MASK 0x3fffffffu
 #define MESH_BLOCK_ENTRY_WORDS 8
@@ -519,7 +516,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
   vec4 sphereCenter;
   uvec4 vertices[MESH_MESHLET_VERTICES];
   uint sources[MESH_MESHLET_VERTICES];
-  uint triangles[MESH_MESHLET_TRIANGLES];
+  uint indices[MESH_MESHLET_INDEX_WORDS]; // three local indices per triangle as 16 bits each, two to a word, the lower first
   uint border[MESH_MESHLET_VERTICES / 4]; // four local indices per word, the lowest byte first
 };
 

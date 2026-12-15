@@ -1340,7 +1340,16 @@ void main(){
             countMeshletVertices++;
           }
         }
-        meshlet.triangles[countMeshletTriangles] = local.x | (local.y << 8u) | (local.z << 16u);
+        // Its three local indices as 16 bits each, two to a word, the lower first, written in order (an even index
+        // writes the whole word, so nothing of a meshlet before in the same place stays)
+        for(uint corner = 0u; corner < 3u; corner++){
+          uint at = (countMeshletTriangles * 3u) + corner;
+          if((at & 1u) == 0u){
+            meshlet.indices[at >> 1u] = local[corner];
+          }else{
+            meshlet.indices[at >> 1u] |= local[corner] << 16u;
+          }
+        }
         countMeshletTriangles++;
       }
       if(meshletIndex != MESH_MESHLET_NONE){

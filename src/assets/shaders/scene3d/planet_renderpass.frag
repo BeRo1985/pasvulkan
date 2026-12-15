@@ -12,6 +12,11 @@
   #extension GL_EXT_fragment_shader_barycentric : enable
   #define HAVE_PERVERTEX
 #endif
+#ifdef VOLUME
+  // The pages of the volume are addressed by uvec2 device addresses, with the 64 bit integers of raytracing as well
+  #extension GL_EXT_buffer_reference2 : enable
+  #extension GL_EXT_buffer_reference_uvec2 : enable
+#endif
 
 #define PLANET_RENDERPASS
 
@@ -181,6 +186,18 @@ const vec3 inModelScale = vec3(1.0);
 #include "octahedralmap.glsl"
 #include "planet_maskmap.glsl"
 #include "tangentspacebasis.glsl"
+
+#ifdef VOLUME
+// The volume of the planet (planet_volume_render.glsl), its page mirror and the grid of its fine columns by the device
+// addresses of the planet data
+#define VOLUME_HEIGHT_MAP_TYPE sampler2D
+#include "planet_volume.glsl"
+#include "planet_volume_mesh.glsl"
+#define VOLUME_FINE_HEIGHT_MAP uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP]
+#include "planet_volume_fine.glsl"
+#define VOLUME_RENDER_BLEND_MAP uPlanetArrayTextures[PLANET_TEXTURE_BLENDMAP]
+#include "planet_volume_render.glsl"
+#endif
 
 #ifdef VOXELIZATION
 // Cascaded voxel cone tracing: the planet surface is injected into the voxel volume at its own dedicated descriptor set 4
@@ -459,10 +476,72 @@ void applyPlanetBrush(const in vec4 aSelected,
 
 }
 
+// How much of a brush shows on this fragment, by the height of its hit (planet-local radius, 0 for on the surface of
+// the height map): where it hit the surface of the height map (within the band around that surface at its middle),
+// on that surface and on the volume within the band around it (aAtSurface); where it hit the volume, on the volume
+// within the band around the height of its hit, widened by the distance from its middle (for slopes up to 45
+// degrees), and not on the surface of the height map, which lies above or below that ground
+float planetBrushShare(const in vec4 aSelected, const in float aHeight, const in float aBand, const in float aRadius, const in float aAtSurface){
+  const vec3 middle = normalize(aSelected.xyz);
+  bool onSurface = true;
+  if(aHeight > 0.0){
+    const float middleSurfaceRadius = mix(planetData.bottomRadiusTopRadiusHeightMapScale.x,
+                                          planetData.bottomRadiusTopRadiusHeightMapScale.y,
+                                          texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], middle).x);
+    onSurface = abs(aHeight - middleSurfaceRadius) <= aBand;
+  }
+#ifdef VOLUME
+  if(onSurface){
+    return aAtSurface;
+  }else{
+    const float lateral = acos(clamp(dot(sphereNormal, middle), -1.0, 1.0)) * aHeight;
+    return planetVolumeBand(aRadius - aHeight, aBand + lateral);
+  }
+#else
+  return onSurface ? 1.0 : 0.0;
+#endif
+}
+
 void main(){
+
+#ifdef VOLUME
+  // The volume: its page mirror and the grid of its fine columns; the planet-local position of the fragment, the size
+  // of a pixel there (in uniform control flow, for the normal mode by the size on the screen), the normal and the
+  // blend weights there, and where the fragment lies to the surface of the height map at its direction: within the
+  // band around it (where the grass, the masks, the arcs and the brushes of that surface show on the volume as well),
+  // and above it or within the band below it (out in the weather, else dry)
+  volume = VolumeInfo(planetData.volumeInfoMeshInfo.xy);
+  mesh = MeshInfo(planetData.volumeInfoMeshInfo.zw);
+  meshSelectGrid(false);
+  const vec3 volumePosition = inverse(mat3(planetData.modelMatrix)) * (inBlock.position - planetData.modelMatrix[3].xyz);
+  const float volumePixelSize = max(length(dFdx(volumePosition)), length(dFdy(volumePosition)));
+  const float volumeRadius = length(volumePosition);
+  const float volumeBand = uintBitsToFloat(planetData.volumeParameters.z);
+  const float volumePixelNormalShare = planetVolumePixelNormalShare(planetData.volumeParameters.y, volumePixelSize);
+  vec3 volumeNormal;
+  mat2x4 volumeWeights;
+  planetVolumeShade(volumePosition, volumePixelNormalShare > 0.0, volumeNormal, volumeWeights);
+  const float volumeSurfaceRadius = mix(planetData.bottomRadiusTopRadiusHeightMapScale.x,
+                                        planetData.bottomRadiusTopRadiusHeightMapScale.y,
+                                        texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], sphereNormal).x);
+  const float volumeAtSurface = planetVolumeBand(volumeRadius - volumeSurfaceRadius, volumeBand);
+  const float volumeExposed = 1.0 - smoothstep(volumeBand * 0.5, volumeBand, volumeSurfaceRadius - volumeRadius);
+  const float surfaceOverlayShare = volumeAtSurface;
+#else
+  // The surface of the height map: the band only for whether a brush hit it (planetBrushShare)
+  const float volumeRadius = 0.0;
+  const float volumeBand = uintBitsToFloat(planetData.volumeParameters.z);
+  const float surfaceOverlayShare = 1.0;
+#endif
 
   layerMaterialSetup(sphereNormal);
 
+#ifdef VOLUME
+  layerMaterialWeights = volumeWeights;
+  layerMaterialGrass = clamp(texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_GRASSMAP], sphereNormal).x, 0.0, 1.0) * volumeAtSurface;
+  vec4 wetness = getWetness(sphereNormal);
+  wetness.x *= volumeExposed;
+#else
   layerMaterialWeights = mat2x4(
     texturePlanetOctahedralMapArray(uPlanetArrayTextures[PLANET_TEXTURE_BLENDMAP], sphereNormal, 0),
     texturePlanetOctahedralMapArray(uPlanetArrayTextures[PLANET_TEXTURE_BLENDMAP], sphereNormal, 1)
@@ -471,8 +550,17 @@ void main(){
   layerMaterialGrass = clamp(texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_GRASSMAP], sphereNormal).x, 0.0, 1.0);
 
   vec4 wetness = getWetness(sphereNormal);
+#endif
 
-#ifdef EXTERNAL_VERTICES
+#if defined(VOLUME)
+  // The normal of the vertex over the triangle, the normal per pixel by its share (see the normal modes)
+  workNormal = normalize(inBlock.normal.xyz);
+  vec3 triplanarNormal = normalize(inBlock.triplanarNormal.xyz);
+  if(volumePixelNormalShare > 0.0){
+    workNormal = normalize(mix(workNormal, normalize((planetData.normalMatrix * vec4(volumeNormal, 0.0)).xyz), volumePixelNormalShare));
+    triplanarNormal = normalize(mix(triplanarNormal, normalize((planetData.triplanarNormalMatrix * vec4(volumeNormal, 0.0)).xyz), volumePixelNormalShare));
+  }
+#elif defined(EXTERNAL_VERTICES)
   workNormal = inBlock.normal.xyz;
   vec3 triplanarNormal = inBlock.triplanarNormal.xyz;
 #else
@@ -486,6 +574,8 @@ void main(){
   // footprints are off the state texel is zero and nothing more is read.
   vec3 footprintOffset = vec3(0.0); // planet-local
   float footprintHeight = 0.0;
+#ifndef VOLUME
+  // On the surface of the height map alone
   {
     const vec4 footprintState = texelFetch(uPlanetTextures[PLANET_TEXTURE_FOOTPRINTPARAMETERS], ivec2(3, 0), 0);
     if(footprintState.x > 0.5){
@@ -555,6 +645,7 @@ void main(){
       }
     }
   }
+#endif // !VOLUME
 #endif
 
   vec3 workTangent = normalize(cross((abs(workNormal.y) < 0.999999) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0), workNormal));
@@ -704,7 +795,13 @@ void main(){
 
   }
 
+#ifdef VOLUME
+  // The height of the fragment itself, between the radii as the height map holds its heights
+  float surfaceHeight = clamp((volumeRadius - planetData.bottomRadiusTopRadiusHeightMapScale.x) /
+                              max(planetData.bottomRadiusTopRadiusHeightMapScale.y - planetData.bottomRadiusTopRadiusHeightMapScale.x, 1e-6), 0.0, 1.0);
+#else
   float surfaceHeight = texturePlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], sphereNormal).x;
+#endif
 
   albedo.xyz *= mix(planetData.minMaxHeightFactor.y, planetData.minMaxHeightFactor.w, pow(clamp((surfaceHeight - planetData.minMaxHeightFactor.x) / (planetData.minMaxHeightFactor.z - planetData.minMaxHeightFactor.x), 0.0, 1.0), planetData.heightFactorExponent));
 
@@ -920,14 +1017,17 @@ void main(){
 #endif
 
   // The selected brush, then those of others working on the planet at the same time, each the same way (see
-  // applyPlanetBrush); none of the latter, and the loop does not run.
+  // applyPlanetBrush), each by how much of it shows here (planetBrushShare, outside of any branch that differs
+  // between pixels, as the brush takes derivatives); none of the latter, and the loop does not run.
   if(planetData.selected.w > 1e-6){
+    vec4 brushed = c;
     applyPlanetBrush(planetData.selected,
                      planetData.selectedColorBrushIndexBrushRotation,
                      planetData.selectedInnerRadius,
                      planetData.brushOverlay,
                      planetData.brushOverlayShape,
-                     c);
+                     brushed);
+    c = mix(c, brushed, planetBrushShare(planetData.selected, uintBitsToFloat(planetData.volumeParameters.w), volumeBand, volumeRadius, surfaceOverlayShare));
   }
   {
     const uint countAdditionalBrushes = min(planetData.additionalBrushCount.x, uint(PLANET_MAX_ADDITIONAL_BRUSHES));
@@ -938,12 +1038,14 @@ void main(){
         const uvec4 additionalBrush2 = planetData.additionalBrushes[additionalBrushBase + 2u];
         const uvec4 additionalBrush3 = planetData.additionalBrushes[additionalBrushBase + 3u];
         const uvec4 additionalBrush4 = planetData.additionalBrushes[additionalBrushBase + 4u];
+        vec4 brushed = c;
         applyPlanetBrush(additionalBrushSelected,
                          planetData.additionalBrushes[additionalBrushBase + 1u],
                          uintBitsToFloat(additionalBrush2.x),
                          uvec4(additionalBrush2.yzw, additionalBrush3.x),
                          uvec4(additionalBrush3.yzw, additionalBrush4.x),
-                         c);
+                         brushed);
+        c = mix(c, brushed, planetBrushShare(additionalBrushSelected, uintBitsToFloat(additionalBrush4.y), volumeBand, volumeRadius, surfaceOverlayShare));
       }
     }
   }
@@ -956,7 +1058,7 @@ void main(){
       const uvec4 overlay = planetData.maskMapOverlays[overlayIndex];
       if(overlay.x != 0u){
         const vec4 overlayColor = vec4(unpackHalf2x16(overlay.z), unpackHalf2x16(overlay.w));
-        c.xyz = mix(c.xyz, overlayColor.xyz, overlayColor.w * planetMaskMapLayerCoverage(maskDistances, overlay.x));
+        c.xyz = mix(c.xyz, overlayColor.xyz, overlayColor.w * planetMaskMapLayerCoverage(maskDistances, overlay.x) * surfaceOverlayShare);
       }
     }
   }
@@ -978,7 +1080,7 @@ void main(){
           const uvec4 arcEnd = planetData.surfaceArcs[(arcIndex * 3u) + 2u];
           if((dot(uintBitsToFloat(arcStart.xyz), sphereNormal) >= 0.0) && (dot(uintBitsToFloat(arcEnd.xyz), sphereNormal) >= 0.0)){
             const vec4 arcColor = vec4(unpackHalf2x16(arcStart.w), unpackHalf2x16(arcEnd.w));
-            c.xyz = mix(c.xyz, arcColor.xyz, arcColor.w * (1.0 - smoothstep(arcHalfWidth - (arcPixelFootprint * 0.5), arcHalfWidth + (arcPixelFootprint * 0.5), arcDistance)));
+            c.xyz = mix(c.xyz, arcColor.xyz, arcColor.w * (1.0 - smoothstep(arcHalfWidth - (arcPixelFootprint * 0.5), arcHalfWidth + (arcPixelFootprint * 0.5), arcDistance)) * surfaceOverlayShare);
           }
         }
       }

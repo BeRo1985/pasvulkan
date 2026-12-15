@@ -16,7 +16,13 @@
 // 1216        color page slot plus one, zero for none (owned by the CPU)
 // 1217..1219  reserved
 //
-// Requires bufferreference_definitions.glsl with USE_BUFFER_REFERENCE and octahedral.glsl to be included before.
+// Requires bufferreference_definitions.glsl with USE_BUFFER_REFERENCE and octahedral.glsl to be included before. The
+// height map is passed as a texture2D (the passes of the volume), or as what VOLUME_HEIGHT_MAP_TYPE says (a sampler2D
+// in the render pass of the planet).
+
+#ifndef VOLUME_HEIGHT_MAP_TYPE
+  #define VOLUME_HEIGHT_MAP_TYPE texture2D
+#endif
 
 #define VOLUME_PAGE_SHIFT 3
 #define VOLUME_PAGE_SIZE 8
@@ -204,14 +210,14 @@ ivec3 volumeGetSample(const in ivec3 sampleCoordinate){
 }
 
 // The ground height of the height map at a column in meters from the center
-float volumeHeightMapColumnHeight(const in texture2D heightMap, const in ivec2 column){
+float volumeHeightMapColumnHeight(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec2 column){
   ivec2 c = volumeWrapColumn(column);
   ivec2 texel = (c * volume.heightMapResolution) / volume.columnResolution;
   return mix(volume.bottomRadius, volume.topRadius, texelFetch(heightMap, texel, 0).x);
 }
 
 // The ground height a sample is composed with: the one its page holds, the current height map where it has none
-float volumeComposeHeight(const in texture2D heightMap, const in ivec3 sampleCoordinate){
+float volumeComposeHeight(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 sampleCoordinate){
   ivec2 column = volumeWrapColumn(sampleCoordinate.xy);
   int level = clamp(sampleCoordinate.z, 0, volume.countLevels - 1);
   uint entry = volumeEntry(ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT));
@@ -252,7 +258,7 @@ float volumeComposeValue(const in float radius, const in float height, const in 
 
 // The composed value of a sample as volumeGetValue, with the entry of the page of the last sample kept between the
 // calls of a caller (a page coordinate of -1 for none yet), so that samples of one page look their entry up once
-float volumeGetValueCached(const in texture2D heightMap, const in ivec3 sampleCoordinate, inout ivec3 cachedPage, inout uint cachedEntry){
+float volumeGetValueCached(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 sampleCoordinate, inout ivec3 cachedPage, inout uint cachedEntry){
   if(sampleCoordinate.z <= 0){
     return -1.0;
   }else if(sampleCoordinate.z >= (volume.countLevels - 1)){
@@ -288,7 +294,7 @@ float volumeGetValueCached(const in texture2D heightMap, const in ivec3 sampleCo
 }
 
 // The composed value of a sample: the lowest level earth, the highest air, never exactly zero
-float volumeGetValue(const in texture2D heightMap, const in ivec3 sampleCoordinate){
+float volumeGetValue(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 sampleCoordinate){
   ivec3 cachedPage = ivec3(-1);
   uint cachedEntry = 0u;
   return volumeGetValueCached(heightMap, sampleCoordinate, cachedPage, cachedEntry);
@@ -296,7 +302,7 @@ float volumeGetValue(const in texture2D heightMap, const in ivec3 sampleCoordina
 
 // The planet-local gradient of the composed field at a sample, from the differences along the three grid directions
 // solved against the planet-local distances to the neighbors; it points into the air
-vec3 volumeGradient(const in texture2D heightMap, const in ivec3 s){
+vec3 volumeGradient(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 s){
   vec3 axisX = volumeSamplePosition(s + ivec3(1, 0, 0)) - volumeSamplePosition(s - ivec3(1, 0, 0));
   vec3 axisY = volumeSamplePosition(s + ivec3(0, 1, 0)) - volumeSamplePosition(s - ivec3(0, 1, 0));
   vec3 axisZ = volumeSamplePosition(s + ivec3(0, 0, 1)) - volumeSamplePosition(s - ivec3(0, 0, 1));

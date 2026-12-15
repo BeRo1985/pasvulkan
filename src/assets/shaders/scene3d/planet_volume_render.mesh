@@ -1,0 +1,291 @@
+#version 460
+
+#pragma shader_stage(mesh)
+
+// The mesh shader of the meshlets of the volume of a planet in the render pass of the planet, the twin of
+// planet_terrain.mesh for a meshlet of the pool (planet_volume_draw.glsl): its vertices (planet-local, as those of
+// the surface, and moved by the displacement mapping as those) and its triangles. The vertices it shares with the
+// surface are those of the surface bit for bit, so that both meet without a crack. The voxelization (VOXELIZATION)
+// instead a chunk of up to 42 triangles of a meshlet into a cascade, each triangle with its own three vertices,
+// projected along its dominant axis (as planet_terrain_voxelization.mesh).
+
+#extension GL_EXT_mesh_shader : enable
+#ifdef MULTIVIEW
+  #extension GL_EXT_multiview : enable
+#endif
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_buffer_reference_uvec2 : enable
+
+#if defined(VOXELIZATION)
+  #define MESH_GROUP_SIZE 64
+  layout(local_size_x = MESH_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
+  layout(triangles, max_vertices = 126, max_primitives = 42) out;
+#else
+  #define MESH_GROUP_SIZE 128
+  layout(local_size_x = MESH_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
+  layout(triangles, max_vertices = 128, max_primitives = 256) out;
+#endif
+
+#include "bufferreference_definitions.glsl"
+#include "planet_terrain.glsl"
+#include "octahedral.glsl"
+#include "planet_volume_meshlet.glsl"
+#include "planet_volume_draw.glsl"
+
+#if defined(RAYTRACING)
+layout(set = 0, binding = 10) uniform sampler2D u2DTextures[];
+#else
+layout(set = 0, binding = 8) uniform sampler2D u2DTextures[];
+#endif
+
+#include "planet_displacement.glsl"
+
+#define PASS_DESCRIPTOR_SET 1
+
+struct View {
+  mat4 viewMatrix;
+  mat4 projectionMatrix;
+  mat4 inverseViewMatrix;
+  mat4 inverseProjectionMatrix;
+};
+
+layout(set = PASS_DESCRIPTOR_SET, binding = 0, std140) uniform uboViews {
+  View views[256];
+} uView;
+
+#if defined(VOXELIZATION)
+// Voxel grid data (the cascades) at the dedicated voxelization descriptor set of the planet
+#define VOXELIZATION_DESCRIPTOR_SET 4
+#include "voxelization_globals.glsl"
+#endif
+
+struct TaskData {
+  uint meshlets[VOLUME_DRAW_TASK_MESHLETS];
+#if defined(VOXELIZATION)
+  uint items[VOLUME_DRAW_TASK_MESHLETS * VOLUME_DRAW_MAXIMUM_CASCADES * VOLUME_DRAW_CHUNKS]; // place in meshlets | cascade << 5 | chunk << 8
+#endif
+};
+
+taskPayloadSharedEXT TaskData taskData;
+
+#if defined(VOXELIZATION)
+
+// Must match the VOXELIZATION input of planet_renderpass.frag (the planet block at locations 0..8 and the extras)
+layout(location = 0) out PlanetVertexBlock {
+  vec3 position;
+  vec3 sphereNormal;
+  vec3 normal;
+  vec3 triplanarNormal;
+  vec3 triplanarPosition;
+  vec3 worldSpacePosition;
+  vec3 viewSpacePosition;
+  vec3 cameraRelativePosition;
+  flat uint meshletID;
+} outBlock[];
+
+layout(location = 10) flat out uint outCascadeIndex[];
+layout(location = 11) out vec3 outVoxelPosition[];
+
+#elif defined(RAYTRACING)
+
+layout(location = 0) out vec3 outWorldSpacePosition[];
+layout(location = 1) flat out vec3 outCameraPosition[];
+layout(location = 2) out OutBlock {
+  vec3 position;
+  vec3 sphereNormal;
+  vec3 normal;
+  vec3 triplanarNormal;
+  vec3 triplanarPosition;
+  vec3 viewSpacePosition;
+  flat uint meshletID;
+#ifdef VELOCITY
+  vec4 previousClipSpace;
+  vec4 currentClipSpace;
+#endif
+} outBlock[];
+
+#else
+
+layout(location = 0) out OutBlock {
+  vec3 position;
+  vec3 sphereNormal;
+  vec3 normal;
+  vec3 triplanarNormal;
+  vec3 triplanarPosition;
+  vec3 worldSpacePosition;
+  vec3 viewSpacePosition;
+  vec3 cameraRelativePosition;
+  flat uint meshletID;
+#ifdef VELOCITY
+  vec4 previousClipSpace;
+  vec4 currentClipSpace;
+#endif
+} outBlock[];
+
+#endif
+
+#if defined(MULTIVIEW)
+uint viewIndex = pushConstants.viewBaseIndex + uint(gl_ViewIndex);
+#else
+uint viewIndex = pushConstants.viewBaseIndex;
+#endif
+
+// A vertex of the volume as the vertex shader of the planet makes a vertex of the surface (planet_renderpass.vert)
+struct PlanetVertex {
+  vec3 position;
+  vec3 sphereNormal;
+  vec3 normal;
+  vec3 triplanarNormal;
+  vec3 triplanarPosition;
+};
+
+PlanetVertex computePlanetVertex(const in uvec4 vertexData){
+  vec3 inVector = uintBitsToFloat(vertexData.xyz);
+  vec3 normal = octSignedDecode(unpackSnorm2x16(vertexData.w));
+  PlanetVertex result;
+  result.sphereNormal = normalize(inVector);
+  result.position = (planetData.modelMatrix * vec4(inVector, 1.0)).xyz;
+  result.triplanarPosition = (planetData.triplanarMatrix * vec4(inVector, 1.0)).xyz;
+  if((planetData.flagsResolutions.x & (1u << 1u)) != 0u){
+    layerMaterialSetup(result.sphereNormal);
+    multiplanarSetup(result.position, vec3(1e-6), vec3(1e-6), normal);
+    float displacement = 1.0 - clamp(getLayeredMultiplanarHeight(), 0.0, 1.0);
+    result.position -= normal * displacement * 0.25;
+  }
+  result.normal = normalize((planetData.normalMatrix * vec4(normal, 0.0)).xyz);
+  result.triplanarNormal = normalize((planetData.triplanarNormalMatrix * vec4(normal, 0.0)).xyz);
+  return result;
+}
+
+void main(){
+
+  uint threadIndex = gl_LocalInvocationIndex;
+
+  mat4 viewMatrix = uView.views[viewIndex].viewMatrix;
+  mat4 projectionMatrix = uView.views[viewIndex].projectionMatrix;
+  mat4 viewProjectionMatrix = projectionMatrix * viewMatrix;
+  vec3 cameraPosition = uView.views[viewIndex].inverseViewMatrix[3].xyz;
+
+#if defined(VOXELIZATION)
+
+  // The chunk of the meshlet and the cascade of this workgroup
+  uint item = taskData.items[gl_WorkGroupID.x];
+  uint meshletIndex = taskData.meshlets[item & 31u];
+  uint cascadeIndex = (item >> 5u) & 7u;
+  uint chunkIndex = item >> 8u;
+  uint countTriangles = volumeDrawMeshletCounts(meshletIndex).y;
+  uint firstTriangle = chunkIndex * VOLUME_DRAW_CHUNK_TRIANGLES;
+  uint countChunkTriangles = (firstTriangle < countTriangles) ? min(VOLUME_DRAW_CHUNK_TRIANGLES, countTriangles - firstTriangle) : 0u;
+
+  SetMeshOutputsEXT(countChunkTriangles * 3u, countChunkTriangles);
+
+  if(threadIndex < countChunkTriangles){
+
+    mat4 worldToCascadeClip = voxelGridData.worldToCascadeClipSpaceMatrices[cascadeIndex];
+    float halfExtent = voxelGridData.cascadeCenterHalfExtents[cascadeIndex].w;
+    bool noHardwareConservative = (voxelGridData.hardwareConservativeRasterization == 0u);
+
+    uvec3 corners = volumeDrawMeshletTriangle(meshletIndex, firstTriangle + threadIndex);
+    PlanetVertex vertices[3];
+    vec3 cascadeSpace[3];
+    [[unroll]] for(int cornerIndex = 0; cornerIndex < 3; cornerIndex++){
+      vertices[cornerIndex] = computePlanetVertex(volumeDrawMeshletVertex(meshletIndex, corners[cornerIndex]));
+      cascadeSpace[cornerIndex] = (worldToCascadeClip * vec4(vertices[cornerIndex].position, 1.0)).xyz;
+    }
+
+    // The projection along the dominant axis into the clip space of the cascade (as mesh_voxelization.geom)
+    vec3 faceNormal = cross(vertices[1].position - vertices[0].position, vertices[2].position - vertices[0].position);
+    ivec3 vertexIndexOrder = (faceNormal.z > 0.0) ? ivec3(0, 1, 2) : ivec3(0, 2, 1);
+    faceNormal = abs(faceNormal);
+    int dominantAxisIndex = (faceNormal.y > faceNormal.x) ? ((faceNormal.y > faceNormal.z) ? 1 : 2) : ((faceNormal.x > faceNormal.z) ? 0 : 2);
+    const ivec3 dominantAxisComponentOrders[3] = ivec3[3](ivec3(2, 1, 0), ivec3(0, 2, 1), ivec3(0, 1, 2));
+    ivec3 componentOrder = dominantAxisComponentOrders[dominantAxisIndex];
+    vec4 projected[3];
+    [[unroll]] for(int cornerIndex = 0; cornerIndex < 3; cornerIndex++){
+      projected[cornerIndex] = vec4(cascadeSpace[cornerIndex][componentOrder.x], cascadeSpace[cornerIndex][componentOrder.y], cascadeSpace[cornerIndex][componentOrder.z], 1.0);
+    }
+    if(noHardwareConservative){
+      vec2 sides[3] = vec2[3](normalize(projected[vertexIndexOrder[1]].xy - projected[vertexIndexOrder[0]].xy),
+                              normalize(projected[vertexIndexOrder[2]].xy - projected[vertexIndexOrder[1]].xy),
+                              normalize(projected[vertexIndexOrder[0]].xy - projected[vertexIndexOrder[2]].xy));
+      float texelSize = 1.41421356237 / halfExtent;
+      projected[vertexIndexOrder[0]].xy += normalize(sides[2] - sides[0]) * texelSize;
+      projected[vertexIndexOrder[1]].xy += normalize(sides[0] - sides[1]) * texelSize;
+      projected[vertexIndexOrder[2]].xy += normalize(sides[1] - sides[2]) * texelSize;
+    }
+
+    uint baseVertex = threadIndex * 3u;
+    [[unroll]] for(int vertexIndex = 0; vertexIndex < 3; vertexIndex++){
+      int cornerIndex = vertexIndexOrder[vertexIndex];
+      uint outputIndex = baseVertex + uint(vertexIndex);
+      vec4 viewSpacePosition = viewMatrix * vec4(vertices[cornerIndex].position, 1.0);
+      outBlock[outputIndex].position = vertices[cornerIndex].position;
+      outBlock[outputIndex].sphereNormal = vertices[cornerIndex].sphereNormal;
+      outBlock[outputIndex].normal = vertices[cornerIndex].normal;
+      outBlock[outputIndex].triplanarNormal = vertices[cornerIndex].triplanarNormal;
+      outBlock[outputIndex].triplanarPosition = vertices[cornerIndex].triplanarPosition;
+      outBlock[outputIndex].worldSpacePosition = vertices[cornerIndex].position;
+      outBlock[outputIndex].viewSpacePosition = viewSpacePosition.xyz / viewSpacePosition.w;
+      outBlock[outputIndex].cameraRelativePosition = vertices[cornerIndex].position - cameraPosition;
+      outBlock[outputIndex].meshletID = 0u;
+      outCascadeIndex[outputIndex] = cascadeIndex;
+      outVoxelPosition[outputIndex] = fma(cascadeSpace[cornerIndex].xyz, vec3(0.5), vec3(0.5));
+      gl_MeshVerticesEXT[outputIndex].gl_Position = vec4(projected[cornerIndex].xy, fma(projected[cornerIndex].z, 0.5, 0.5), 1.0);
+    }
+
+    gl_PrimitiveTriangleIndicesEXT[threadIndex] = uvec3(baseVertex, baseVertex + 1u, baseVertex + 2u);
+
+  }
+
+#else
+
+  // The meshlet of this workgroup: a vertex per invocation, two triangles per invocation
+  uint meshletIndex = taskData.meshlets[gl_WorkGroupID.x];
+  uvec2 counts = volumeDrawMeshletCounts(meshletIndex);
+
+  SetMeshOutputsEXT(counts.x, counts.y);
+
+  if(threadIndex < counts.x){
+
+    PlanetVertex planetVertex = computePlanetVertex(volumeDrawMeshletVertex(meshletIndex, threadIndex));
+
+    vec4 viewSpacePosition = viewMatrix * vec4(planetVertex.position, 1.0);
+    viewSpacePosition.xyz /= viewSpacePosition.w;
+
+    outBlock[threadIndex].position = planetVertex.position;
+    outBlock[threadIndex].sphereNormal = planetVertex.sphereNormal;
+    outBlock[threadIndex].normal = planetVertex.normal;
+    outBlock[threadIndex].triplanarNormal = planetVertex.triplanarNormal;
+    outBlock[threadIndex].triplanarPosition = planetVertex.triplanarPosition;
+    outBlock[threadIndex].viewSpacePosition = viewSpacePosition.xyz;
+    outBlock[threadIndex].meshletID = ((pushConstants.flags & (1u << PLANET_TERRAIN_FLAG_MESHLET_DEBUG_COLORS)) != 0u) ? (meshletIndex | 0x80000000u) : 0u;
+
+#if defined(RAYTRACING)
+    outWorldSpacePosition[threadIndex] = planetVertex.position;
+    outCameraPosition[threadIndex] = cameraPosition;
+#else
+    outBlock[threadIndex].worldSpacePosition = planetVertex.position;
+    outBlock[threadIndex].cameraRelativePosition = planetVertex.position - cameraPosition;
+#endif
+
+#ifdef VELOCITY
+    outBlock[threadIndex].currentClipSpace = viewProjectionMatrix * vec4(planetVertex.position, 1.0);
+    outBlock[threadIndex].previousClipSpace = (uView.views[viewIndex + pushConstants.countAllViews].projectionMatrix * uView.views[viewIndex + pushConstants.countAllViews].viewMatrix) * (planetData.reprojectionMatrix * vec4(planetVertex.position, 1.0));
+#endif
+
+    gl_MeshVerticesEXT[threadIndex].gl_Position = viewProjectionMatrix * vec4(planetVertex.position, 1.0);
+
+  }
+
+  for(uint triangleIndex = threadIndex; triangleIndex < counts.y; triangleIndex += MESH_GROUP_SIZE){
+    gl_PrimitiveTriangleIndicesEXT[triangleIndex] = volumeDrawMeshletTriangle(meshletIndex, triangleIndex);
+  }
+
+#endif
+
+}

@@ -67,7 +67,11 @@ public float3x3 adjugateSignDet(float4x4 m) {
 // corner, zw = max corner in [0,1] screen space; returns false when the sphere is behind zNear.
 public bool projectSphere(float3 center, const float radius, const float zNear, const float4x4 projectionMatrix, out float4 aabb, bool zNearTest) {
 
-  if (zNearTest && (((-center.z) - radius) < zNear)) {
+  // An orthographic projection (the cascades of the shadow maps) has no near plane in this sense: the zNear the
+  // callers take from its inverse is infinite there, so it is neither tested nor clamped to
+  bool orthographic = projectionMatrix[3][3] >= 1.0;
+
+  if ((!orthographic) && zNearTest && (((-center.z) - radius) < zNear)) {
 
     aabb = float4(0.0);
     return false;
@@ -75,7 +79,9 @@ public bool projectSphere(float3 center, const float radius, const float zNear, 
   } else {
 
     // Just conservative enough to avoid false negatives.
-    center.z = min(-zNear, center.z);  // clamp center to the near plane
+    if (!orthographic) {
+      center.z = min(-zNear, center.z);  // clamp center to the near plane
+    }
 
     float3 screenMin = mulmv(projectionMatrix, float4(center - float2(radius, 0.0).xxy, 1.0)).xyw;
     screenMin.xy /= screenMin.z;

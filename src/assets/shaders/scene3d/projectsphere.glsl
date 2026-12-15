@@ -140,16 +140,22 @@ bool projectSphere(const in vec3 center, const in float radius, const in float z
 bool projectSphere(vec3 center, const in float radius, const in float zNear, const in mat4 projectionMatrix, out vec4 aabb, bool zNearTest){
   
   // center is in view space with negative z pointing into the screen, therefore the sphere center is after the near plane if
-  // (center.z + radius) < -zNear or ((-center.z) - radius) > zNear
+  // (center.z + radius) < -zNear or ((-center.z) - radius) > zNear. An orthographic projection (as for the cascades of the
+  // shadow maps) has no near plane in this sense: the zNear the callers take from its inverse is infinite there, so it is
+  // neither tested nor clamped to, and the sphere is projected as it is (w stays one).
 
-  if(zNearTest && (((-center.z) - radius) < zNear)){
-  
+  bool orthographic = projectionMatrix[3][3] >= 1.0;
+
+  if((!orthographic) && zNearTest && (((-center.z) - radius) < zNear)){
+
     return false;
 
   }else{
 
     // This following is just for ensure that it is just conservative enough to avoid false negatives.
-    center.z = min(-zNear, center.z); // clamp center to near plane
+    if(!orthographic){
+      center.z = min(-zNear, center.z); // clamp center to near plane
+    }
 //  center.z = min(-zNear, center.z + radius); // move towards the near plane and clamp center to near plane when necessary
 
     vec3 screenMin = (projectionMatrix * vec4(center - vec2(radius, 0.0).xxy, 1.0)).xyw;
