@@ -218,9 +218,12 @@ type TpvScene3DPlanets=class;
             // Times of the passes of the meshing, in seconds
             TVolumeTimes=array of TpvDouble;
             // A capture of the cull of the volume for a view (see RequestVolumeCullCapture): the host buffers of its
-            // lists, its commands and its bits of the frame, and what the cull worked with (the capacity of the pool,
-            // the model matrix of the planet and the matrices of the views, at most 8)
-            TVolumeCullCaptureBuffers=array[0..2] of TpvVulkanBuffer;
+            // lists, its commands and its bits of the frame, those of the cull of the surface (its visibility bitmaps,
+            // the counters of its draw commands and of its cut commands), and what the cull worked with (the capacity
+            // of the pool, the model matrix of the planet and the matrices of the views, at most 8); read back, the
+            // tiles the second pass of the cull of the surface found newly visible (the bits of its second bitmap)
+            // and the commands it wrote for them (of the tiles drawn whole and of those the volume cuts)
+            TVolumeCullCaptureBuffers=array[0..5] of TpvVulkanBuffer;
             TVolumeCullMatrices=array[0..7] of TpvMatrix4x4;
             TVolumeCullCapture=record
              Capacity:TpvUInt32;
@@ -228,6 +231,9 @@ type TpvScene3DPlanets=class;
              ModelMatrix:TpvMatrix4x4;
              ViewMatrices:TVolumeCullMatrices;
              ProjectionMatrices:TVolumeCullMatrices;
+             SurfaceDisoccludedTiles:TpvUInt32;
+             SurfaceDisocclusionCommands:TpvUInt32;
+             SurfaceDisocclusionCutCommands:TpvUInt32;
             end;
             // What a queued volume operation does
             TVolumeOperationKind=
@@ -5111,8 +5117,10 @@ type TpvScene3DPlanets=class;
               fTerrainMeshShaderModule:TpvVulkanShaderModule;
               fTerrainMeshTaskShaderStage:TpvVulkanPipelineShaderStage;
               fTerrainMeshShaderStage:TpvVulkanPipelineShaderStage;
+              fTerrainMeshFullDetailShaderStage:TpvVulkanPipelineShaderStage; // the mesh shader for the finest step only
               fTerrainMeshPipelineLayout:TpvVulkanPipelineLayout;
               fTerrainMeshPipeline:TpvVulkanGraphicsPipeline;
+              fTerrainMeshFullDetailPipeline:TpvVulkanGraphicsPipeline; // where the task shader takes no level of detail
               fTerrainMeshShaderStageFlags:TVkShaderStageFlags;
               fPlanetGeometryShaderModule:TpvVulkanShaderModule; // Only for the Voxelization mode (vertex+geometry path)
               fPlanetGeometryShaderStage:TpvVulkanPipelineShaderStage;
@@ -5154,6 +5162,8 @@ type TpvScene3DPlanets=class;
               fVolumeMeshPipeline:TpvVulkanGraphicsPipeline;
               fVolumePipelinesReady:TPasMPInt32; // 1 once made (written by fVolumeBuilder)
               function UseTerrainMeshShaderPath:Boolean;
+              function TerrainTaskLOD(const aPlanet:TpvScene3DPlanet):Boolean;
+              function TerrainMeshPipelineFor(const aPlanet:TpvScene3DPlanet):TpvVulkanGraphicsPipeline;
               function PlanetFragmentShaderName(const aVolume:Boolean):TpvUTF8String;
               function VolumeShaderName(const aKind:TVolumeShaderKind):TpvUTF8String;
               procedure ConfigurePipeline(const aPipeline:TpvVulkanGraphicsPipeline;const aVertexPath,aVertexInput:Boolean);
@@ -6369,6 +6379,7 @@ type TpvScene3DPlanets=class;
        // header of four words, then per tile first, count, cut and slot) and the cut index lists; false where nothing is
        // published
        function DownloadVolumeCutLists(out aCutGroups,aCutIndices:TVolumeWords):Boolean;
+       function DownloadSurfaceGridTriangles(const aStride,aFirstTile,aCountTiles:TpvInt32;out aMaxMeshlets:TpvInt32;out aTriangles:TVolumeWords):Boolean;
        // The render data of the volume read back and waited for (for the self test): the cut mask, the cut counts of
        // the tiles and the live meshlets as published, the number of the published snapshot and its capacity; false
        // where nothing is published
@@ -41693,6 +41704,7 @@ var PlanetIndex,BaseViewIndex,CountViews,CountBufferMemoryBarriers:TpvSizeInt;
     VolumeCutGroups:TVkDeviceAddress;
     VolumeCut:Boolean;
     MemoryBarrier:TVkMemoryBarrier;
+    GraphicsReadStages:TVkPipelineStageFlags;
 begin
 
  PreviousInFlightFrameIndex:=aInFlightFrameIndex-1;
@@ -41701,6 +41713,14 @@ begin
  end;
 
  InFlightFrameState:=@TpvScene3DRendererInstance(fRendererInstance).InFlightFrameStates^[aInFlightFrameIndex];
+
+ // The stages that read and write what the cull writes: the cull itself, the indirect draws of the vertex path, and
+ // the task shader of the mesh shader path (the visibility bitmaps)
+ GraphicsReadStages:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+ if TpvScene3D(fScene3D).MeshShaderSupport then begin
+  GraphicsReadStages:=GraphicsReadStages or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT);
+ end;
 
  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TCullPass.Execute',[0.75,0.75,0.5,1.0]);
 
@@ -41800,6 +41820,7 @@ begin
           if not assigned(RendererViewInstance.fVolumeCutCommandBuffer) then begin
            RendererViewInstance.fVolumeCutCommandBuffer:=TpvVulkanBuffer.Create(Planet.fVulkanDevice,
                                                                                 RendererViewInstance.fVulkanDrawIndexedIndirectCommandBuffer.Size,
+                                                                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or // the capture of the self test
                                                                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
                                                                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
                                                                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) or
@@ -41917,12 +41938,30 @@ begin
             DstPipelineStageFlags:=DstPipelineStageFlags or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
            end;
+           1:begin
+
+            // The visibility bitmaps the task shader of the surface read in the pass before (the draws after the first
+            // pass), before this pass writes them again
+            BufferMemoryBarriers[CountBufferMemoryBarriers]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                           TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                           VK_QUEUE_FAMILY_IGNORED,
+                                                                                           VK_QUEUE_FAMILY_IGNORED,
+                                                                                           RendererViewInstance.fVulkanVisiblityBuffers[aInFlightFrameIndex].Handle,
+                                                                                           0,
+                                                                                           VK_WHOLE_SIZE);
+            inc(CountBufferMemoryBarriers);
+
+            DstPipelineStageFlags:=DstPipelineStageFlags or TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+           end;
            else begin
            end;
           end;
 
+          // Behind what read and wrote these before: the cull, the indirect draws and the task shader of the surface
+          // (which reads the visibility bitmaps)
           if CountBufferMemoryBarriers>0 then begin
-           aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT),
+           aCommandBuffer.CmdPipelineBarrier(GraphicsReadStages,
                                              DstPipelineStageFlags,
                                              0,
                                              0,nil,
@@ -42128,8 +42167,10 @@ begin
 
           end;
 
+          // Before the next pass of the cull, the indirect draws and the task shader of the surface, which reads the
+          // visibility bitmaps
           aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT),
+                                            GraphicsReadStages,
                                             0,
                                             0,nil,
                                             CountBufferMemoryBarriers,@BufferMemoryBarriers[0],
@@ -42721,6 +42762,11 @@ begin
    ViewInstance.fVolumeCullCaptureBuffers[0]:=aPlanet.CreateVolumeReadbackBuffer(ViewInstance.fVolumeListBuffer.Size,'TpvScene3DPlanet.VolumeCullCapture.List');
    ViewInstance.fVolumeCullCaptureBuffers[1]:=aPlanet.CreateVolumeReadbackBuffer(ViewInstance.fVolumeCommandBuffer.Size,'TpvScene3DPlanet.VolumeCullCapture.Commands');
    ViewInstance.fVolumeCullCaptureBuffers[2]:=aPlanet.CreateVolumeReadbackBuffer(ViewInstance.fVolumeVisibilityBuffers[aInFlightFrameIndex].Size,'TpvScene3DPlanet.VolumeCullCapture.Visible');
+   ViewInstance.fVolumeCullCaptureBuffers[3]:=aPlanet.CreateVolumeReadbackBuffer(ViewInstance.fVulkanVisiblityBuffers[aInFlightFrameIndex].Size,'TpvScene3DPlanet.VolumeCullCapture.SurfaceVisible');
+   ViewInstance.fVolumeCullCaptureBuffers[4]:=aPlanet.CreateVolumeReadbackBuffer(16*SizeOf(TpvUInt32),'TpvScene3DPlanet.VolumeCullCapture.SurfaceCounters');
+   if assigned(ViewInstance.fVolumeCutCommandBuffer) then begin
+    ViewInstance.fVolumeCullCaptureBuffers[5]:=aPlanet.CreateVolumeReadbackBuffer(16*SizeOf(TpvUInt32),'TpvScene3DPlanet.VolumeCullCapture.SurfaceCutCounters');
+   end;
    MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                           TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
@@ -42734,6 +42780,15 @@ begin
    aCommandBuffer.CmdCopyBuffer(ViewInstance.fVolumeCommandBuffer.Handle,ViewInstance.fVolumeCullCaptureBuffers[1].Handle,1,@BufferCopy);
    BufferCopy.size:=ViewInstance.fVolumeVisibilityBuffers[aInFlightFrameIndex].Size;
    aCommandBuffer.CmdCopyBuffer(ViewInstance.fVolumeVisibilityBuffers[aInFlightFrameIndex].Handle,ViewInstance.fVolumeCullCaptureBuffers[2].Handle,1,@BufferCopy);
+   // The bitmaps and the counters of the cull of the surface of this frame (the cull of the surface runs before that
+   // of the volume in each pass, its writes are behind the barrier above as well)
+   BufferCopy.size:=ViewInstance.fVulkanVisiblityBuffers[aInFlightFrameIndex].Size;
+   aCommandBuffer.CmdCopyBuffer(ViewInstance.fVulkanVisiblityBuffers[aInFlightFrameIndex].Handle,ViewInstance.fVolumeCullCaptureBuffers[3].Handle,1,@BufferCopy);
+   BufferCopy.size:=16*SizeOf(TpvUInt32);
+   aCommandBuffer.CmdCopyBuffer(ViewInstance.fVulkanDrawIndexedIndirectCommandBuffer.Handle,ViewInstance.fVolumeCullCaptureBuffers[4].Handle,1,@BufferCopy);
+   if assigned(ViewInstance.fVolumeCullCaptureBuffers[5]) then begin
+    aCommandBuffer.CmdCopyBuffer(ViewInstance.fVolumeCutCommandBuffer.Handle,ViewInstance.fVolumeCullCaptureBuffers[5].Handle,1,@BufferCopy);
+   end;
    MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                           TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
@@ -43317,6 +43372,7 @@ var Stream:TStream;
     Kind:TpvUTF8String;
     TopLevelKind:TpvUTF8String;
     RSMInfix:TpvUTF8String;
+    FullDetailOnly:TVkBool32;
 begin
 
  inherited Create;
@@ -43649,6 +43705,17 @@ begin
    fTerrainMeshShaderStage:=nil;
   end;
 
+  // The same mesh shader with PLANET_TERRAIN_FULL_DETAIL_ONLY (constant 0) set, for the draws without the level of
+  // detail of the task shader (the voxelization has a mesh shader of its own)
+  if assigned(fTerrainMeshShaderModule) and (fMode<>TpvScene3DPlanet.TRenderPass.TMode.Voxelization) then begin
+   fTerrainMeshFullDetailShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_MESH_BIT_EXT,fTerrainMeshShaderModule,'main');
+   FullDetailOnly:=VK_TRUE;
+   fTerrainMeshFullDetailShaderStage.AddSpecializationMapEntry(0,0,SizeOf(TVkBool32));
+   fTerrainMeshFullDetailShaderStage.AddSpecializationDataFromMemory(@FullDetailOnly,SizeOf(TVkBool32),true);
+  end else begin
+   fTerrainMeshFullDetailShaderStage:=nil;
+  end;
+
   if assigned(fGrassFragmentShaderModule) then begin
    fGrassFragmentShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_FRAGMENT_BIT,fGrassFragmentShaderModule,'main');
   end else begin
@@ -43862,6 +43929,8 @@ begin
 
  FreeAndNil(fTerrainMeshPipeline);
 
+ FreeAndNil(fTerrainMeshFullDetailPipeline);
+
  FreeAndNil(fTerrainMeshPipelineLayout);
 
  FreeAndNil(fGrassPipelineLayout);
@@ -43898,6 +43967,8 @@ begin
 
  FreeAndNil(fTerrainMeshShaderStage);
 
+ FreeAndNil(fTerrainMeshFullDetailShaderStage);
+
  FreeAndNil(fTerrainMeshTaskShaderStage);
 
  FreeAndNil(fTerrainMeshShaderModule);
@@ -43922,6 +43993,27 @@ begin
  result:=TpvScene3D(fScene3D).PlanetTerrainMeshShaderSupport and
          (TpvScene3DPlanet.SourcePrimitiveMode=TpvScene3DPlanet.TSourcePrimitiveMode.VisualMeshTriangles) and
          assigned(fTerrainMeshPipeline);
+end;
+
+// Whether the task shader of the surface takes the level of detail by distance in this pass for a planet
+// (PLANET_TERRAIN_FLAG_TASK_LOD), else every tile is at the finest step
+function TpvScene3DPlanet.TRenderPass.TerrainTaskLOD(const aPlanet:TpvScene3DPlanet):Boolean;
+begin
+ result:=(fMode in [TpvScene3DPlanet.TRenderPass.TMode.DepthPrepass,
+                    TpvScene3DPlanet.TRenderPass.TMode.DepthPrepassDisocclusion,
+                    TpvScene3DPlanet.TRenderPass.TMode.Opaque]) and
+         aPlanet.fData.fLODActive;
+end;
+
+// The mesh shader pipeline of the surface for a planet: the one for the finest step only where the task shader takes
+// no level of detail (PLANET_TERRAIN_FULL_DETAIL_ONLY in planet_terrain.mesh), else the one for every stride
+function TpvScene3DPlanet.TRenderPass.TerrainMeshPipelineFor(const aPlanet:TpvScene3DPlanet):TpvVulkanGraphicsPipeline;
+begin
+ if assigned(fTerrainMeshFullDetailPipeline) and not TerrainTaskLOD(aPlanet) then begin
+  result:=fTerrainMeshFullDetailPipeline;
+ end else begin
+  result:=fTerrainMeshPipeline;
+ end;
 end;
 
 // The fragment shader of the planet in this pass, of the surface or of the volume ('volume_' after the kind); empty
@@ -44405,7 +44497,7 @@ begin
   if assigned(aPlanet.fVulkanDevice.BreadcrumbBuffer) then begin
    aPlanet.fVulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
   end;
-  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,fTerrainMeshPipeline.Handle);
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,TerrainMeshPipelineFor(aPlanet).Handle);
 
  end else begin
 
@@ -44906,8 +44998,38 @@ begin
 
    fVulkanDevice.DebugUtils.SetObjectName(fTerrainMeshPipeline.Handle,VK_OBJECT_TYPE_PIPELINE,'TpvScene3DPlanet.TRenderPass.fTerrainMeshPipeline');
 
+   // The same for the finest step only, for the draws without the level of detail of the task shader
+   if assigned(fTerrainMeshFullDetailShaderStage) then begin
+
+    fTerrainMeshFullDetailPipeline:=TpvVulkanGraphicsPipeline.Create(fVulkanDevice,
+                                                                     TpvScene3DRenderer(fRenderer).VulkanPipelineCache,
+                                                                     0,
+                                                                     [],
+                                                                     fTerrainMeshPipelineLayout,
+                                                                     aRenderPass,
+                                                                     0,
+                                                                     nil,
+                                                                     0);
+
+    fTerrainMeshFullDetailPipeline.AddStage(fTerrainMeshTaskShaderStage);
+    fTerrainMeshFullDetailPipeline.AddStage(fTerrainMeshFullDetailShaderStage);
+    if assigned(fPlanetFragmentShaderStage) then begin
+     fTerrainMeshFullDetailPipeline.AddStage(fPlanetFragmentShaderStage);
+    end;
+
+    ConfigurePipeline(fTerrainMeshFullDetailPipeline,false,false);
+
+    fTerrainMeshFullDetailPipeline.Initialize;
+
+    fVulkanDevice.DebugUtils.SetObjectName(fTerrainMeshFullDetailPipeline.Handle,VK_OBJECT_TYPE_PIPELINE,'TpvScene3DPlanet.TRenderPass.fTerrainMeshFullDetailPipeline');
+
+   end else begin
+    fTerrainMeshFullDetailPipeline:=nil;
+   end;
+
   end else begin
    fTerrainMeshPipeline:=nil;
+   fTerrainMeshFullDetailPipeline:=nil;
   end;
 
  end;
@@ -44928,6 +45050,8 @@ begin
  FreeAndNil(fGrassPipeline);
 
  FreeAndNil(fTerrainMeshPipeline);
+
+ FreeAndNil(fTerrainMeshFullDetailPipeline);
 
  FreeAndNil(fPlanetPipeline);
 
@@ -44964,6 +45088,7 @@ var PlanetIndex,Level:TpvSizeInt;
     RendererViewInstance:TpvScene3DPlanet.TRendererViewInstance;
     vkCmdDrawIndexedIndirectCount:TvkCmdDrawIndexedIndirectCount;
     UseTerrainMeshShader:Boolean;
+    BoundTerrainMeshPipeline:TpvVulkanGraphicsPipeline;
     ModelMatrix:TpvMatrix4x4D;
     VolumeCutIndices,VolumeTileCommands:TpvVulkanBuffer;
     VolumeCutGroups:TVkDeviceAddress;
@@ -45007,7 +45132,8 @@ begin
        First:=false;
 
        if UseTerrainMeshShader then begin
-        aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,fTerrainMeshPipeline.Handle);
+        BoundTerrainMeshPipeline:=TerrainMeshPipelineFor(Planet);
+        aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,BoundTerrainMeshPipeline.Handle);
        end else begin
         aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,fPlanetPipeline.Handle);
        end;
@@ -45033,6 +45159,10 @@ begin
                                              nil);
        end;
 
+      end else if UseTerrainMeshShader and (BoundTerrainMeshPipeline<>TerrainMeshPipelineFor(Planet)) then begin
+       // Another planet with the other choice of the level of detail (the layout and so the sets bound stay the same)
+       BoundTerrainMeshPipeline:=TerrainMeshPipelineFor(Planet);
+       aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,BoundTerrainMeshPipeline.Handle);
       end;
 
       if UseTerrainMeshShader then begin
@@ -45161,7 +45291,8 @@ begin
       fPlanetPushConstants.Flags:=fPlanetPushConstants.Flags or ((TpvScene3DRendererInstance(fRendererInstance).GlobalIlluminationDebugShadingMode and 15) shl 22);
       if fMode in [TpvScene3DPlanet.TRenderPass.TMode.DepthPrepass,TpvScene3DPlanet.TRenderPass.TMode.DepthPrepassDisocclusion,TpvScene3DPlanet.TRenderPass.TMode.Opaque] then begin
        fPlanetPushConstants.Flags:=fPlanetPushConstants.Flags or (TpvUInt32(1) shl 4); // PLANET_TERRAIN_FLAG_FRUSTUM_CULL
-       if Planet.fData.fLODActive then begin
+       // The same choice as that of the mesh shader pipeline (TerrainMeshPipelineFor)
+       if TerrainTaskLOD(Planet) then begin
         fPlanetPushConstants.Flags:=fPlanetPushConstants.Flags or (TpvUInt32(1) shl 5); // PLANET_TERRAIN_FLAG_TASK_LOD
        end;
       end else if fMode in [TpvScene3DPlanet.TRenderPass.TMode.ShadowMap,TpvScene3DPlanet.TRenderPass.TMode.ShadowMapDisocclusion] then begin
@@ -45170,6 +45301,11 @@ begin
        // culling), so let the task shader consume it here too, instead of emitting all tiles of a whole
        // planet unculled into all four cascades (twice, cull depth phase 0 and the final shadow map pass)
        fPlanetPushConstants.Flags:=fPlanetPushConstants.Flags or (TpvUInt32(1) shl 4); // PLANET_TERRAIN_FLAG_FRUSTUM_CULL
+      end;
+      // The disocclusion passes draw only the tiles the second cull pass found newly visible, the others the pass before
+      // drew already (the vertex path by the disocclusion commands of the cull pass, the mesh shader path by its bitmap)
+      if fMode in [TpvScene3DPlanet.TRenderPass.TMode.DepthPrepassDisocclusion,TpvScene3DPlanet.TRenderPass.TMode.ShadowMapDisocclusion] then begin
+       fPlanetPushConstants.Flags:=fPlanetPushConstants.Flags or (TpvUInt32(1) shl 6); // PLANET_TERRAIN_FLAG_DISOCCLUSION
       end;
       fPlanetPushConstants.PlanetData:=Planet.fPlanetDataVulkanBuffers[aInFlightFrameIndex].DeviceAddress;
       if fMode in [TpvScene3DPlanet.TRenderPass.TMode.DepthPrepass,TpvScene3DPlanet.TRenderPass.TMode.DepthPrepassDisocclusion,TpvScene3DPlanet.TRenderPass.TMode.Opaque] then begin
@@ -48915,9 +49051,12 @@ begin
  fVolumeCullCaptureFrame:=0;
  FillChar(fVolumeCullCapture,SizeOf(TVolumeCullCapture),#0);
 
+ // Two bitmaps of a bit per tile: the visible tiles, then those the second cull pass found newly visible (which the
+ // disocclusion pass of the mesh shader path draws, see planet_cull.comp and planet_terrain.task)
  for InFlightFrameIndex:=0 to TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames-1 do begin
   fVulkanVisiblityBuffers[InFlightFrameIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
-                                                                      (((fPlanet.TileMapResolution*fPlanet.TileMapResolution)+31) shr 5)*SizeOf(TpvUInt32),
+                                                                      ((((fPlanet.TileMapResolution*fPlanet.TileMapResolution)+31) shr 5)*2)*SizeOf(TpvUInt32),
+                                                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or // the capture of the self test
                                                                       TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
                                                                       TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
                                                                       TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
@@ -48940,6 +49079,7 @@ begin
 
  fVulkanDrawIndexedIndirectCommandBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                                  ((fPlanet.TileMapResolution*fPlanet.TileMapResolution)+1)*(SizeOf(TpvUInt32)*16)*2,
+                                                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or // the capture of the self test
                                                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
                                                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
                                                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) or
@@ -51326,64 +51466,19 @@ class procedure TpvScene3DPlanet.GenerateMeshIndices(const aTiledMeshIndices:Tpv
                                                      out aCountMeshLODLevels:TpvSizeInt;
                                                      out aMeshLODOffsets:TpvScene3DPlanet.TSizeIntArray;
                                                      out aMeshLODCounts:TpvScene3DPlanet.TSizeIntArray);
-var TotalResolution,TotalResolutionMask,TotalResolutionBits,
-    {TileResolutionMask,}TileResolutionBits,
-    TileVertexSize:TpvInt32;
-    CountIndices:TpvUInt32;
-    LODIndex:TpvSizeInt;
-    TileResolutionPlusBorder,TileLODResolution,TileLODResolutionPlusBorder,
-    TileMapX,TileMapY,TileLODX,TileLODY,TileX,TileY,GlobalX,GlobalY,Start,
-    LOD0Index,LODCountVertices:TpvInt32;
-    v0,v1,v2,v3:TpvUInt32;
+var CountIndices:TpvUInt32;
+    LODIndex,CountTileIndices,TileIndex:TpvSizeInt;
+    TileLODResolution,TileMapX,TileMapY:TpvInt32;
     TiledMeshIndexGroup:PTiledMeshIndexGroup;
-    TileVertices:TpvUInt32DynamicArray;
-    x,y,TileQuadMapX,TileQuadMapY,TileQuadX,TileQuadY:TpvInt32;
-    SquareIndices:TpvScene3DPlanetSurfaceGrid.TSquareIndices;
-    SquareIndex:TpvInt32;
- function GetVertexIndex(const aX,aY:TpvInt32):TpvUInt32;
- var x,y:TpvInt32;
- begin
-  if (TotalResolution and TotalResolutionMask)<>0 then begin
-   x:=((aX mod TotalResolution)+TotalResolution) mod TotalResolution;
-   y:=((aY mod TotalResolution)+TotalResolution) mod TotalResolution;
-   if ((((abs(aX) div TotalResolution)+IfThen(aX<0,1,0)) xor ((abs(aY) div TotalResolution)+IfThen(aY<0,1,0))) and 1)<>0 then begin
-    x:=(TotalResolution-(x+1)) mod TotalResolution;
-    y:=(TotalResolution-(y+1)) mod TotalResolution;
-   end;
-   TileQuadMapX:=x div aTileResolution;
-   TileQuadMapY:=y div aTileResolution;
-  end else begin
-   x:=(aX+TotalResolution) and TotalResolutionMask;
-   y:=(aY+TotalResolution) and TotalResolutionMask;    
-   if ((((abs(aX) div TotalResolution)+IfThen(aX<0,1,0)) xor ((abs(aY) div TotalResolution)+IfThen(aY<0,1,0))) and 1)<>0 then begin
-    x:=(TotalResolution-(x+1)) and TotalResolutionMask;
-    y:=(TotalResolution-(y+1)) and TotalResolutionMask;
-   end;
-   TileQuadMapX:=x shr TileResolutionBits;
-   TileQuadMapY:=y shr TileResolutionBits;
-  end;
-  TileQuadX:=x-(TileQuadMapX*aTileResolution);
-  TileQuadY:=y-(TileQuadMapY*aTileResolution);
-  result:=(((TileQuadMapY*aTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
- end;
+    TileIndices:TpvScene3DPlanetSurfaceGrid.TIndices;
 begin
-
- TotalResolution:=aTileResolution*aTileMapResolution;
-
- TotalResolutionMask:=TotalResolution-1;
-
- TotalResolutionBits:=IntLog2(TotalResolution);
-
- //TileResolutionMask:=aTileResolution-1;
-
- TileResolutionBits:=IntLog2(aTileResolution);
-
- TileVertexSize:=aTileResolution*aTileResolution;
 
  aCountMeshIndices:=0;
 
+ // The levels of detail: strides of 1 up to half a tile (a tile keeps at least one square of its stride within its ring
+ // on each side), and no more than the tile map has levels
  if aGenerateLODIndices then begin
-  aCountMeshLODLevels:=Max(1,IntLog2(aTileMapResolution));
+  aCountMeshLODLevels:=Max(1,Min(IntLog2(aTileMapResolution),IntLog2(aTileResolution)));
  end else begin
   aCountMeshLODLevels:=1;
  end;
@@ -51394,15 +51489,13 @@ begin
  aMeshLODCounts:=nil;
  SetLength(aMeshLODCounts,aCountMeshLODLevels);
 
+ // Room for the indices: the squares of each level, the fans of the ring along the border of each tile and the band
  begin
   aTiledMeshIndices.Clear;
   CountIndices:=0;
   for LODIndex:=0 to aCountMeshLODLevels-1 do begin
    TileLODResolution:=aTileResolution shr LODIndex;
-   inc(CountIndices,aTileMapResolution*aTileMapResolution*(TileLODResolution+1)*(TileLODResolution+1)*6);
-   if LODIndex>0 then begin
-    inc(CountIndices,aTileMapResolution*aTileMapResolution*(4*(aTileResolution+1))*3);
-   end;
+   inc(CountIndices,aTileMapResolution*aTileMapResolution*((TileLODResolution*TileLODResolution)+(8*aTileResolution))*6);
   end;
   aTiledMeshIndices.Reserve(CountIndices);
  end;
@@ -51412,18 +51505,10 @@ begin
 
  CountIndices:=0;
 
- TileVertices:=nil;
+ TileIndices:=nil;
  try
 
-  TileResolutionPlusBorder:=aTileResolution+2;
-
-  SetLength(TileVertices,TileResolutionPlusBorder*TileResolutionPlusBorder);
-
   for LODIndex:=0 to aCountMeshLODLevels-1 do begin
-
-   TileLODResolution:=aTileResolution shr LODIndex;
-
-   TileLODResolutionPlusBorder:=TileLODResolution+2;
 
    aMeshLODOffsets[LODIndex]:=CountIndices;
 
@@ -51434,326 +51519,17 @@ begin
      TiledMeshIndexGroup:=Pointer(aTiledMeshIndexGroups.AddNew);
      TiledMeshIndexGroup^.FirstIndex:=CountIndices;
 
-     if LODIndex=0 then begin
-
-      // The finest step: the squares of the tile by the rule of the surface grid
-      for TileY:=0 to aTileResolution-1 do begin
-       GlobalY:=(TileMapY*aTileResolution)+TileY;
-       for TileX:=0 to aTileResolution-1 do begin
-        GlobalX:=(TileMapX*aTileResolution)+TileX;
-        if TpvScene3DPlanetSurfaceGrid.SquareTriangles(GlobalX,GlobalY,1,aTileResolution,aTileMapResolution,SquareIndices) then begin
-         if aTiledMeshIndices.Allocated<(CountIndices+6) then begin
-          aTiledMeshIndices.Reserve(CountIndices+6);
-         end;
-         for SquareIndex:=0 to 5 do begin
-          aTiledMeshIndices.ItemArray[CountIndices+TpvUInt32(SquareIndex)]:=SquareIndices[SquareIndex];
-         end;
-         inc(CountIndices,6);
-        end;
-       end;
-      end;
-
-      TiledMeshIndexGroup^.CountIndices:=CountIndices-TiledMeshIndexGroup^.FirstIndex;
-
-      continue;
-
+     // The triangles of the tile at the stride of the level by the rule of the surface grid, with all vertices of the
+     // finest step along its border, so that tiles at any levels meet without gaps
+     CountTileIndices:=0;
+     TpvScene3DPlanetSurfaceGrid.TileTriangles(TileMapX,TileMapY,1 shl LODIndex,aTileResolution,aTileMapResolution,TileIndices,CountTileIndices);
+     if aTiledMeshIndices.Allocated<(CountIndices+TpvUInt32(CountTileIndices)) then begin
+      aTiledMeshIndices.Reserve(CountIndices+TpvUInt32(CountTileIndices));
      end;
-
-     if (TileMapX=0) or (TileMapY=0) then begin
-      Start:=-1;
-     end else begin
-      Start:=0;
+     for TileIndex:=0 to CountTileIndices-1 do begin
+      aTiledMeshIndices.ItemArray[CountIndices+TpvUInt32(TileIndex)]:=TileIndices[TileIndex];
      end;
-
-     if (TotalResolution and TotalResolutionMask)<>0 then begin
-      for TileLODY:=Start to (TileLODResolution+1)-1 do begin
-       TileY:=TileLODY shl LODIndex;
-       for TileLODX:=Start to (TileLODResolution+1)-1 do begin
-        TileX:=TileLODX shl LODIndex;
-        GlobalX:=(TileMapX*aTileResolution)+TileX;
-        GlobalY:=(TileMapY*aTileResolution)+TileY;
-        x:=((GlobalX mod TotalResolution)+TotalResolution) mod TotalResolution;
-        y:=((GlobalY mod TotalResolution)+TotalResolution) mod TotalResolution;
-        if ((((abs(GlobalX) div TotalResolution)+IfThen(GlobalX<0,1,0)) xor ((abs(GlobalY) div TotalResolution)+IfThen(GlobalY<0,1,0))) and 1)<>0 then begin
-         x:=(TotalResolution-(x+1)) mod TotalResolution;
-         y:=(TotalResolution-(y+1)) mod TotalResolution;
-        end;
-        TileQuadMapX:=x div aTileResolution;
-        TileQuadMapY:=y div aTileResolution;
-        TileQuadX:=x-(TileQuadMapX*aTileResolution);
-        TileQuadY:=y-(TileQuadMapY*aTileResolution);
-        TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]:=(((TileQuadMapY*aTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
-       end;
-      end;
-     end else begin
-      for TileLODY:=Start to (TileLODResolution+1)-1 do begin
-       TileY:=TileLODY shl LODIndex;
-       for TileLODX:=Start to (TileLODResolution+1)-1 do begin
-        TileX:=TileLODX shl LODIndex;
-        GlobalX:=(TileMapX*aTileResolution)+TileX;
-        GlobalY:=(TileMapY*aTileResolution)+TileY;
-        x:=(GlobalX+TotalResolution) and TotalResolutionMask;
-        y:=(GlobalY+TotalResolution) and TotalResolutionMask;
-        if ((((abs(GlobalX) shr TotalResolutionBits)+IfThen(GlobalX<0,1,0)) xor ((abs(GlobalY) shr TotalResolutionBits)+IfThen(GlobalY<0,1,0))) and 1)<>0 then begin
-         x:=(TotalResolution-(x+1)) and TotalResolutionMask;
-         y:=(TotalResolution-(y+1)) and TotalResolutionMask;
-        end;
-        TileQuadMapX:=x shr TileResolutionBits;
-        TileQuadMapY:=y shr TileResolutionBits;
-        TileQuadX:=x-(TileQuadMapX*aTileResolution);
-        TileQuadY:=y-(TileQuadMapY*aTileResolution);
-        TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]:=(((TileQuadMapY*aTileMapResolution)+TileQuadMapX)*TileVertexSize)+((TileQuadY*aTileResolution)+TileQuadX);
-       end;
-      end;
-     end;
-
-     // Generate indices for the current LOD
-     for TileLODY:=0 to TileLODResolution-1 do begin
-
-      TileY:=TileLODY shl LODIndex;
-
-      for TileLODX:=0 to TileLODResolution-1 do begin
-
-       TileX:=TileLODX shl LODIndex;
-
-       GlobalX:=(TileMapX*aTileResolution)+TileX;
-       GlobalY:=(TileMapY*aTileResolution)+TileY;
-
-       if (((TileLODX<>0) and (TileLODX<>(TileLODResolution-1)) and (TileLODY<>0) and (TileLODY<>TileLODResolution-1)) or
-           (((GlobalX=0) or (GlobalY=0)) and ((TileLODX=0) or (TileLODY=0)))) then begin
-        v0:=TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+1)]; //  0  0
-        v1:=TileVertices[((TileLODY+1)*TileLODResolutionPlusBorder)+(TileLODX+2)]; //  1  0
-        v2:=TileVertices[((TileLODY+2)*TileLODResolutionPlusBorder)+(TileLODX+2)]; //  1  1
-        v3:=TileVertices[((TileLODY+2)*TileLODResolutionPlusBorder)+(TileLODX+1)]; //  0  1
-        if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-         if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-          aTiledMeshIndices.Reserve(CountIndices+3);
-         end;
-         aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-         aTiledMeshIndices.ItemArray[CountIndices+1]:=v1;
-         aTiledMeshIndices.ItemArray[CountIndices+2]:=v2;
-         inc(CountIndices,3);
-        end;
-        if (v0<>v2) and (v0<>v3) and (v2<>v3) then begin
-         if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-          aTiledMeshIndices.Reserve(CountIndices+3);
-         end;
-         aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-         aTiledMeshIndices.ItemArray[CountIndices+1]:=v2;
-         aTiledMeshIndices.ItemArray[CountIndices+2]:=v3;
-         inc(CountIndices,3);
-        end;
-       end;
-
-      end;
-
-     end;
-
-     // Generate anti-crack border indices to avoid border artifacts (cracks) between tiles, when LODIndex>0
-     if LODIndex>0 then begin
-
-      LODCountVertices:=1 shl LODIndex;
-
-      begin
-
-       // Left and right borders
-       if TileMapX=0 then begin
-        for TileLODY:=0 to TileLODResolution do begin
-         TileY:=TileLODY shl LODIndex;
-         TileLODX:=0;
-         TileX:=TileLODX shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX,GlobalY); // 0 0
-         v1:=GetVertexIndex(GlobalX,GlobalY-LODCountVertices); // 0 -1
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex(GlobalX-1,(GlobalY-LODCountVertices)+LOD0Index); // -1 -y/lod
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v1;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v2;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end else if TileMapX=(aTileMapResolution-1) then begin
-        for TileLODY:=0 to TileLODResolution do begin
-         TileY:=TileLODY shl LODIndex;
-         TileLODX:=0;
-         TileX:=TileLODX shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX+(aTileResolution-LODCountVertices),GlobalY); // 0 0
-         v1:=GetVertexIndex(GlobalX+(aTileResolution-LODCountVertices),GlobalY-LODCountVertices); // 0 -1
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex(GlobalX+aTileResolution,(GlobalY-LODCountVertices)+LOD0Index); // 1 -y/lod
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v2;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v1;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end;
-       if TileMapX<>0 then begin
-        for TileLODY:=0 to TileLODResolution do begin
-         TileY:=TileLODY shl LODIndex;
-         TileLODX:=0;
-         TileX:=TileLODX shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX+LODCountVertices,GlobalY); // 0 0
-         v1:=GetVertexIndex(GlobalX+LODCountVertices,GlobalY-LODCountVertices); // 0 -1
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex(GlobalX,(GlobalY-LODCountVertices)+LOD0Index); // 1 -y/lod
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v1;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v2;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end;
-       if TileMapX<>(aTileMapResolution-1) then begin
-        for TileLODY:=0 to TileLODResolution do begin
-         TileY:=TileLODY shl LODIndex;
-         TileLODX:=0;
-         TileX:=TileLODX shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX+aTileResolution-LODCountVertices,GlobalY); // 0 0
-         v1:=GetVertexIndex(GlobalX+aTileResolution-LODCountVertices,GlobalY-LODCountVertices); // 0 -1
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex(GlobalX+aTileResolution,(GlobalY-LODCountVertices)+LOD0Index); // 1 -y/lod
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v2;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v1;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end;
-
-       // Top and bottom borders
-       if TileMapY=0 then begin
-        for TileLODX:=0 to TileLODResolution do begin
-         TileX:=TileLODX shl LODIndex;
-         TileLODY:=0;
-         TileY:=TileLODY shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX,GlobalY); // 0 0
-         v1:=GetVertexIndex(GlobalX-LODCountVertices,GlobalY); // -1 0
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex((GlobalX-LODCountVertices)+LOD0Index,GlobalY); // -x/lod 0
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v2;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v1;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end else if TileMapY=(aTileMapResolution-1) then begin
-        for TileLODX:=0 to TileLODResolution do begin
-         TileX:=TileLODX shl LODIndex;
-         TileLODY:=0;
-         TileY:=TileLODY shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX,GlobalY+(aTileResolution-LODCountVertices)); // 0 0
-         v1:=GetVertexIndex(GlobalX-LODCountVertices,GlobalY+(aTileResolution-LODCountVertices)); // -1 0
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex((GlobalX-LODCountVertices)+LOD0Index,GlobalY+aTileResolution); // -x/lod 1
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v1;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v2;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end;
-       if TileMapY<>0 then begin
-        for TileLODX:=0 to TileLODResolution do begin
-         TileX:=TileLODX shl LODIndex;
-         TileLODY:=0;
-         TileY:=TileLODY shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX,GlobalY+LODCountVertices); // 0 0
-         v1:=GetVertexIndex(GlobalX-LODCountVertices,GlobalY+LODCountVertices); // -1 0
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex((GlobalX-LODCountVertices)+LOD0Index,GlobalY); // -x/lod 1
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v2;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v1;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end;
-       if TileMapY<>(aTileMapResolution-1) then begin
-        for TileLODX:=0 to TileLODResolution do begin
-         TileX:=TileLODX shl LODIndex;
-         TileLODY:=0;
-         TileY:=TileLODY shl LODIndex;
-         GlobalX:=(TileMapX*aTileResolution)+TileX;
-         GlobalY:=(TileMapY*aTileResolution)+TileY;
-         v0:=GetVertexIndex(GlobalX,GlobalY+(aTileResolution-LODCountVertices)); // 0 0
-         v1:=GetVertexIndex(GlobalX-LODCountVertices,GlobalY+(aTileResolution-LODCountVertices)); // -1 0
-         for LOD0Index:=0 to LODCountVertices do begin
-          v2:=v1;
-          v1:=GetVertexIndex((GlobalX-LODCountVertices)+LOD0Index,GlobalY+aTileResolution); // -x/lod 1
-          if (v0<>v1) and (v0<>v2) and (v1<>v2) then begin
-           if aTiledMeshIndices.Allocated<(CountIndices+3) then begin
-            aTiledMeshIndices.Reserve(CountIndices+3);
-           end;
-           aTiledMeshIndices.ItemArray[CountIndices+0]:=v0;
-           aTiledMeshIndices.ItemArray[CountIndices+1]:=v1;
-           aTiledMeshIndices.ItemArray[CountIndices+2]:=v2;
-           inc(CountIndices,3);
-          end;
-         end;
-        end;
-       end;
-       //*)
-
-      end;
-
-     end;
+     inc(CountIndices,CountTileIndices);
 
      TiledMeshIndexGroup^.CountIndices:=CountIndices-TiledMeshIndexGroup^.FirstIndex;
 
@@ -51766,7 +51542,7 @@ begin
   end;
 
  finally
-  TileVertices:=nil;
+  TileIndices:=nil;
  end;
 
  aTiledMeshIndices.Count:=CountIndices;
@@ -55519,6 +55295,132 @@ begin
  end;
 end;
 
+// The triangles of the surface as the mesh shaders make them at a stride, for the tiles aFirstTile to aFirstTile +
+// aCountTiles - 1, read back (planet_surface_grid_check.comp, with the same functions as the mesh shaders): per tile
+// aMaxMeshlets meshlet slots of 128 triangle slots, each four words (the vertex indices of a triangle drawn and 1, or
+// zero), to check against TpvScene3DPlanetSurfaceGrid.TileMeshletTriangles
+function TpvScene3DPlanet.DownloadSurfaceGridTriangles(const aStride,aFirstTile,aCountTiles:TpvInt32;out aMaxMeshlets:TpvInt32;
+                                                       out aTriangles:TVolumeWords):Boolean;
+type TCheckPushConstants=packed record
+      Triangles:TVkDeviceAddress;
+      TileResolution:TpvUInt32;
+      TileMapResolution:TpvUInt32;
+      Stride:TpvUInt32;
+      MaxMeshlets:TpvUInt32;
+      FirstTile:TpvUInt32;
+      CountTiles:TpvUInt32;
+     end;
+var Stream:TStream;
+    ShaderModule:TpvVulkanShaderModule;
+    ShaderStage:TpvVulkanPipelineShaderStage;
+    PipelineLayout:TpvVulkanPipelineLayout;
+    Pipeline:TpvVulkanComputePipeline;
+    DeviceBuffer,HostBuffer:TpvVulkanBuffer;
+    PushConstants:TCheckPushConstants;
+    Tile,Inner,Ring,BandColumn,BandRow:TpvInt32;
+    Size:TVkDeviceSize;
+    MemoryBarrier:TVkMemoryBarrier;
+    Copy:TVkBufferCopy;
+begin
+ aTriangles:=nil;
+ aMaxMeshlets:=0;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (aCountTiles<=0) then begin
+  exit;
+ end;
+ for Tile:=aFirstTile to (aFirstTile+aCountTiles)-1 do begin
+  TpvScene3DPlanetSurfaceGrid.TileMeshletCounts(Tile mod fTileMapResolution,Tile div fTileMapResolution,aStride,
+                                                fVisualTileResolution,fTileMapResolution,Inner,Ring,BandColumn,BandRow);
+  aMaxMeshlets:=Max(aMaxMeshlets,Inner+Ring+BandColumn+BandRow);
+ end;
+ Size:=TVkDeviceSize(aCountTiles)*TVkDeviceSize(aMaxMeshlets)*128*4*SizeOf(TpvUInt32);
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_surface_grid_check_comp.spv');
+ try
+  ShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ try
+  ShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,ShaderModule,'main');
+  try
+   PipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+   try
+    PipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TCheckPushConstants));
+    PipelineLayout.Initialize;
+    Pipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,pvApplication.VulkanPipelineCache,TVkPipelineCreateFlags(0),ShaderStage,
+                                              PipelineLayout,nil,0);
+    try
+     DeviceBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                          Size,
+                                          TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                          TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or
+                                          TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                          fGlobalBufferSharingMode,
+                                          fGlobalBufferQueueFamilyIndices,
+                                          0,
+                                          TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          [],
+                                          0,
+                                          pvAllocationGroupIDScene3DPlanetStatic,
+                                          'TpvScene3DPlanet.DownloadSurfaceGridTriangles.DeviceBuffer');
+     try
+      HostBuffer:=CreateVolumeReadbackBuffer(Size,'TpvScene3DPlanet.DownloadSurfaceGridTriangles.HostBuffer');
+      try
+       PushConstants.Triangles:=DeviceBuffer.DeviceAddress;
+       PushConstants.TileResolution:=fVisualTileResolution;
+       PushConstants.TileMapResolution:=fTileMapResolution;
+       PushConstants.Stride:=aStride;
+       PushConstants.MaxMeshlets:=aMaxMeshlets;
+       PushConstants.FirstTile:=aFirstTile;
+       PushConstants.CountTiles:=aCountTiles;
+       BeginUpdate;
+       try
+        fVulkanUpdateCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,Pipeline.Handle);
+        fVulkanUpdateCommandBuffer.CmdPushConstants(PipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,
+                                                    SizeOf(TCheckPushConstants),@PushConstants);
+        fVulkanUpdateCommandBuffer.CmdDispatch(aMaxMeshlets,aCountTiles,1);
+        MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+        fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                      0,1,@MemoryBarrier,0,nil,0,nil);
+        Copy.srcOffset:=0;
+        Copy.dstOffset:=0;
+        Copy.size:=Size;
+        fVulkanUpdateCommandBuffer.CmdCopyBuffer(DeviceBuffer.Handle,HostBuffer.Handle,1,@Copy);
+        MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+        fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                      0,1,@MemoryBarrier,0,nil,0,nil);
+       finally
+        EndUpdate;
+       end;
+       result:=ReadVolumeReadbackBuffer(HostBuffer,Size,aTriangles);
+      finally
+       FreeAndNil(HostBuffer);
+      end;
+     finally
+      FreeAndNil(DeviceBuffer);
+     end;
+    finally
+     FreeAndNil(Pipeline);
+    end;
+   finally
+    FreeAndNil(PipelineLayout);
+   end;
+  finally
+   FreeAndNil(ShaderStage);
+  end;
+ finally
+  FreeAndNil(ShaderModule);
+ end;
+end;
+
 // The cut lists of the vertex path as published, read back
 function TpvScene3DPlanet.DownloadVolumeCutLists(out aCutGroups,aCutIndices:TVolumeWords):Boolean;
 type THostBuffers=array[0..1] of TpvVulkanBuffer;
@@ -55722,8 +55624,12 @@ end;
 // The capture of the cull of the volume of the first main view that has one whose frame is done: read and given up
 function TpvScene3DPlanet.GetVolumeCullCapture(out aList,aCommands,aVisible:TVolumeWords;out aCapture:TVolumeCullCapture):Boolean;
 var RendererViewInstance,Found:TpvScene3DPlanet.TRendererViewInstance;
-    Index:TpvSizeInt;
+    Index,BitmapWords:TpvSizeInt;
+    SurfaceVisible,SurfaceCounters,SurfaceCutCounters:TVolumeWords;
 begin
+ SurfaceVisible:=nil;
+ SurfaceCounters:=nil;
+ SurfaceCutCounters:=nil;
  result:=false;
  aList:=nil;
  aCommands:=nil;
@@ -55757,7 +55663,27 @@ begin
   aCapture:=Found.fVolumeCullCapture;
   result:=ReadVolumeReadbackBuffer(Found.fVolumeCullCaptureBuffers[0],Found.fVolumeCullCaptureBuffers[0].Size,aList) and
           ReadVolumeReadbackBuffer(Found.fVolumeCullCaptureBuffers[1],Found.fVolumeCullCaptureBuffers[1].Size,aCommands) and
-          ReadVolumeReadbackBuffer(Found.fVolumeCullCaptureBuffers[2],Found.fVolumeCullCaptureBuffers[2].Size,aVisible);
+          ReadVolumeReadbackBuffer(Found.fVolumeCullCaptureBuffers[2],Found.fVolumeCullCaptureBuffers[2].Size,aVisible) and
+          ReadVolumeReadbackBuffer(Found.fVolumeCullCaptureBuffers[3],Found.fVolumeCullCaptureBuffers[3].Size,SurfaceVisible) and
+          ReadVolumeReadbackBuffer(Found.fVolumeCullCaptureBuffers[4],Found.fVolumeCullCaptureBuffers[4].Size,SurfaceCounters);
+  if result and assigned(Found.fVolumeCullCaptureBuffers[5]) then begin
+   result:=ReadVolumeReadbackBuffer(Found.fVolumeCullCaptureBuffers[5],Found.fVolumeCullCaptureBuffers[5].Size,SurfaceCutCounters);
+  end;
+  if result then begin
+   // The second bitmap of the surface (the tiles the second pass found newly visible) behind the first, and the
+   // counters of the commands of the disocclusion (the second word of the header of each command buffer)
+   BitmapWords:=((TileMapResolution*TileMapResolution)+31) shr 5;
+   aCapture.SurfaceDisoccludedTiles:=0;
+   for Index:=BitmapWords to Min((BitmapWords*2),length(SurfaceVisible))-1 do begin
+    aCapture.SurfaceDisoccludedTiles:=aCapture.SurfaceDisoccludedTiles+TpvUInt32(TPasMPMath.PopulationCount(SurfaceVisible[Index]));
+   end;
+   aCapture.SurfaceDisocclusionCommands:=SurfaceCounters[1];
+   if length(SurfaceCutCounters)>1 then begin
+    aCapture.SurfaceDisocclusionCutCommands:=SurfaceCutCounters[1];
+   end else begin
+    aCapture.SurfaceDisocclusionCutCommands:=0;
+   end;
+  end;
   for Index:=0 to length(Found.fVolumeCullCaptureBuffers)-1 do begin
    fVolumeRender.RetireFrameBuffer(Found.fVolumeCullCaptureBuffers[Index]);
    Found.fVolumeCullCaptureBuffers[Index]:=nil;

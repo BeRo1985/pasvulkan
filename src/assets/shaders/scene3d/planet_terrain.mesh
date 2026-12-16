@@ -100,41 +100,12 @@ uint viewIndex = pushConstants.viewBaseIndex + uint(gl_ViewIndex);
 uint viewIndex = pushConstants.viewBaseIndex;
 #endif
 
-void main() {
-
-  const uint MESHLET_K_PLUS_1 = MESHLET_K + 1u;
-
-  uint tileRes = planetData.flagsResolutions.y & 0xFFFFu;
-  uint tileMapRes = (planetData.flagsResolutions.y >> 16u) & 0xFFFFu;
-  uint totalRes = tileRes * tileMapRes;
-  uint tileX = taskData.tileIndex % tileMapRes;
-  uint tileY = taskData.tileIndex / tileMapRes;
-  uint lodStride = 1u << taskData.lodLevel;
-  uint meshletsPerSide = tileRes / (MESHLET_K * lodStride);
-  uint meshletLocalX = gl_WorkGroupID.x % meshletsPerSide;
-  uint meshletLocalY = gl_WorkGroupID.x / meshletsPerSide;
-  uint meshletBaseX = meshletLocalX * MESHLET_K * lodStride;
-  uint meshletBaseY = meshletLocalY * MESHLET_K * lodStride;
-
-  SetMeshOutputsEXT(MESHLET_VERT_COUNT, MESHLET_PRIM_COUNT);
-
-  mat4 viewMatrix = uView.views[viewIndex].viewMatrix;
-  mat4 projectionMatrix = uView.views[viewIndex].projectionMatrix;
-  mat4 inverseViewMatrix = uView.views[viewIndex].inverseViewMatrix;
-  mat4 viewProjectionMatrix = projectionMatrix * viewMatrix;
-
-  vec3 cameraPosition = inverseViewMatrix[3].xyz;
-
-  uint threadIdx = gl_LocalInvocationIndex;
-
-  // Vertex processing: MESHLET_VERT_COUNT = (K+1)^2 = 81 vertices, threads 0..80 each handle one vertex
-  if (threadIdx < MESHLET_VERT_COUNT) {
-    uint localX = threadIdx % MESHLET_K_PLUS_1;
-    uint localY = threadIdx / MESHLET_K_PLUS_1;
-    uint globalX = meshletBaseX + (localX * lodStride);
-    uint globalY = meshletBaseY + (localY * lodStride);
-    // The vertex of the corner, wrapped over the folds of the map in the grid of the stride (planet_surface_grid.glsl)
-    uvec2 wrapped = planetSurfaceGridWrapVertex(uvec2((tileX * tileRes) + globalX, (tileY * tileRes) + globalY), lodStride, totalRes);
+// Writes the vertex at an output index of the meshlet: the vertex of the surface at unwrapped map coordinates, wrapped
+// over the folds of the map in the grid of aWrapStride (planet_surface_grid.glsl)
+void emitVertex(const in uint threadIdx, const in uvec2 aUnwrapped, const in uint aWrapStride, const in uint tileRes, const in uint tileMapRes,
+                const in uint meshletID, const in mat4 viewMatrix, const in mat4 viewProjectionMatrix, const in vec3 cameraPosition){
+  {
+    uvec2 wrapped = planetSurfaceGridWrapVertex(aUnwrapped, aWrapStride, tileRes * tileMapRes);
     uint vtxIdx = planetSurfaceGridVertexIndex(wrapped, tileRes, tileMapRes);
 
     uvec4 vd = visualMeshVertices.vertices[vtxIdx];
@@ -163,9 +134,7 @@ void main() {
     outBlock[threadIdx].triplanarNormal = normalize((planetData.triplanarNormalMatrix * vec4(normal, 0.0)).xyz);
     outBlock[threadIdx].triplanarPosition = triplanarPosition;
     outBlock[threadIdx].viewSpacePosition = viewSpacePositionH.xyz;
-    outBlock[threadIdx].meshletID = ((pushConstants.flags & (1u << PLANET_TERRAIN_FLAG_MESHLET_DEBUG_COLORS)) != 0u)
-                                    ? (((taskData.tileIndex * (meshletsPerSide * meshletsPerSide)) + gl_WorkGroupID.x) | 0x80000000u)
-                                    : 0u;
+    outBlock[threadIdx].meshletID = meshletID;
 
 #if defined(RAYTRACING)
     outWorldSpacePosition[threadIdx] = worldSpacePosition;
@@ -182,36 +151,79 @@ void main() {
 
     gl_MeshVerticesEXT[threadIdx].gl_Position = viewProjectionMatrix * vec4(position, 1.0);
   }
+}
 
-  // Primitive processing: MESHLET_PRIM_COUNT = K*K*2 = 128 primitives, all 128 threads each handle one primitive
+// The pipelines of the passes that draw without the level of detail of the task shader (no PLANET_TERRAIN_FLAG_TASK_LOD,
+// every tile at the finest step, which has only blocks of squares) set this, so that the ring and the band of the coarser
+// strides fall away when the pipeline is made
+layout(constant_id = 0) const bool PLANET_TERRAIN_FULL_DETAIL_ONLY = false;
+
+void main() {
+
+  uint tileRes = planetData.flagsResolutions.y & 0xFFFFu;
+  uint tileMapRes = (planetData.flagsResolutions.y >> 16u) & 0xFFFFu;
+  uint totalRes = tileRes * tileMapRes;
+  uint tileX = taskData.tileIndex % tileMapRes;
+  uint tileY = taskData.tileIndex / tileMapRes;
+  uint lodStride = PLANET_TERRAIN_FULL_DETAIL_ONLY ? 1u : (1u << taskData.lodLevel);
+  ivec2 tile = ivec2(int(tileX), int(tileY));
+
+  // The meshlets of the tile at its stride (planet_surface_grid.glsl): the blocks of squares within the ring (at the
+  // finest step of all squares), the ring with the vertices of the finest step along the border of the tile, the band
+  // beyond the last column and row of the map; at the finest step only the blocks
+  uint meshlet = gl_WorkGroupID.x;
+  uint kind, inKind;
+  if (PLANET_TERRAIN_FULL_DETAIL_ONLY) {
+    kind = 0u;
+    inKind = meshlet;
+  } else {
+    ivec4 counts = planetSurfaceGridTileMeshletCounts(tile, int(lodStride), int(tileRes), int(tileMapRes));
+    planetSurfaceGridMeshletKind(counts, meshlet, kind, inKind);
+  }
+  uint meshletID = ((pushConstants.flags & (1u << PLANET_TERRAIN_FLAG_MESHLET_DEBUG_COLORS)) != 0u)
+                   ? (((taskData.tileIndex * 1024u) + meshlet) | 0x80000000u)
+                   : 0u;
+
+  mat4 viewMatrix = uView.views[viewIndex].viewMatrix;
+  mat4 projectionMatrix = uView.views[viewIndex].projectionMatrix;
+  mat4 inverseViewMatrix = uView.views[viewIndex].inverseViewMatrix;
+  mat4 viewProjectionMatrix = projectionMatrix * viewMatrix;
+
+  vec3 cameraPosition = inverseViewMatrix[3].xyz;
+
+  uint threadIdx = gl_LocalInvocationIndex;
+
+  uvec2 size = planetSurfaceGridMeshletSize(tile, int(lodStride), int(tileRes), int(tileMapRes), kind, inKind);
+
+  SetMeshOutputsEXT(size.x, size.y);
+
+  // Vertex processing: a thread per vertex of the meshlet
+  if (threadIdx < size.x) {
+    uint wrapStride;
+    uvec2 unwrapped = planetSurfaceGridMeshletVertex(tile, int(lodStride), int(tileRes), int(tileMapRes), kind, inKind, threadIdx, wrapStride);
+    emitVertex(threadIdx, unwrapped, wrapStride, tileRes, tileMapRes, meshletID, viewMatrix, viewProjectionMatrix, cameraPosition);
+  }
+
+  // Primitive processing: a thread per triangle of the meshlet
   // MAYBE-TODO: per-primitive back-face culling (via gl_MeshPrimitiveCullEXT or degenerate index)
   //   PRO:  eliminates back-facing triangles before rasterization, ~save at horizon/grazing angles
   //   CON:  HW rasterizer already culls back-faces cheaply; back-side tiles already culled by task
   //         shader; curvature per meshlet is tiny (large planet) => almost no back-faces inside a
   //         visible meshlet; needs shared memory to read vertex positions in primitive threads.
   //   VERDICT: overhead > gain for planet terrain -- skip unless profiling shows otherwise.
-  {
-    uint primIdx = threadIdx;
-    uint quadIdx = primIdx >> 1u;
-    uint qx = quadIdx % MESHLET_K;
-    uint qy = quadIdx / MESHLET_K;
-    bool second = (primIdx & 1u) != 0u;
-    // The triangle of the square by the rule of the surface grid (planet_surface_grid.glsl): its diagonal, and whether
-    // the square is drawn here at all (the second place of a square of the band over the fold is not)
-    uvec2 square = uvec2((tileX * tileRes) + meshletBaseX + (qx * lodStride), (tileY * tileRes) + meshletBaseY + (qy * lodStride));
-    uvec2 corner0, corner1, corner2;
-    planetSurfaceGridTriangleCorners(planetSurfaceGridSquareDiagonal(square, lodStride, totalRes), second, corner0, corner1, corner2);
-    uvec3 indices = uvec3(((qy + corner0.y) * MESHLET_K_PLUS_1) + (qx + corner0.x),
-                          ((qy + corner1.y) * MESHLET_K_PLUS_1) + (qx + corner1.x),
-                          ((qy + corner2.y) * MESHLET_K_PLUS_1) + (qx + corner2.x));
-    // Where the square is not drawn, or the volume cuts it (only in a tile it cuts, which is at full detail then): a
-    // degenerate triangle, three times the same valid vertex, which the rasterizer drops (all pipelines of this shader
-    // rasterize normally, the voxelization has a shader of its own)
-    if ((!planetSurfaceGridSquareDrawn(square, lodStride, totalRes)) ||
-        ((taskData.cut != 0u) && planetVolumeTriangleCut(square, second, totalRes))) {
+  if (threadIdx < size.y) {
+    uvec3 indices;
+    uvec2 square;
+    bool second;
+    bool drawn = planetSurfaceGridMeshletTriangle(tile, int(lodStride), int(tileRes), int(tileMapRes), kind, inKind, threadIdx, indices, square, second);
+    // Where the rule of the surface grid does not draw the triangle there, or the volume cuts it (only in a tile it cuts,
+    // which is at full detail then, all of its meshlets blocks of squares): a degenerate triangle, three times the same
+    // valid vertex, which the rasterizer drops (all pipelines of this shader rasterize normally, the voxelization has a
+    // shader of its own)
+    if ((!drawn) || ((taskData.cut != 0u) && (kind == 0u) && planetVolumeTriangleCut(square, second, totalRes))) {
       indices = uvec3(0u);
     }
-    gl_PrimitiveTriangleIndicesEXT[primIdx] = indices;
+    gl_PrimitiveTriangleIndicesEXT[threadIdx] = indices;
   }
 
 }

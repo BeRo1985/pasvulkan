@@ -51,7 +51,6 @@ layout(set = TERRAIN_MESH_DESCRIPTOR_SET, binding = 0, std430) readonly buffer V
 #define VOXELIZATION_DESCRIPTOR_SET 4
 #include "voxelization_globals.glsl"
 
-#define VOXEL_MESHLET_PRIM_CHUNKS 4u
 #define VOXEL_CHUNK_PRIM_COUNT 42u
 
 struct TaskData {
@@ -146,28 +145,71 @@ bool sphereIntersectsAABB(vec3 c, float r, vec3 mn, vec3 mx) {
   return dot(d, d) <= (r * r);
 }
 
-void main() {
+// The triangle at primIdx of a meshlet of a tile (planet_surface_grid.glsl): its corners as unwrapped map coordinates
+// and the stride of the grid they wrap in; false where the meshlet has no such triangle, the rule of the surface grid
+// does not draw it there, or the volume cuts it. aKind 0 a block of squares, 1 the ring, 2 the band beyond the last
+// column, 3 the band beyond the last row; aMeshlet the meshlet within its kind
+bool meshletTriangle(const in uint aKind, const in uint aMeshlet, const in uint primIdx, const in uint tileX, const in uint tileY,
+                     const in uint lodStride, const in uint tileRes, const in uint tileMapRes, out uvec2 aCorners[3], out uint aWrapStride){
+  ivec2 tile = ivec2(int(tileX), int(tileY));
+  aCorners[0] = uvec2(0u);
+  aCorners[1] = uvec2(0u);
+  aCorners[2] = uvec2(0u);
+  aWrapStride = 1u;
+  uvec2 size = planetSurfaceGridMeshletSize(tile, int(lodStride), int(tileRes), int(tileMapRes), aKind, aMeshlet);
+  if (primIdx >= size.y) {
+    return false;
+  }
+  uvec3 indices;
+  uvec2 square;
+  bool second;
+  if ((!planetSurfaceGridMeshletTriangle(tile, int(lodStride), int(tileRes), int(tileMapRes), aKind, aMeshlet, primIdx, indices, square, second)) ||
+      ((taskData.cut != 0u) && (aKind == 0u) && planetVolumeTriangleCut(square, second, tileRes * tileMapRes))) {
+    return false;
+  }
+  for (int i = 0; i < 3; i++) {
+    aCorners[i] = planetSurfaceGridMeshletVertex(tile, int(lodStride), int(tileRes), int(tileMapRes), aKind, aMeshlet, indices[i], aWrapStride);
+  }
+  return true;
+}
 
-  const uint MESHLET_K_PLUS_1 = MESHLET_K + 1u;
+void main() {
 
   uint tileRes = planetData.flagsResolutions.y & 0xFFFFu;
   uint tileMapRes = (planetData.flagsResolutions.y >> 16u) & 0xFFFFu;
   uint tileX = taskData.tileIndex % tileMapRes;
   uint tileY = taskData.tileIndex / tileMapRes;
   uint lodStride = 1u << taskData.lodLevel;
-  uint meshletsPerSide = tileRes / (MESHLET_K * lodStride);
   uint countCascades = voxelGridData.countCascades;
 
-  // Decode (meshletLocal, cascade, chunk) from the workgroup id (see planet_terrain_voxelization.task emit order).
+  // Decode (meshlet, cascade, chunk) from the workgroup id (see planet_terrain_voxelization.task emit order): the
+  // meshlets of each kind with the chunks of 42 triangles that kind needs at most (planetSurfaceGridMeshletChunks)
+  ivec4 counts = planetSurfaceGridTileMeshletCounts(ivec2(int(tileX), int(tileY)), int(lodStride), int(tileRes), int(tileMapRes));
+  uvec3 chunks = planetSurfaceGridMeshletChunks(lodStride, VOXEL_CHUNK_PRIM_COUNT);
   uint wg = gl_WorkGroupID.x;
-  uint chunkIndex = wg % VOXEL_MESHLET_PRIM_CHUNKS;
-  uint tmp = wg / VOXEL_MESHLET_PRIM_CHUNKS;
+  uint kind = 0u;
+  uint kindChunks = chunks.x;
+  uint kindWorkgroups = uint(counts.x) * countCascades * chunks.x;
+  if (wg >= kindWorkgroups) {
+    wg -= kindWorkgroups;
+    kind = 1u;
+    kindChunks = chunks.y;
+    kindWorkgroups = uint(counts.y) * countCascades * chunks.y;
+    if (wg >= kindWorkgroups) {
+      wg -= kindWorkgroups;
+      kind = 2u;
+      kindChunks = chunks.z;
+      kindWorkgroups = uint(counts.z) * countCascades * chunks.z;
+      if (wg >= kindWorkgroups) {
+        wg -= kindWorkgroups;
+        kind = 3u;
+      }
+    }
+  }
+  uint chunkIndex = wg % kindChunks;
+  uint tmp = wg / kindChunks;
   uint cascadeIndex = tmp % countCascades;
-  uint meshletLocal = tmp / countCascades;
-  uint meshletLocalX = meshletLocal % meshletsPerSide;
-  uint meshletLocalY = meshletLocal / meshletsPerSide;
-  uint meshletBaseX = meshletLocalX * MESHLET_K * lodStride;
-  uint meshletBaseY = meshletLocalY * MESHLET_K * lodStride;
+  uint meshletInKind = tmp / countCascades;
 
   // Per-cascade cull: skip this (tile, cascade) workgroup entirely if the tile's bounding sphere doesn't overlap this
   // cascade's volume (a tile near the camera often overlaps only the finest cascade, not all of them).
@@ -186,45 +228,35 @@ void main() {
 
   uint threadIdx = gl_LocalInvocationIndex;
 
-  // Where the volume cuts the tile (at full detail then), the triangles it cuts are not output at all, nor
-  // in the last column or row of tiles those of the squares the rule of the surface grid does not draw there (the
-  // second place of a square of the band over the fold, planet_surface_grid.glsl): the triangles kept are counted first
-  // and packed without gaps (a degenerate triangle is no way here, as this pass rasterizes conservatively without
-  // culling, and without hardware support moves the corners of each triangle along its normalized sides, which a
-  // degenerate one does not have). Elsewhere every triangle of the chunk.
-  uint totalRes = tileRes * tileMapRes;
-  uint outputIndex = threadIdx;
-  uint countOutput = chunkPrimCount;
-  if ((taskData.cut != 0u) || (tileX == (tileMapRes - 1u)) || (tileY == (tileMapRes - 1u))) {
-    if (threadIdx == 0u) {
-      sharedKeep[0] = 0u;
-      sharedKeep[1] = 0u;
-    }
-    barrier();
-    if (threadIdx < chunkPrimCount) {
-      uint quad = (chunkPrimStart + threadIdx) >> 1u;
-      uvec2 square = uvec2((tileX * tileRes) + meshletBaseX + ((quad % MESHLET_K) * lodStride),
-                           (tileY * tileRes) + meshletBaseY + ((quad / MESHLET_K) * lodStride));
-      if (planetSurfaceGridSquareDrawn(square, lodStride, totalRes) &&
-          !((taskData.cut != 0u) && planetVolumeTriangleCut(square, ((chunkPrimStart + threadIdx) & 1u) != 0u, totalRes))) {
-        atomicOr(sharedKeep[threadIdx >> 5u], 1u << (threadIdx & 31u));
-      }
-    }
-    barrier();
-    uint keepLow = sharedKeep[0];
-    uint keepHigh = sharedKeep[1];
-    countOutput = uint(bitCount(keepLow) + bitCount(keepHigh));
-    if ((threadIdx < chunkPrimCount) && (((sharedKeep[threadIdx >> 5u] >> (threadIdx & 31u)) & 1u) != 0u)) {
-      outputIndex = (threadIdx < 32u) ? uint(bitCount(keepLow & ((1u << threadIdx) - 1u)))
-                                      : uint(bitCount(keepLow) + bitCount(keepHigh & ((1u << (threadIdx - 32u)) - 1u)));
-    } else {
-      outputIndex = 0xffffffffu;
-    }
+  // The triangle of this thread, where the meshlet has it, the rule of the surface grid draws it and the volume does
+  // not cut it (planet_surface_grid.glsl): the triangles kept are counted first and packed without gaps (a degenerate
+  // triangle is no way here, as this pass rasterizes conservatively without culling, and without hardware support moves
+  // the corners of each triangle along its normalized sides, which a degenerate one does not have)
+  uvec2 triangleCorners[3];
+  uint wrapStride;
+  bool keep = (threadIdx < chunkPrimCount) &&
+              meshletTriangle(kind, meshletInKind, chunkPrimStart + threadIdx, tileX, tileY, lodStride, tileRes, tileMapRes, triangleCorners, wrapStride);
+  if (threadIdx == 0u) {
+    sharedKeep[0] = 0u;
+    sharedKeep[1] = 0u;
+  }
+  barrier();
+  if (keep) {
+    atomicOr(sharedKeep[threadIdx >> 5u], 1u << (threadIdx & 31u));
+  }
+  barrier();
+  uint keepLow = sharedKeep[0];
+  uint keepHigh = sharedKeep[1];
+  uint countOutput = uint(bitCount(keepLow) + bitCount(keepHigh));
+  uint outputIndex = 0xffffffffu;
+  if (keep) {
+    outputIndex = (threadIdx < 32u) ? uint(bitCount(keepLow & ((1u << threadIdx) - 1u)))
+                                    : uint(bitCount(keepLow) + bitCount(keepHigh & ((1u << (threadIdx - 32u)) - 1u)));
   }
 
   SetMeshOutputsEXT(countOutput * 3u, countOutput);
 
-  if ((threadIdx < chunkPrimCount) && (outputIndex < countOutput)) {
+  if (keep) {
 
     mat4 viewMatrix = uView.views[viewIndex].viewMatrix;
     vec3 cameraPosition = uView.views[viewIndex].inverseViewMatrix[3].xyz;
@@ -233,23 +265,10 @@ void main() {
     float halfExtent = voxelGridData.cascadeCenterHalfExtents[cascadeIndex].w;
     bool noHWConservative = (voxelGridData.hardwareConservativeRasterization == 0u);
 
-    uint primIdx = chunkPrimStart + threadIdx;
-    uint quadIdx = primIdx >> 1u;
-    uint qx = quadIdx % MESHLET_K;
-    uint qy = quadIdx / MESHLET_K;
-    bool second = (primIdx & 1u) != 0u;
-
-    // The corners of the triangle within the (K+1)^2 vertex grid, by the rule of the surface grid as planet_terrain.mesh
-    uvec2 square = uvec2((tileX * tileRes) + meshletBaseX + (qx * lodStride), (tileY * tileRes) + meshletBaseY + (qy * lodStride));
-    uvec2 corners[3];
-    planetSurfaceGridTriangleCorners(planetSurfaceGridSquareDiagonal(square, lodStride, totalRes), second, corners[0], corners[1], corners[2]);
-
     PlanetVertex pv[3];
     vec3 worldPositions[3];
     [[unroll]] for (int i = 0; i < 3; i++) {
-      uint globalX = meshletBaseX + ((qx + corners[i].x) * lodStride);
-      uint globalY = meshletBaseY + ((qy + corners[i].y) * lodStride);
-      pv[i] = computePlanetVertex(globalX, globalY, tileX, tileY, tileRes, tileMapRes, lodStride, viewMatrix, cameraPosition);
+      pv[i] = computePlanetVertex(triangleCorners[i].x, triangleCorners[i].y, 0u, 0u, tileRes, tileMapRes, wrapStride, viewMatrix, cameraPosition);
       worldPositions[i] = pv[i].position;
     }
 

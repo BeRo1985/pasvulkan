@@ -425,8 +425,15 @@ void main(){
 #if defined(PASS0) || defined(PASS1)  
       // add to visibility buffer only if not yet existing        
       if((atomicOr(visibilityBuffer.bitmap[tileMapIndex >> 5u], mask) & mask) == 0u)
-#endif      
-      { 
+#endif
+      {
+
+#if defined(PASS1)
+        // Newly visible in this pass: also into the second bitmap behind the visibility bitmap, from which the task
+        // shader of the surface draws only these tiles in the disocclusion pass (as the commands of the disocclusion
+        // below for the vertex path); the first pass clears the whole buffer
+        atomicOr(visibilityBuffer.bitmap[((tileMapSize + 31u) >> 5u) + (tileMapIndex >> 5u)], mask);
+#endif
 
         // If visible, add to the list of visible tiles for other also to be culled content on the planet like trees, grass, etc.
         const uint outputVisibleTileIndex = atomicAdd(visibleTileList.data[1], 1u) + 3u; // 3-based, see above

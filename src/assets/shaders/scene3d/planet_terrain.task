@@ -16,6 +16,7 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 #include "planet_terrain.glsl"
 #include "octahedral.glsl"
 #include "planet_volume_cut.glsl"
+#include "planet_surface_grid.glsl"
 
 #define PASS_DESCRIPTOR_SET 1
 #define TERRAIN_MESH_DESCRIPTOR_SET 3
@@ -47,10 +48,16 @@ taskPayloadSharedEXT TaskData taskData;
 void main() {
   uint tileIndex = gl_GlobalInvocationID.x;
 
-  // Per-tile frustum culling: only active when bit PLANET_TERRAIN_FLAG_FRUSTUM_CULL is set
-  // (set by Pascal only for DepthPrepass/DepthPrepassDisocclusion/Opaque passes where planet_cull.comp has run)
+  // Per-tile frustum culling: only active when bit PLANET_TERRAIN_FLAG_FRUSTUM_CULL is set (set by Pascal for the passes
+  // where planet_cull.comp has run); in the disocclusion pass (PLANET_TERRAIN_FLAG_DISOCCLUSION) only the tiles the
+  // second cull pass found newly visible, from the second bitmap behind the visibility bitmap, the others were drawn
+  // already in the pass before
   if ((pushConstants.flags & (1u << PLANET_TERRAIN_FLAG_FRUSTUM_CULL)) != 0u) {
-    if ((visibilityBitmap.bitmap[tileIndex >> 5u] & (1u << (tileIndex & 31u))) == 0u) {
+    uint tileMapResForBitmap = (planetData.flagsResolutions.y >> 16u) & 0xFFFFu;
+    uint bitmapBase = ((pushConstants.flags & (1u << PLANET_TERRAIN_FLAG_DISOCCLUSION)) != 0u)
+                      ? (((tileMapResForBitmap * tileMapResForBitmap) + 31u) >> 5u)
+                      : 0u;
+    if ((visibilityBitmap.bitmap[bitmapBase + (tileIndex >> 5u)] & (1u << (tileIndex & 31u))) == 0u) {
       EmitMeshTasksEXT(0u, 0u, 0u);
       return;
     }
@@ -91,10 +98,13 @@ void main() {
     lodLevel = min(lodLevel, maxLodLevel);
   }
 
+  // The meshlets of the tile at its stride (planet_surface_grid.glsl): the blocks of squares, above the finest step
+  // those of the ring with the vertices of the finest step along the border of the tile and those of the band
   uint lodStride = 1u << lodLevel;
-  uint meshletsPerSide = tileRes / (MESHLET_K * lodStride);
+  ivec4 counts = planetSurfaceGridTileMeshletCounts(ivec2(int(tileIndex % tileMapRes), int(tileIndex / tileMapRes)), int(lodStride),
+                                                    int(tileRes), int(tileMapRes));
   taskData.tileIndex = tileIndex;
   taskData.lodLevel = lodLevel;
   taskData.cut = tileCut ? 1u : 0u;
-  EmitMeshTasksEXT(meshletsPerSide * meshletsPerSide, 1u, 1u);
+  EmitMeshTasksEXT(uint(counts.x + counts.y + counts.z + counts.w), 1u, 1u);
 }

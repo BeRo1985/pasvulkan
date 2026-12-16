@@ -1,0 +1,68 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The triangles of the surface as the mesh shaders make them (planet_surface_grid.glsl: the meshlets of each tile at a
+// stride, their vertices and triangles), written out for a check against TpvScene3DPlanetSurfaceGrid.TileMeshletTriangles
+// on the CPU: per tile of a range of tiles and per meshlet of it 128 slots, each the vertex indices of a triangle drawn
+// (in the vertex buffer of the tiles) and 1, or zero. A workgroup per meshlet slot (x) and tile of the range (y).
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_buffer_reference_uvec2 : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#include "planet_surface_grid.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer CheckTriangles {
+  uvec4 items[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 triangles;          // the slots, tiles of the range times maxMeshlets times 128
+  uint tileResolution;      // vertices of the surface per tile and axis
+  uint tileMapResolution;   // tiles per axis
+  uint stride;              // the stride of the level of detail
+  uint maxMeshlets;         // the meshlet slots per tile
+  uint firstTile;           // the first tile of the range
+  uint countTiles;          // the tiles of the range
+} pushConstants;
+
+void main(){
+  uint slot = gl_WorkGroupID.x;
+  uint tileLocal = gl_WorkGroupID.y;
+  uint triangle = gl_LocalInvocationIndex;
+  uint tileIndex = pushConstants.firstTile + tileLocal;
+  int tileResolution = int(pushConstants.tileResolution);
+  int tileMapResolution = int(pushConstants.tileMapResolution);
+  int stride = int(pushConstants.stride);
+  uint resolution = pushConstants.tileResolution * pushConstants.tileMapResolution;
+  ivec2 tile = ivec2(int(tileIndex % pushConstants.tileMapResolution), int(tileIndex / pushConstants.tileMapResolution));
+  ivec4 counts = planetSurfaceGridTileMeshletCounts(tile, stride, tileResolution, tileMapResolution);
+  uvec4 result = uvec4(0u);
+  if((tileLocal < pushConstants.countTiles) && (slot < uint(counts.x + counts.y + counts.z + counts.w))){
+    uint kind, inKind;
+    planetSurfaceGridMeshletKind(counts, slot, kind, inKind);
+    uvec2 size = planetSurfaceGridMeshletSize(tile, stride, tileResolution, tileMapResolution, kind, inKind);
+    if(triangle < size.y){
+      uvec3 indices;
+      uvec2 square;
+      bool second;
+      if(planetSurfaceGridMeshletTriangle(tile, stride, tileResolution, tileMapResolution, kind, inKind, triangle, indices, square, second)){
+        for(int corner = 0; corner < 3; corner++){
+          uint wrapStride;
+          uvec2 unwrapped = planetSurfaceGridMeshletVertex(tile, stride, tileResolution, tileMapResolution, kind, inKind, indices[corner], wrapStride);
+          result[corner] = planetSurfaceGridVertexIndex(planetSurfaceGridWrapVertex(unwrapped, wrapStride, resolution),
+                                                        pushConstants.tileResolution, pushConstants.tileMapResolution);
+        }
+        result.w = 1u;
+      }
+    }
+  }
+  if(tileLocal < pushConstants.countTiles){
+    CheckTriangles(pushConstants.triangles).items[(((tileLocal * pushConstants.maxMeshlets) + slot) * 128u) + triangle] = result;
+  }
+}

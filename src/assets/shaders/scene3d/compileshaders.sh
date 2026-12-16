@@ -838,6 +838,7 @@ compileshaderarguments=(
   "-V planet_volume_release.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_release_comp.spv"
   "-V planet_volume_border.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_border_comp.spv"
   "-V planet_volume_cut_lists.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_cut_lists_comp.spv"
+  "-V planet_surface_grid_check.comp --target-env vulkan1.2 -o ${tempPath}/planet_surface_grid_check_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=0 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_clear_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=1 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_gather_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=2 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_rings_comp.spv"

@@ -11,6 +11,9 @@
 #define PLANET_TERRAIN_FLAG_FRUSTUM_CULL 4u
 // flags bit 5: enable task-shader LOD (distance-based vertex stride; only set for FinalView passes)
 #define PLANET_TERRAIN_FLAG_TASK_LOD 5u
+// flags bit 6: the disocclusion pass, which draws only the tiles the second cull pass found newly visible (the second
+// bitmap behind the visibility bitmap, see planet_cull.comp), as the vertex path draws only their commands there
+#define PLANET_TERRAIN_FLAG_DISOCCLUSION 6u
 
 #if defined(USE_BUFFER_REFERENCE)
   #define USE_PLANET_BUFFER_REFERENCE
