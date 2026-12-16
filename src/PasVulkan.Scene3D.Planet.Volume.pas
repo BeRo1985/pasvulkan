@@ -165,6 +165,20 @@ type // Raised for volume data that cannot be read or does not fit
        // The smallest magnitude of a composed value: it is never exactly zero
        const MinimumValue=Double(1e-5);
 
+       // The fit of the gradient (GetGradient, volumeGradient of planet_volume.glsl): the neighbors within so many
+       // columns and levels, and the smallest determinant of the blocks of three unknowns its system is solved through,
+       // in units of the height of a level, below which the neighbors do not determine the gradient
+       const GradientColumns=2;
+       const GradientLevels=1;
+       const GradientDeterminantLimit=Double(1e-12);
+
+       // The squared distance in units of the height of a level under which a neighbor of the fit counts as at the
+       // place of the sample itself (an alias of it over a fold, at the middle of a folded edge, at the pole) and is
+       // left out: the true neighbors lie at least about half a column away, and in single precision on the GPU the
+       // aliases come out some micrometers apart, which the inverse fourth power of the distance would weigh above
+       // everything else
+       const GradientSamePlace=Double(0.01);
+
        // The number of blend weights of a material
        const MaterialWeights=8;
 
@@ -1354,36 +1368,167 @@ begin
  end;
 end;
 
-// The planet-local gradient of the composed field at a sample: the differences to the neighbors along the three grid
-// directions, solved against the planet-local distances to them, across neighbor pages and the folds of the
-// octahedral map. It points into the air.
+// The planet-local gradient of the composed field at a sample, across neighbor pages and the folds of the octahedral
+// map: the field around it fitted by least squares as the value at the sample plus the gradient and the second
+// derivatives, over its neighbors within two columns and one level (GradientColumns, GradientLevels) at their true
+// places, each weighted by the inverse fourth power of its distance. Where the grid is regular this is as exact as the
+// central differences; where it is not (the last column half a column off, the neighbors over a fold mirrored, those
+// at the middle of a folded edge and at the pole falling together) it stays exact up to the second order, as the
+// neighbors on the far side of a fold lie within the two columns. Distances in units of the height of a level, so that
+// the system is well conditioned also in single precision on the GPU (volumeGradient, planet_volume.glsl). The system
+// of the normal equations is kept in blocks of three unknowns each: the gradient (G), the halved squares of the offset
+// (S: xx, yy, zz) and its mixed products (M: xy, yz, zx); the second derivatives are eliminated block by block through
+// the Schur complements, the mixed products first, then the squares, which leaves a system of three unknowns for the
+// gradient, exactly as on the GPU. It points into the air; zero where the neighbors do not determine it (a block with a
+// determinant under GradientDeterminantLimit).
 function TpvScene3DPlanetVolumeData.GetGradient(const aColumnX,aColumnY,aLevel:TpvInt32):TpvVector3D;
-var AxisX,AxisY,AxisZ,Row0,Row1,Row2,Cross12,Cross20,Cross01:TpvVector3D;
-    DifferenceX,DifferenceY,DifferenceZ,Determinant:TpvDouble;
-begin
-
- // The spans and the differences along the three grid directions
- AxisX:=SamplePosition(aColumnX+1,aColumnY,aLevel)-SamplePosition(aColumnX-1,aColumnY,aLevel);
- AxisY:=SamplePosition(aColumnX,aColumnY+1,aLevel)-SamplePosition(aColumnX,aColumnY-1,aLevel);
- AxisZ:=SamplePosition(aColumnX,aColumnY,aLevel+1)-SamplePosition(aColumnX,aColumnY,aLevel-1);
- DifferenceX:=GetValue(aColumnX+1,aColumnY,aLevel)-GetValue(aColumnX-1,aColumnY,aLevel);
- DifferenceY:=GetValue(aColumnX,aColumnY+1,aLevel)-GetValue(aColumnX,aColumnY-1,aLevel);
- DifferenceZ:=GetValue(aColumnX,aColumnY,aLevel+1)-GetValue(aColumnX,aColumnY,aLevel-1);
-
- // The gradient g with Axis . g = Difference for each direction, by Cramer's rule over the rows
- Row0:=AxisX;
- Row1:=AxisY;
- Row2:=AxisZ;
- Cross12:=Row1.Cross(Row2);
- Cross20:=Row2.Cross(Row0);
- Cross01:=Row0.Cross(Row1);
- Determinant:=Row0.Dot(Cross12);
- if abs(Determinant)<Double(1e-30) then begin
-  result:=TpvVector3D.Create(0.0,0.0,0.0);
- end else begin
-  result:=((Cross12*DifferenceX)+(Cross20*DifferenceY)+(Cross01*DifferenceZ))*(1.0/Determinant);
+type TTriple=array[0..2] of TpvDouble;
+     TBlock=array[0..2,0..2] of TpvDouble; // [row,column]
+ // aBlock plus aWeight times the outer product of aLeft and aRight
+ procedure AddOuter(var aBlock:TBlock;const aLeft,aRight:TTriple;const aWeight:TpvDouble);
+ var Row,Column:TpvInt32;
+ begin
+  for Row:=0 to 2 do begin
+   for Column:=0 to 2 do begin
+    aBlock[Row,Column]:=aBlock[Row,Column]+(aWeight*aLeft[Row]*aRight[Column]);
+   end;
+  end;
  end;
-
+ // aLeft times aRight
+ function Multiply(const aLeft,aRight:TBlock):TBlock;
+ var Row,Column:TpvInt32;
+ begin
+  for Row:=0 to 2 do begin
+   for Column:=0 to 2 do begin
+    result[Row,Column]:=(aLeft[Row,0]*aRight[0,Column])+(aLeft[Row,1]*aRight[1,Column])+(aLeft[Row,2]*aRight[2,Column]);
+   end;
+  end;
+ end;
+ // aBlock minus aLeft times aRight transposed
+ function SubtractTransposed(const aBlock,aLeft,aRight:TBlock):TBlock;
+ var Row,Column:TpvInt32;
+ begin
+  for Row:=0 to 2 do begin
+   for Column:=0 to 2 do begin
+    result[Row,Column]:=aBlock[Row,Column]-((aLeft[Row,0]*aRight[Column,0])+(aLeft[Row,1]*aRight[Column,1])+(aLeft[Row,2]*aRight[Column,2]));
+   end;
+  end;
+ end;
+ // aVector minus aBlock times aOther
+ function SubtractTransformed(const aVector:TTriple;const aBlock:TBlock;const aOther:TTriple):TTriple;
+ var Row:TpvInt32;
+ begin
+  for Row:=0 to 2 do begin
+   result[Row]:=aVector[Row]-((aBlock[Row,0]*aOther[0])+(aBlock[Row,1]*aOther[1])+(aBlock[Row,2]*aOther[2]));
+  end;
+ end;
+ function Determinant(const aBlock:TBlock):TpvDouble;
+ begin
+  result:=(aBlock[0,0]*((aBlock[1,1]*aBlock[2,2])-(aBlock[1,2]*aBlock[2,1])))-
+          (aBlock[0,1]*((aBlock[1,0]*aBlock[2,2])-(aBlock[1,2]*aBlock[2,0])))+
+          (aBlock[0,2]*((aBlock[1,0]*aBlock[2,1])-(aBlock[1,1]*aBlock[2,0])));
+ end;
+ // The inverse by the adjugate, of a block with a determinant of aDeterminant
+ function Inverse(const aBlock:TBlock;const aDeterminant:TpvDouble):TBlock;
+ var Factor:TpvDouble;
+ begin
+  Factor:=1.0/aDeterminant;
+  result[0,0]:=((aBlock[1,1]*aBlock[2,2])-(aBlock[1,2]*aBlock[2,1]))*Factor;
+  result[0,1]:=((aBlock[0,2]*aBlock[2,1])-(aBlock[0,1]*aBlock[2,2]))*Factor;
+  result[0,2]:=((aBlock[0,1]*aBlock[1,2])-(aBlock[0,2]*aBlock[1,1]))*Factor;
+  result[1,0]:=((aBlock[1,2]*aBlock[2,0])-(aBlock[1,0]*aBlock[2,2]))*Factor;
+  result[1,1]:=((aBlock[0,0]*aBlock[2,2])-(aBlock[0,2]*aBlock[2,0]))*Factor;
+  result[1,2]:=((aBlock[0,2]*aBlock[1,0])-(aBlock[0,0]*aBlock[1,2]))*Factor;
+  result[2,0]:=((aBlock[1,0]*aBlock[2,1])-(aBlock[1,1]*aBlock[2,0]))*Factor;
+  result[2,1]:=((aBlock[0,1]*aBlock[2,0])-(aBlock[0,0]*aBlock[2,1]))*Factor;
+  result[2,2]:=((aBlock[0,0]*aBlock[1,1])-(aBlock[0,1]*aBlock[1,0]))*Factor;
+ end;
+var GG,GS,GM,SS,SM,MM,ByMMG,ByMMS,ReducedGG,ReducedGS,ReducedSS,BySS,Complement:TBlock;
+    G,S,M,ReducedG,ReducedS,Right,Offset,Squares,Products:TTriple;
+    OffsetX,OffsetY,OffsetZ,Row:TpvInt32;
+    Origin,Delta:TpvVector3D;
+    Scale,Value,Difference,Weight,DeterminantValue:TpvDouble;
+begin
+ result:=TpvVector3D.Create(0.0,0.0,0.0);
+ FillChar(GG,SizeOf(TBlock),#0);
+ FillChar(GS,SizeOf(TBlock),#0);
+ FillChar(GM,SizeOf(TBlock),#0);
+ FillChar(SS,SizeOf(TBlock),#0);
+ FillChar(SM,SizeOf(TBlock),#0);
+ FillChar(MM,SizeOf(TBlock),#0);
+ FillChar(G,SizeOf(TTriple),#0);
+ FillChar(S,SizeOf(TTriple),#0);
+ FillChar(M,SizeOf(TTriple),#0);
+ Scale:=1.0/fLevelHeight;
+ Origin:=SamplePosition(aColumnX,aColumnY,aLevel);
+ Value:=GetValue(aColumnX,aColumnY,aLevel);
+ for OffsetZ:=-GradientLevels to GradientLevels do begin
+  for OffsetY:=-GradientColumns to GradientColumns do begin
+   for OffsetX:=-GradientColumns to GradientColumns do begin
+    if (OffsetX=0) and (OffsetY=0) and (OffsetZ=0) then begin
+     continue;
+    end;
+    Delta:=(SamplePosition(aColumnX+OffsetX,aColumnY+OffsetY,aLevel+OffsetZ)-Origin)*Scale;
+    Weight:=Delta.SquaredLength;
+    if Weight<GradientSamePlace then begin
+     // A neighbor at the place of the sample itself (an alias over a fold, the middle of a folded edge, the pole)
+     // tells nothing
+     continue;
+    end;
+    Weight:=1.0/sqr(Weight);
+    Difference:=GetValue(aColumnX+OffsetX,aColumnY+OffsetY,aLevel+OffsetZ)-Value;
+    Offset[0]:=Delta.x;
+    Offset[1]:=Delta.y;
+    Offset[2]:=Delta.z;
+    Squares[0]:=0.5*Delta.x*Delta.x;
+    Squares[1]:=0.5*Delta.y*Delta.y;
+    Squares[2]:=0.5*Delta.z*Delta.z;
+    Products[0]:=Delta.x*Delta.y;
+    Products[1]:=Delta.y*Delta.z;
+    Products[2]:=Delta.z*Delta.x;
+    AddOuter(GG,Offset,Offset,Weight);
+    AddOuter(GS,Offset,Squares,Weight);
+    AddOuter(GM,Offset,Products,Weight);
+    AddOuter(SS,Squares,Squares,Weight);
+    AddOuter(SM,Squares,Products,Weight);
+    AddOuter(MM,Products,Products,Weight);
+    for Row:=0 to 2 do begin
+     G[Row]:=G[Row]+(Weight*Offset[Row]*Difference);
+     S[Row]:=S[Row]+(Weight*Squares[Row]*Difference);
+     M[Row]:=M[Row]+(Weight*Products[Row]*Difference);
+    end;
+   end;
+  end;
+ end;
+ // The mixed products eliminated
+ DeterminantValue:=Determinant(MM);
+ if DeterminantValue<GradientDeterminantLimit then begin
+  exit;
+ end;
+ ByMMG:=Multiply(GM,Inverse(MM,DeterminantValue));
+ ByMMS:=Multiply(SM,Inverse(MM,DeterminantValue));
+ ReducedGG:=SubtractTransposed(GG,ByMMG,GM);
+ ReducedGS:=SubtractTransposed(GS,ByMMG,SM);
+ ReducedSS:=SubtractTransposed(SS,ByMMS,SM);
+ ReducedG:=SubtractTransformed(G,ByMMG,M);
+ ReducedS:=SubtractTransformed(S,ByMMS,M);
+ // The squares eliminated
+ DeterminantValue:=Determinant(ReducedSS);
+ if DeterminantValue<GradientDeterminantLimit then begin
+  exit;
+ end;
+ BySS:=Multiply(ReducedGS,Inverse(ReducedSS,DeterminantValue));
+ Complement:=SubtractTransposed(ReducedGG,BySS,ReducedGS);
+ Right:=SubtractTransformed(ReducedG,BySS,ReducedS);
+ // The gradient, back from the units of a level
+ DeterminantValue:=Determinant(Complement);
+ if DeterminantValue<GradientDeterminantLimit then begin
+  exit;
+ end;
+ Complement:=Inverse(Complement,DeterminantValue);
+ result:=TpvVector3D.Create((Complement[0,0]*Right[0])+(Complement[0,1]*Right[1])+(Complement[0,2]*Right[2]),
+                            (Complement[1,0]*Right[0])+(Complement[1,1]*Right[1])+(Complement[1,2]*Right[2]),
+                            (Complement[2,0]*Right[0])+(Complement[2,1]*Right[1])+(Complement[2,2]*Right[2]))*Scale;
 end;
 
 // The normals of a stored page from the gradient of the composed field, see GetGradient; the page counts as changed

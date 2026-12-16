@@ -78,9 +78,9 @@ bool voxelTrace(const in int cascadeIndex,
       bvec3 negativeDirection = lessThan(rayDirection, vec3(0.0));
       vec3 directionWeights = abs(rayDirection);
       ivec3 textureIndices = ivec3(negativeDirection.x ? 3 : 0, negativeDirection.y ? 4 : 1, negativeDirection.z ? 5 : 2) + ivec3(cascadeIndex * 6);
-      voxel = (texelFetch(uVoxelGridRadiance[textureIndices.x], position, mipMapLevel) * directionWeights.x) +
-              (texelFetch(uVoxelGridRadiance[textureIndices.y], position, mipMapLevel) * directionWeights.y) +
-              (texelFetch(uVoxelGridRadiance[textureIndices.z], position, mipMapLevel) * directionWeights.z);
+      voxel = (texelFetch(uVoxelGridRadiance[nonuniformEXT(textureIndices.x)], position, mipMapLevel) * directionWeights.x) +
+              (texelFetch(uVoxelGridRadiance[nonuniformEXT(textureIndices.y)], position, mipMapLevel) * directionWeights.y) +
+              (texelFetch(uVoxelGridRadiance[nonuniformEXT(textureIndices.z)], position, mipMapLevel) * directionWeights.z);
 
       if(length(voxel) > 0.0){
         intersection.dist = time;

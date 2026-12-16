@@ -40,12 +40,12 @@ void main(){
        all(lessThan(position, voxelGridData.cascadeAvoidAABBGridMax[cascadeIndex].xyz)))){
 
     vec4 colors[6] = vec4[6](
-      texelFetch(uVoxelGridVisualization[(cascadeIndex * 6) + 0], position, 0),
-      texelFetch(uVoxelGridVisualization[(cascadeIndex * 6) + 1], position, 0),
-      texelFetch(uVoxelGridVisualization[(cascadeIndex * 6) + 2], position, 0),
-      texelFetch(uVoxelGridVisualization[(cascadeIndex * 6) + 3], position, 0),
-      texelFetch(uVoxelGridVisualization[(cascadeIndex * 6) + 4], position, 0),
-      texelFetch(uVoxelGridVisualization[(cascadeIndex * 6) + 5], position, 0)
+      texelFetch(uVoxelGridVisualization[nonuniformEXT((cascadeIndex * 6) + 0)], position, 0),
+      texelFetch(uVoxelGridVisualization[nonuniformEXT((cascadeIndex * 6) + 1)], position, 0),
+      texelFetch(uVoxelGridVisualization[nonuniformEXT((cascadeIndex * 6) + 2)], position, 0),
+      texelFetch(uVoxelGridVisualization[nonuniformEXT((cascadeIndex * 6) + 3)], position, 0),
+      texelFetch(uVoxelGridVisualization[nonuniformEXT((cascadeIndex * 6) + 4)], position, 0),
+      texelFetch(uVoxelGridVisualization[nonuniformEXT((cascadeIndex * 6) + 5)], position, 0)
     );
 
     mat4 viewProjectionMatrix = inViewProjectionMatrix[0];

@@ -25,29 +25,9 @@ vec3 volumeDecodeNormal(const in uint value){
   return normalize(normal);
 }
 
-// The planet-local gradient of the field at a sample (GetGradient): the differences along the three grid directions
-// solved against the planet-local distances to the neighbors; its six neighbors in one loop
+// The planet-local gradient of the field at a sample (GetGradient, volumeGradient)
 vec3 meshSampleGradient(const in ivec3 sampleCoordinate){
-  vec3 positions[6];
-  float values[6];
-  ivec3 cachedPage = ivec3(-1);
-  uint cachedEntry = 0u;
-  for(int neighbor = 0; neighbor < 6; neighbor++){
-    ivec3 offset = ivec3(0);
-    offset[neighbor >> 1] = ((neighbor & 1) == 0) ? 1 : -1;
-    positions[neighbor] = volumeSamplePosition(sampleCoordinate + offset);
-    values[neighbor] = volumeGetValueCached(VOLUME_FINE_HEIGHT_MAP, sampleCoordinate + offset, cachedPage, cachedEntry);
-  }
-  vec3 axisX = positions[0] - positions[1];
-  vec3 axisY = positions[2] - positions[3];
-  vec3 axisZ = positions[4] - positions[5];
-  vec3 cross12 = cross(axisY, axisZ);
-  vec3 cross20 = cross(axisZ, axisX);
-  vec3 cross01 = cross(axisX, axisY);
-  float determinant = dot(axisX, cross12);
-  return (abs(determinant) < 1e-30) ?
-           vec3(0.0) :
-           (((cross12 * (values[0] - values[1])) + (cross20 * (values[2] - values[3])) + (cross01 * (values[4] - values[5]))) / determinant);
+  return volumeGradient(VOLUME_FINE_HEIGHT_MAP, sampleCoordinate);
 }
 
 // The normal at a fine sample (SampleNormal): the stored one of its page, else the direction of the gradient of the

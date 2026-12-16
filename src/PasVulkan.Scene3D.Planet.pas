@@ -2011,6 +2011,12 @@ type TpvScene3DPlanets=class;
               // same work buffer), and the most chunks of one batch
               const MeshBlocksPerChunk=32;
                     MaximumMeshChunks=8;
+              // The most bytes of the work buffer of the cell pass, and so the most blocks of one chunk in it: a batch
+              // with more blocks is meshed in chunks one after the other in the same work buffer, whatever way the
+              // meshing goes, so that the buffer stays within the limits of an allocation and of the memory of the
+              // device (a batch of all blocks of a large volume would otherwise ask for tens of gigabytes)
+              const MaximumCellBlocksBytes=256*1024*1024;
+                    MaximumCellChunkBlocks=MaximumCellBlocksBytes div CellBlockBytes;
               // The meshlets of the volume in a pool of meshlets of a fixed size (MESH_MESHLET_* of
               // planet_volume_meshlet.glsl): their words (a header of 16 words: block key, counts, next, count of border
               // vertices, bounds and sphere; 128 vertices of 4 words, 128 sources, 256 triangles as three indices of 16
@@ -2427,6 +2433,18 @@ type TpvScene3DPlanets=class;
               fGPUTimingTotal:TpvDouble;
               fGPUTimingMaximum:TpvDouble;
               fGPUTimingSections:TGPUTimingSections;
+              // GPU time of the stroke passes, see GPUTimingEnabled: a timer query around the passes of the strokes (pages,
+              // columns, wall cells, undo) and one around the normals of the changed pages, read after the batch, with the
+              // pages whose normals were made
+              fStrokeTimerQuery:TpvTimerQuery;
+              fStrokeTimerQueryStarted:Boolean;
+              fStrokeTimerQueryNormalsPages:TpvSizeInt;
+              fGPUTimingStrokeBatches:TpvInt64;
+              fGPUTimingNormalsPages:TpvInt64;
+              fGPUTimingStrokes:TpvDouble;
+              fGPUTimingStrokesMaximum:TpvDouble;
+              fGPUTimingNormals:TpvDouble;
+              fGPUTimingNormalsMaximum:TpvDouble;
               // The blocks of the meshing grid to work on in the batch (sorted and each once when staged), and the cell
               // pass with its work buffer
               fMeshBlockKeys:TReadbackKeys;
@@ -2526,6 +2544,7 @@ type TpvScene3DPlanets=class;
               procedure RecordRelease(const aCommandBuffer:TpvVulkanCommandBuffer);
               procedure RecordSnapshot(const aCommandBuffer:TpvVulkanCommandBuffer);
               function GrowDeviceBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String):Boolean;
+              function CellChunkBlocks:TpvSizeInt;
               function CreateDeviceBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;
                                           const aUsage:TVkBufferUsageFlags=0):TpvVulkanBuffer;
               function CreateHostBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -2588,6 +2607,8 @@ type TpvScene3DPlanets=class;
               // GPUTimingEnabled
               procedure GetGPUTiming(out aBatches,aSquares:TpvInt64;out aTotal,aMaximum:TpvDouble;
                                      out aSections:TGPUTimingSections;const aReset:Boolean);
+              procedure GetStrokeGPUTiming(out aBatches,aNormalsPages:TpvInt64;out aStrokes,aStrokesMaximum,aNormals,aNormalsMaximum:TpvDouble;
+                                           const aReset:Boolean);
               property CountBatchStrokes:TpvSizeInt read fCountBatchStrokes;
               // Whether the GPU time of the square pass is measured (off unless asked for)
               property GPUTimingEnabled:Boolean read fGPUTimingEnabled write fGPUTimingEnabled;
@@ -6419,6 +6440,9 @@ type TpvScene3DPlanets=class;
                                    out aTotal,aMaximum,aClears,aPhase0,aPhase1:TpvDouble;
                                    out aCellPasses:TVolumeTimes;
                                    const aReset:Boolean):Boolean;
+       function GetVolumeStrokeGPUTiming(out aBatches,aNormalsPages:TpvInt64;
+                                         out aStrokes,aStrokesMaximum,aNormals,aNormalsMaximum:TpvDouble;
+                                         const aReset:Boolean):Boolean;
        // The share in [0, 1] of the circle around aNormal (radius as chord length on the unit sphere) which any of
        // the layers of aMaskBits covers, sampled on a grid of up to aSamplesPerAxis x aSamplesPerAxis points.
        function GetMaskMapCoverage(const aNormal:TpvVector3;const aRadius:TpvFloat;const aMaskBits:TpvUInt32;const aSamplesPerAxis:TpvSizeInt=9):TpvFloat;
@@ -21197,6 +21221,15 @@ begin
  fSquareTimerQuery:=nil;
  fSquareTimerQueryStarted:=false;
  fSquareTimerQuerySquares:=0;
+ fStrokeTimerQuery:=nil;
+ fStrokeTimerQueryStarted:=false;
+ fStrokeTimerQueryNormalsPages:=0;
+ fGPUTimingStrokeBatches:=0;
+ fGPUTimingNormalsPages:=0;
+ fGPUTimingStrokes:=0.0;
+ fGPUTimingStrokesMaximum:=0.0;
+ fGPUTimingNormals:=0.0;
+ fGPUTimingNormalsMaximum:=0.0;
  fGPUTimingEnabled:=false;
  fGPUTimingBatches:=0;
  fGPUTimingSquares:=0;
@@ -21312,6 +21345,7 @@ begin
  fBlockTableBuffers:=nil;
  FreeAndNil(fBlockDirectoryBuffer);
  FreeAndNil(fSquareTimerQuery);
+ FreeAndNil(fStrokeTimerQuery);
  FreeAndNil(fSquarePipeline);
  FreeAndNil(fSquareShaderStage);
  FreeAndNil(fSquareShaderModule);
@@ -21371,7 +21405,15 @@ end;
 // A device local storage buffer with a device address
 function TpvScene3DPlanet.TVolumeUpdate.CreateDeviceBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;
                                                           const aUsage:TVkBufferUsageFlags):TpvVulkanBuffer;
+var Limit:TVkDeviceSize;
 begin
+ // Never larger than one allocation of the device may be: a buffer beyond that would go to the memory of the host
+ // where the driver allows it at all, and could take all of it
+ Limit:=fVulkanDevice.PhysicalDevice.Vulkan11Properties.maxMemoryAllocationSize;
+ if (Limit>0) and (aSize>Limit) then begin
+  raise EpvVulkanException.Create('Volume buffer '+aName+' of '+IntToStr(aSize)+' bytes beyond the largest allocation of the device ('+
+                                  IntToStr(Limit)+' bytes)');
+ end;
  result:=TpvVulkanBuffer.Create(fVulkanDevice,
                                 aSize,
                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
@@ -22257,15 +22299,10 @@ begin
   AddCornersOfColumns(BlockX*Columns,BlockY*Columns,Columns);
  end;
  fMeshBlockListOffset:=Stage(fMeshBlockKeys[0],fCountMeshBlockKeys*SizeOf(TpvUInt32));
- if (fMeshChunkBlocks>0) and (fMeshChunkBlocks<fCountMeshBlockKeys) then begin
-  GrowDeviceBuffer(fCellBlocksBuffer,
-                   TVkDeviceSize(fMeshChunkBlocks)*TVkDeviceSize(CellBlockBytes),
-                   'TpvScene3DPlanet.TVolumeUpdate.fCellBlocksBuffer');
- end else begin
-  GrowDeviceBuffer(fCellBlocksBuffer,
-                   TVkDeviceSize(fCountMeshBlockKeys)*TVkDeviceSize(CellBlockBytes),
-                   'TpvScene3DPlanet.TVolumeUpdate.fCellBlocksBuffer');
- end;
+ // The work buffer for one chunk of the cell pass (see CellChunkBlocks)
+ GrowDeviceBuffer(fCellBlocksBuffer,
+                  TVkDeviceSize(CellChunkBlocks)*TVkDeviceSize(CellBlockBytes),
+                  'TpvScene3DPlanet.TVolumeUpdate.fCellBlocksBuffer');
 end;
 
 // Records the cell pass over the listed blocks, after the square pass, with the barrier what comes after it needs
@@ -22371,11 +22408,7 @@ begin
  // The blocks in chunks one after the other in the same work buffer, and per chunk the passes, one workgroup per
  // block each, within the limit of a dispatch (the shader strides over the rest), each finished before the next, each
  // measured where asked for
- if (fMeshChunkBlocks>0) and (fMeshChunkBlocks<fCountMeshBlockKeys) then begin
-  ChunkBlocks:=fMeshChunkBlocks;
- end else begin
-  ChunkBlocks:=fCountMeshBlockKeys;
- end;
+ ChunkBlocks:=CellChunkBlocks;
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
@@ -22875,6 +22908,7 @@ var PushConstants:TSquaresPushConstants;
     Phase:TpvUInt32;
     Cleared:Boolean;
     CountWorkGroups:TpvInt64;
+    CountQueries:TpvSizeInt;
 begin
  if fCountSquareKeys=0 then begin
   exit;
@@ -22885,8 +22919,14 @@ begin
  // The GPU time, where asked for, in its sections
  fSquareTimerQueryStarted:=false;
  if fGPUTimingEnabled then begin
+  // A query per section and per pass of every chunk of the cell pass (see CellChunkBlocks)
+  CountQueries:=FirstCellTimingSection+
+                (CountCellPasses*Max(MaximumMeshChunks,(fCountMeshBlockKeys+(CellChunkBlocks-1)) div CellChunkBlocks));
+  if assigned(fSquareTimerQuery) and (fSquareTimerQuery.Count<CountQueries) then begin
+   FreeAndNil(fSquareTimerQuery);
+  end;
   if not assigned(fSquareTimerQuery) then begin
-   fSquareTimerQuery:=TpvTimerQuery.Create(fVulkanDevice,FirstCellTimingSection+(CountCellPasses*MaximumMeshChunks));
+   fSquareTimerQuery:=TpvTimerQuery.Create(fVulkanDevice,CountQueries);
   end;
   fSquareTimerQuery.Reset;
   if fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeSquaresClears')>=0 then begin
@@ -22979,6 +23019,28 @@ begin
   for Section:=0 to CountGPUTimingSections-1 do begin
    fGPUTimingSections[Section]:=0.0;
   end;
+ end;
+end;
+
+// The measured batches of the stroke passes since the last call with aReset: the batches, the pages whose normals were
+// made, and the seconds of the passes of the strokes and of the normals, in all and the most in one batch
+procedure TpvScene3DPlanet.TVolumeUpdate.GetStrokeGPUTiming(out aBatches,aNormalsPages:TpvInt64;
+                                                            out aStrokes,aStrokesMaximum,aNormals,aNormalsMaximum:TpvDouble;
+                                                            const aReset:Boolean);
+begin
+ aBatches:=fGPUTimingStrokeBatches;
+ aNormalsPages:=fGPUTimingNormalsPages;
+ aStrokes:=fGPUTimingStrokes;
+ aStrokesMaximum:=fGPUTimingStrokesMaximum;
+ aNormals:=fGPUTimingNormals;
+ aNormalsMaximum:=fGPUTimingNormalsMaximum;
+ if aReset then begin
+  fGPUTimingStrokeBatches:=0;
+  fGPUTimingNormalsPages:=0;
+  fGPUTimingStrokes:=0.0;
+  fGPUTimingStrokesMaximum:=0.0;
+  fGPUTimingNormals:=0.0;
+  fGPUTimingNormalsMaximum:=0.0;
  end;
 end;
 
@@ -23480,6 +23542,18 @@ begin
                                                                     0);
  end;
 
+end;
+
+// The blocks of one chunk of the cell pass for the listed blocks: those asked for (MeshChunkBlocks, the meshing in the
+// frames) or all, never more than the work buffer holds within its limit (MaximumCellChunkBlocks), at least one
+function TpvScene3DPlanet.TVolumeUpdate.CellChunkBlocks:TpvSizeInt;
+begin
+ if fMeshChunkBlocks>0 then begin
+  result:=Min(fMeshChunkBlocks,MaximumCellChunkBlocks);
+ end else begin
+  result:=MaximumCellChunkBlocks;
+ end;
+ result:=Max(1,Min(result,fCountMeshBlockKeys));
 end;
 
 // Makes a device buffer at least aSize large, keeping it where it is large enough; true where it was made anew
@@ -23989,6 +24063,19 @@ begin
  aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
                                       0,1,@fStrokeDescriptorSet.Handle,0,nil);
 
+ // The GPU time of the strokes and of the normals, where asked for
+ fStrokeTimerQueryStarted:=false;
+ if fGPUTimingEnabled then begin
+  if not assigned(fStrokeTimerQuery) then begin
+   fStrokeTimerQuery:=TpvTimerQuery.Create(fVulkanDevice,2);
+  end;
+  fStrokeTimerQuery.Reset;
+  if fStrokeTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeStrokes')>=0 then begin
+   fStrokeTimerQueryStarted:=true;
+   fStrokeTimerQueryNormalsPages:=fCountNormalsPages;
+  end;
+ end;
+
  // The strokes in order
  JournalPage:=0;
  for Index:=0 to fCountBatchStrokes-1 do begin
@@ -24124,6 +24211,11 @@ begin
   ComputeBarrier;
  end;
 
+ if fStrokeTimerQueryStarted then begin
+  fStrokeTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
+  fStrokeTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeNormals');
+ end;
+
  // The normals of the changed pages and their neighbors
  if fCountNormalsPages>0 then begin
   ListPushConstants.Info:=fInfoBuffer.DeviceAddress;
@@ -24137,6 +24229,10 @@ begin
                                   0,SizeOf(TListPushConstants),@ListPushConstants);
   aCommandBuffer.CmdDispatch(fCountNormalsPages,1,1);
   ComputeBarrier;
+ end;
+
+ if fStrokeTimerQueryStarted then begin
+  fStrokeTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
  end;
 
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
@@ -24182,6 +24278,26 @@ begin
    fGPUTimingTotal:=fGPUTimingTotal+Duration;
    if fGPUTimingMaximum<Duration then begin
     fGPUTimingMaximum:=Duration;
+   end;
+  end;
+ end;
+
+ // The GPU time of the strokes and of the normals of the batch, where measured
+ if fStrokeTimerQueryStarted then begin
+  fStrokeTimerQueryStarted:=false;
+  if fStrokeTimerQuery.Update and (fStrokeTimerQuery.Results.Count>=2) and
+     fStrokeTimerQuery.Results[0].Valid and fStrokeTimerQuery.Results[1].Valid then begin
+   inc(fGPUTimingStrokeBatches);
+   inc(fGPUTimingNormalsPages,fStrokeTimerQueryNormalsPages);
+   Duration:=fStrokeTimerQuery.Results[0].Duration;
+   fGPUTimingStrokes:=fGPUTimingStrokes+Duration;
+   if fGPUTimingStrokesMaximum<Duration then begin
+    fGPUTimingStrokesMaximum:=Duration;
+   end;
+   Duration:=fStrokeTimerQuery.Results[1].Duration;
+   fGPUTimingNormals:=fGPUTimingNormals+Duration;
+   if fGPUTimingNormalsMaximum<Duration then begin
+    fGPUTimingNormalsMaximum:=Duration;
    end;
   end;
  end;
@@ -55002,7 +55118,9 @@ begin
  end;
 end;
 
-// Runs the cell pass over blocks in a batch of its own and reads their cell tables back, waiting for them
+// Runs the cell pass over blocks in a batch of its own and reads their cell tables back, waiting for them; at most as
+// many blocks as one chunk of the cell pass holds (TVolumeUpdate.MaximumCellChunkBlocks), whose work buffer then holds
+// the tables of all of them, false for more
 function TpvScene3DPlanet.DownloadVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aCellBlocks:TVolumeWords):Boolean;
 var HostBuffer:TpvVulkanBuffer;
     Size:TVkDeviceSize;
@@ -55011,7 +55129,8 @@ var HostBuffer:TpvVulkanBuffer;
 begin
  aCellBlocks:=nil;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) then begin
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) or
+    (length(aBlockKeys)>TVolumeUpdate.MaximumCellChunkBlocks) then begin
   exit;
  end;
  fVolumeLock.Acquire;
@@ -55856,6 +55975,30 @@ end;
 procedure TpvScene3DPlanet.GetVolumeMirrorStatistics(out aStatistics:TVolumeRender.TMirrorStatistics;const aReset:Boolean);
 begin
  fVolumeRender.GetMirrorStatistics(aStatistics,aReset);
+end;
+
+// The GPU time of the stroke passes of the volume since the last call with aReset (see TVolumeUpdate.GetStrokeGPUTiming),
+// false without the volume on the GPU
+function TpvScene3DPlanet.GetVolumeStrokeGPUTiming(out aBatches,aNormalsPages:TpvInt64;
+                                                   out aStrokes,aStrokesMaximum,aNormals,aNormalsMaximum:TpvDouble;
+                                                   const aReset:Boolean):Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate);
+  if result then begin
+   fVolumeUpdate.GetStrokeGPUTiming(aBatches,aNormalsPages,aStrokes,aStrokesMaximum,aNormals,aNormalsMaximum,aReset);
+  end else begin
+   aBatches:=0;
+   aNormalsPages:=0;
+   aStrokes:=0.0;
+   aStrokesMaximum:=0.0;
+   aNormals:=0.0;
+   aNormalsMaximum:=0.0;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // The measured batches of the meshing passes

@@ -616,16 +616,16 @@ void globalIlluminationVolumeLookUp(out vec3 pSphericalHarmonics[9], const vec3 
         #error "GI_COMPRESSION must be 0, 1 or 2"
 #endif   
         vec3 lVolume3DPosition = globalIlluminationVolumeGet3DTexturePosition(lWorldSpacePosition, lCurrentCascadeIndex);
-        lTSH0 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 0], lVolume3DPosition, 0.0) * lWeight;
-        lTSH1 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 1], lVolume3DPosition, 0.0) * lWeight;
-        lTSH2 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 2], lVolume3DPosition, 0.0) * lWeight;
+        lTSH0 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 0)], lVolume3DPosition, 0.0) * lWeight;
+        lTSH1 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 1)], lVolume3DPosition, 0.0) * lWeight;
+        lTSH2 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 2)], lVolume3DPosition, 0.0) * lWeight;
 #if GI_COMPRESSION < 2
-        lTSH3 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 3], lVolume3DPosition, 0.0) * lWeight;
-        lTSH4 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 4], lVolume3DPosition, 0.0) * lWeight;
+        lTSH3 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 3)], lVolume3DPosition, 0.0) * lWeight;
+        lTSH4 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 4)], lVolume3DPosition, 0.0) * lWeight;
 #endif
 #if GI_COMPRESSION < 1
-        lTSH5 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 5], lVolume3DPosition, 0.0) * lWeight;
-        lTSH6 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 6], lVolume3DPosition, 0.0) * lWeight;
+        lTSH5 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 5)], lVolume3DPosition, 0.0) * lWeight;
+        lTSH6 += textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 6)], lVolume3DPosition, 0.0) * lWeight;
 #endif
         if(lCurrent < 1e-6){
           break;
@@ -643,16 +643,16 @@ void globalIlluminationVolumeLookUp(out vec3 pSphericalHarmonics[9], const vec3 
     #error "GI_COMPRESSION must be 0, 1 or 2"
 #endif   
     vec3 lVolume3DPosition = globalIlluminationVolumeGet3DTexturePosition(lWorldSpacePosition, lCascadeIndex);
-    vec4 lTSH0 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 0], lVolume3DPosition, 0.0);
-    vec4 lTSH1 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 1], lVolume3DPosition, 0.0);
-    vec4 lTSH2 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 2], lVolume3DPosition, 0.0);
+    vec4 lTSH0 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 0)], lVolume3DPosition, 0.0);
+    vec4 lTSH1 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 1)], lVolume3DPosition, 0.0);
+    vec4 lTSH2 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 2)], lVolume3DPosition, 0.0);
 #if GI_COMPRESSION < 2
-    vec4 lTSH3 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 3], lVolume3DPosition, 0.0);
-    vec4 lTSH4 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 4], lVolume3DPosition, 0.0);
+    vec4 lTSH3 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 3)], lVolume3DPosition, 0.0);
+    vec4 lTSH4 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 4)], lVolume3DPosition, 0.0);
 #endif
 #if GI_COMPRESSION < 1
-    vec4 lTSH5 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 5], lVolume3DPosition, 0.0);
-    vec4 lTSH6 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 6], lVolume3DPosition, 0.0);
+    vec4 lTSH5 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 5)], lVolume3DPosition, 0.0);
+    vec4 lTSH6 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 6)], lVolume3DPosition, 0.0);
 #endif
     if((lCascadeIndex + 1) < GI_CASCADES){
       vec3 lAABBFadeDistances = smoothstep(globalIlluminationVolumeAABBFadeStart[lCascadeIndex].xyz, globalIlluminationVolumeAABBFadeEnd[lCascadeIndex].xyz, abs(pWorldPosition.xyz - globalIlluminationVolumeAABBCenter[lCascadeIndex].xyz));
@@ -668,16 +668,16 @@ void globalIlluminationVolumeLookUp(out vec3 pSphericalHarmonics[9], const vec3 
 #else
         #error "GI_COMPRESSION must be 0, 1 or 2"
 #endif   
-        lTSH0 = mix(lTSH0, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 0], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTSH1 = mix(lTSH1, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 1], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTSH2 = mix(lTSH2, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 2], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTSH0 = mix(lTSH0, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 0)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTSH1 = mix(lTSH1, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 1)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTSH2 = mix(lTSH2, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 2)], lVolume3DPosition, 0.0), lAABBFadeFactor);
 #if GI_COMPRESSION < 2
-        lTSH3 = mix(lTSH3, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 3], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTSH4 = mix(lTSH4, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 4], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTSH3 = mix(lTSH3, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 3)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTSH4 = mix(lTSH4, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 4)], lVolume3DPosition, 0.0), lAABBFadeFactor);
 #endif
 #if GI_COMPRESSION < 1
-        lTSH5 = mix(lTSH5, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 5], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTSH6 = mix(lTSH6, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 6], lVolume3DPosition, 0.0), lAABBFadeFactor);        
+        lTSH5 = mix(lTSH5, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 5)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTSH6 = mix(lTSH6, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 6)], lVolume3DPosition, 0.0), lAABBFadeFactor);        
 #endif
       }   
     }
@@ -719,16 +719,16 @@ void globalIlluminationVolumeLookUp(out vec3 pSphericalHarmonics[9], const vec3 
       vec3 lSampleDirection = (pNormal * lD[lIndex].x) + (lTangent * lD[lIndex].y) + (lBitangent * lD[lIndex].z);
       vec3 lSampleOffset = (lSampleDirection + (pNormal * 0.5)) * uGlobalIlluminationVolumeSizeInvVector;
       vec3 lVolume3DPosition = globalIlluminationVolumeGet3DTexturePosition(lWorldSpacePosition + lSampleOffset, lCascadeIndex);
-      vec4 lTTSH0 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 0], lVolume3DPosition, 0.0);
-      vec4 lTTSH1 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 1], lVolume3DPosition, 0.0);
-      vec4 lTTSH2 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 2], lVolume3DPosition, 0.0);
+      vec4 lTTSH0 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 0)], lVolume3DPosition, 0.0);
+      vec4 lTTSH1 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 1)], lVolume3DPosition, 0.0);
+      vec4 lTTSH2 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 2)], lVolume3DPosition, 0.0);
 #if GI_COMPRESSION < 2
-      vec4 lTTSH3 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 3], lVolume3DPosition, 0.0);
-      vec4 lTTSH4 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 4], lVolume3DPosition, 0.0);
+      vec4 lTTSH3 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 3)], lVolume3DPosition, 0.0);
+      vec4 lTTSH4 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 4)], lVolume3DPosition, 0.0);
 #endif
 #if GI_COMPRESSION < 1
-      vec4 lTTSH5 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 5], lVolume3DPosition, 0.0);
-      vec4 lTTSH6 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 6], lVolume3DPosition, 0.0);
+      vec4 lTTSH5 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 5)], lVolume3DPosition, 0.0);
+      vec4 lTTSH6 = textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 6)], lVolume3DPosition, 0.0);
 #endif
       if(lAABBFadeFactor > 1e-4){
 #if GI_COMPRESSION == 0
@@ -741,16 +741,16 @@ void globalIlluminationVolumeLookUp(out vec3 pSphericalHarmonics[9], const vec3 
         #error "GI_COMPRESSION must be 0, 1 or 2"
 #endif   
         lVolume3DPosition = globalIlluminationVolumeGet3DTexturePosition(lWorldSpacePosition + lSampleOffset, lCascadeIndex + 1);
-        lTTSH0 = mix(lTTSH0, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 0], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTTSH1 = mix(lTTSH1, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 1], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTTSH2 = mix(lTTSH2, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 2], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTTSH0 = mix(lTTSH0, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 0)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTTSH1 = mix(lTTSH1, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 1)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTTSH2 = mix(lTTSH2, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 2)], lVolume3DPosition, 0.0), lAABBFadeFactor);
 #if GI_COMPRESSION < 2
-        lTTSH3 = mix(lTTSH3, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 3], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTTSH4 = mix(lTTSH4, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 4], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTTSH3 = mix(lTTSH3, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 3)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTTSH4 = mix(lTTSH4, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 4)], lVolume3DPosition, 0.0), lAABBFadeFactor);
 #endif
 #if GI_COMPRESSION < 1
-        lTTSH5 = mix(lTTSH5, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 5], lVolume3DPosition, 0.0), lAABBFadeFactor);
-        lTTSH6 = mix(lTTSH6, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[lTexIndexOffset + 6], lVolume3DPosition, 0.0), lAABBFadeFactor);        
+        lTTSH5 = mix(lTTSH5, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 5)], lVolume3DPosition, 0.0), lAABBFadeFactor);
+        lTTSH6 = mix(lTTSH6, textureLod(uTexGlobalIlluminationCascadedRadianceHintsSHVolumes[nonuniformEXT(lTexIndexOffset + 6)], lVolume3DPosition, 0.0), lAABBFadeFactor);        
 #endif
       }
       lTSH0 += lTTSH0 * 0.25;               

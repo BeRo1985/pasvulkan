@@ -137,6 +137,10 @@ vec3 workNormal; // Surface normal used by shadows.glsl for ray offsets – must
 
 #include "octahedral.glsl"
 #include "octahedralmap.glsl"
+
+// How far in meters a point may lie under the surface of the height map and still be in the water on it: the ground
+// as drawn follows the height map up to its interpolation, a hole or a cave of the volume lies well under it
+#define PLANET_WATER_CAUSTICS_UNDER_GROUND 0.25
 #include "planet_textures.glsl"
 #include "planet_water.glsl"
 #include "planet_caustics.glsl"
@@ -226,6 +230,12 @@ void main(){
 #endif
   if(waterHeight <= groundHeight){
     discard; // not underwater at this pixel
+  }
+  // The water lies on the surface of the height map: a point well under that surface (in a hole or a cave the volume
+  // of the planet dug, which only the volume shows) is not in that water, even where a column of water stands on the
+  // surface above it
+  if(groundHeight < (getTerrainRadius(octPlanetUnsignedEncode(sphereNormal)) - PLANET_WATER_CAUSTICS_UNDER_GROUND)){
+    discard;
   }
   float waterDepth = waterHeight - groundHeight;
 

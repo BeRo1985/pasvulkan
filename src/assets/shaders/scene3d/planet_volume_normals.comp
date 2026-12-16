@@ -38,6 +38,17 @@ layout(push_constant) uniform PushConstants {
   uint unused2;
 } pushConstants;
 
+// The samples of the page and of the margin around it the fit of the gradient reaches (VOLUME_GRADIENT_COLUMNS to the
+// sides, VOLUME_GRADIENT_LEVELS above and below), loaded once by the work group: their values, and their places as the
+// direction of each column and the radius of each level (volumeSamplePosition), so that each sample fits its gradient
+// from these instead of composing the values of its neighbors again
+#define HALO_SIDE (VOLUME_PAGE_SIZE + (2 * VOLUME_GRADIENT_COLUMNS))
+#define HALO_LEVELS (VOLUME_PAGE_SIZE + (2 * VOLUME_GRADIENT_LEVELS))
+#define HALO_SAMPLES (HALO_SIDE * HALO_SIDE * HALO_LEVELS)
+shared float haloValues[HALO_SAMPLES];
+shared vec3 haloDirections[HALO_SIDE * HALO_SIDE];
+shared float haloRadii[HALO_LEVELS];
+
 void main(){
   volume = VolumeInfo(pushConstants.info);
   uint listIndex = gl_WorkGroupID.x;
@@ -47,12 +58,48 @@ void main(){
   uvec4 item = VolumePageList(pushConstants.pageList).items[listIndex << 1u];
   VolumePage page = VolumePage(volumePageAddress(item.x));
   ivec3 pageCoordinate = ivec3(int(item.y & 0xfffu), int((item.y >> 12u) & 0xfffu), int(item.y >> 24u));
+  ivec3 haloBase = (pageCoordinate << ivec3(VOLUME_PAGE_SHIFT)) - ivec3(VOLUME_GRADIENT_COLUMNS, VOLUME_GRADIENT_COLUMNS, VOLUME_GRADIENT_LEVELS);
   uint invocation = gl_LocalInvocationID.x;
+
+  // The margin and the page into the shared memory, the values with the entry of the page of the last one kept
+  {
+    ivec3 cachedPage = ivec3(-1);
+    uint cachedEntry = 0u;
+    for(uint index = invocation; index < uint(HALO_SAMPLES); index += gl_WorkGroupSize.x){
+      ivec3 halo = ivec3(int(index % uint(HALO_SIDE)), int((index / uint(HALO_SIDE)) % uint(HALO_SIDE)), int(index / uint(HALO_SIDE * HALO_SIDE)));
+      haloValues[index] = volumeGetValueCached(uTextureHeightMap, haloBase + halo, cachedPage, cachedEntry);
+    }
+    for(uint index = invocation; index < uint(HALO_SIDE * HALO_SIDE); index += gl_WorkGroupSize.x){
+      haloDirections[index] = volumeColumnDirection(haloBase.xy + ivec2(int(index % uint(HALO_SIDE)), int(index / uint(HALO_SIDE))));
+    }
+    if(invocation < uint(HALO_LEVELS)){
+      haloRadii[invocation] = volumeLevelRadius(haloBase.z + int(invocation));
+    }
+  }
+  barrier();
+
+  // The two samples of one normals word, each fitted from the shared memory as volumeGradient fits it
+  float scale = 1.0 / volume.levelHeight;
   uint normals[2];
   for(int pairIndex = 0; pairIndex < 2; pairIndex++){
     int sampleIndex = int(invocation << 1u) + pairIndex;
     ivec3 local = ivec3(sampleIndex & VOLUME_PAGE_MASK, (sampleIndex >> VOLUME_PAGE_SHIFT) & VOLUME_PAGE_MASK, sampleIndex >> (VOLUME_PAGE_SHIFT * 2));
-    normals[pairIndex] = volumeEncodeNormal(volumeGradient(uTextureHeightMap, (pageCoordinate << ivec3(VOLUME_PAGE_SHIFT)) + local));
+    ivec3 center = local + ivec3(VOLUME_GRADIENT_COLUMNS, VOLUME_GRADIENT_COLUMNS, VOLUME_GRADIENT_LEVELS);
+    vec3 origin = haloDirections[(center.y * HALO_SIDE) + center.x] * haloRadii[center.z];
+    float value = haloValues[(((center.z * HALO_SIDE) + center.y) * HALO_SIDE) + center.x];
+    volumeGradientClear();
+    for(int offsetZ = -VOLUME_GRADIENT_LEVELS; offsetZ <= VOLUME_GRADIENT_LEVELS; offsetZ++){
+      for(int offsetY = -VOLUME_GRADIENT_COLUMNS; offsetY <= VOLUME_GRADIENT_COLUMNS; offsetY++){
+        for(int offsetX = -VOLUME_GRADIENT_COLUMNS; offsetX <= VOLUME_GRADIENT_COLUMNS; offsetX++){
+          if((offsetX != 0) || (offsetY != 0) || (offsetZ != 0)){
+            ivec3 neighbor = center + ivec3(offsetX, offsetY, offsetZ);
+            volumeGradientAdd(((haloDirections[(neighbor.y * HALO_SIDE) + neighbor.x] * haloRadii[neighbor.z]) - origin) * scale,
+                              haloValues[(((neighbor.z * HALO_SIDE) + neighbor.y) * HALO_SIDE) + neighbor.x] - value);
+          }
+        }
+      }
+    }
+    normals[pairIndex] = volumeEncodeNormal(volumeGradientSolve(scale));
   }
   page.words[VOLUME_PAGE_NORMALS + invocation] = normals[0] | (normals[1] << 16u);
 }

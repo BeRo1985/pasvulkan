@@ -300,20 +300,110 @@ float volumeGetValue(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 s
   return volumeGetValueCached(heightMap, sampleCoordinate, cachedPage, cachedEntry);
 }
 
-// The planet-local gradient of the composed field at a sample, from the differences along the three grid directions
-// solved against the planet-local distances to the neighbors; it points into the air
+// The fit of the gradient of the composed field at a sample (GetGradient): the field around the sample fitted by least
+// squares as its value plus the gradient and the second derivatives, over the neighbors within two columns and one
+// level at their true places, each weighted by the inverse fourth power of its distance, in units of the height of a
+// level. The neighbors within so many columns and levels, and the smallest determinant of the blocks the system is
+// solved through (see volumeGradientSolve), below which the neighbors do not determine the gradient.
+#define VOLUME_GRADIENT_COLUMNS 2
+#define VOLUME_GRADIENT_LEVELS 1
+#define VOLUME_GRADIENT_DETERMINANT_LIMIT 1e-12
+// The squared distance in units of a level under which a neighbor counts as at the place of the sample itself (its
+// aliases over a fold come out some micrometers apart in single precision, see GradientSamePlace)
+#define VOLUME_GRADIENT_SAME_PLACE 0.01
+
+// The system of the fit (the normal equations) in blocks of three unknowns each: the gradient (G), the halved squares
+// of the offset (S: xx, yy, zz) and its mixed products (M: xy, yz, zx), the symmetric matrix by its blocks GG, GS, GM,
+// SS, SM, MM, and the right side by G, S, M. One of the invocation in registers, without arrays and loops.
+mat3 volumeGradientGG, volumeGradientGS, volumeGradientGM, volumeGradientSS, volumeGradientSM, volumeGradientMM;
+vec3 volumeGradientG, volumeGradientS, volumeGradientM;
+
+// An empty system of the fit
+void volumeGradientClear(){
+  volumeGradientGG = mat3(0.0);
+  volumeGradientGS = mat3(0.0);
+  volumeGradientGM = mat3(0.0);
+  volumeGradientSS = mat3(0.0);
+  volumeGradientSM = mat3(0.0);
+  volumeGradientMM = mat3(0.0);
+  volumeGradientG = vec3(0.0);
+  volumeGradientS = vec3(0.0);
+  volumeGradientM = vec3(0.0);
+}
+
+// A neighbor into the system of the fit: its offset from the sample in units of a level and the difference of its
+// value; one at the place of the sample itself (an alias over a fold, the middle of a folded edge, the pole) tells
+// nothing
+void volumeGradientAdd(const in vec3 delta, const in float difference){
+  float weight = dot(delta, delta);
+  if(weight >= VOLUME_GRADIENT_SAME_PLACE){
+    weight = 1.0 / (weight * weight);
+    vec3 squares = 0.5 * delta * delta;
+    vec3 products = delta * delta.yzx;
+    vec3 weightedDelta = weight * delta;
+    vec3 weightedSquares = weight * squares;
+    vec3 weightedProducts = weight * products;
+    volumeGradientGG += outerProduct(weightedDelta, delta);
+    volumeGradientGS += outerProduct(weightedDelta, squares);
+    volumeGradientGM += outerProduct(weightedDelta, products);
+    volumeGradientSS += outerProduct(weightedSquares, squares);
+    volumeGradientSM += outerProduct(weightedSquares, products);
+    volumeGradientMM += outerProduct(weightedProducts, products);
+    volumeGradientG += weightedDelta * difference;
+    volumeGradientS += weightedSquares * difference;
+    volumeGradientM += weightedProducts * difference;
+  }
+}
+
+// The gradient from the system of the fit (planet-local, in meters with scale the inverse height of a level); zero
+// where the neighbors do not determine it. The second derivatives are eliminated block by block through the Schur
+// complements of the symmetric system, the mixed products first, then the squares, which leaves a system of three
+// unknowns for the gradient; a block with a determinant under the limit is a direction the neighbors do not determine.
+vec3 volumeGradientSolve(const in float scale){
+  if(determinant(volumeGradientMM) < VOLUME_GRADIENT_DETERMINANT_LIMIT){
+    return vec3(0.0);
+  }
+  mat3 inverseMM = inverse(volumeGradientMM);
+  mat3 byMM_G = volumeGradientGM * inverseMM;
+  mat3 byMM_S = volumeGradientSM * inverseMM;
+  mat3 gg = volumeGradientGG - (byMM_G * transpose(volumeGradientGM));
+  mat3 gs = volumeGradientGS - (byMM_G * transpose(volumeGradientSM));
+  mat3 ss = volumeGradientSS - (byMM_S * transpose(volumeGradientSM));
+  vec3 g = volumeGradientG - (byMM_G * volumeGradientM);
+  vec3 s = volumeGradientS - (byMM_S * volumeGradientM);
+  if(determinant(ss) < VOLUME_GRADIENT_DETERMINANT_LIMIT){
+    return vec3(0.0);
+  }
+  mat3 bySS = gs * inverse(ss);
+  mat3 complement = gg - (bySS * transpose(gs));
+  if(determinant(complement) < VOLUME_GRADIENT_DETERMINANT_LIMIT){
+    return vec3(0.0);
+  }
+  // The gradient, back from the units of a level
+  return (inverse(complement) * (g - (bySS * s))) * scale;
+}
+
+// The planet-local gradient of the composed field at a sample by the fit over its neighbors (see above); it points
+// into the air
 vec3 volumeGradient(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 s){
-  vec3 axisX = volumeSamplePosition(s + ivec3(1, 0, 0)) - volumeSamplePosition(s - ivec3(1, 0, 0));
-  vec3 axisY = volumeSamplePosition(s + ivec3(0, 1, 0)) - volumeSamplePosition(s - ivec3(0, 1, 0));
-  vec3 axisZ = volumeSamplePosition(s + ivec3(0, 0, 1)) - volumeSamplePosition(s - ivec3(0, 0, 1));
-  float differenceX = volumeGetValue(heightMap, s + ivec3(1, 0, 0)) - volumeGetValue(heightMap, s - ivec3(1, 0, 0));
-  float differenceY = volumeGetValue(heightMap, s + ivec3(0, 1, 0)) - volumeGetValue(heightMap, s - ivec3(0, 1, 0));
-  float differenceZ = volumeGetValue(heightMap, s + ivec3(0, 0, 1)) - volumeGetValue(heightMap, s - ivec3(0, 0, 1));
-  vec3 cross12 = cross(axisY, axisZ);
-  vec3 cross20 = cross(axisZ, axisX);
-  vec3 cross01 = cross(axisX, axisY);
-  float determinant = dot(axisX, cross12);
-  return (abs(determinant) < 1e-30) ? vec3(0.0) : (((cross12 * differenceX) + (cross20 * differenceY) + (cross01 * differenceZ)) / determinant);
+  volumeGradientClear();
+  float scale = 1.0 / volume.levelHeight;
+  vec3 origin = volumeSamplePosition(s);
+  ivec3 cachedPage = ivec3(-1);
+  uint cachedEntry = 0u;
+  float value = volumeGetValueCached(heightMap, s, cachedPage, cachedEntry);
+  for(int offsetZ = -VOLUME_GRADIENT_LEVELS; offsetZ <= VOLUME_GRADIENT_LEVELS; offsetZ++){
+    for(int offsetY = -VOLUME_GRADIENT_COLUMNS; offsetY <= VOLUME_GRADIENT_COLUMNS; offsetY++){
+      for(int offsetX = -VOLUME_GRADIENT_COLUMNS; offsetX <= VOLUME_GRADIENT_COLUMNS; offsetX++){
+        if((offsetX != 0) || (offsetY != 0) || (offsetZ != 0)){
+          ivec3 neighbor = s + ivec3(offsetX, offsetY, offsetZ);
+          volumeGradientAdd((volumeSamplePosition(neighbor) - origin) * scale,
+                            volumeGetValueCached(heightMap, neighbor, cachedPage, cachedEntry) - value);
+        }
+      }
+    }
+  }
+  return volumeGradientSolve(scale);
 }
 
 // A unit normal in 16 bits: octahedral, 8 bits per coordinate; the zero vector as the center

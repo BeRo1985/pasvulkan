@@ -60,12 +60,12 @@ vec3 cvctWorldToTextureSpace(const in vec3 position, const in uint cascadeIndex)
 
 // Fetch a voxel from the voxel grid
 float cvctFetchVoxelOcclusion(const in ivec3 position, const in vec3 direction, const in int mipMapLevel, const in int cascadeIndex){
-  return texelFetch(uVoxelGridOcclusion[cascadeIndex], position, mipMapLevel).x;
+  return texelFetch(uVoxelGridOcclusion[nonuniformEXT(cascadeIndex)], position, mipMapLevel).x;
 }  
 
 // Fetch a voxel from the voxel grid per trilinear interpolation
 float cvctGetTrilinearInterpolatedVoxelOcclusion(const in vec3 position, const in vec3 direction, const in float mipMapLevel, const in int cascadeIndex){
-  return textureLod(uVoxelGridOcclusion[cascadeIndex], position, mipMapLevel).x;
+  return textureLod(uVoxelGridOcclusion[nonuniformEXT(cascadeIndex)], position, mipMapLevel).x;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -77,9 +77,9 @@ vec4 cvctFetchVoxelRadiance(const in ivec3 position, const in vec3 direction, co
   bvec3 negativeDirection = lessThan(direction, vec3(0.0));
   vec3 directionWeights = cvctGetDirectionWeights(direction);
   ivec3 textureIndices = ivec3(negativeDirection.x ? 3 : 0, negativeDirection.y ? 4 : 1, negativeDirection.z ? 5 : 2) + ivec3(cascadeIndex * 6);
-  return (texelFetch(uVoxelGridRadiance[textureIndices.x], position, mipMapLevel) * directionWeights.x) +
-         (texelFetch(uVoxelGridRadiance[textureIndices.y], position, mipMapLevel) * directionWeights.y) +
-         (texelFetch(uVoxelGridRadiance[textureIndices.z], position, mipMapLevel) * directionWeights.z);
+  return (texelFetch(uVoxelGridRadiance[nonuniformEXT(textureIndices.x)], position, mipMapLevel) * directionWeights.x) +
+         (texelFetch(uVoxelGridRadiance[nonuniformEXT(textureIndices.y)], position, mipMapLevel) * directionWeights.y) +
+         (texelFetch(uVoxelGridRadiance[nonuniformEXT(textureIndices.z)], position, mipMapLevel) * directionWeights.z);
 }        
 
 // Fetch a voxel from the voxel grid per trilinear interpolation
@@ -87,9 +87,9 @@ vec4 cvctGetTrilinearInterpolatedVoxelRadiance(const in vec3 position, const in 
   bvec3 negativeDirection = lessThan(direction, vec3(0.0));
   vec3 directionWeights = cvctGetDirectionWeights(direction);
   ivec3 textureIndices = ivec3(negativeDirection.x ? 3 : 0, negativeDirection.y ? 4 : 1, negativeDirection.z ? 5 : 2) + ivec3(cascadeIndex * 6);
-  return (textureLod(uVoxelGridRadiance[textureIndices.x], position, mipMapLevel) * directionWeights.x) +
-         (textureLod(uVoxelGridRadiance[textureIndices.y], position, mipMapLevel) * directionWeights.y) +
-         (textureLod(uVoxelGridRadiance[textureIndices.z], position, mipMapLevel) * directionWeights.z);
+  return (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.x)], position, mipMapLevel) * directionWeights.x) +
+         (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.y)], position, mipMapLevel) * directionWeights.y) +
+         (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.z)], position, mipMapLevel) * directionWeights.z);
 }        
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -147,9 +147,9 @@ vec4 cvctTraceRadianceCone(vec3 from,
     {
       int textureIndexOffset = int(cascadeIndexEx) * 6;
       float mipMapLevel = max(0.0, cascadeBlend); //max(0.0, log2((diameter * worldToCascadeScaleFactors[cascadeIndexEx] * voxelGridData.gridSize) + 1.0));   
-      value = ((textureLod(uVoxelGridRadiance[textureIndexOffset + textureIndices.x], cascadePosition, mipMapLevel) * directionWeights.x) +
-               (textureLod(uVoxelGridRadiance[textureIndexOffset + textureIndices.y], cascadePosition, mipMapLevel) * directionWeights.y) +
-               (textureLod(uVoxelGridRadiance[textureIndexOffset + textureIndices.z], cascadePosition, mipMapLevel) * directionWeights.z));
+      value = ((textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndexOffset + textureIndices.x)], cascadePosition, mipMapLevel) * directionWeights.x) +
+               (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndexOffset + textureIndices.y)], cascadePosition, mipMapLevel) * directionWeights.y) +
+               (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndexOffset + textureIndices.z)], cascadePosition, mipMapLevel) * directionWeights.z));
     }
 
     if((cascadeBlend > 0.0) && ((cascadeIndexEx + 1u) < voxelGridData.countCascades)){
@@ -157,9 +157,9 @@ vec4 cvctTraceRadianceCone(vec3 from,
       int textureIndexOffset = int(cascadeIndexEx + 1u) * 6;
       float mipMapLevel = 0.0; //max(0.0, log2((diameter * worldToCascadeScaleFactors[cascadeIndexEx + 1u] * voxelGridData.gridSize) + 1.0));   
       value = mix(value,
-                  ((textureLod(uVoxelGridRadiance[textureIndexOffset + textureIndices.x], cascadePosition, mipMapLevel) * directionWeights.x) +
-                   (textureLod(uVoxelGridRadiance[textureIndexOffset + textureIndices.y], cascadePosition, mipMapLevel) * directionWeights.y) +
-                   (textureLod(uVoxelGridRadiance[textureIndexOffset + textureIndices.z], cascadePosition, mipMapLevel) * directionWeights.z)),// * (stepDist / voxelSize),
+                  ((textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndexOffset + textureIndices.x)], cascadePosition, mipMapLevel) * directionWeights.x) +
+                   (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndexOffset + textureIndices.y)], cascadePosition, mipMapLevel) * directionWeights.y) +
+                   (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndexOffset + textureIndices.z)], cascadePosition, mipMapLevel) * directionWeights.z)),// * (stepDist / voxelSize),
                  cascadeBlend);
     }
 
@@ -225,9 +225,9 @@ vec4 cvctTraceCascadeCone(uint cascadeIndex,
     vec3 position = coneOrigin + (dist * coneDirection);
     float diameter = max(voxelVolumeInverseSize * 0.5, doubledAperture * dist);
     float mipMapLevel = max(0.0, log2((diameter * float(voxelVolumeSize)) + 0.0));   
-    vec4 voxel = (textureLod(uVoxelGridRadiance[textureIndices.x], position, mipMapLevel) * directionWeights.x) +
-                 (textureLod(uVoxelGridRadiance[textureIndices.y], position, mipMapLevel) * directionWeights.y) +
-                 (textureLod(uVoxelGridRadiance[textureIndices.z], position, mipMapLevel) * directionWeights.z);
+    vec4 voxel = (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.x)], position, mipMapLevel) * directionWeights.x) +
+                 (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.y)], position, mipMapLevel) * directionWeights.y) +
+                 (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.z)], position, mipMapLevel) * directionWeights.z);
   	accumulator += (1.0 - accumulator.w) * voxel;     
 		dist += max(diameter, voxelVolumeInverseSize);
 	}
@@ -304,9 +304,9 @@ vec4 cvctTraceRadianceCone(vec3 from,
 
     // Accumulate the occlusion from the ansitropic radiance texture, where the ansitropic occlusion is stored in the alpha channel
     ivec3 textureIndices = ivec3(negativeDirection.x ? 3 : 0, negativeDirection.y ? 4 : 1, negativeDirection.z ? 5 : 2) + ivec3(cascadeIndex * 6);
-    vec4 radianceSample = (textureLod(uVoxelGridRadiance[textureIndices.x], cascadePosition, mipMapLevel) * directionWeights.x) +
-                          (textureLod(uVoxelGridRadiance[textureIndices.y], cascadePosition, mipMapLevel) * directionWeights.y) +
-                          (textureLod(uVoxelGridRadiance[textureIndices.z], cascadePosition, mipMapLevel) * directionWeights.z);
+    vec4 radianceSample = (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.x)], cascadePosition, mipMapLevel) * directionWeights.x) +
+                          (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.y)], cascadePosition, mipMapLevel) * directionWeights.y) +
+                          (textureLod(uVoxelGridRadiance[nonuniformEXT(textureIndices.z)], cascadePosition, mipMapLevel) * directionWeights.z);
 
     // Blend with the next coarser cascade at AABB boundaries to avoid hard seams
     if((uint(cascadeIndex) + 1u) < voxelGridData.countCascades){
@@ -323,9 +323,9 @@ vec4 cvctTraceRadianceCone(vec3 from,
         float nextDiameter = max(voxelGridData.oneOverGridSizes[nextCascadeIndex >> 2u][nextCascadeIndex & 3u] * 0.5, doubledAperture * (dist * voxelGridData.worldToCascadeScales[nextCascadeIndex >> 2u][nextCascadeIndex & 3u]));
         float nextMipMapLevel = max(0.0, log2((nextDiameter * voxelGridData.gridSizes[nextCascadeIndex >> 2u][nextCascadeIndex & 3u])));
         radianceSample = mix(radianceSample,
-                             (textureLod(uVoxelGridRadiance[nextTextureIndices.x], nextCascadePosition, nextMipMapLevel) * directionWeights.x) +
-                             (textureLod(uVoxelGridRadiance[nextTextureIndices.y], nextCascadePosition, nextMipMapLevel) * directionWeights.y) +
-                             (textureLod(uVoxelGridRadiance[nextTextureIndices.z], nextCascadePosition, nextMipMapLevel) * directionWeights.z),
+                             (textureLod(uVoxelGridRadiance[nonuniformEXT(nextTextureIndices.x)], nextCascadePosition, nextMipMapLevel) * directionWeights.x) +
+                             (textureLod(uVoxelGridRadiance[nonuniformEXT(nextTextureIndices.y)], nextCascadePosition, nextMipMapLevel) * directionWeights.y) +
+                             (textureLod(uVoxelGridRadiance[nonuniformEXT(nextTextureIndices.z)], nextCascadePosition, nextMipMapLevel) * directionWeights.z),
                              cascadeBlend);
       }
     }

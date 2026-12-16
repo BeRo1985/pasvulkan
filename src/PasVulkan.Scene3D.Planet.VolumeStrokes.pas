@@ -201,8 +201,8 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
              FormMaximumPieces=48;
              FormTowerSlices=6;
 
-       // The distance in meters a carve or fill stroke may pass an untouched column of the height map and still
-       // work on it, so that the ground next to it sees it
+       // How far in meters the ground of the GPU may lie from that of the CPU, which knows it only approximately:
+       // a carve or fill stroke works on an untouched column of the height map where it changes the field within it
        const CreationTolerance=Double(0.3);
 
        // How far a brush shape reaches relative to its radius: to the corners of its square
@@ -1182,9 +1182,9 @@ var Columns:TColumns;
     Column:PColumn;
     ColumnIndex:TpvSizeInt;
     Center,Direction,Closest,Position,Offset,FormCenter,Place:TpvVector3D;
-    Reach,Outer,Lateral,Along,Height,Radius,LowRadius,HighRadius,Value,Nearest,MaskDistance,MaskCoverage,Old,Wanted,Band:TpvDouble;
+    Reach,Outer,Lateral,Along,Height,Radius,LowRadius,HighRadius,Value,MaskDistance,MaskCoverage,Old,Wanted,Band,Plain,Stored:TpvDouble;
     ColumnX,ColumnY,Level,FirstLevel,LastLevel:TpvInt32;
-    Build:Boolean;
+    Build,Changes:Boolean;
     Before,After:TpvScene3DPlanetVolumeData.TSample;
 
  // The signed distance of the stroke shape at the sample of the column at aLevel, positive inside
@@ -1279,28 +1279,32 @@ begin
 
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
 
-  // A column the height map alone decides is only worked on where the shape comes near its ground
+  // A column the height map alone decides is only worked on where the stroke changes the field there: where the value
+  // of the shape within the band (as stored) reaches over the plain field of the height map less the blend of the
+  // composition, below which the smooth maximum leaves the plain field as it is (for a fill the same mirrored), with
+  // CreationTolerance for the ground of the GPU, which the CPU only knows approximately. So every sample whose value
+  // the stroke changes is written, also those around the surface it makes, from which the normals there are taken
+  // (the gradient of the field over the neighbors of a sample)
   if ColumnUntouched(ColumnX,ColumnY,FirstLevel,LastLevel) then begin
    Height:=fData.ColumnHeight(ColumnX,ColumnY);
-   if aStroke.Kind in [TpvScene3DPlanetVolumeStrokeKind.Bore,TpvScene3DPlanetVolumeStrokeKind.Form] then begin
-    Nearest:=-1.0;
-    for Level:=FirstLevel to LastLevel do begin
-     if Build or (fData.LevelRadius(Level)<(Height+CreationTolerance)) then begin
-      Nearest:=Max(Nearest,ShapeDistance(Level));
+   Changes:=false;
+   for Level:=FirstLevel to LastLevel do begin
+    Value:=ShapeDistance(Level);
+    if Value>-Band then begin
+     Plain:=Min(Max(fData.LevelRadius(Level)-Height,-TpvScene3DPlanetVolumeData.GroundRange),TpvScene3DPlanetVolumeData.GroundRange);
+     Stored:=TpvScene3DPlanetVolumeData.DecodeSample(TpvScene3DPlanetVolumeData.EncodeSample(Min(Value,Band)));
+     if Build then begin
+      Changes:=Stored>((-Plain)-(TpvScene3DPlanetVolumeData.Blend+CreationTolerance));
+     end else begin
+      Changes:=Stored>(Plain-(TpvScene3DPlanetVolumeData.Blend+CreationTolerance));
+     end;
+     if Changes then begin
+      break;
      end;
     end;
-    if Nearest<-CreationTolerance then begin
-     continue;
-    end;
-   end else begin
-    Radius:=Along;
-    if (not Build) and (Radius>Height) then begin
-     Radius:=Height;
-    end;
-    if (Direction*Radius-ClosestOnSegment(Direction*Radius,aStroke.PreviousPosition,aStroke.Position)).Length>
-       (aStroke.Radius+CreationTolerance) then begin
-     continue;
-    end;
+   end;
+   if not Changes then begin
+    continue;
    end;
   end;
 

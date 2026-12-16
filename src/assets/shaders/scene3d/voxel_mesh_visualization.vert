@@ -148,7 +148,7 @@ void main() {
   vec4 voxel = ((cascadeIndex == 0u) || // First cascade is always the highest resolution cascade, so no further check is needed here
                 !(all(greaterThanEqual(voxelPosition, voxelGridData.cascadeAvoidAABBGridMin[cascadeIndex].xyz)) &&
                   all(lessThan(voxelPosition, voxelGridData.cascadeAvoidAABBGridMax[cascadeIndex].xyz)))) ?
-                   texelFetch(uVoxelGridVisualization[(cascadeIndex * 6u) + cubeSideIndex], voxelPosition, 0) :
+                   texelFetch(uVoxelGridVisualization[nonuniformEXT((cascadeIndex * 6u) + cubeSideIndex)], voxelPosition, 0) :
                    vec4(0.0);
   // The E5B9G9R9 sample has no alpha (always 1.0), so emptiness must be tested on rgb only.
   bool voxelNonEmpty = dot(voxel.xyz, voxel.xyz) > 0.0;
