@@ -6345,9 +6345,10 @@ type TpvScene3DPlanets=class;
        function HasVolume:Boolean;
        // The ground height of a column of the volume grid in meters from the center, from the CPU side height of the
        // planet (the GPU initializes the pages it makes from the height map itself)
-       function VolumeColumnHeight(const aColumnX,aColumnY:TpvInt32):TpvFloat;
-       // The material of the blend map at a column of the volume grid
-       procedure VolumeColumnMaterial(const aColumnX,aColumnY:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
+       // (of a grid of the column resolution aResolution, the planet's own or that of a volume being converted)
+       function VolumeColumnHeight(const aColumnX,aColumnY,aResolution:TpvInt32):TpvFloat;
+       // The material of the blend map at a column of a volume grid of the column resolution aResolution
+       procedure VolumeColumnMaterial(const aColumnX,aColumnY,aResolution:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
        // The mask at a column of the volume grid, see GetMaskMapDistanceAndCoverage
        procedure VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
        // A stroke on the volume, applied in order with the others of the same in-flight frame by the GPU
@@ -56652,20 +56653,21 @@ begin
  result:=assigned(fVolume) and fVolume.HasContent;
 end;
 
-// The height of the ground at a column of the volume, from the smoothed height map like the surface
-function TpvScene3DPlanet.VolumeColumnHeight(const aColumnX,aColumnY:TpvInt32):TpvFloat;
+// The height of the ground at a column of a volume grid of the column resolution aResolution, from the smoothed height
+// map like the surface
+function TpvScene3DPlanet.VolumeColumnHeight(const aColumnX,aColumnY,aResolution:TpvInt32):TpvFloat;
 var Direction:TpvVector3D;
 begin
- Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
+ Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,aResolution);
  result:=GetHeight(TpvVector3.InlineableCreate(Direction.x,Direction.y,Direction.z),true);
 end;
 
-// The material weights at a column of the volume, from the blend map
-procedure TpvScene3DPlanet.VolumeColumnMaterial(const aColumnX,aColumnY:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
+// The material weights at a column of a volume grid of the column resolution aResolution, from the blend map
+procedure TpvScene3DPlanet.VolumeColumnMaterial(const aColumnX,aColumnY,aResolution:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
 var Direction:TpvVector3D;
     BlendMapValue:TBlendMapValue;
 begin
- Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
+ Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,aResolution);
  BlendMapValue:=GetBlendMap(TpvVector3.InlineableCreate(Direction.x,Direction.y,Direction.z));
  Move(BlendMapValue.Weights[0],aMaterial[0],SizeOf(TpvScene3DPlanetVolumeData.TMaterial));
 end;
@@ -56675,7 +56677,7 @@ procedure TpvScene3DPlanet.VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;con
 var Direction:TpvVector3D;
 begin
  Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
- GetMaskMapDistanceAndCoverage(Direction,VolumeColumnHeight(aColumnX,aColumnY),aMaskBits,aDistance,aCoverage);
+ GetMaskMapDistanceAndCoverage(Direction,VolumeColumnHeight(aColumnX,aColumnY,VolumeColumnResolution),aMaskBits,aDistance,aCoverage);
 end;
 
 function TpvScene3DPlanet.GetMaskMapCoverage(const aNormal:TpvVector3;const aRadius:TpvFloat;const aMaskBits:TpvUInt32;const aSamplesPerAxis:TpvSizeInt):TpvFloat;

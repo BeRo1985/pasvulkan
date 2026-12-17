@@ -105,6 +105,7 @@ interface
 uses SysUtils,
      Classes,
      Math,
+     PasMP,
      PasVulkan.Types,
      PasVulkan.Math,
      PasVulkan.Math.Double;
@@ -161,6 +162,10 @@ type // Raised for volume data that cannot be read or does not fit
        // The distance to the ground in meters beyond which the composition clamps it, so that a correction never
        // has to add more than Delta holds; well beyond every band and every value a stroke writes
        const GroundRange=4.0;
+
+       // How far the samples of the last column and row of a grid lie inwards of the place their index gives, in
+       // columns (see ColumnDirectionAt)
+       const LastColumnInset=0.5;
 
        // The smallest magnitude of a composed value: it is never exactly zero
        const MinimumValue=Double(1e-5);
@@ -313,11 +318,13 @@ type // Raised for volume data that cannot be read or does not fit
             PJournal=^TJournal;
             TJournals=array of TJournal;
 
-            // The ground height of a column of the grid, in meters from the planet center
-            TColumnHeightEvent=function(const aColumnX,aColumnY:TpvInt32):TpvFloat of object;
+            // The ground height of a column of a grid of the column resolution aResolution (that of the volume that
+            // asks, which need not be the planet's own, as for a volume of another grid being converted), in meters
+            // from the planet center; asked for from several threads at once (the normals after a conversion)
+            TColumnHeightEvent=function(const aColumnX,aColumnY,aResolution:TpvInt32):TpvFloat of object;
 
-            // The material of the height map at a column of the grid
-            TColumnMaterialEvent=procedure(const aColumnX,aColumnY:TpvInt32;out aMaterial:TMaterial) of object;
+            // The material of the height map at a column of a grid of the column resolution aResolution
+            TColumnMaterialEvent=procedure(const aColumnX,aColumnY,aResolution:TpvInt32;out aMaterial:TMaterial) of object;
 
             { TPool }
 
@@ -419,7 +426,10 @@ type // Raised for volume data that cannot be read or does not fit
        function GetMaximumPages:TpvSizeInt;
        procedure SetMaximumPages(const aMaximumPages:TpvSizeInt);
        procedure LoadNative(const aStream:TStream;const aCountEntries,aCountJournals:TpvUInt32);
-       procedure ConvertFrom(const aSource:TpvScene3DPlanetVolumeData);
+       procedure ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble);
+       procedure ComputePageNormals(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32);
+       procedure ComputePageNormalsParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;
+                                                  const aFromIndex,aToIndex:TPasMPNativeInt);
       public
        constructor Create(const aColumnResolution,aCountLevels,aTileMapResolution:TpvInt32;
                           const aBottomRadius,aTopRadius:TpvDouble); reintroduce;
@@ -458,6 +468,8 @@ type // Raised for volume data that cannot be read or does not fit
        function ComposeValue(const aRadius,aHeight:TpvDouble;const aSample:TSample):TpvDouble;
        function GetValue(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
        procedure GetParts(const aColumnX,aColumnY,aLevel:TpvInt32;out aParts:TParts);
+       procedure PartsOfSample(const aSample:TSample;const aLevel:TpvInt32;const aHeight:TpvDouble;out aParts:TParts);
+       procedure CorrectSample(const aRadius,aHeight,aWanted:TpvDouble;var aSample:TSample);
        function ComposeParts(const aParts:TParts):TpvDouble;
        function ComposeShiftedParts(const aParts:TParts;const aShift:TpvDouble):TpvDouble;
        class procedure ShiftParts(const aParts:TParts;const aShift:TpvDouble;out aShifted:TParts); static;
@@ -487,6 +499,7 @@ type // Raised for volume data that cannot be read or does not fit
        procedure Clear;
        procedure SaveToStream(const aStream:TStream);
        procedure LoadFromStream(const aStream:TStream);
+       procedure LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble=LastColumnInset);
       public
        property ColumnResolution:TpvInt32 read fColumnResolution;
        property CountLevels:TpvInt32 read fCountLevels;
@@ -961,7 +974,7 @@ end;
 function TpvScene3DPlanetVolumeData.ColumnHeight(const aColumnX,aColumnY:TpvInt32):TpvDouble;
 begin
  if assigned(fOnColumnHeight) then begin
-  result:=fOnColumnHeight(aColumnX,aColumnY);
+  result:=fOnColumnHeight(aColumnX,aColumnY,fColumnResolution);
  end else begin
   result:=(fBottomRadius+fTopRadius)*0.5;
  end;
@@ -971,7 +984,7 @@ end;
 procedure TpvScene3DPlanetVolumeData.ColumnMaterial(const aColumnX,aColumnY:TpvInt32;out aMaterial:TMaterial);
 begin
  if assigned(fOnColumnMaterial) then begin
-  fOnColumnMaterial(aColumnX,aColumnY,aMaterial);
+  fOnColumnMaterial(aColumnX,aColumnY,fColumnResolution,aMaterial);
  end else begin
   FillChar(aMaterial,SizeOf(TMaterial),#0);
   aMaterial[0]:=255;
@@ -1399,8 +1412,65 @@ end;
 // the rim of a pit, a carve and a fill) their smooth maximum is that of the parts there and not a chord through it
 procedure TpvScene3DPlanetVolumeData.GetParts(const aColumnX,aColumnY,aLevel:TpvInt32;out aParts:TParts);
 var Sample:TSample;
+begin
+ if (aLevel<=0) or (aLevel>=(fCountLevels-1)) then begin
+  FillChar(Sample,SizeOf(Sample),#0);
+  PartsOfSample(Sample,aLevel,0.0,aParts);
+ end else begin
+  GetSample(aColumnX,aColumnY,aLevel,Sample);
+  PartsOfSample(Sample,aLevel,GetComposeHeight(aColumnX,aColumnY,aLevel),aParts);
+ end;
+end;
+
+// Sets the correction of a sample at aRadius with the ground at aHeight so that it composes aWanted as near as a stored
+// correction holds it, and on the side of aWanted in any case: the stored correction is rounded, and where that puts
+// the value (never exactly zero, see GetValue) on the other side of the surface, it is moved by its smallest steps
+// until it is not (as far as a correction reaches)
+procedure TpvScene3DPlanetVolumeData.CorrectSample(const aRadius,aHeight,aWanted:TpvDouble;var aSample:TSample);
+const MaximumSteps=16;
+var Base,Value:TpvDouble;
+    Step:TpvInt32;
+    Delta:TpvInt32;
+ function ValueOf(const aDelta:TpvInt32):TpvDouble;
+ begin
+  aSample.Delta:=aDelta;
+  result:=ComposeValue(aRadius,aHeight,aSample);
+  if abs(result)<MinimumValue then begin
+   result:=MinimumValue;
+  end;
+ end;
+begin
+ aSample.Delta:=0;
+ Base:=ComposeValue(aRadius,aHeight,aSample);
+ Delta:=EncodeSample(aWanted-Base);
+ Value:=ValueOf(Delta);
+ Step:=0;
+ while ((Value<0.0)<>(aWanted<0.0)) and (Step<MaximumSteps) do begin
+  if aWanted<0.0 then begin
+   if Delta<=(Low(TpvInt16)+1) then begin
+    break;
+   end;
+   dec(Delta);
+  end else begin
+   if Delta>=High(TpvInt16) then begin
+    break;
+   end;
+   inc(Delta);
+  end;
+  Value:=ValueOf(Delta);
+  inc(Step);
+ end;
+ aSample.Delta:=Delta;
+end;
+
+// The parts of a sample given at a level of this grid with the ground at aHeight (see GetParts), for samples not
+// stored, as the states of a journal
+procedure TpvScene3DPlanetVolumeData.PartsOfSample(const aSample:TSample;const aLevel:TpvInt32;const aHeight:TpvDouble;
+                                                   out aParts:TParts);
+var Sample:TSample;
     Clamped,AfterCarve:TpvDouble;
 begin
+ Sample:=aSample;
  aParts.Fixed:=(aLevel<=0) or (aLevel>=(fCountLevels-1));
  if aParts.Fixed then begin
   if aLevel<=0 then begin
@@ -1414,8 +1484,7 @@ begin
   aParts.Delta:=0.0;
   exit;
  end;
- GetSample(aColumnX,aColumnY,aLevel,Sample);
- aParts.Ground:=LevelRadius(aLevel)-GetComposeHeight(aColumnX,aColumnY,aLevel);
+ aParts.Ground:=LevelRadius(aLevel)-aHeight;
  // A field never written stands in as low as the band and at least the blend below what it would meet in the smooth
  // maximum at this sample, so that there it has no effect at all and the parts compose to the value of the sample
  // exactly (ComposeValue skips such a field); between samples it then reaches as far as at the edge of the band
@@ -1828,20 +1897,44 @@ end;
 // for the GPU
 procedure TpvScene3DPlanetVolumeData.UpdatePageNormals(const aPageX,aPageY,aPageZ:TpvInt32);
 var Page:PPage;
-    LocalX,LocalY,LocalZ,ColumnX,ColumnY,Level:TpvInt32;
 begin
  Page:=FindPage(aPageX,aPageY,aPageZ);
  if not assigned(Page) then begin
   exit;
  end;
  MarkDirty(GetEntryPointer(aPageX,aPageY,aPageZ,false),PageKey(aPageX,aPageY,aPageZ),true);
+ ComputePageNormals(Page,aPageX,aPageY,aPageZ);
+end;
+
+// The normals of the stored pages of a list of page keys, a job of a parallel loop over the list (Data): each page
+// reads the values around it and writes its own normals only, so that pages are worked on side by side
+procedure TpvScene3DPlanetVolumeData.ComputePageNormalsParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;
+                                                                      const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
+var Index:TPasMPNativeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Page:PPage;
+begin
+ for Index:=aFromIndex to aToIndex do begin
+  KeyToPage(TPageKeys(aData)[Index],PageX,PageY,PageZ);
+  Page:=FindPage(PageX,PageY,PageZ);
+  if assigned(Page) then begin
+   ComputePageNormals(Page,PageX,PageY,PageZ);
+  end;
+ end;
+end;
+
+// The normals of a stored page from the gradient of the composed field, see GetGradient, alone (UpdatePageNormals
+// also marks the page as changed); it reads and writes nothing shared but the normals of the page
+procedure TpvScene3DPlanetVolumeData.ComputePageNormals(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32);
+var LocalX,LocalY,LocalZ,ColumnX,ColumnY,Level:TpvInt32;
+begin
  for LocalZ:=0 to PageMask do begin
   Level:=(aPageZ shl PageShift)+LocalZ;
   for LocalY:=0 to PageMask do begin
    ColumnY:=(aPageY shl PageShift)+LocalY;
    for LocalX:=0 to PageMask do begin
     ColumnX:=(aPageX shl PageShift)+LocalX;
-    Page^.Normals[SampleIndex(LocalX,LocalY,LocalZ)]:=EncodeNormal(GetGradient(ColumnX,ColumnY,Level));
+    aPage^.Normals[SampleIndex(LocalX,LocalY,LocalZ)]:=EncodeNormal(GetGradient(ColumnX,ColumnY,Level));
    end;
   end;
  end;
@@ -2372,6 +2465,28 @@ begin
 
 end;
 
+// Takes the content of another volume of any grid into this one, converted onto this grid (see ConvertFrom), as
+// volumes of other sources are brought in; everything held before is gone, and every page counts as changed for the
+// GPU, as after LoadFromStream. aSourceLastColumnInset says where the last column and row of the source lie (half a
+// column inwards in a grid of this unit, none for grids that put every column at its index). Where the conversion
+// fails this volume is left empty, not half filled.
+procedure TpvScene3DPlanetVolumeData.LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble);
+begin
+ if not assigned(aSource) then begin
+  raise EpvScene3DPlanetVolume.Create('No planet volume to take');
+ end;
+ if aSource=self then begin
+  raise EpvScene3DPlanetVolume.Create('A planet volume cannot take itself');
+ end;
+ Clear;
+ try
+  ConvertFrom(aSource,aSourceLastColumnInset);
+ except
+  Clear;
+  raise;
+ end;
+end;
+
 // Reads a volume written by SaveToStream into this one; everything held before is gone, and every page counts as
 // changed for the GPU. Saved data of another grid (another column resolution, other levels or other radii) is
 // converted onto this grid, see ConvertFrom.
@@ -2397,40 +2512,50 @@ begin
 
  Clear;
 
- // The same grid as it is, another one converted
- if (TpvInt32(Header.ColumnResolution)=fColumnResolution) and
-    (TpvInt32(Header.CountLevels)=fCountLevels) and
-    (Header.BottomRadius=fBottomRadius) and
-    (Header.TopRadius=fTopRadius) then begin
-  LoadNative(aStream,Header.CountEntries,Header.CountJournals);
- end else begin
-  Source:=TpvScene3DPlanetVolumeData.Create(Header.ColumnResolution,
-                                            Header.CountLevels,
-                                            fTileMapResolution,
-                                            Header.BottomRadius,
-                                            Header.TopRadius);
-  try
-   Source.MaximumPages:=High(TpvInt32);
-   Source.OnColumnHeight:=fOnColumnHeight;
-   Source.OnColumnMaterial:=fOnColumnMaterial;
-   Source.LoadNative(aStream,Header.CountEntries,Header.CountJournals);
-   ConvertFrom(Source);
-  finally
-   FreeAndNil(Source);
+ // The same grid as it is, another one converted; where that fails this volume is left empty, not half filled
+ try
+  if (TpvInt32(Header.ColumnResolution)=fColumnResolution) and
+     (TpvInt32(Header.CountLevels)=fCountLevels) and
+     (Header.BottomRadius=fBottomRadius) and
+     (Header.TopRadius=fTopRadius) then begin
+   LoadNative(aStream,Header.CountEntries,Header.CountJournals);
+  end else begin
+   Source:=TpvScene3DPlanetVolumeData.Create(Header.ColumnResolution,
+                                             Header.CountLevels,
+                                             fTileMapResolution,
+                                             Header.BottomRadius,
+                                             Header.TopRadius);
+   try
+    Source.MaximumPages:=High(TpvInt32);
+    Source.OnColumnHeight:=fOnColumnHeight;
+    Source.OnColumnMaterial:=fOnColumnMaterial;
+    Source.LoadNative(aStream,Header.CountEntries,Header.CountJournals);
+    ConvertFrom(Source,LastColumnInset);
+   finally
+    FreeAndNil(Source);
+   end;
   end;
+ except
+  Clear;
+  raise;
  end;
 
 end;
 
-// Fills this empty volume from one of another grid. The distance fields are resampled trilinearly, which on a finer
-// grid gives smooth surfaces rather than steps, and on a coarser grid takes every other sample. A Carve or Fill
-// value never written counts as the band outside of the surface while interpolated, and stays never written where
-// all of its corners are. The ground heights are interpolated from those the corners were composed with, the
-// materials and colors taken from the nearest sample. The journals are converted with them: a sample of this grid
-// enters a journal where any of its corners is in it, with the before and after values interpolated from the
-// journal for those corners and from the current values for the others, so that taking a journal back still finds
-// where nobody changed anything since.
-procedure TpvScene3DPlanetVolumeData.ConvertFrom(const aSource:TpvScene3DPlanetVolumeData);
+// Fills this empty volume from one of another grid. The samples of both grids are put by where they lie, not by their
+// indices: the last column and row of a grid lie aSourceLastColumnInset (of this grid always half) of a column inwards
+// of the place their index gives, and beyond them the lookup goes on over the fold to the mirrored column. The
+// distance fields are resampled trilinearly, which on a finer grid gives smooth surfaces rather than steps, and on a
+// coarser grid takes every other sample. A Carve or Fill value never written counts as the band outside of the
+// surface while interpolated, and stays never written where all of its corners are; Carve and Fill are clamped to the
+// band of this grid. The correction is then taken anew, so that each sample composes the value of the field of the
+// parts of the source there (see MixParts; at a sample of the source its value, whatever the bands), where that value
+// or the composition without the correction lies within the band of this grid or both differ in sign. The ground
+// heights are interpolated from those the corners were composed with, the materials and colors taken from the nearest
+// sample. The journals are converted with them: a sample of this grid enters a journal where any of its corners is in
+// it, with the before and after values converted the same way from the journal for those corners and from the current
+// values for the others, so that taking a journal back still finds where nobody changed anything since.
+procedure TpvScene3DPlanetVolumeData.ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble);
 type // The global sample numbers of a journal of the source and the index of each in the journal, sorted by number
      TJournalSampleNumbers=array of TpvUInt64;
      TJournalSampleIndices=array of TpvSizeInt;
@@ -2443,13 +2568,18 @@ type // The global sample numbers of a journal of the source and the index of ea
 var Visited:TPageBits;
     TileIndex,EntryIndex,LocalX,LocalY,LocalZ:TpvSizeInt;
     Table:PTileTable;
-    SourcePageX,SourcePageY,SourcePageZ,PageX,PageY,PageZ,FromX,ToX,FromY,ToY,FromZ,ToZ:TpvInt32;
+    SourcePageX,SourcePageY,SourcePageZ,PageX,PageY,PageZ:TpvInt32;
     ColumnScale,SourceColumnX,SourceColumnY,SourceLevel:TpvDouble;
-    BitIndex:TpvSizeInt;
+    CornerFractionX,CornerFractionY,CornerFractionZ:TpvDouble; // of the last lookup, see Corners
+    LastSourceColumn,EdgeIndex,EdgeSide,MirrorX,MirrorY:TpvInt32;
     JournalIndex:TpvSizeInt;
     Journal:PJournal;
     Numbers:TJournalSampleNumbers;
     Indices:TJournalSampleIndices;
+    KeptKeys:TPageKeys;
+    CountKept:TpvSizeInt;
+    PasMPInstance:TPasMP;
+    TakeCorrectionsAnew:Boolean;
 
  // The level of the source at the radius of a level of this grid
  function SourceLevelOf(const aLevel:TpvInt32):TpvDouble;
@@ -2541,6 +2671,30 @@ var Visited:TPageBits;
   end;
  end;
 
+ // The column of the source, fractional, at the place of a column of this grid: interior columns lie at their index
+ // in both grids, the last one inwards by its inset; between the last two columns of the source and beyond its last
+ // one (towards its mirrored copy over the fold, as far beyond the fold as the last column lies before it) the
+ // fraction follows the places
+ function SourceColumnOf(const aColumn:TpvInt32):TpvDouble;
+ var Place,LastPlace:TpvDouble;
+     LastIndex:TpvInt32;
+ begin
+  if aColumn=(fColumnResolution-1) then begin
+   Place:=(aColumn-LastColumnInset)*ColumnScale;
+  end else begin
+   Place:=aColumn*ColumnScale;
+  end;
+  LastIndex:=aSource.fColumnResolution-1;
+  LastPlace:=LastIndex-aSourceLastColumnInset;
+  if Place<=(LastIndex-1) then begin
+   result:=Place;
+  end else if Place<=LastPlace then begin
+   result:=(LastIndex-1)+((Place-(LastIndex-1))/(LastPlace-(LastIndex-1)));
+  end else begin
+   result:=LastIndex+((Place-LastPlace)/(2.0*(aSource.fColumnResolution-LastPlace)));
+  end;
+ end;
+
  // The corners and weights of the trilinear lookup of the source at a sample of this grid
  procedure Corners(const aColumnX,aColumnY,aLevel:TpvInt32;
                    out aCornerX,aCornerY,aCornerZ:TpvInt32;
@@ -2548,8 +2702,8 @@ var Visited:TPageBits;
  var FractionX,FractionY,FractionZ:TpvDouble;
      CornerIndex:TpvInt32;
  begin
-  SourceColumnX:=aColumnX*ColumnScale;
-  SourceColumnY:=aColumnY*ColumnScale;
+  SourceColumnX:=SourceColumnOf(aColumnX);
+  SourceColumnY:=SourceColumnOf(aColumnY);
   SourceLevel:=SourceLevelOf(aLevel);
   aCornerX:=Floor(SourceColumnX);
   aCornerY:=Floor(SourceColumnY);
@@ -2557,6 +2711,9 @@ var Visited:TPageBits;
   FractionX:=SourceColumnX-aCornerX;
   FractionY:=SourceColumnY-aCornerY;
   FractionZ:=SourceLevel-aCornerZ;
+  CornerFractionX:=FractionX;
+  CornerFractionY:=FractionY;
+  CornerFractionZ:=FractionZ;
   for CornerIndex:=0 to 7 do begin
    if (CornerIndex and 1)<>0 then begin
     aWeights[CornerIndex]:=FractionX;
@@ -2605,11 +2762,17 @@ var Visited:TPageBits;
   end;
  end;
 
- // The three fields interpolated from corner samples
- procedure InterpolateSample(const aCorners:TCornerSamples;const aWeights:TCornerWeights;out aSample:TSample);
+ // A sample of this grid at aLevel with the ground at aHeight from corner samples of the source (the corners of the
+ // last lookup, see Corners): Carve and Fill interpolated within the band of this grid, the correction taken anew for
+ // the value of the field of the parts of the source there (see ConvertFrom); a sample with all of its corners
+ // untouched stays untouched
+ procedure InterpolateSample(const aCorners:TCornerSamples;const aWeights:TCornerWeights;const aCornerX,aCornerY,aCornerZ,aLevel:TpvInt32;
+                             const aHeight:TpvDouble;out aSample:TSample);
  var Values:TCornerValues;
-     CornerIndex:TpvInt32;
-     Delta:TpvInt16;
+     CornerIndex,CornerZ:TpvInt32;
+     Parts:TCellParts;
+     Untouched:Boolean;
+     Wanted,Composed:TpvDouble;
  begin
   for CornerIndex:=0 to 7 do begin
    Values[CornerIndex]:=aCorners[CornerIndex].Carve;
@@ -2619,15 +2782,58 @@ var Visited:TPageBits;
    Values[CornerIndex]:=aCorners[CornerIndex].Fill;
   end;
   aSample.Fill:=InterpolateField(Values,aWeights,true);
+  aSample.Delta:=0;
+
+  // A source with journals keeps its corrections as they are, interpolated: a correction taken anew for the current
+  // state would not fit the state a journal takes the samples back to
+  if not TakeCorrectionsAnew then begin
+   for CornerIndex:=0 to 7 do begin
+    if aCorners[CornerIndex].Delta=SampleNever then begin
+     Values[CornerIndex]:=0;
+    end else begin
+     Values[CornerIndex]:=aCorners[CornerIndex].Delta;
+    end;
+   end;
+   aSample.Delta:=InterpolateField(Values,aWeights,false);
+   exit;
+  end;
+
+  // Untouched where all corners are
+  Untouched:=true;
   for CornerIndex:=0 to 7 do begin
-   Delta:=aCorners[CornerIndex].Delta;
-   if Delta=SampleNever then begin
-    Values[CornerIndex]:=0;
-   end else begin
-    Values[CornerIndex]:=Delta;
+   if (aCorners[CornerIndex].Carve<>SampleNever) or
+      (aCorners[CornerIndex].Fill<>SampleNever) or
+      ((aCorners[CornerIndex].Delta<>0) and (aCorners[CornerIndex].Delta<>SampleNever)) then begin
+    Untouched:=false;
+    break;
    end;
   end;
-  aSample.Delta:=InterpolateField(Values,aWeights,false);
+  if Untouched then begin
+   exit;
+  end;
+
+  // The value wanted: the field of the parts of the corners at the place of the sample
+  for CornerIndex:=0 to 7 do begin
+   CornerZ:=aCornerZ+((CornerIndex shr 2) and 1);
+   aSource.PartsOfSample(aCorners[CornerIndex],
+                         CornerZ,
+                         aSource.GetComposeHeight(aCornerX+(CornerIndex and 1),aCornerY+((CornerIndex shr 1) and 1),CornerZ),
+                         Parts[CornerIndex]);
+   if aCorners[CornerIndex].Delta=SampleNever then begin
+    Parts[CornerIndex].Delta:=0.0;
+    if not Parts[CornerIndex].Fixed then begin
+     Parts[CornerIndex].Value:=aSource.ComposeParts(Parts[CornerIndex]);
+    end;
+   end;
+  end;
+  Wanted:=aSource.MixParts(Parts,CornerFractionX,CornerFractionY,CornerFractionZ);
+
+  // The correction for it, where it matters: where the value or the composition without it lies within the band of
+  // this grid (beyond it a value only says earth or air) or both differ in sign
+  Composed:=ComposeValue(LevelRadius(aLevel),aHeight,aSample);
+  if (abs(Wanted)<fBand) or (abs(Composed)<fBand) or ((Wanted<0.0)<>(Composed<0.0)) then begin
+   CorrectSample(LevelRadius(aLevel),aHeight,Wanted,aSample);
+  end;
  end;
 
  // Fills a page of this grid from the source
@@ -2668,17 +2874,21 @@ var Visited:TPageBits;
                         CornerY+((CornerIndex shr 1) and 1),
                         CornerZ+((CornerIndex shr 2) and 1),
                         CornerSamples[CornerIndex]);
-      Height:=Height+(aSource.GetComposeHeight(CornerX+(CornerIndex and 1),
-                                               CornerY+((CornerIndex shr 1) and 1),
-                                               CornerZ+((CornerIndex shr 2) and 1))*Weights[CornerIndex]);
+      // The ground height only where the page keeps it, on its lowest level
+      if LocalZ=0 then begin
+       Height:=Height+(aSource.GetComposeHeight(CornerX+(CornerIndex and 1),
+                                                CornerY+((CornerIndex shr 1) and 1),
+                                                CornerZ+((CornerIndex shr 2) and 1))*Weights[CornerIndex]);
+      end;
      end;
-     InterpolateSample(CornerSamples,Weights,Sample);
-     Target^.Carve[Index]:=Sample.Carve;
-     Target^.Fill[Index]:=Sample.Fill;
-     Target^.Delta[Index]:=Sample.Delta;
+     // The ground height on the lowest level of the page, which the levels above it take (the levels go upwards)
      if LocalZ=0 then begin
       Target^.Heights[(LocalY shl PageShift)+LocalX]:=Height;
      end;
+     InterpolateSample(CornerSamples,Weights,CornerX,CornerY,CornerZ,Level,Target^.Heights[(LocalY shl PageShift)+LocalX],Sample);
+     Target^.Carve[Index]:=Sample.Carve;
+     Target^.Fill[Index]:=Sample.Fill;
+     Target^.Delta[Index]:=Sample.Delta;
 
      // The nearest source sample for the material and the color
      NearestX:=Round(SourceColumnX);
@@ -2736,6 +2946,32 @@ var Visited:TPageBits;
    end;
   end;
 
+ end;
+
+ // Fills the pages of this grid whose samples look up columns of the source from aFromX to aToX and from aFromY to aToY
+ // (any of them, with a margin of two for the places of the last columns) in a page layer of the source, each once;
+ // the ranges are clamped to the grid before they are turned into pages
+ procedure VisitSourceColumns(const aFromX,aToX,aFromY,aToY,aSourcePageZ:TpvInt32);
+ var FromColumnX,ToColumnX,FromColumnY,ToColumnY,FromLevel,ToLevel,VisitX,VisitY,VisitZ:TpvInt32;
+     VisitBit:TpvSizeInt;
+ begin
+  FromColumnX:=Min(Max(Floor((aFromX-2)/ColumnScale)-2,0),fColumnResolution-1);
+  ToColumnX:=Min(Max(Ceil((aToX+2)/ColumnScale)+2,0),fColumnResolution-1);
+  FromColumnY:=Min(Max(Floor((aFromY-2)/ColumnScale)-2,0),fColumnResolution-1);
+  ToColumnY:=Min(Max(Ceil((aToY+2)/ColumnScale)+2,0),fColumnResolution-1);
+  FromLevel:=Min(Max(Floor(LevelOfSource((aSourcePageZ shl PageShift)-1))-1,0),fCountLevels-1);
+  ToLevel:=Min(Max(Ceil(LevelOfSource(((aSourcePageZ+1) shl PageShift)+1))+1,0),fCountLevels-1);
+  for VisitZ:=FromLevel shr PageShift to ToLevel shr PageShift do begin
+   for VisitY:=FromColumnY shr PageShift to ToColumnY shr PageShift do begin
+    for VisitX:=FromColumnX shr PageShift to ToColumnX shr PageShift do begin
+     VisitBit:=(((TpvSizeInt(VisitZ)*fPagesPerAxis)+VisitY)*fPagesPerAxis)+VisitX;
+     if (Visited[VisitBit shr 5] and (TpvUInt32(1) shl (VisitBit and 31)))=0 then begin
+      Visited[VisitBit shr 5]:=Visited[VisitBit shr 5] or (TpvUInt32(1) shl (VisitBit and 31));
+      FillPage(VisitX,VisitY,VisitZ);
+     end;
+    end;
+   end;
+  end;
  end;
 
  // Converts one journal of the source into one of this grid
@@ -2875,8 +3111,8 @@ var Visited:TPageBits;
     end;
    end;
    if AnyIn then begin
-    InterpolateSample(BeforeCorners,Weights,Before);
-    InterpolateSample(AfterCorners,Weights,After);
+    InterpolateSample(BeforeCorners,Weights,CornerX,CornerY,CornerZ,Level,GetComposeHeight(ColumnX,ColumnY,Level),Before);
+    InterpolateSample(AfterCorners,Weights,CornerX,CornerY,CornerZ,Level,GetComposeHeight(ColumnX,ColumnY,Level),After);
     if (Before.Carve<>After.Carve) or (Before.Fill<>After.Fill) or (Before.Delta<>After.Delta) then begin
      LocalIndex:=SampleIndex(ColumnX and PageMask,ColumnY and PageMask,Level and PageMask);
      AddJournalEntry(ConvertedID,PageKey(ColumnX shr PageShift,ColumnY shr PageShift,Level shr PageShift),
@@ -2903,6 +3139,10 @@ begin
 
  ColumnScale:=aSource.fColumnResolution/fColumnResolution;
 
+ // The corrections are taken anew only for a source without journals: for one with journals they are interpolated as
+ // stored, so that undoing a journal after the conversion gives the state it gave before it
+ TakeCorrectionsAnew:=aSource.fCountJournals=0;
+
  // The pages of this grid that any entry of the source reaches, with the samples around it a lookup reads
  Visited:=nil;
  SetLength(Visited,((TpvSizeInt(fPagesPerAxis)*fPagesPerAxis*fPageLayers)+31) shr 5);
@@ -2920,24 +3160,31 @@ begin
      SourcePageX:=((TileIndex mod aSource.fTileMapResolution)*aSource.fPagesPerTileAxis)+LocalX;
      SourcePageY:=((TileIndex div aSource.fTileMapResolution)*aSource.fPagesPerTileAxis)+LocalY;
      SourcePageZ:=LocalZ;
-     FromX:=Floor(((SourcePageX shl PageShift)-1)/ColumnScale)-1;
-     ToX:=Ceil((((SourcePageX+1) shl PageShift)+1)/ColumnScale)+1;
-     FromY:=Floor(((SourcePageY shl PageShift)-1)/ColumnScale)-1;
-     ToY:=Ceil((((SourcePageY+1) shl PageShift)+1)/ColumnScale)+1;
-     FromZ:=Floor(LevelOfSource((SourcePageZ shl PageShift)-1))-1;
-     ToZ:=Ceil(LevelOfSource(((SourcePageZ+1) shl PageShift)+1))+1;
-     for PageZ:=Max(FromZ,0) shr PageShift to Min(Max(ToZ,0),fCountLevels-1) shr PageShift do begin
-      for PageY:=FromY shr PageShift to ToY shr PageShift do begin
-       for PageX:=FromX shr PageShift to ToX shr PageShift do begin
-        if (PageX>=0) and (PageY>=0) and (PageX<fPagesPerAxis) and (PageY<fPagesPerAxis) then begin
-         BitIndex:=(((TpvSizeInt(PageZ)*fPagesPerAxis)+PageY)*fPagesPerAxis)+PageX;
-         if (Visited[BitIndex shr 5] and (TpvUInt32(1) shl (BitIndex and 31)))=0 then begin
-          Visited[BitIndex shr 5]:=Visited[BitIndex shr 5] or (TpvUInt32(1) shl (BitIndex and 31));
-          FillPage(PageX,PageY,PageZ);
-         end;
-        end;
-       end;
-      end;
+     VisitSourceColumns(SourcePageX shl PageShift,((SourcePageX+1) shl PageShift)-1,
+                        SourcePageY shl PageShift,((SourcePageY+1) shl PageShift)-1,
+                        SourcePageZ);
+    end;
+   end;
+  end;
+ end;
+
+ // The pages of this grid along its last column and row, whose lookups go on beyond the last column or row of the
+ // source over the fold to the mirrored columns: those where any of these mirrored columns is in a page the source
+ // has entries for
+ LastSourceColumn:=aSource.fColumnResolution-1;
+ for EdgeIndex:=0 to aSource.fColumnResolution do begin
+  for EdgeSide:=0 to 1 do begin
+   if EdgeSide=0 then begin
+    WrapColumn(aSource.fColumnResolution,EdgeIndex,aSource.fColumnResolution,MirrorX,MirrorY);
+   end else begin
+    WrapColumn(EdgeIndex,aSource.fColumnResolution,aSource.fColumnResolution,MirrorX,MirrorY);
+   end;
+   for SourcePageZ:=0 to aSource.fPageLayers-1 do begin
+    if (aSource.GetEntry(MirrorX shr PageShift,MirrorY shr PageShift,SourcePageZ) and EntryPageMask)<>EntryUntouched then begin
+     if EdgeSide=0 then begin
+      VisitSourceColumns(LastSourceColumn,LastSourceColumn+1,EdgeIndex-1,EdgeIndex+1,SourcePageZ);
+     end else begin
+      VisitSourceColumns(EdgeIndex-1,EdgeIndex+1,LastSourceColumn,LastSourceColumn+1,SourcePageZ);
      end;
     end;
    end;
@@ -2952,7 +3199,9 @@ begin
  Numbers:=nil;
  Indices:=nil;
 
- // The normals of every page, and the pages that say nothing a uniform entry would not given up
+ // The pages that say nothing a uniform entry would not given up, the others kept, each counting as changed
+ KeptKeys:=nil;
+ CountKept:=0;
  for TileIndex:=0 to length(fTileTables)-1 do begin
   Table:=fTileTables[TileIndex];
   if assigned(Table) then begin
@@ -2965,12 +3214,25 @@ begin
      PageY:=((TileIndex div fTileMapResolution)*fPagesPerTileAxis)+LocalY;
      PageZ:=LocalZ;
      if not CompactPage(PageX,PageY,PageZ) then begin
-      UpdatePageNormals(PageX,PageY,PageZ);
+      MarkDirty(GetEntryPointer(PageX,PageY,PageZ,false),PageKey(PageX,PageY,PageZ),true);
+      if length(KeptKeys)<=CountKept then begin
+       SetLength(KeptKeys,(CountKept*2)+1024);
+      end;
+      KeptKeys[CountKept]:=PageKey(PageX,PageY,PageZ);
+      inc(CountKept);
      end;
     end;
    end;
   end;
  end;
+
+ // The normals of the pages kept, side by side on the workers (each page writes its own normals only; the ground
+ // heights the planet gives are asked for from several threads at once)
+ if CountKept>0 then begin
+  PasMPInstance:=TPasMP.GetGlobalInstance;
+  PasMPInstance.Invoke(PasMPInstance.ParallelFor(pointer(KeptKeys),0,CountKept-1,ComputePageNormalsParallelForJob,16));
+ end;
+ KeptKeys:=nil;
 
 end;
 
