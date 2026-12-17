@@ -426,7 +426,8 @@ type // Raised for volume data that cannot be read or does not fit
        function GetMaximumPages:TpvSizeInt;
        procedure SetMaximumPages(const aMaximumPages:TpvSizeInt);
        procedure LoadNative(const aStream:TStream;const aCountEntries,aCountJournals:TpvUInt32);
-       procedure ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble);
+       procedure ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble;
+                             const aKeepSourceHeights:Boolean);
        procedure ComputePageNormals(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32);
        procedure ComputePageNormalsParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;
                                                   const aFromIndex,aToIndex:TPasMPNativeInt);
@@ -499,7 +500,9 @@ type // Raised for volume data that cannot be read or does not fit
        procedure Clear;
        procedure SaveToStream(const aStream:TStream);
        procedure LoadFromStream(const aStream:TStream);
-       procedure LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble=LastColumnInset);
+       function StreamNeedsConversion(const aStream:TStream):Boolean;
+       procedure LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble=LastColumnInset;
+                          const aKeepSourceHeights:Boolean=false);
       public
        property ColumnResolution:TpvInt32 read fColumnResolution;
        property CountLevels:TpvInt32 read fCountLevels;
@@ -2121,8 +2124,10 @@ begin
  end;
  JournalIndex:=(TpvPtrUInt(Journal)-TpvPtrUInt(@fJournals[0])) div SizeOf(TJournal);
  dec(fCountJournals);
- if JournalIndex<>fCountJournals then begin
-  fJournals[JournalIndex]:=fJournals[fCountJournals];
+ // The journals after it move up, so that the journals stay in the order they were begun in (see ConvertFrom)
+ while JournalIndex<fCountJournals do begin
+  fJournals[JournalIndex]:=fJournals[JournalIndex+1];
+  inc(JournalIndex);
  end;
  fJournals[fCountJournals].Entries:=nil;
 end;
@@ -2468,9 +2473,12 @@ end;
 // Takes the content of another volume of any grid into this one, converted onto this grid (see ConvertFrom), as
 // volumes of other sources are brought in; everything held before is gone, and every page counts as changed for the
 // GPU, as after LoadFromStream. aSourceLastColumnInset says where the last column and row of the source lie (half a
-// column inwards in a grid of this unit, none for grids that put every column at its index). Where the conversion
-// fails this volume is left empty, not half filled.
-procedure TpvScene3DPlanetVolumeData.LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble);
+// column inwards in a grid of this unit, none for grids that put every column at its index). aKeepSourceHeights keeps
+// the ground heights of the source in the pages (for a source whose ground is not the one of this planet, as a
+// reference brought in), otherwise the pages take the own ground of this grid. Where the conversion fails this volume
+// is left empty, not half filled.
+procedure TpvScene3DPlanetVolumeData.LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble;
+                                              const aKeepSourceHeights:Boolean);
 begin
  if not assigned(aSource) then begin
   raise EpvScene3DPlanetVolume.Create('No planet volume to take');
@@ -2480,10 +2488,38 @@ begin
  end;
  Clear;
  try
-  ConvertFrom(aSource,aSourceLastColumnInset);
+  ConvertFrom(aSource,aSourceLastColumnInset,aKeepSourceHeights);
  except
   Clear;
   raise;
+ end;
+end;
+
+// Whether a saved volume at the position of aStream is of another grid than this one, so that LoadFromStream would
+// convert it; the position stays. False where it is no saved volume this version can read (LoadFromStream tells
+// why, right away).
+function TpvScene3DPlanetVolumeData.StreamNeedsConversion(const aStream:TStream):Boolean;
+var Header:TVolumeStreamHeader;
+    Position:TpvInt64;
+begin
+ result:=false;
+ Position:=aStream.Position;
+ try
+  if (aStream.Size-Position)<SizeOf(TVolumeStreamHeader) then begin
+   exit;
+  end;
+  aStream.ReadBuffer(Header,SizeOf(TVolumeStreamHeader));
+  if CompareMem(@Header.Signature,@StreamSignature,SizeOf(TVolumeStreamSignature)) and
+     (Header.Version<=StreamVersion) and
+     (Header.PageSize=PageSize) and
+     (Header.CountPieces=0) then begin
+   result:=(TpvInt32(Header.ColumnResolution)<>fColumnResolution) or
+           (TpvInt32(Header.CountLevels)<>fCountLevels) or
+           (Header.BottomRadius<>fBottomRadius) or
+           (Header.TopRadius<>fTopRadius);
+  end;
+ finally
+  aStream.Position:=Position;
  end;
 end;
 
@@ -2530,7 +2566,7 @@ begin
     Source.OnColumnHeight:=fOnColumnHeight;
     Source.OnColumnMaterial:=fOnColumnMaterial;
     Source.LoadNative(aStream,Header.CountEntries,Header.CountJournals);
-    ConvertFrom(Source,LastColumnInset);
+    ConvertFrom(Source,LastColumnInset,false);
    finally
     FreeAndNil(Source);
    end;
@@ -2551,14 +2587,32 @@ end;
 // band of this grid. The correction is then taken anew, so that each sample composes the value of the field of the
 // parts of the source there (see MixParts; at a sample of the source its value, whatever the bands), where that value
 // or the composition without the correction lies within the band of this grid or both differ in sign. The ground
-// heights are interpolated from those the corners were composed with, the materials and colors taken from the nearest
-// sample. The journals are converted with them: a sample of this grid enters a journal where any of its corners is in
-// it, with the before and after values converted the same way from the journal for those corners and from the current
-// values for the others, so that taking a journal back still finds where nobody changed anything since.
-procedure TpvScene3DPlanetVolumeData.ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble);
+// heights of the pages are the own ones of this grid (as a page made anew later takes them), or with
+// aKeepSourceHeights interpolated from those the corners were composed with; the materials and colors are taken from
+// the nearest sample. The journals are converted with them: a sample of this grid enters a journal where any of its
+// corners is in it, with the after value converted the same way from the state of the source with the journals after
+// it taken back and the before value from that with this journal taken back too (as UndoJournal takes it back,
+// backwards over its entries, a field only where it still holds what the entry made of it). For the last journal the
+// after values are those of this grid, so that taking it back still finds where nobody changed anything since; taking
+// the journals back from the last to the first gives what taking them back in the source and converting then gives.
+// In another order a sample whose lookup two journals reach keeps the fields the later one still holds.
+procedure TpvScene3DPlanetVolumeData.ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble;
+                                                 const aKeepSourceHeights:Boolean);
 type // The global sample numbers of a journal of the source and the index of each in the journal, sorted by number
      TJournalSampleNumbers=array of TpvUInt64;
      TJournalSampleIndices=array of TpvSizeInt;
+     // The samples of a journal of the source taken back, by their place in its sorted sample numbers without
+     // repeats, and that place for each entry of the journal
+     TJournalUndoneSamples=array of TSample;
+     TJournalUniqueIndices=array of TpvSizeInt;
+     // The samples one journal of the source takes back, its sample numbers sorted without repeats
+     TJournalUndoneLayer=record
+      Numbers:TJournalSampleNumbers;
+      Samples:TJournalUndoneSamples;
+      Count:TpvSizeInt;
+     end;
+     PJournalUndoneLayer=^TJournalUndoneLayer;
+     TJournalUndoneLayers=array of TJournalUndoneLayer;
      // Bits per page of this grid
      TPageBits=array of TpvUInt32;
      // The eight corners of a trilinear lookup
@@ -2579,7 +2633,8 @@ var Visited:TPageBits;
     KeptKeys:TPageKeys;
     CountKept:TpvSizeInt;
     PasMPInstance:TPasMP;
-    TakeCorrectionsAnew:Boolean;
+    UndoneLayers:TJournalUndoneLayers;
+    CountUndoneLayers:TpvSizeInt;
 
  // The level of the source at the radius of a level of this grid
  function SourceLevelOf(const aLevel:TpvInt32):TpvDouble;
@@ -2648,8 +2703,8 @@ var Visited:TPageBits;
   end;
  end;
 
- // The index into the journal of the last entry for a sample number, -1 where the journal does not hold it
- function FindNumber(const aCount:TpvSizeInt;const aNumber:TpvUInt64):TpvSizeInt;
+ // The place of a sample number in sorted sample numbers without repeats, -1 where they do not hold it
+ function FindUnique(const aNumbers:TJournalSampleNumbers;const aCount:TpvSizeInt;const aNumber:TpvUInt64):TpvSizeInt;
  var Lower,Upper,Middle:TpvSizeInt;
  begin
   result:=-1;
@@ -2657,17 +2712,14 @@ var Visited:TPageBits;
   Upper:=aCount-1;
   while Lower<=Upper do begin
    Middle:=(Lower+Upper) shr 1;
-   if Numbers[Middle]<aNumber then begin
+   if aNumbers[Middle]<aNumber then begin
     Lower:=Middle+1;
-   end else if Numbers[Middle]>aNumber then begin
+   end else if aNumbers[Middle]>aNumber then begin
     Upper:=Middle-1;
    end else begin
     result:=Middle;
-    Lower:=Middle+1;
+    exit;
    end;
-  end;
-  if result>=0 then begin
-   result:=Indices[result];
   end;
  end;
 
@@ -2784,26 +2836,13 @@ var Visited:TPageBits;
   aSample.Fill:=InterpolateField(Values,aWeights,true);
   aSample.Delta:=0;
 
-  // A source with journals keeps its corrections as they are, interpolated: a correction taken anew for the current
-  // state would not fit the state a journal takes the samples back to
-  if not TakeCorrectionsAnew then begin
-   for CornerIndex:=0 to 7 do begin
-    if aCorners[CornerIndex].Delta=SampleNever then begin
-     Values[CornerIndex]:=0;
-    end else begin
-     Values[CornerIndex]:=aCorners[CornerIndex].Delta;
-    end;
-   end;
-   aSample.Delta:=InterpolateField(Values,aWeights,false);
-   exit;
-  end;
-
-  // Untouched where all corners are
+  // Untouched where all corners that take part are (a corner of no weight counts as little here as for the journals)
   Untouched:=true;
   for CornerIndex:=0 to 7 do begin
-   if (aCorners[CornerIndex].Carve<>SampleNever) or
-      (aCorners[CornerIndex].Fill<>SampleNever) or
-      ((aCorners[CornerIndex].Delta<>0) and (aCorners[CornerIndex].Delta<>SampleNever)) then begin
+   if (aWeights[CornerIndex]>0.0) and
+      ((aCorners[CornerIndex].Carve<>SampleNever) or
+       (aCorners[CornerIndex].Fill<>SampleNever) or
+       ((aCorners[CornerIndex].Delta<>0) and (aCorners[CornerIndex].Delta<>SampleNever))) then begin
     Untouched:=false;
     break;
    end;
@@ -2881,9 +2920,15 @@ var Visited:TPageBits;
                                                 CornerZ+((CornerIndex shr 2) and 1))*Weights[CornerIndex]);
       end;
      end;
-     // The ground height on the lowest level of the page, which the levels above it take (the levels go upwards)
+     // The ground height on the lowest level of the page, which the levels above it take (the levels go upwards):
+     // that of the sources where asked for, otherwise the own one of this grid, as a page made anew later (after an
+     // undo, say) takes it, so that a page has the same ground whenever it is made
      if LocalZ=0 then begin
-      Target^.Heights[(LocalY shl PageShift)+LocalX]:=Height;
+      if aKeepSourceHeights then begin
+       Target^.Heights[(LocalY shl PageShift)+LocalX]:=Height;
+      end else begin
+       Target^.Heights[(LocalY shl PageShift)+LocalX]:=ColumnHeight(ColumnX,ColumnY);
+      end;
      end;
      InterpolateSample(CornerSamples,Weights,CornerX,CornerY,CornerZ,Level,Target^.Heights[(LocalY shl PageShift)+LocalX],Sample);
      Target^.Carve[Index]:=Sample.Carve;
@@ -2974,23 +3019,45 @@ var Visited:TPageBits;
   end;
  end;
 
- // Converts one journal of the source into one of this grid
+ // A sample of the source in the state with the journals converted so far taken back (the latest of them that holds
+ // it), otherwise as it is
+ procedure UndoneSourceSample(const aNumber:TpvUInt64;out aSample:TSample);
+ var LayerIndex,Found:TpvSizeInt;
+ begin
+  for LayerIndex:=CountUndoneLayers-1 downto 0 do begin
+   Found:=FindUnique(UndoneLayers[LayerIndex].Numbers,UndoneLayers[LayerIndex].Count,aNumber);
+   if Found>=0 then begin
+    aSample:=UndoneLayers[LayerIndex].Samples[Found];
+    exit;
+   end;
+  end;
+  aSource.GetSample(TpvInt32(aNumber mod TpvUInt64(aSource.fColumnResolution)),
+                    TpvInt32((aNumber div TpvUInt64(aSource.fColumnResolution)) mod TpvUInt64(aSource.fColumnResolution)),
+                    TpvInt32(aNumber div (TpvUInt64(aSource.fColumnResolution)*TpvUInt64(aSource.fColumnResolution))),
+                    aSample);
+ end;
+
+ // Converts the journal of one id: the samples of this grid whose lookup reaches a sample of it get as their state
+ // after the journal the conversion of the source with the journals converted before taken back (see ConvertFrom),
+ // and as their state before it the conversion of that with this journal taken back too, as UndoJournal takes it
+ // back (backwards over its entries, each field only where it still holds what the entry made of it)
  procedure ConvertJournal(const aJournal:PJournal);
- var CountNumbers,EntryIndex,Found:TpvSizeInt;
+ var CountNumbers,EntryIndex,Found,CountUnique,UniqueIndex,SortedIndex:TpvSizeInt;
      Entry:PJournalEntry;
      PageX,PageY,PageZ,ColumnX,ColumnY,Level,CornerX,CornerY,CornerZ,CornerIndex,LocalIndex:TpvInt32;
-     TargetX,TargetY,TargetZ,FromTX,ToTX,FromTY,ToTY,FromTZ,ToTZ:TpvInt32;
      Weights:TCornerWeights;
      BeforeCorners,AfterCorners:TCornerSamples;
-     Before,After:TSample;
+     Before,After,Current:TSample;
      AnyIn:Boolean;
      ConvertedID:TpvUInt64;
      TargetSamples:TJournalSampleNumbers;
      CountTargets,TargetIndex:TpvSizeInt;
-     TargetNumber,LastNumber:TpvUInt64;
-     WrappedX,WrappedY:TpvInt32;
-     FoundEntry:PJournalEntry;
-     EmptyJournal:PJournal;
+     TargetNumber,LastNumber,CornerNumber:TpvUInt64;
+     LastSourceIndex:TpvInt32;
+     UniqueNumbers:TJournalSampleNumbers;
+     Undone:TJournalUndoneSamples;
+     EntryUnique:TJournalUniqueIndices;
+     Layer:PJournalUndoneLayer;
 
   // Sorts the target sample numbers (heap sort)
   procedure SortTargets(const aCount:TpvSizeInt);
@@ -3030,6 +3097,33 @@ var Visited:TPageBits;
    end;
   end;
 
+  // Adds the samples of this grid around the place of a sample of the source (or of a place beyond its last column
+  // or row): those whose place in the source lies within one sample of it, and a few more, all within the grid; the
+  // lower bounds reach as far again as the last column lies inwards, as the last column of the source and the place
+  // beyond it do
+  procedure AddTargetsAround(const aSourceX,aSourceY,aSourceLevel:TpvInt32);
+  var TargetX,TargetY,TargetZ,FromTX,ToTX,FromTY,ToTY,FromTZ,ToTZ:TpvInt32;
+  begin
+   FromTX:=Max(Floor((aSourceX-1-aSourceLastColumnInset)/ColumnScale)-3,0);
+   ToTX:=Min(Ceil((aSourceX+1)/ColumnScale)+3,fColumnResolution-1);
+   FromTY:=Max(Floor((aSourceY-1-aSourceLastColumnInset)/ColumnScale)-3,0);
+   ToTY:=Min(Ceil((aSourceY+1)/ColumnScale)+3,fColumnResolution-1);
+   FromTZ:=Max(Floor(LevelOfSource(aSourceLevel-1))-1,0);
+   ToTZ:=Min(Ceil(LevelOfSource(aSourceLevel+1))+1,fCountLevels-1);
+   for TargetZ:=FromTZ to ToTZ do begin
+    for TargetY:=FromTY to ToTY do begin
+     for TargetX:=FromTX to ToTX do begin
+      if length(TargetSamples)<=CountTargets then begin
+       SetLength(TargetSamples,(CountTargets*2)+16);
+      end;
+      TargetSamples[CountTargets]:=(((TpvUInt64(TargetZ)*TpvUInt64(fColumnResolution))+TpvUInt64(TargetY))*
+                                    TpvUInt64(fColumnResolution))+TpvUInt64(TargetX);
+      inc(CountTargets);
+     end;
+    end;
+   end;
+  end;
+
  begin
 
   // The sample numbers of the journal, sorted
@@ -3048,38 +3142,68 @@ var Visited:TPageBits;
   end;
   SortNumbers(CountNumbers);
 
-  // The samples of this grid whose lookup touches a sample of the journal: around each journal sample, the samples
-  // of this grid within one source sample spacing
+  // Each sample of the journal once, with the entries for it
+  UniqueNumbers:=nil;
+  EntryUnique:=nil;
+  SetLength(UniqueNumbers,CountNumbers);
+  SetLength(EntryUnique,CountNumbers);
+  CountUnique:=0;
+  for SortedIndex:=0 to CountNumbers-1 do begin
+   if (CountUnique=0) or (UniqueNumbers[CountUnique-1]<>Numbers[SortedIndex]) then begin
+    UniqueNumbers[CountUnique]:=Numbers[SortedIndex];
+    inc(CountUnique);
+   end;
+   EntryUnique[Indices[SortedIndex]]:=CountUnique-1;
+  end;
+
+  // The samples of the journal taken back from the state after it, backwards over its entries as UndoJournal does
+  Undone:=nil;
+  SetLength(Undone,CountUnique);
+  for UniqueIndex:=0 to CountUnique-1 do begin
+   UndoneSourceSample(UniqueNumbers[UniqueIndex],Undone[UniqueIndex]);
+  end;
+  for EntryIndex:=CountNumbers-1 downto 0 do begin
+   Entry:=@aJournal^.Entries[EntryIndex];
+   UniqueIndex:=EntryUnique[EntryIndex];
+   Current:=Undone[UniqueIndex];
+   if Current.Carve=Entry^.After.Carve then begin
+    Undone[UniqueIndex].Carve:=Entry^.Before.Carve;
+   end;
+   if Current.Fill=Entry^.After.Fill then begin
+    Undone[UniqueIndex].Fill:=Entry^.Before.Fill;
+   end;
+   if Current.Delta=Entry^.After.Delta then begin
+    Undone[UniqueIndex].Delta:=Entry^.Before.Delta;
+   end;
+  end;
+
+  // The samples of this grid whose lookup may touch a sample of the journal (the lookup itself tells for sure, see
+  // below): around each sample of the journal, and around each place beyond the last column or row of the source a
+  // lookup reaches it at as the corner over the fold (the corner beyond the last column at row y is the last column at
+  // row R-1-y, the corner beyond the last row at column x the last row at column R-1-x, the corner beyond both the
+  // first column and row)
   TargetSamples:=nil;
   CountTargets:=0;
-  for EntryIndex:=0 to CountNumbers-1 do begin
-   Entry:=@aJournal^.Entries[EntryIndex];
-   aSource.KeyToPage(Entry^.Key,PageX,PageY,PageZ);
-   ColumnX:=(PageX shl PageShift)+(Entry^.SampleIndex and PageMask);
-   ColumnY:=(PageY shl PageShift)+((Entry^.SampleIndex shr PageShift) and PageMask);
-   Level:=(PageZ shl PageShift)+(Entry^.SampleIndex shr (PageShift*2));
-   FromTX:=Floor((ColumnX-1)/ColumnScale)-1;
-   ToTX:=Ceil((ColumnX+1)/ColumnScale)+1;
-   FromTY:=Floor((ColumnY-1)/ColumnScale)-1;
-   ToTY:=Ceil((ColumnY+1)/ColumnScale)+1;
-   FromTZ:=Floor(LevelOfSource(Level-1))-1;
-   ToTZ:=Ceil(LevelOfSource(Level+1))+1;
-   for TargetZ:=Max(FromTZ,0) to Min(ToTZ,fCountLevels-1) do begin
-    for TargetY:=FromTY to ToTY do begin
-     for TargetX:=FromTX to ToTX do begin
-      WrapColumn(TargetX,TargetY,fColumnResolution,WrappedX,WrappedY);
-      if length(TargetSamples)<=CountTargets then begin
-       SetLength(TargetSamples,(CountTargets*2)+16);
-      end;
-      TargetSamples[CountTargets]:=(((TpvUInt64(TargetZ)*TpvUInt64(fColumnResolution))+TpvUInt64(WrappedY))*TpvUInt64(fColumnResolution))+TpvUInt64(WrappedX);
-      inc(CountTargets);
-     end;
-    end;
+  LastSourceIndex:=aSource.fColumnResolution-1;
+  for UniqueIndex:=0 to CountUnique-1 do begin
+   ColumnX:=TpvInt32(UniqueNumbers[UniqueIndex] mod TpvUInt64(aSource.fColumnResolution));
+   ColumnY:=TpvInt32((UniqueNumbers[UniqueIndex] div TpvUInt64(aSource.fColumnResolution)) mod TpvUInt64(aSource.fColumnResolution));
+   Level:=TpvInt32(UniqueNumbers[UniqueIndex] div (TpvUInt64(aSource.fColumnResolution)*TpvUInt64(aSource.fColumnResolution)));
+   AddTargetsAround(ColumnX,ColumnY,Level);
+   if ColumnX=LastSourceIndex then begin
+    AddTargetsAround(LastSourceIndex+1,LastSourceIndex-ColumnY,Level);
+   end;
+   if ColumnY=LastSourceIndex then begin
+    AddTargetsAround(LastSourceIndex-ColumnX,LastSourceIndex+1,Level);
+   end;
+   if (ColumnX=0) and (ColumnY=0) then begin
+    AddTargetsAround(LastSourceIndex+1,LastSourceIndex+1,Level);
    end;
   end;
   SortTargets(CountTargets);
 
-  // Each of them once: before and after from the journal where a corner is in it, from the current values elsewhere
+  // Each of them once: after from the state with the journals converted before taken back, before from that with this
+  // journal taken back too
   ConvertedID:=aJournal^.ID;
   LastNumber:=High(TpvUInt64);
   for TargetIndex:=0 to CountTargets-1 do begin
@@ -3094,20 +3218,16 @@ var Visited:TPageBits;
    Corners(ColumnX,ColumnY,Level,CornerX,CornerY,CornerZ,Weights);
    AnyIn:=false;
    for CornerIndex:=0 to 7 do begin
-    Found:=FindNumber(CountNumbers,SampleNumber(CornerX+(CornerIndex and 1),
-                                                CornerY+((CornerIndex shr 1) and 1),
-                                                CornerZ+((CornerIndex shr 2) and 1)));
+    CornerNumber:=SampleNumber(CornerX+(CornerIndex and 1),
+                               CornerY+((CornerIndex shr 1) and 1),
+                               CornerZ+((CornerIndex shr 2) and 1));
+    UndoneSourceSample(CornerNumber,AfterCorners[CornerIndex]);
+    Found:=FindUnique(UniqueNumbers,CountUnique,CornerNumber);
     if (Found>=0) and (Weights[CornerIndex]>0.0) then begin
      AnyIn:=true;
-     FoundEntry:=@aJournal^.Entries[Found];
-     BeforeCorners[CornerIndex]:=FoundEntry^.Before;
-     AfterCorners[CornerIndex]:=FoundEntry^.After;
+     BeforeCorners[CornerIndex]:=Undone[Found];
     end else begin
-     aSource.GetSample(CornerX+(CornerIndex and 1),
-                       CornerY+((CornerIndex shr 1) and 1),
-                       CornerZ+((CornerIndex shr 2) and 1),
-                       BeforeCorners[CornerIndex]);
-     AfterCorners[CornerIndex]:=BeforeCorners[CornerIndex];
+     BeforeCorners[CornerIndex]:=AfterCorners[CornerIndex];
     end;
    end;
    if AnyIn then begin
@@ -3121,27 +3241,21 @@ var Visited:TPageBits;
    end;
   end;
 
-  // The first entry of the journal at the earliest: an empty journal stays a journal
-  if not HasJournal(ConvertedID) then begin
-   if length(fJournals)<=fCountJournals then begin
-    SetLength(fJournals,(fCountJournals*2)+16);
-   end;
-   EmptyJournal:=@fJournals[fCountJournals];
-   EmptyJournal^.ID:=ConvertedID;
-   EmptyJournal^.Entries:=nil;
-   EmptyJournal^.CountEntries:=0;
-   inc(fCountJournals);
+  // The state with this journal taken back for the journals converted after it
+  if length(UndoneLayers)<=CountUndoneLayers then begin
+   SetLength(UndoneLayers,(CountUndoneLayers*2)+16);
   end;
+  Layer:=@UndoneLayers[CountUndoneLayers];
+  Layer^.Numbers:=UniqueNumbers;
+  Layer^.Samples:=Undone;
+  Layer^.Count:=CountUnique;
+  inc(CountUndoneLayers);
 
  end;
 
 begin
 
  ColumnScale:=aSource.fColumnResolution/fColumnResolution;
-
- // The corrections are taken anew only for a source without journals: for one with journals they are interpolated as
- // stored, so that undoing a journal after the conversion gives the state it gave before it
- TakeCorrectionsAnew:=aSource.fCountJournals=0;
 
  // The pages of this grid that any entry of the source reaches, with the samples around it a lookup reads
  Visited:=nil;
@@ -3191,11 +3305,26 @@ begin
   end;
  end;
 
- // The journals
+ // The journals, each in the order of the source and kept also where it is empty; converted from the last one to the
+ // first, each against the state with those after it taken back, so that taking them back in the reverse order gives
+ // in this grid what taking them back in the source and converting then gives
  for JournalIndex:=0 to aSource.fCountJournals-1 do begin
+  if length(fJournals)<=fCountJournals then begin
+   SetLength(fJournals,(fCountJournals*2)+16);
+  end;
+  Journal:=@fJournals[fCountJournals];
+  Journal^.ID:=aSource.fJournals[JournalIndex].ID;
+  Journal^.Entries:=nil;
+  Journal^.CountEntries:=0;
+  inc(fCountJournals);
+ end;
+ UndoneLayers:=nil;
+ CountUndoneLayers:=0;
+ for JournalIndex:=aSource.fCountJournals-1 downto 0 do begin
   Journal:=@aSource.fJournals[JournalIndex];
   ConvertJournal(Journal);
  end;
+ UndoneLayers:=nil;
  Numbers:=nil;
  Indices:=nil;
 

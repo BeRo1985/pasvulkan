@@ -6048,6 +6048,8 @@ type TpvScene3DPlanets=class;
        fVolumeMeshInFlight:Boolean; // such a batch is submitted and not yet finished (see WaitVolumeMeshBatch)
        fVolumeMeshingInFrame:Boolean; // see VolumeMeshingInFrame
        fVolumeRender:TVolumeRender; // the render data of the volume, what the frames read of it
+       fPendingVolumeData:TMemoryStream; // a saved volume of another grid waiting to be converted (see ConvertPendingVolume), nil while none waits
+       fPendingVolumeHeights:THeightMap; // the height map the GPU makes pages from, while a waiting volume is converted
        fVolumeNormalMode:TVolumeNormalMode; // see VolumeNormalMode
        fVolumeBand:TpvFloat; // see VolumeBand
        fVolumePipelineWarmUp:TThread; // makes the pipelines of the volume once in the background, see TVolumePipelineWarmUp
@@ -6343,6 +6345,13 @@ type TpvScene3DPlanets=class;
        // is nil while the planet has never had volume, so that nothing of it exists before.
        function GetVolume:TpvScene3DPlanetVolumeData;
        function HasVolume:Boolean;
+       // The ground height of a column of a volume grid as the GPU makes pages from it (see
+       // volumeHeightMapColumnHeight), from the height map read back for the conversion of a waiting volume
+       function PendingVolumeColumnHeight(const aColumnX,aColumnY,aResolution:TpvInt32):TpvFloat;
+       // Converts a saved volume of another grid that waits for the height map the GPU makes pages from (see
+       // TSerializedData.Upload) once that is done, with the ground heights of that height map, so that every page has
+       // the same ground whether the conversion or the GPU makes it
+       procedure ConvertPendingVolume;
        // The ground height of a column of the volume grid in meters from the center, from the CPU side height of the
        // planet (the GPU initializes the pages it makes from the height map itself)
        // (of a grid of the column resolution aResolution, the planet's own or that of a volume being converted)
@@ -13710,7 +13719,11 @@ begin
  fVolumeData.SetSize(0);
  fPlanet.fVolumeLock.Acquire;
  try
-  if assigned(fPlanet.fVolume) and fPlanet.fVolume.HasContent then begin
+  if assigned(fPlanet.fPendingVolumeData) then begin
+   // Saved data of another grid not converted yet (see ConvertPendingVolume) is saved again as it was loaded
+   fPlanet.fPendingVolumeData.Seek(0,soBeginning);
+   fVolumeData.CopyFrom(fPlanet.fPendingVolumeData,fPlanet.fPendingVolumeData.Size);
+  end else if assigned(fPlanet.fVolume) and fPlanet.fVolume.HasContent then begin
    fPlanet.fVolume.SaveToStream(fVolumeData);
   end;
  finally
@@ -15218,19 +15231,29 @@ begin
   end;
 
   // The volume: loaded into the mirror, which notes every page for the GPU, or cleared where the saved data has
-  // none; a planet that never had volume gets none
+  // none; a planet that never had volume gets none. Saved data of another grid waits until the height map just
+  // uploaded is processed on the GPU, and is converted with the ground the GPU makes pages from (see
+  // ConvertPendingVolume); until then the volume is empty and the saved data is what is saved again.
   if fVolumeData.Size>0 then begin
    fPlanet.GetVolume;
    fPlanet.fVolumeLock.Acquire;
    try
+    FreeAndNil(fPlanet.fPendingVolumeData);
     fVolumeData.Seek(0,soBeginning);
-    fPlanet.fVolume.LoadFromStream(fVolumeData);
+    if fPlanet.fVolume.StreamNeedsConversion(fVolumeData) then begin
+     fPlanet.fVolume.Clear;
+     fPlanet.fPendingVolumeData:=TMemoryStream.Create;
+     fPlanet.fPendingVolumeData.CopyFrom(fVolumeData,fVolumeData.Size);
+    end else begin
+     fPlanet.fVolume.LoadFromStream(fVolumeData);
+    end;
    finally
     fPlanet.fVolumeLock.Release;
    end;
   end else if assigned(fPlanet.fVolume) then begin
    fPlanet.fVolumeLock.Acquire;
    try
+    FreeAndNil(fPlanet.fPendingVolumeData);
     fPlanet.fVolume.Clear;
    finally
     fPlanet.fVolumeLock.Release;
@@ -23574,7 +23597,8 @@ begin
  end;
 end;
 
-// Begins a batch of strokes: nothing staged, nothing listed
+// Begins a batch of strokes: nothing staged, nothing listed. A clearing of the table of the flattenings asked for and
+// not yet recorded (a batch without strokes records none) stays asked for, until a batch with strokes records it.
 procedure TpvScene3DPlanet.TVolumeUpdate.BeginBatch;
 begin
  fCountStagingBytes:=0;
@@ -23583,7 +23607,6 @@ begin
  fCountTouchedKeys:=0;
  fCountNormalsPages:=0;
  fCountUndoItems:=0;
- fClearFlattenTable:=false;
  fCountJournalPages:=0;
 end;
 
@@ -49987,6 +50010,8 @@ begin
  fVolumeLock:=TPasMPCriticalSection.Create;
  fVolumeUpdate:=nil;
  fVolumeRender:=TVolumeRender.Create(self);
+ fPendingVolumeData:=nil;
+ fPendingVolumeHeights:=nil;
  fVolumeMeshingInFrame:=false;
  fVolumeNormalMode:=TVolumeNormalMode.Screen;
  fVolumeBand:=0.35;
@@ -51293,6 +51318,8 @@ begin
  FreeAndNil(fVolumeMeshCommandBuffer);
  FreeAndNil(fVolumeMeshCommandPool);
  FreeAndNil(fVolumeStrokes);
+ FreeAndNil(fPendingVolumeData);
+ fPendingVolumeHeights:=nil;
  FreeAndNil(fVolume);
  FreeAndNil(fVolumeLock);
  FreeAndNil(fVolumeOperationLock);
@@ -56362,19 +56389,32 @@ begin
   exit;
  end;
 
- // The operations of this in-flight frame, taken over so that the queue can fill again meanwhile
- fVolumeOperationLock.Acquire;
- try
-  CountOperations:=fCountVolumeOperations[aInFlightFrameIndex];
-  if length(fVolumeProcessOperations)<=CountOperations then begin
-   SetLength(fVolumeProcessOperations,(CountOperations*2)+16);
+ // Saved data of another grid converted first, once the height map is processed on the GPU; until then the queued
+ // operations wait, as they are meant for the converted volume
+ if assigned(fPendingVolumeData) then begin
+  ConvertPendingVolume;
+  if assigned(fPendingVolumeData) then begin
+   exit;
   end;
-  for Index:=0 to CountOperations-1 do begin
-   fVolumeProcessOperations[Index]:=fVolumeOperations[aInFlightFrameIndex][Index];
+ end;
+
+ // The operations of this in-flight frame, taken over so that the queue can fill again meanwhile; none outside of the
+ // in-flight frames (as at the check after loading), where only what the CPU side changed by itself is taken over
+ CountOperations:=0;
+ if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+  fVolumeOperationLock.Acquire;
+  try
+   CountOperations:=fCountVolumeOperations[aInFlightFrameIndex];
+   if length(fVolumeProcessOperations)<=CountOperations then begin
+    SetLength(fVolumeProcessOperations,(CountOperations*2)+16);
+   end;
+   for Index:=0 to CountOperations-1 do begin
+    fVolumeProcessOperations[Index]:=fVolumeOperations[aInFlightFrameIndex][Index];
+   end;
+   fCountVolumeOperations[aInFlightFrameIndex]:=0;
+  finally
+   fVolumeOperationLock.Release;
   end;
-  fCountVolumeOperations[aInFlightFrameIndex]:=0;
- finally
-  fVolumeOperationLock.Release;
  end;
 
  fVolumeLock.Acquire;
@@ -56422,8 +56462,15 @@ begin
       FlushBatch;
      end;
      fVolumeUpdate.AddUndo(Operation^.JournalID);
+     // Each undo in a batch of its own: the undos of one batch go in one dispatch, in which two of them at the same
+     // sample have no order, and a stroke after it is to see what it took back
+     FlushBatch;
     end;
     TVolumeOperationKind.ForgetFlatten:begin
+     // The strokes before it first, so that a flattening of them fills the table before it is cleared, not after
+     if fVolumeUpdate.CountBatchStrokes>0 then begin
+      FlushBatch;
+     end;
      fVolumeStrokes.ForgetFlattenColumns;
      fVolumeUpdate.AddClearFlattenTable;
     end;
@@ -56651,6 +56698,43 @@ end;
 function TpvScene3DPlanet.HasVolume:Boolean;
 begin
  result:=assigned(fVolume) and fVolume.HasContent;
+end;
+
+function TpvScene3DPlanet.PendingVolumeColumnHeight(const aColumnX,aColumnY,aResolution:TpvInt32):TpvFloat;
+var ColumnX,ColumnY,TexelX,TexelY:TpvInt32;
+begin
+ TpvScene3DPlanetVolumeData.WrapColumn(aColumnX,aColumnY,aResolution,ColumnX,ColumnY);
+ TexelX:=(TpvInt64(ColumnX)*fHeightMapResolution) div aResolution;
+ TexelY:=(TpvInt64(ColumnY)*fHeightMapResolution) div aResolution;
+ result:=fBottomRadius+((fTopRadius-fBottomRadius)*fPendingVolumeHeights[(TexelY*TpvInt32(fHeightMapResolution))+TexelX]);
+end;
+
+procedure TpvScene3DPlanet.ConvertPendingVolume;
+var Heights:THeightMap;
+begin
+ if (not assigned(fPendingVolumeData)) or (fData.fHeightMapProcessedGeneration<>fData.fHeightMapGeneration) then begin
+  exit;
+ end;
+ Heights:=nil;
+ DownloadVolumeHeightMap(Heights);
+ if length(Heights)<>(TpvSizeInt(fHeightMapResolution)*fHeightMapResolution) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  fPendingVolumeHeights:=Heights;
+  fVolume.OnColumnHeight:=PendingVolumeColumnHeight;
+  try
+   fPendingVolumeData.Seek(0,soBeginning);
+   fVolume.LoadFromStream(fPendingVolumeData);
+  finally
+   fVolume.OnColumnHeight:=VolumeColumnHeight;
+   fPendingVolumeHeights:=nil;
+   FreeAndNil(fPendingVolumeData);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // The height of the ground at a column of a volume grid of the column resolution aResolution, from the smoothed height
