@@ -300,6 +300,91 @@ float volumeGetValue(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 s
   return volumeGetValueCached(heightMap, sampleCoordinate, cachedPage, cachedEntry);
 }
 
+// The parts a composed value is made of (GetParts, TParts): x the distance of the radius above the ground (not yet
+// clamped), y the carve and z the fill (one never written as low as the edge of the band, where a stroke stops
+// writing, and so low that it has no effect at its sample), w the correction; for a sample on the lowest or the
+// highest level isFixed is set (its value is then -1 or 1 alone, see volumeGetValueCached). With the entry of the page
+// of the last sample kept as volumeGetValueCached keeps it.
+vec4 volumeGetPartsCached(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 sampleCoordinate, inout ivec3 cachedPage, inout uint cachedEntry,
+                          out bool isFixed){
+  isFixed = (sampleCoordinate.z <= 0) || (sampleCoordinate.z >= (volume.countLevels - 1));
+  if(isFixed){
+    return vec4(0.0, -volume.band, -volume.band, 0.0);
+  }
+  ivec2 column = volumeWrapColumn(sampleCoordinate.xy);
+  int level = sampleCoordinate.z;
+  ivec3 page = ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT);
+  if(any(notEqual(page, cachedPage))){
+    cachedPage = page;
+    cachedEntry = volumeEntry(page);
+  }
+  uint entry = cachedEntry;
+  float height;
+  ivec3 fields;
+  if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+    VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
+    ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
+    height = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
+    int index = volumeSampleIndex(ivec3(local, level & VOLUME_PAGE_MASK));
+    fields = ivec3(volumePageField(pageData, VOLUME_PAGE_CARVE, index),
+                   volumePageField(pageData, VOLUME_PAGE_FILL, index),
+                   volumePageField(pageData, VOLUME_PAGE_DELTA, index));
+  }else{
+    height = volumeHeightMapColumnHeight(heightMap, column);
+    fields = volumeUniformSample(entry);
+  }
+  // A field never written stands in as low as the band and at least the blend below what it would meet in the smooth
+  // maximum at this sample, so that there it has no effect at all (see GetParts)
+  float ground = volumeLevelRadius(level) - height;
+  float clamped = clamp(ground, -VOLUME_GROUND_RANGE, VOLUME_GROUND_RANGE);
+  float carve = (fields.x != VOLUME_SAMPLE_NEVER) ? volumeDecodeSample(fields.x) : min(-volume.band, clamped - VOLUME_BLEND);
+  float afterCarve = (fields.x != VOLUME_SAMPLE_NEVER) ? volumeSmoothMaximum(clamped, carve, VOLUME_BLEND) : clamped;
+  float fill = (fields.y != VOLUME_SAMPLE_NEVER) ? volumeDecodeSample(fields.y) : min(-volume.band, (-afterCarve) - VOLUME_BLEND);
+  return vec4(ground, carve, fill, volumeDecodeSample(fields.z));
+}
+
+// The composed value of parts shifted by a shift (ComposeShiftedParts): the same value as volumeComposeParts gives for
+// the parts unshifted, while shifted by the correction of a sample near them all that is composed stays as small as the
+// value itself where a large correction meets a large fill or carve, so that the field between the samples and its
+// differences stay as exact as the samples
+float volumeComposeShiftedParts(const in vec4 parts, const in float shift){
+  float value = clamp(parts.x, shift - VOLUME_GROUND_RANGE, shift + VOLUME_GROUND_RANGE);
+  value = volumeSmoothMaximum(value, parts.y, VOLUME_BLEND);
+  value = -volumeSmoothMaximum(-value, parts.z, VOLUME_BLEND);
+  value += parts.w;
+  return (abs(value) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : value;
+}
+
+// The composed value of parts (ComposeParts), as volumeComposeValue composes a sample, never exactly zero as
+// volumeGetValueCached gives it (ties go to the air)
+float volumeComposeParts(const in vec4 parts){
+  return volumeComposeShiftedParts(parts, 0.0);
+}
+
+// Parts shifted for volumeComposeShiftedParts (ShiftParts): the ground and the carve up by the shift, the fill and the
+// correction down by it
+vec4 volumeShiftParts(const in vec4 parts, const in float shift){
+  return vec4(parts.x + shift, parts.y + shift, parts.z - shift, parts.w - shift);
+}
+
+// The derivatives of volumeSmoothMaximum by its two arguments (SmoothMaximumDerivatives): within the blend linear from
+// one to the other, outside it the one the maximum takes, which the clamp gives at once
+vec2 volumeSmoothMaximumDerivatives(const in float a, const in float b, const in float k){
+  float byA = clamp(0.5 + ((a - b) / (k * 2.0)), 0.0, 1.0);
+  return vec2(byA, 1.0 - byA);
+}
+
+// The derivatives of volumeComposeShiftedParts by the ground, the carve and the fill (ComposeShiftedPartsDerivatives;
+// by the correction it is always one, and the rule that the value is never exactly zero only decides ties)
+vec3 volumeComposeShiftedPartsDerivatives(const in vec4 parts, const in float shift){
+  float groundSlope = ((parts.x > (shift - VOLUME_GROUND_RANGE)) && (parts.x < (shift + VOLUME_GROUND_RANGE))) ? 1.0 : 0.0;
+  float ground = clamp(parts.x, shift - VOLUME_GROUND_RANGE, shift + VOLUME_GROUND_RANGE);
+  vec2 byCarve = volumeSmoothMaximumDerivatives(ground, parts.y, VOLUME_BLEND);
+  float carved = volumeSmoothMaximum(ground, parts.y, VOLUME_BLEND);
+  vec2 byFill = volumeSmoothMaximumDerivatives(-carved, parts.z, VOLUME_BLEND);
+  return vec3(byFill.x * byCarve.x * groundSlope, byFill.x * byCarve.y, -byFill.y);
+}
+
 // The fit of the gradient of the composed field at a sample (GetGradient): the field around the sample fitted by least
 // squares as its value plus the gradient and the second derivatives, over the neighbors within two columns and one
 // level at their true places, each weighted by the inverse fourth power of its distance, in units of the height of a

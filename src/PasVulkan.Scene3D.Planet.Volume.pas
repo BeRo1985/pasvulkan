@@ -240,6 +240,22 @@ type // Raised for volume data that cannot be read or does not fit
             end;
             PSample=^TSample;
 
+            // The parts a composed value is made of, in meters, for the field between samples (see GetParts,
+            // ComposeParts, MixParts): the distance of the radius above the ground (not yet clamped), the carve and the
+            // fill (one never written as low as the edge of the band, where a stroke stops writing, and so low that
+            // it has no effect at its sample, see GetParts), the correction, and the value of the sample; or for a
+            // sample on the lowest or the highest level its fixed value alone
+            TParts=record
+             Ground:TpvDouble;
+             Carve:TpvDouble;
+             Fill:TpvDouble;
+             Delta:TpvDouble;
+             Fixed:Boolean;
+             Value:TpvDouble;
+            end;
+            PParts=^TParts;
+            TCellParts=array[0..7] of TParts;
+
             // Slots of a pool, and the keys of pages
             TSlots=array of TpvUInt32;
             TPageKeys=array of TpvUInt32;
@@ -441,6 +457,16 @@ type // Raised for volume data that cannot be read or does not fit
        function GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
        function ComposeValue(const aRadius,aHeight:TpvDouble;const aSample:TSample):TpvDouble;
        function GetValue(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
+       procedure GetParts(const aColumnX,aColumnY,aLevel:TpvInt32;out aParts:TParts);
+       function ComposeParts(const aParts:TParts):TpvDouble;
+       function ComposeShiftedParts(const aParts:TParts;const aShift:TpvDouble):TpvDouble;
+       class procedure ShiftParts(const aParts:TParts;const aShift:TpvDouble;out aShifted:TParts); static;
+       function MixParts(const aParts:TCellParts;const aU,aV,aW:TpvDouble):TpvDouble;
+       function MixPartsAlong(const aFirst,aSecond:TParts;const aT:TpvDouble):TpvDouble;
+       class procedure SmoothMaximumDerivatives(const aA,aB,aK:TpvDouble;out aDA,aDB:TpvDouble); static;
+       procedure ComposeShiftedPartsDerivatives(const aParts:TParts;const aShift:TpvDouble;
+                                                out aGround,aCarve,aFill:TpvDouble);
+       function MixPartsGradient(const aParts:TCellParts;const aU,aV,aW:TpvDouble):TpvVector3D;
        function GetGradient(const aColumnX,aColumnY,aLevel:TpvInt32):TpvVector3D;
        procedure UpdatePageNormals(const aPageX,aPageY,aPageZ:TpvInt32);
        procedure UpdatePageNormalsAround(const aPageX,aPageY,aPageZ:TpvInt32);
@@ -1366,6 +1392,273 @@ begin
    result:=MinimumValue;
   end;
  end;
+end;
+
+// The parts of the composed value of a sample (see TParts): the field between samples is composed from the parts mixed
+// there, not mixed from the composed values, so that where two of them meet within a cell (the ground and a carve at
+// the rim of a pit, a carve and a fill) their smooth maximum is that of the parts there and not a chord through it
+procedure TpvScene3DPlanetVolumeData.GetParts(const aColumnX,aColumnY,aLevel:TpvInt32;out aParts:TParts);
+var Sample:TSample;
+    Clamped,AfterCarve:TpvDouble;
+begin
+ aParts.Fixed:=(aLevel<=0) or (aLevel>=(fCountLevels-1));
+ if aParts.Fixed then begin
+  if aLevel<=0 then begin
+   aParts.Value:=-1.0;
+  end else begin
+   aParts.Value:=1.0;
+  end;
+  aParts.Ground:=0.0;
+  aParts.Carve:=-fBand;
+  aParts.Fill:=-fBand;
+  aParts.Delta:=0.0;
+  exit;
+ end;
+ GetSample(aColumnX,aColumnY,aLevel,Sample);
+ aParts.Ground:=LevelRadius(aLevel)-GetComposeHeight(aColumnX,aColumnY,aLevel);
+ // A field never written stands in as low as the band and at least the blend below what it would meet in the smooth
+ // maximum at this sample, so that there it has no effect at all and the parts compose to the value of the sample
+ // exactly (ComposeValue skips such a field); between samples it then reaches as far as at the edge of the band
+ Clamped:=Min(Max(aParts.Ground,-GroundRange),GroundRange);
+ if Sample.Carve<>SampleNever then begin
+  aParts.Carve:=DecodeSample(Sample.Carve);
+  AfterCarve:=SmoothMaximum(Clamped,aParts.Carve,Blend);
+ end else begin
+  aParts.Carve:=Min(-fBand,Clamped-Blend);
+  AfterCarve:=Clamped;
+ end;
+ if Sample.Fill<>SampleNever then begin
+  aParts.Fill:=DecodeSample(Sample.Fill);
+ end else begin
+  aParts.Fill:=Min(-fBand,(-AfterCarve)-Blend);
+ end;
+ aParts.Delta:=DecodeSample(Sample.Delta);
+ // The value of the sample as GetValue gives it (never exactly zero)
+ aParts.Value:=ComposeParts(aParts);
+end;
+
+// The composed value of parts, as ComposeValue composes a sample, and never exactly zero as GetValue gives it (ties go
+// to the air), so that at a sample the field of the parts has the sign of the sample
+function TpvScene3DPlanetVolumeData.ComposeParts(const aParts:TParts):TpvDouble;
+begin
+ result:=ComposeShiftedParts(aParts,0.0);
+end;
+
+// The composed value of parts shifted by aShift (ShiftParts): the same value as ComposeParts gives for the parts
+// unshifted, since both smooth maxima and the sum move along with their arguments and the clamp of the ground moves
+// along with its bounds. Shifted by the correction of a sample near them, all that is composed stays as small as the
+// value itself where a large correction meets a large fill or carve (as flattening leaves them), so that in single
+// precision the field between the samples stays as exact as the samples, and with it its differences
+function TpvScene3DPlanetVolumeData.ComposeShiftedParts(const aParts:TParts;const aShift:TpvDouble):TpvDouble;
+begin
+ result:=Min(Max(aParts.Ground,aShift-GroundRange),aShift+GroundRange);
+ result:=SmoothMaximum(result,aParts.Carve,Blend);
+ result:=-SmoothMaximum(-result,aParts.Fill,Blend);
+ result:=result+aParts.Delta;
+ if abs(result)<MinimumValue then begin
+  result:=MinimumValue;
+ end;
+end;
+
+// Parts shifted by aShift for ComposeShiftedParts: the ground and the carve up by it, the fill and the correction down
+// by it
+class procedure TpvScene3DPlanetVolumeData.ShiftParts(const aParts:TParts;const aShift:TpvDouble;out aShifted:TParts);
+begin
+ aShifted.Ground:=aParts.Ground+aShift;
+ aShifted.Carve:=aParts.Carve+aShift;
+ aShifted.Fill:=aParts.Fill-aShift;
+ aShifted.Delta:=aParts.Delta-aShift;
+ aShifted.Fixed:=aParts.Fixed;
+ aShifted.Value:=aParts.Value;
+end;
+
+// The composed field within a cell at its coordinates (aU, aV along the corners 0 to 1 and 0 to 2, aW up to the
+// corners 4 to 7): the parts of its eight corners trilinear, then composed; where a corner is on the lowest or the
+// highest level the values of the corners trilinear instead
+function TpvScene3DPlanetVolumeData.MixParts(const aParts:TCellParts;const aU,aV,aW:TpvDouble):TpvDouble;
+type TWeights=array[0..7] of TpvDouble;
+var Weights:TWeights;
+    Mixed,Shifted:TParts;
+    Shift:TpvDouble;
+    Corner:TpvInt32;
+    AnyFixed:Boolean;
+begin
+ Weights[0]:=(1.0-aU)*(1.0-aV)*(1.0-aW);
+ Weights[1]:=aU*(1.0-aV)*(1.0-aW);
+ Weights[2]:=(1.0-aU)*aV*(1.0-aW);
+ Weights[3]:=aU*aV*(1.0-aW);
+ Weights[4]:=(1.0-aU)*(1.0-aV)*aW;
+ Weights[5]:=aU*(1.0-aV)*aW;
+ Weights[6]:=(1.0-aU)*aV*aW;
+ Weights[7]:=aU*aV*aW;
+ AnyFixed:=false;
+ for Corner:=0 to 7 do begin
+  if aParts[Corner].Fixed then begin
+   AnyFixed:=true;
+   break;
+  end;
+ end;
+ if AnyFixed then begin
+  result:=0.0;
+  for Corner:=0 to 7 do begin
+   result:=result+(aParts[Corner].Value*Weights[Corner]);
+  end;
+  exit;
+ end;
+ // Shifted by the correction of the first corner (see ComposeShiftedParts)
+ Shift:=aParts[0].Delta;
+ Mixed.Ground:=0.0;
+ Mixed.Carve:=0.0;
+ Mixed.Fill:=0.0;
+ Mixed.Delta:=0.0;
+ for Corner:=0 to 7 do begin
+  ShiftParts(aParts[Corner],Shift,Shifted);
+  Mixed.Ground:=Mixed.Ground+(Shifted.Ground*Weights[Corner]);
+  Mixed.Carve:=Mixed.Carve+(Shifted.Carve*Weights[Corner]);
+  Mixed.Fill:=Mixed.Fill+(Shifted.Fill*Weights[Corner]);
+  Mixed.Delta:=Mixed.Delta+(Shifted.Delta*Weights[Corner]);
+ end;
+ Mixed.Fixed:=false;
+ result:=ComposeShiftedParts(Mixed,Shift);
+end;
+
+// The composed field between two samples at aT from the first: their parts linear, then composed (the values linear
+// where either is on the lowest or the highest level)
+function TpvScene3DPlanetVolumeData.MixPartsAlong(const aFirst,aSecond:TParts;const aT:TpvDouble):TpvDouble;
+var Mixed,First,Second:TParts;
+    Shift:TpvDouble;
+begin
+ if aFirst.Fixed or aSecond.Fixed then begin
+  result:=(aFirst.Value*(1.0-aT))+(aSecond.Value*aT);
+  exit;
+ end;
+ // Shifted by the correction of the first (see ComposeShiftedParts)
+ Shift:=aFirst.Delta;
+ ShiftParts(aFirst,Shift,First);
+ ShiftParts(aSecond,Shift,Second);
+ Mixed.Ground:=(First.Ground*(1.0-aT))+(Second.Ground*aT);
+ Mixed.Carve:=(First.Carve*(1.0-aT))+(Second.Carve*aT);
+ Mixed.Fill:=(First.Fill*(1.0-aT))+(Second.Fill*aT);
+ Mixed.Delta:=(First.Delta*(1.0-aT))+(Second.Delta*aT);
+ Mixed.Fixed:=false;
+ result:=ComposeShiftedParts(Mixed,Shift);
+end;
+
+// The derivatives of SmoothMaximum by its two arguments: within the blend linear from one to the other, outside it the
+// one the maximum takes, which the clamp gives at once
+class procedure TpvScene3DPlanetVolumeData.SmoothMaximumDerivatives(const aA,aB,aK:TpvDouble;out aDA,aDB:TpvDouble);
+begin
+ aDA:=Min(Max(0.5+((aA-aB)/(aK*2.0)),0.0),1.0);
+ aDB:=1.0-aDA;
+end;
+
+// The derivatives of ComposeShiftedParts by the ground, the carve and the fill (by the correction it is always one);
+// the rule that the value is never exactly zero does not count, it only decides ties
+procedure TpvScene3DPlanetVolumeData.ComposeShiftedPartsDerivatives(const aParts:TParts;const aShift:TpvDouble;
+                                                                    out aGround,aCarve,aFill:TpvDouble);
+var Ground,Carved,ByGround,ByCarve,ByCarved,ByFill,GroundSlope:TpvDouble;
+begin
+ if (aParts.Ground>(aShift-GroundRange)) and (aParts.Ground<(aShift+GroundRange)) then begin
+  GroundSlope:=1.0;
+ end else begin
+  GroundSlope:=0.0;
+ end;
+ Ground:=Min(Max(aParts.Ground,aShift-GroundRange),aShift+GroundRange);
+ SmoothMaximumDerivatives(Ground,aParts.Carve,Blend,ByGround,ByCarve);
+ Carved:=SmoothMaximum(Ground,aParts.Carve,Blend);
+ SmoothMaximumDerivatives(-Carved,aParts.Fill,Blend,ByCarved,ByFill);
+ aGround:=ByCarved*ByGround*GroundSlope;
+ aCarve:=ByCarved*ByCarve;
+ aFill:=-ByFill;
+end;
+
+// The gradient of MixParts by aU, aV and aW: through the composition by the chain rule, from the differences of the
+// parts along the edges of the cell, never from differences of composed values, so that it stays as exact as the parts
+// where large parts cancel each other in the value (as a large correction against a large fill)
+function TpvScene3DPlanetVolumeData.MixPartsGradient(const aParts:TCellParts;const aU,aV,aW:TpvDouble):TpvVector3D;
+type TEdgeCorners=array[0..2,0..3,0..1] of TpvInt32;
+     TEdgeWeights=array[0..3] of TpvDouble;
+     TAxisValues=array[0..2] of TpvDouble;
+const EdgeCorners:TEdgeCorners=(((0,1),(2,3),(4,5),(6,7)),
+                                ((0,2),(1,3),(4,6),(5,7)),
+                                ((0,4),(1,5),(2,6),(3,7)));
+var Weights:TEdgeWeights;
+    Mixed,Shifted:TParts;
+    Shift,ByGround,ByCarve,ByFill,Sum,Weight:TpvDouble;
+    Corner,Axis,Edge,First,Second:TpvInt32;
+    AnyFixed:Boolean;
+    Gradient:TAxisValues;
+begin
+ AnyFixed:=false;
+ for Corner:=0 to 7 do begin
+  if aParts[Corner].Fixed then begin
+   AnyFixed:=true;
+   break;
+  end;
+ end;
+
+ // The derivatives of the composition at the parts mixed there (unless the values are mixed instead)
+ ByGround:=0.0;
+ ByCarve:=0.0;
+ ByFill:=0.0;
+ if not AnyFixed then begin
+  Shift:=aParts[0].Delta;
+  Mixed.Ground:=0.0;
+  Mixed.Carve:=0.0;
+  Mixed.Fill:=0.0;
+  Mixed.Delta:=0.0;
+  for Corner:=0 to 7 do begin
+   ShiftParts(aParts[Corner],Shift,Shifted);
+   Weight:=(((Corner and 1)*aU)+((1-(Corner and 1))*(1.0-aU)))*
+           ((((Corner shr 1) and 1)*aV)+((1-((Corner shr 1) and 1))*(1.0-aV)))*
+           (((Corner shr 2)*aW)+((1-(Corner shr 2))*(1.0-aW)));
+   Mixed.Ground:=Mixed.Ground+(Shifted.Ground*Weight);
+   Mixed.Carve:=Mixed.Carve+(Shifted.Carve*Weight);
+   Mixed.Fill:=Mixed.Fill+(Shifted.Fill*Weight);
+   Mixed.Delta:=Mixed.Delta+(Shifted.Delta*Weight);
+  end;
+  Mixed.Fixed:=false;
+  ComposeShiftedPartsDerivatives(Mixed,Shift,ByGround,ByCarve,ByFill);
+ end;
+
+ // Per axis the differences along its four edges, weighted by the other two coordinates
+ for Axis:=0 to 2 do begin
+  case Axis of
+   0:begin
+    Weights[0]:=(1.0-aV)*(1.0-aW);
+    Weights[1]:=aV*(1.0-aW);
+    Weights[2]:=(1.0-aV)*aW;
+    Weights[3]:=aV*aW;
+   end;
+   1:begin
+    Weights[0]:=(1.0-aU)*(1.0-aW);
+    Weights[1]:=aU*(1.0-aW);
+    Weights[2]:=(1.0-aU)*aW;
+    Weights[3]:=aU*aW;
+   end;
+   else begin
+    Weights[0]:=(1.0-aU)*(1.0-aV);
+    Weights[1]:=aU*(1.0-aV);
+    Weights[2]:=(1.0-aU)*aV;
+    Weights[3]:=aU*aV;
+   end;
+  end;
+  Sum:=0.0;
+  for Edge:=0 to 3 do begin
+   First:=EdgeCorners[Axis,Edge,0];
+   Second:=EdgeCorners[Axis,Edge,1];
+   if AnyFixed then begin
+    Sum:=Sum+((aParts[Second].Value-aParts[First].Value)*Weights[Edge]);
+   end else begin
+    Sum:=Sum+((((aParts[Second].Ground-aParts[First].Ground)*ByGround)+
+               ((aParts[Second].Carve-aParts[First].Carve)*ByCarve)+
+               ((aParts[Second].Fill-aParts[First].Fill)*ByFill)+
+               (aParts[Second].Delta-aParts[First].Delta))*Weights[Edge]);
+   end;
+  end;
+  Gradient[Axis]:=Sum;
+ end;
+ result:=TpvVector3D.Create(Gradient[0],Gradient[1],Gradient[2]);
 end;
 
 // The planet-local gradient of the composed field at a sample, across neighbor pages and the folds of the octahedral

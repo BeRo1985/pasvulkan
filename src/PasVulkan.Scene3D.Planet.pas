@@ -1950,6 +1950,7 @@ type TpvScene3DPlanets=class;
                     MeshFlagSharpFeatures=4;
                     MeshFlagCrossingCatmullRom=8;
                     MeshFlagCrossingMonotone=16;
+                    MeshFlagFieldOfParts=32;
               // The cell table of a block in the work buffer of the cell pass (CELL_BLOCK_* of planet_volume_cells.comp):
               // the counts, the keys and the data of its slots, the list of its cells with the values of their corners
               // (two vectors each), the crossings of their edges (one vector each) and its vertices (two vectors each);
@@ -2289,6 +2290,7 @@ type TpvScene3DPlanets=class;
                     SharpFeatures:Boolean;
                     FoldSampling:TpvScene3DPlanetVolumeMesher.TFoldSampling;
                     CrossingInterpolation:TpvScene3DPlanetVolumeMesher.TCrossingInterpolation;
+                    FieldOfParts:Boolean;
                    end;
                    // The counts of the pool of meshlets as last copied back after a batch: its capacity, the meshlets
                    // ever handed out, the free ones, those of blocks, those retired (still drawn perhaps), what
@@ -21890,6 +21892,9 @@ begin
  if fMesher.SharpFeatures then begin
   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagSharpFeatures;
  end;
+ if fMesher.FieldOfParts then begin
+  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagFieldOfParts;
+ end;
  case fMesher.CrossingInterpolation of
   TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.CatmullRom:begin
    fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingCatmullRom;
@@ -21910,6 +21915,7 @@ begin
  fMesher.SharpFeatures:=aParameters.SharpFeatures;
  fMesher.FoldSampling:=aParameters.FoldSampling;
  fMesher.CrossingInterpolation:=aParameters.CrossingInterpolation;
+ fMesher.FieldOfParts:=aParameters.FieldOfParts;
  UpdateMeshInfoParameters;
  fMeshInfoChanged:=true;
  QueueAllMeshedBlocks;
@@ -21923,6 +21929,7 @@ begin
  result.SharpFeatures:=fMesher.SharpFeatures;
  result.FoldSampling:=fMesher.FoldSampling;
  result.CrossingInterpolation:=fMesher.CrossingInterpolation;
+ result.FieldOfParts:=fMesher.FieldOfParts;
 end;
 
 // A block to mesh (each once only after TakePendingMeshBlocks)
@@ -55936,6 +55943,7 @@ begin
    result.SharpFeatures:=TpvScene3DPlanetVolumeMesher.DefaultSharpFeatures;
    result.FoldSampling:=TpvScene3DPlanetVolumeMesher.DefaultFoldSampling;
    result.CrossingInterpolation:=TpvScene3DPlanetVolumeMesher.DefaultCrossingInterpolation;
+   result.FieldOfParts:=TpvScene3DPlanetVolumeMesher.DefaultFieldOfParts;
   end;
  finally
   fVolumeLock.Release;

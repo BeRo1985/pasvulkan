@@ -221,6 +221,14 @@ type // The cut of the surface by the volume as the shaders read it from the cut
              DefaultCrossingInterpolation=TCrossingInterpolation.Linear;
              DefaultFoldSampling=TFoldSampling.Physical;
              DefaultSurfaceProjection=true;
+             DefaultFieldOfParts=true;
+
+       // The offset in level heights from a point of the projection onto the fine surface to where the exact gradient
+       // of the field of the parts is taken (see ProjectionGradientAt): a hundredth of a level along a fixed slanted
+       // direction of unit length
+       const ProjectionGradientNudgeX=0.006;
+             ProjectionGradientNudgeY=0.0048;
+             ProjectionGradientNudgeZ=0.0064;
 
        type
 
@@ -355,6 +363,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
              Z:TpvInt32;
              Samples:TCellSamples;
              Values:TCellValues;
+             Parts:TpvScene3DPlanetVolumeData.TCellParts;
              Directions:TSquareDirections;
              RadiusBelow:TpvDouble;
              RadiusAbove:TpvDouble;
@@ -455,6 +464,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        fCrossingInterpolation:TCrossingInterpolation;
        fFoldSampling:TFoldSampling;
        fSurfaceProjection:Boolean;
+       fFieldOfParts:Boolean;
        fSmoothSheetCosine:TpvDouble;
        fMergedPairs:TMergedPairs;
        fCountMergedPairs:TpvInt32;
@@ -473,6 +483,8 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        function LocateFine(const aPosition:TpvVector3D;out aSquare:TSquare;out aU,aV:TpvDouble;
                            out aLevel:TpvInt32;out aW:TpvDouble):Boolean;
        function FieldAt(const aPosition:TpvVector3D):TpvDouble;
+       function FieldPartsGradientInCell(const aPosition:TpvVector3D):TpvVector3D;
+       function ProjectionGradientAt(const aPosition:TpvVector3D):TpvVector3D;
        function FieldGradientAt(const aPosition:TpvVector3D):TpvVector3D;
        function NormalAt(const aPosition:TpvVector3D):TpvVector3D;
        function ProjectOntoFineSurface(const aCell:PCell;const aPosition:TpvVector3D):TpvVector3D;
@@ -497,6 +509,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        function CellMap(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvVector3D;
        function CellNormal(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvVector3D;
        function CellField(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvDouble;
+       function CellPartsGradient(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvVector3D;
        function CellGradient(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvVector3D;
        procedure EdgeCrossing(const aCell:PCell;const aEdge:TpvInt32;out aT:TpvDouble);
        class function EdgeTouches(const aEdge,aCorner:TpvInt32):Boolean; static; inline;
@@ -534,6 +547,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        function SquareAt(const aX,aY:TpvInt32):TSquare;
        procedure GetMergedPair(const aIndex:TpvInt32;out aFirstX,aFirstY,aSecondX,aSecondY:TpvInt32);
        function FineFieldAt(const aPosition:TpvVector3D):TpvDouble;
+       function FineFieldGradientAt(const aPosition:TpvVector3D):TpvVector3D;
        function SquaresAroundCorner(const aKey:TpvUInt32;out aSquares:TSquareKeys):TpvInt32;
        function SquareBand(const aX,aY:TpvInt32;out aLow,aHigh:TpvInt32):Boolean;
        function BandColumns(const aSquare:TSquare;out aColumnsX,aColumnsY:TColumnCoordinates):TpvInt32;
@@ -573,6 +587,12 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        // by default: the physics, a coarser grid, then stands on the surface the finest grid shows); off for
        // comparisons
        property SurfaceProjection:Boolean read fSurfaceProjection write fSurfaceProjection;
+       // Whether the field between the samples is composed from their parts mixed there (TParts of the volume: the
+       // ground, the carve, the fill, the correction) rather than mixed from their composed values, and the crossing on
+       // an edge is the root of that field between the two samples around it; on by default, so that where the ground
+       // and a carve meet (the rim of a pit) the mesh follows their smooth maximum and not chords through it; off for
+       // comparisons
+       property FieldOfParts:Boolean read fFieldOfParts write fFieldOfParts;
        // The smallest cosine between the gradients at the crossings of a vertex on the grid of the fine columns for
        // its sheet to count as smoothly curved and to be moved onto the surface (DefaultSmoothSheetCosine by default)
        property SmoothSheetCosine:TpvDouble read fSmoothSheetCosine write fSmoothSheetCosine;
@@ -822,6 +842,7 @@ begin
  fCrossingInterpolation:=DefaultCrossingInterpolation;
  fFoldSampling:=DefaultFoldSampling;
  fSurfaceProjection:=DefaultSurfaceProjection;
+ fFieldOfParts:=DefaultFieldOfParts;
  fSmoothSheetCosine:=DefaultSmoothSheetCosine;
  fSurfacePath:=nil;
 
@@ -1169,10 +1190,21 @@ var Fine:TpvScene3DPlanetVolumeMesher;
     U,V,W:TpvDouble;
     Level,CornerIndex,ColumnX,ColumnY:TpvInt32;
     Values:TCellValues;
+    Parts:TpvScene3DPlanetVolumeData.TCellParts;
 begin
  Fine:=FineMesher;
  if not LocateFine(aPosition,Square,U,V,Level,W) then begin
   result:=0.0;
+  exit;
+ end;
+ if fFieldOfParts then begin
+  // The parts of the corners mixed, then composed
+  for CornerIndex:=0 to CellCorners-1 do begin
+   ColumnX:=TpvInt32(Square.Corners[CornerIndex and 3] mod TpvUInt32(Fine.fResolution));
+   ColumnY:=TpvInt32(Square.Corners[CornerIndex and 3] div TpvUInt32(Fine.fResolution));
+   fData.GetParts(ColumnX,ColumnY,Level+(CornerIndex shr 2),Parts[CornerIndex]);
+  end;
+  result:=fData.MixParts(Parts,U,V,W);
   exit;
  end;
  for CornerIndex:=0 to CellCorners-1 do begin
@@ -1201,8 +1233,76 @@ begin
  result:=FieldAt(aPosition);
 end;
 
+// The gradient of the fine field at a point, as the projection onto the fine surface sees it (for the tests)
+function TpvScene3DPlanetVolumeMesher.FineFieldGradientAt(const aPosition:TpvVector3D):TpvVector3D;
+begin
+ result:=ProjectionGradientAt(aPosition);
+end;
+
+// The gradient of the fine field at a point for the projection onto the fine surface: for the field of the parts the
+// exact one in the fine cell the point lies in (FieldPartsGradientInCell), whose central differences would lose the
+// slope where large parts cancel each other, taken a hundredth of a level away from the point along a fixed slanted
+// direction (ProjectionGradientNudge), so that a point on a face between fine cells (as a point of least error at the
+// side of its cell is) takes the slope of the same of them in double and in single precision; else the central
+// differences (FieldGradientAt)
+function TpvScene3DPlanetVolumeMesher.ProjectionGradientAt(const aPosition:TpvVector3D):TpvVector3D;
+begin
+ if fFieldOfParts then begin
+  result:=FieldPartsGradientInCell(aPosition+(TpvVector3D.Create(ProjectionGradientNudgeX,ProjectionGradientNudgeY,
+                                                                  ProjectionGradientNudgeZ)*fData.LevelHeight));
+ end else begin
+  result:=FieldGradientAt(aPosition);
+ end;
+end;
+
+// The exact gradient of the fine field of the parts at a point in planet-local space (see FieldOfParts): that of the
+// parts mixed in the fine cell the point lies in by its coordinates there (MixPartsGradient), through the derivatives
+// of those coordinates by the point. Within the square the coordinates are where the bilinear blend of its corner
+// directions B(u, v) points along the point p, B = l * p / |p| with l = B . p / |p|; differentiated and solved by
+// Cramer's rule, along the derivatives Bu and Bv of the blend, grad u = l / |p| * (Bv x d) / (Bu . (Bv x d)) and
+// grad v = l / |p| * (d x Bu) / (Bu . (Bv x d)) with d = p / |p|; the share towards the next level grows along d by
+// one per level height. Zero where the point lies in no fine cell.
+function TpvScene3DPlanetVolumeMesher.FieldPartsGradientInCell(const aPosition:TpvVector3D):TpvVector3D;
+var Fine:TpvScene3DPlanetVolumeMesher;
+    Square:TSquare;
+    U,V,W,Distance,Lambda,Determinant:TpvDouble;
+    Level,CornerIndex,ColumnX,ColumnY:TpvInt32;
+    Parts:TpvScene3DPlanetVolumeData.TCellParts;
+    Directions:TSquareDirections;
+    ByCell,Direction,AlongU,AlongV,Blend,AcrossU,AcrossV:TpvVector3D;
+begin
+ result:=TpvVector3D.Create(0.0,0.0,0.0);
+ Fine:=FineMesher;
+ if not LocateFine(aPosition,Square,U,V,Level,W) then begin
+  exit;
+ end;
+ for CornerIndex:=0 to CellCorners-1 do begin
+  ColumnX:=TpvInt32(Square.Corners[CornerIndex and 3] mod TpvUInt32(Fine.fResolution));
+  ColumnY:=TpvInt32(Square.Corners[CornerIndex and 3] div TpvUInt32(Fine.fResolution));
+  fData.GetParts(ColumnX,ColumnY,Level+(CornerIndex shr 2),Parts[CornerIndex]);
+ end;
+ ByCell:=fData.MixPartsGradient(Parts,U,V,W);
+ Directions:=Fine.SquareDirections(Square);
+ Distance:=aPosition.Length;
+ Direction:=aPosition*(1.0/Distance);
+ AlongU:=((Directions[1]-Directions[0])*(1.0-V))+((Directions[3]-Directions[2])*V);
+ AlongV:=((Directions[2]-Directions[0])*(1.0-U))+((Directions[3]-Directions[1])*U);
+ Blend:=(((Directions[0]*(1.0-U))+(Directions[1]*U))*(1.0-V))+(((Directions[2]*(1.0-U))+(Directions[3]*U))*V);
+ Lambda:=Blend.Dot(Direction);
+ AcrossU:=AlongV.Cross(Direction);
+ AcrossV:=Direction.Cross(AlongU);
+ Determinant:=AlongU.Dot(AcrossU);
+ if abs(Determinant)<Double(1e-30) then begin
+  exit;
+ end;
+ result:=(AcrossU*((ByCell.x*Lambda)/(Distance*Determinant)))+
+         (AcrossV*((ByCell.y*Lambda)/(Distance*Determinant)))+
+         (Direction*(ByCell.z/fData.LevelHeight));
+end;
+
 // The gradient of the fine field at a point in planet-local space: central differences a fiftieth of a level to each
-// side, the local slope of the fine cell there
+// side, the local slope of the fine cell there, and on a face between two fine cells (as the edges of physically
+// sampled cells lie) the mean of both
 function TpvScene3DPlanetVolumeMesher.FieldGradientAt(const aPosition:TpvVector3D):TpvVector3D;
 var Delta:TpvDouble;
 begin
@@ -1267,7 +1367,7 @@ begin
   end;
 
   // The Newton step, at most a fine level long
-  Gradient:=FieldGradientAt(result);
+  Gradient:=ProjectionGradientAt(result);
   if Gradient.SquaredLength<Double(1e-20) then begin
    break;
   end;
@@ -2327,6 +2427,12 @@ begin
    CornerKey:=aSquare.Corners[CornerIndex and 3];
    result^.Samples[CornerIndex]:=SampleKey(CornerKey,aZ+(CornerIndex shr 2));
    result^.Values[CornerIndex]:=CornerValue(CornerKey,aZ+(CornerIndex shr 2));
+   if fFieldOfParts then begin
+    fData.GetParts(TpvInt32(CornerKey mod TpvUInt32(fResolution))*fStep,
+                   TpvInt32(CornerKey div TpvUInt32(fResolution))*fStep,
+                   (aZ+(CornerIndex shr 2))*fStep,
+                   result^.Parts[CornerIndex]);
+   end;
   end;
   result^.Directions:=SquareDirections(aSquare);
   result^.RadiusBelow:=fData.LevelRadius(aZ*fStep);
@@ -2416,6 +2522,7 @@ function TpvScene3DPlanetVolumeMesher.CellField(const aCell:PCell;const aX,aY,aZ
 var FineX,FineY,FineZ,WeightX,WeightY,WeightZ:TpvDouble;
     CellX,CellY,CellZ,ColumnX,ColumnY,CornerIndex:TpvInt32;
     Values:TCellValues;
+    Parts:TpvScene3DPlanetVolumeData.TCellParts;
 begin
  // The fine cell around the point
  FineX:=((aCell^.Square.X+aX)*fStep);
@@ -2425,7 +2532,8 @@ begin
  CellY:=Floor(FineY);
  CellZ:=Floor(FineZ);
 
- // Its samples where it lies within the map without crossing a fold, else the corners of the cell
+ // Its samples where it lies within the map without crossing a fold, else the corners of the cell (with the parts of
+ // them mixed and composed, see FieldOfParts)
  if (not aCell^.Square.Physical) and
     (CellX>=0) and (CellY>=0) and ((CellX+1)<fFineResolution) and ((CellY+1)<fFineResolution) and
     ((fStep>1) or (((aCell^.Square.X+1)<fResolution) and ((aCell^.Square.Y+1)<fResolution))) then begin
@@ -2434,13 +2542,22 @@ begin
   WeightZ:=FineZ-CellZ;
   for CornerIndex:=0 to CellCorners-1 do begin
    CanonicalFineColumn(CellX+(CornerIndex and 1),CellY+((CornerIndex shr 1) and 1),ColumnX,ColumnY);
-   Values[CornerIndex]:=fData.GetValue(ColumnX,ColumnY,CellZ+(CornerIndex shr 2));
+   if fFieldOfParts then begin
+    fData.GetParts(ColumnX,ColumnY,CellZ+(CornerIndex shr 2),Parts[CornerIndex]);
+   end else begin
+    Values[CornerIndex]:=fData.GetValue(ColumnX,ColumnY,CellZ+(CornerIndex shr 2));
+   end;
   end;
  end else begin
   WeightX:=Min(Max(aX,0.0),1.0);
   WeightY:=Min(Max(aY,0.0),1.0);
   WeightZ:=Min(Max(aZ,0.0),1.0);
   Values:=aCell^.Values;
+  Parts:=aCell^.Parts;
+ end;
+ if fFieldOfParts then begin
+  result:=fData.MixParts(Parts,WeightX,WeightY,WeightZ);
+  exit;
  end;
 
  // Trilinear between them
@@ -2450,9 +2567,60 @@ begin
            (((Values[6]*(1.0-WeightX))+(Values[7]*WeightX))*WeightY))*WeightZ);
 end;
 
+// The gradient of the field of the parts at a point of a cell in its cell coordinates (see FieldOfParts): exact, from
+// the parts of the fine cell around the point (MixPartsGradient), and where the point lies on a face between two fine
+// cells the mean of both, as the central differences of the field give it in the limit; where the field of the cell
+// comes from its corners (see CellField) from those
+function TpvScene3DPlanetVolumeMesher.CellPartsGradient(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvVector3D;
+var FineX,FineY,FineZ,WeightX,WeightY,WeightZ:TpvDouble;
+    CellX,CellY,CellZ:TpvInt32;
+ // The gradient of the field of the parts in the fine cell with its lowest corner at aCellX, aCellY, aCellZ
+ function FineGradient(const aCellX,aCellY,aCellZ:TpvInt32;const aU,aV,aW:TpvDouble):TpvVector3D;
+ var CornerIndex,ColumnX,ColumnY:TpvInt32;
+     Parts:TpvScene3DPlanetVolumeData.TCellParts;
+ begin
+  for CornerIndex:=0 to CellCorners-1 do begin
+   CanonicalFineColumn(aCellX+(CornerIndex and 1),aCellY+((CornerIndex shr 1) and 1),ColumnX,ColumnY);
+   fData.GetParts(ColumnX,ColumnY,aCellZ+(CornerIndex shr 2),Parts[CornerIndex]);
+  end;
+  result:=fData.MixPartsGradient(Parts,aU,aV,aW);
+ end;
+begin
+ // The fine cell around the point
+ FineX:=((aCell^.Square.X+aX)*fStep);
+ FineY:=((aCell^.Square.Y+aY)*fStep);
+ FineZ:=((aCell^.Z+aZ)*fStep);
+ CellX:=Floor(FineX);
+ CellY:=Floor(FineY);
+ CellZ:=Floor(FineZ);
+
+ // Within the map without crossing a fold its samples, as CellField takes them, else the corners of the cell
+ if (not aCell^.Square.Physical) and
+    (CellX>=0) and (CellY>=0) and ((CellX+1)<fFineResolution) and ((CellY+1)<fFineResolution) and
+    ((fStep>1) or (((aCell^.Square.X+1)<fResolution) and ((aCell^.Square.Y+1)<fResolution))) then begin
+  WeightX:=FineX-CellX;
+  WeightY:=FineY-CellY;
+  WeightZ:=FineZ-CellZ;
+  result:=FineGradient(CellX,CellY,CellZ,WeightX,WeightY,WeightZ);
+  if (WeightX=0.0) and (CellX>0) then begin
+   result.x:=(result.x+FineGradient(CellX-1,CellY,CellZ,1.0,WeightY,WeightZ).x)*0.5;
+  end;
+  if (WeightY=0.0) and (CellY>0) then begin
+   result.y:=(result.y+FineGradient(CellX,CellY-1,CellZ,WeightX,1.0,WeightZ).y)*0.5;
+  end;
+  if (WeightZ=0.0) and (CellZ>0) then begin
+   result.z:=(result.z+FineGradient(CellX,CellY,CellZ-1,WeightX,WeightY,1.0).z)*0.5;
+  end;
+  result:=result*fStep;
+ end else begin
+  result:=fData.MixPartsGradient(aCell^.Parts,Min(Max(aX,0.0),1.0),Min(Max(aY,0.0),1.0),Min(Max(aZ,0.0),1.0));
+ end;
+end;
+
 // The gradient of the field at a point of a cell in its cell coordinates: the local slope of the trilinear field there
 // (central differences a fiftieth of a fine cell to each side), so that at a crossing near a sharp edge it is the
-// slope of the face the crossing lies on, not a mean over both faces as wider differences between the samples give
+// slope of the face the crossing lies on, not a mean over both faces as wider differences between the samples give;
+// for the field of the parts that slope exactly (CellPartsGradient)
 function TpvScene3DPlanetVolumeMesher.CellGradient(const aCell:PCell;const aX,aY,aZ:TpvDouble):TpvVector3D;
 var Delta:TpvDouble;
     Gradient,AlongX,AlongY,AlongZ:TpvVector3D;
@@ -2466,6 +2634,8 @@ begin
   AlongY:=(CellMap(aCell,aX,aY+Delta,aZ)-CellMap(aCell,aX,aY-Delta,aZ))*(0.5/Delta);
   AlongZ:=(CellMap(aCell,aX,aY,aZ+Delta)-CellMap(aCell,aX,aY,aZ-Delta))*(0.5/Delta);
   result:=TpvVector3D.Create(Gradient.Dot(AlongX),Gradient.Dot(AlongY),Gradient.Dot(AlongZ));
+ end else if fFieldOfParts then begin
+  result:=CellPartsGradient(aCell,aX,aY,aZ);
  end else begin
   Delta:=Double(0.02)/fStep;
   result:=TpvVector3D.Create(CellField(aCell,aX+Delta,aY,aZ)-CellField(aCell,aX-Delta,aY,aZ),
@@ -2476,13 +2646,19 @@ end;
 
 // The crossing of the field along an edge of a cell, from its first corner (aT = 0) to its second (aT = 1): on the
 // values along the edge (the fine samples on it, or for a physically sampled cell the fine field at points along it)
-// the first stretch with a change of sign, on the interpolation of the crossings through its two values and the one
-// before and after, by Newton steps from the linear estimate
+// the first stretch with a change of sign, and on it the root of the field of the parts (see FieldOfParts), else on
+// the interpolation of the crossings through its two values and the one before and after, by Newton steps from the
+// linear estimate. Which edges are crossed the signs of the samples alone decide, so that the mesh stays closed; where
+// the field of the parts crosses zero twice between two samples of the same sign (a feature thinner than a cell), the
+// edge stays uncrossed as before.
 procedure TpvScene3DPlanetVolumeMesher.EdgeCrossing(const aCell:PCell;const aEdge:TpvInt32;out aT:TpvDouble);
 type TFineSamples=array of TpvInt32;
      TFineValues=array of TpvDouble;
+const PartsBisections=20;
 var CornerA,CornerB,DeltaX,DeltaY,DeltaZ,StartX,StartY,StartZ,Count,Index,Stretch:TpvInt32;
     Before,First,Second,After,TangentFirst,TangentSecond,Linear,Fraction,Value,Slope,Best:TpvDouble;
+    Lower,Upper,LowerValue:TpvDouble;
+    FirstParts,SecondParts:TpvScene3DPlanetVolumeData.TParts;
     ColumnsX,ColumnsY,Levels:TFineSamples;
     PhysicalValues:TFineValues;
     From,Along,Point:TpvVector3D;
@@ -2631,6 +2807,51 @@ begin
    Stretch:=Index;
    break;
   end;
+ end;
+
+ // With the field of the parts: the root of that field within the stretch, by bisection between its two ends (whose
+ // signs differ), on the parts of the two samples of the stretch mixed along it, or for a physically sampled cell on
+ // the fine field (FieldAt, of the parts as well) at the points along the edge of the cell itself
+ if fFieldOfParts then begin
+  if aCell^.Physical then begin
+   Lower:=0.0;
+   Upper:=1.0;
+   LowerValue:=ValueAt(Stretch);
+   for Index:=1 to PartsBisections do begin
+    Fraction:=(Lower+Upper)*0.5;
+    Point:=From+(Along*((Stretch+Fraction)/Count));
+    Value:=FieldAt(CellMap(aCell,Point.x,Point.y,Point.z));
+    if (Value<0.0)=(LowerValue<0.0) then begin
+     Lower:=Fraction;
+     LowerValue:=Value;
+    end else begin
+     Upper:=Fraction;
+    end;
+   end;
+  end else begin
+   if Fine then begin
+    fData.GetParts(ColumnsX[Stretch],ColumnsY[Stretch],Levels[Stretch],FirstParts);
+    fData.GetParts(ColumnsX[Stretch+1],ColumnsY[Stretch+1],Levels[Stretch+1],SecondParts);
+   end else begin
+    FirstParts:=aCell^.Parts[CornerA];
+    SecondParts:=aCell^.Parts[CornerB];
+   end;
+   Lower:=0.0;
+   Upper:=1.0;
+   LowerValue:=ValueAt(Stretch); // the value of the sample, as the signs that found the stretch
+   for Index:=1 to PartsBisections do begin
+    Fraction:=(Lower+Upper)*0.5;
+    Value:=fData.MixPartsAlong(FirstParts,SecondParts,Fraction);
+    if (Value<0.0)=(LowerValue<0.0) then begin
+     Lower:=Fraction;
+     LowerValue:=Value;
+    end else begin
+     Upper:=Fraction;
+    end;
+   end;
+  end;
+  aT:=(Stretch+((Lower+Upper)*0.5))/Count;
+  exit;
  end;
 
  // The cubic of the stretch: its two values and the tangents there (for a linear crossing both the slope of the
@@ -3131,9 +3352,12 @@ begin
   if Projected then begin
    Position:=ProjectOntoFineSurface(aCell,Position);
   end;
-  Root:=AddVertex(Key,
-                  Position,
-                  CellNormal(aCell,Solution.x,Solution.y,Solution.z));
+  // The normal at the final position: of a projected vertex the stored normals over the fine cell it lies in
+  if Projected then begin
+   Root:=AddVertex(Key,Position,NormalAt(Position));
+  end else begin
+   Root:=AddVertex(Key,Position,CellNormal(aCell,Solution.x,Solution.y,Solution.z));
+  end;
   fBlock.Vertices[Root].Solution:=Solution;
   fBlock.Vertices[Root].Projected:=Projected;
   for Other:=0 to CellEdges-1 do begin
