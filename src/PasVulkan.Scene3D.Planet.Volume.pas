@@ -318,6 +318,41 @@ type // Raised for volume data that cannot be read or does not fit
             PJournal=^TJournal;
             TJournals=array of TJournal;
 
+            // A sample the undo of a journal changes: where, what it holds now and what the undo makes of it (see
+            // CollectUndoSamples)
+            TUndoSample=record
+             Key:TpvUInt32;
+             SampleIndex:TpvUInt16;
+             Current:TSample;
+             Restored:TSample;
+            end;
+            PUndoSample=^TUndoSample;
+            TUndoSamples=array of TUndoSample;
+
+            // What a transaction notes to be put back: an entry as it was (by the key of its page), a stored page as it
+            // was (by its slot), a page it made, a journal and how many entries it had, a bit per slot
+            TTransactionEntry=record
+             Key:TpvUInt32;
+             Value:TpvUInt32;
+            end;
+            TTransactionEntries=array of TTransactionEntry;
+            TTransactionPage=record
+             Slot:TpvUInt32;
+             Page:TPage;
+            end;
+            TTransactionPages=array of TTransactionPage;
+            TTransactionMadePage=record
+             Key:TpvUInt32;
+             Slot:TpvUInt32;
+            end;
+            TTransactionMadePages=array of TTransactionMadePage;
+            TTransactionJournal=record
+             Index:TpvSizeInt;
+             CountEntries:TpvSizeInt;
+            end;
+            TTransactionJournals=array of TTransactionJournal;
+            TTransactionBits=array of TpvUInt32;
+
             // The ground height of a column of a grid of the column resolution aResolution (that of the volume that
             // asks, which need not be the planet's own, as for a volume of another grid being converted), in meters
             // from the planet center; asked for from several threads at once (the normals after a conversion)
@@ -364,6 +399,7 @@ type // Raised for volume data that cannot be read or does not fit
               destructor Destroy; override;
               function Allocate(out aSlot:TpvUInt32):Boolean;
               procedure Release(const aSlot:TpvUInt32);
+              procedure ReserveReleases(const aCount:TpvSizeInt);
               procedure AdvanceFrame;
               function GetSlot(const aSlot:TpvUInt32):Pointer; inline;
               procedure Clear;
@@ -414,6 +450,32 @@ type // Raised for volume data that cannot be read or does not fit
        fClearCount:TpvUInt64;
        fOnColumnHeight:TColumnHeightEvent;
        fOnColumnMaterial:TColumnMaterialEvent;
+       // An open transaction (see BeginTransaction): the entries as they were before it changed them (in the order
+       // noted, put back the other way round), copies of the stored pages it changed, the pages it made, the tables it
+       // made, the journals whose entries it added to, a bit per slot saved or made, and the counts at its beginning
+       fTransactionActive:Boolean;
+       fTransactionEntries:TTransactionEntries;
+       fCountTransactionEntries:TpvSizeInt;
+       fTransactionPages:TTransactionPages;
+       fCountTransactionPages:TpvSizeInt;
+       fTransactionMade:TTransactionMadePages;
+       fCountTransactionMade:TpvSizeInt;
+       fTransactionTables:TTileIndices;
+       fCountTransactionTables:TpvSizeInt;
+       fTransactionJournals:TTransactionJournals;
+       fCountTransactionJournals:TpvSizeInt;
+       fTransactionSlotBits:TTransactionBits;
+       fTransactionCountJournals:TpvSizeInt;
+       fTransactionCountDirtyKeys:TpvSizeInt;
+       fTransactionCountDirtyTiles:TpvSizeInt;
+       fTransactionCountGPUInitializations:TpvSizeInt;
+       fTransactionCountPages:TpvSizeInt;
+       procedure NoteEntry(const aKey,aValue:TpvUInt32);
+       procedure NotePage(const aPageX,aPageY,aPageZ:TpvInt32);
+       procedure NoteMade(const aKey,aSlot:TpvUInt32);
+       procedure NoteTable(const aTileIndex:TpvSizeInt);
+       procedure NoteJournal(const aIndex:TpvSizeInt);
+       procedure ReserveMaking(const aCount:TpvSizeInt;const aForGPU:Boolean);
        function GetTileTable(const aPageX,aPageY:TpvInt32;const aCreate:Boolean):PTileTable;
        function GetEntryPointer(const aPageX,aPageY,aPageZ:TpvInt32;const aCreate:Boolean):PpvUInt32;
        procedure MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32;const aWithData:Boolean);
@@ -465,6 +527,7 @@ type // Raised for volume data that cannot be read or does not fit
        function CompactPage(const aPageX,aPageY,aPageZ:TpvInt32):Boolean;
        procedure GetSample(const aColumnX,aColumnY,aLevel:TpvInt32;out aSample:TSample);
        procedure SetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample);
+       function TrySetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample):Boolean;
        function GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
        function ComposeValue(const aRadius,aHeight:TpvDouble;const aSample:TSample):TpvDouble;
        function GetValue(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
@@ -487,6 +550,22 @@ type // Raised for volume data that cannot be read or does not fit
                                  const aBefore,aAfter:TSample);
        function HasJournal(const aID:TpvUInt64):Boolean;
        function GetJournal(const aID:TpvUInt64):PJournal;
+       function ValidJournalPlace(const aKey:TpvUInt32;const aSampleIndex:TpvInt32):Boolean;
+       function CollectUndoSamples(const aID:TpvUInt64;out aSamples:TUndoSamples):TpvSizeInt;
+       class function SortUniqueKeys(const aKeys:TPageKeys;const aCount:TpvSizeInt;out aSorted:TPageKeys):TpvSizeInt; static;
+       function FreePageSlots:TpvSizeInt;
+       function CountMissingPages(const aKeys:TPageKeys;const aCount:TpvSizeInt):TpvSizeInt;
+       procedure CompletePages(const aKeys:TPageKeys;const aCount:TpvSizeInt);
+       procedure MarkPageForGPU(const aKey:TpvUInt32);
+       procedure MarkTileForGPU(const aTileIndex:TpvSizeInt);
+       procedure MarkAllPagesForGPU;
+       function ReservePages(const aKeys:TPageKeys;const aCount:TpvSizeInt;const aForGPU:Boolean):Boolean;
+       function PagesAround(const aKeys:TPageKeys;const aCount:TpvSizeInt;out aAround:TPageKeys):TpvSizeInt;
+       procedure ReserveCompaction(const aCount:TpvSizeInt);
+       procedure CompactPages(const aKeys:TPageKeys;const aCount:TpvSizeInt);
+       procedure BeginTransaction;
+       procedure CommitTransaction;
+       procedure RollbackTransaction;
        function UndoJournal(const aID:TpvUInt64):TpvSizeInt;
        procedure ForgetJournal(const aID:TpvUInt64);
        function TakeDirtyKeys(out aKeys:TPageKeys):TpvSizeInt;
@@ -518,6 +597,7 @@ type // Raised for volume data that cannot be read or does not fit
        property EntriesPerTile:TpvInt32 read fEntriesPerTile;
        property CountPages:TpvSizeInt read fCountPages;
        property CountJournals:TpvSizeInt read fCountJournals;
+       property TransactionActive:Boolean read fTransactionActive;
        property CountDirtyKeys:TpvSizeInt read fCountDirtyKeys;
        property CountDirtyTiles:TpvSizeInt read fCountDirtyTiles;
        property CountGPUInitializations:TpvSizeInt read fCountGPUInitializations;
@@ -637,21 +717,28 @@ end;
 procedure TpvScene3DPlanetVolumeData.TPool.Release(const aSlot:TpvUInt32);
 var PendingSlot:PPendingSlot;
 begin
+ // The room first, so that a failing allocation leaves the pool as it was
+ ReserveReleases(1);
  dec(fCountUsed);
  if fFreeDelay=0 then begin
-  if length(fFreeSlots)<=fCountFreeSlots then begin
-   SetLength(fFreeSlots,(fCountFreeSlots*2)+16);
-  end;
   fFreeSlots[fCountFreeSlots]:=aSlot;
   inc(fCountFreeSlots);
  end else begin
-  if length(fPendingSlots)<=fCountPendingSlots then begin
-   SetLength(fPendingSlots,(fCountPendingSlots*2)+16);
-  end;
   PendingSlot:=@fPendingSlots[fCountPendingSlots];
   PendingSlot^.Slot:=aSlot;
   PendingSlot^.Frame:=fFrame+fFreeDelay;
   inc(fCountPendingSlots);
+ end;
+end;
+
+// Makes room for aCount more slots given back, so that Release cannot fail on an allocation for them
+procedure TpvScene3DPlanetVolumeData.TPool.ReserveReleases(const aCount:TpvSizeInt);
+begin
+ if length(fFreeSlots)<(fCountFreeSlots+aCount) then begin
+  SetLength(fFreeSlots,((fCountFreeSlots+aCount)*2)+16);
+ end;
+ if length(fPendingSlots)<(fCountPendingSlots+aCount) then begin
+  SetLength(fPendingSlots,((fCountPendingSlots+aCount)*2)+16);
  end;
 end;
 
@@ -1034,16 +1121,26 @@ begin
  TileIndex:=((aPageY div fPagesPerTileAxis)*fTileMapResolution)+(aPageX div fPagesPerTileAxis);
  result:=fTileTables[TileIndex];
  if (not assigned(result)) and aCreate then begin
-  GetMem(result,SizeOf(TTileTable));
-  FillChar(result^,SizeOf(TTileTable),#0);
-  System.Initialize(result^);
-  SetLength(result^.Entries,fEntriesPerTile);
-  FillChar(result^.Entries[0],fEntriesPerTile*SizeOf(TpvUInt32),#0);
-  result^.CountPages:=0;
-  fTileTables[TileIndex]:=result;
+  // Everything that can fail before the table is put in
   if length(fDirtyTiles)<=fCountDirtyTiles then begin
    SetLength(fDirtyTiles,(fCountDirtyTiles*2)+16);
   end;
+  if fTransactionActive then begin
+   NoteTable(TileIndex);
+  end;
+  GetMem(result,SizeOf(TTileTable));
+  try
+   FillChar(result^,SizeOf(TTileTable),#0);
+   System.Initialize(result^);
+   SetLength(result^.Entries,fEntriesPerTile);
+  except
+   System.Finalize(result^);
+   FreeMem(result);
+   raise;
+  end;
+  FillChar(result^.Entries[0],fEntriesPerTile*SizeOf(TpvUInt32),#0);
+  result^.CountPages:=0;
+  fTileTables[TileIndex]:=result;
   fDirtyTiles[fCountDirtyTiles]:=TileIndex;
   inc(fCountDirtyTiles);
  end;
@@ -1074,14 +1171,18 @@ end;
 // Notes a page as changed for the GPU, once; with its data where the CPU changed that
 procedure TpvScene3DPlanetVolumeData.MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32;const aWithData:Boolean);
 begin
+ // The room in the list first and the entry noted for an open transaction, so that a failure changes nothing
+ if length(fDirtyKeys)<=fCountDirtyKeys then begin
+  SetLength(fDirtyKeys,(fCountDirtyKeys*2)+16);
+ end;
+ if fTransactionActive then begin
+  NoteEntry(aKey,aEntry^);
+ end;
  if aWithData then begin
   aEntry^:=aEntry^ or EntryFlagDataDirty;
  end;
  if (aEntry^ and EntryFlagDirty)=0 then begin
   aEntry^:=aEntry^ or EntryFlagDirty;
-  if length(fDirtyKeys)<=fCountDirtyKeys then begin
-   SetLength(fDirtyKeys,(fCountDirtyKeys*2)+16);
-  end;
   fDirtyKeys[fCountDirtyKeys]:=aKey;
   inc(fCountDirtyKeys);
  end;
@@ -1218,14 +1319,26 @@ begin
   exit;
  end;
 
- // A new page from what the entry stood for, with the table of the tile created where it has none yet
+ // A new page from what the entry stood for, with the table of the tile created where it has none yet; the room in the
+ // lists first, and the slot given back where making the page raises (no memory, the height or material callback),
+ // with the entry as it was
+ ReserveMaking(1,false);
  if not fPagePool.Allocate(Slot) then begin
   result:=nil;
   exit;
  end;
- Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,true);
- result:=GetSlotPage(Slot);
- InitializePage(result,aPageX,aPageY,aPageZ,Entry^);
+ try
+  Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,true);
+  result:=GetSlotPage(Slot);
+  InitializePage(result,aPageX,aPageY,aPageZ,Entry^);
+ except
+  fPagePool.Release(Slot);
+  raise;
+ end;
+ if fTransactionActive then begin
+  NoteEntry(PageKey(aPageX,aPageY,aPageZ),Entry^);
+  NoteMade(PageKey(aPageX,aPageY,aPageZ),Slot);
+ end;
  Entry^:=(Entry^ and EntryFlagsMask) or (Slot+EntryFirstPage);
  Table:=GetTileTable(aPageX,aPageY,false);
  inc(Table^.CountPages);
@@ -1268,6 +1381,10 @@ var Entry:PpvUInt32;
     Table:PTileTable;
     Value:TpvUInt32;
 begin
+ // A page given up cannot be put back by a rollback
+ if fTransactionActive then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume page given up within a transaction');
+ end;
  Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,aEntry<>EntryUntouched);
  if not assigned(Entry) then begin
   exit;
@@ -1344,19 +1461,32 @@ end;
 
 // Writes the three fields of a sample, creating its page where needed; nothing outside of the levels
 procedure TpvScene3DPlanetVolumeData.SetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample);
+begin
+ TrySetSample(aColumnX,aColumnY,aLevel,aSample);
+end;
+
+// Writes the three fields of a sample as SetSample does; false where it was not written (outside of the levels, or
+// its page was missing and the pool is at its limit)
+function TpvScene3DPlanetVolumeData.TrySetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample):Boolean;
 var ColumnX,ColumnY,Index:TpvInt32;
     Page:PPage;
 begin
+ result:=false;
  if (aLevel<0) or (aLevel>=fCountLevels) then begin
   exit;
  end;
  WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
+ // In an open transaction the stored page as it was first (a page made in it is not copied)
+ if fTransactionActive then begin
+  NotePage(ColumnX shr PageShift,ColumnY shr PageShift,aLevel shr PageShift);
+ end;
  Page:=AcquirePage(ColumnX shr PageShift,ColumnY shr PageShift,aLevel shr PageShift);
  if assigned(Page) then begin
   Index:=SampleIndex(ColumnX and PageMask,ColumnY and PageMask,aLevel and PageMask);
   Page^.Carve[Index]:=aSample.Carve;
   Page^.Fill[Index]:=aSample.Fill;
   Page^.Delta[Index]:=aSample.Delta;
+  result:=true;
  end;
 end;
 
@@ -1905,6 +2035,9 @@ begin
  if not assigned(Page) then begin
   exit;
  end;
+ if fTransactionActive then begin
+  NotePage(aPageX,aPageY,aPageZ);
+ end;
  MarkDirty(GetEntryPointer(aPageX,aPageY,aPageZ,false),PageKey(aPageX,aPageY,aPageZ),true);
  ComputePageNormals(Page,aPageX,aPageY,aPageZ);
 end;
@@ -2004,9 +2137,17 @@ procedure TpvScene3DPlanetVolumeData.AddJournalEntry(const aID:TpvUInt64;
                                                      const aBefore,aAfter:TSample);
 var Journal:PJournal;
     Entry:PJournalEntry;
+    JournalIndex,NoteIndex:TpvSizeInt;
+    Noted:Boolean;
 begin
 
- // The journal, a new one where the id has none yet
+ // Only a sample of this grid, refused before anything is changed
+ if not ValidJournalPlace(aKey,aSampleIndex) then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume journal entry outside of the grid');
+ end;
+
+ // The journal, a new one where the id has none yet; in an open transaction an existing journal noted with its count
+ // once (a new one is given up by the count of journals)
  Journal:=FindJournal(aID);
  if not assigned(Journal) then begin
   if length(fJournals)<=fCountJournals then begin
@@ -2017,6 +2158,20 @@ begin
   Journal^.ID:=aID;
   Journal^.Entries:=nil;
   Journal^.CountEntries:=0;
+ end else if fTransactionActive then begin
+  JournalIndex:=(TpvPtrUInt(Journal)-TpvPtrUInt(@fJournals[0])) div SizeOf(TJournal);
+  if JournalIndex<fTransactionCountJournals then begin
+   Noted:=false;
+   for NoteIndex:=0 to fCountTransactionJournals-1 do begin
+    if fTransactionJournals[NoteIndex].Index=JournalIndex then begin
+     Noted:=true;
+     break;
+    end;
+   end;
+   if not Noted then begin
+    NoteJournal(JournalIndex);
+   end;
+  end;
  end;
 
  // The entry
@@ -2044,6 +2199,719 @@ begin
  result:=FindJournal(aID);
 end;
 
+// Whether a journal entry names a sample of this grid: its page within the grid, its index within a page and its level
+// within the levels
+function TpvScene3DPlanetVolumeData.ValidJournalPlace(const aKey:TpvUInt32;const aSampleIndex:TpvInt32):Boolean;
+var PageX,PageY,PageZ:TpvInt32;
+begin
+ KeyToPage(aKey,PageX,PageY,PageZ);
+ result:=(aSampleIndex>=0) and (aSampleIndex<PageSamples) and
+         (PageX<fPagesPerAxis) and (PageY<fPagesPerAxis) and (PageZ<fPageLayers) and
+         (((PageZ shl PageShift)+(aSampleIndex shr (PageShift*2)))<fCountLevels);
+end;
+
+// The samples taking the journal of aID back changes, each once and sorted by page key and sample index, with what
+// each holds now and what the undo makes of it: from the current value, the entries of that sample taken back from the
+// last to the first, each of the three fields only where it still holds what the entry made of it, so that what
+// somebody else changed since stays. Samples the undo leaves as they are, and entries naming no sample of this grid,
+// are left out. Nothing is changed. This is the rule of UndoJournal and of the undo on the GPU alike, which writes
+// these results. The number of samples, zero where there is no journal of aID.
+function TpvScene3DPlanetVolumeData.CollectUndoSamples(const aID:TpvUInt64;out aSamples:TUndoSamples):TpvSizeInt;
+type TSampleNumbers=array of TpvUInt64;
+     TEntryIndices=array of TpvSizeInt;
+var Journal:PJournal;
+    Numbers:TSampleNumbers;
+    Indices:TEntryIndices;
+    CountEntries,Index,First,Last,EntryIndex:TpvSizeInt;
+    Entry:PJournalEntry;
+    PageX,PageY,PageZ,ColumnX,ColumnY,Level:TpvInt32;
+    Current,Restored:TSample;
+    UndoSample:PUndoSample;
+
+ // Whether the entry at aA comes before the one at aB: by sample, then in the order of the journal
+ function Before(const aA,aB:TpvSizeInt):Boolean;
+ begin
+  result:=(Numbers[aA]<Numbers[aB]) or ((Numbers[aA]=Numbers[aB]) and (Indices[aA]<Indices[aB]));
+ end;
+
+ // Swaps two places of the sort
+ procedure Swap(const aA,aB:TpvSizeInt);
+ var Number:TpvUInt64;
+     EntryIndex:TpvSizeInt;
+ begin
+  Number:=Numbers[aA];
+  Numbers[aA]:=Numbers[aB];
+  Numbers[aB]:=Number;
+  EntryIndex:=Indices[aA];
+  Indices[aA]:=Indices[aB];
+  Indices[aB]:=EntryIndex;
+ end;
+
+ // Heap sort, as journals may be large
+ procedure Sort;
+  procedure SiftDown(aRoot:TpvSizeInt;const aEnd:TpvSizeInt);
+  var Child:TpvSizeInt;
+  begin
+   while ((aRoot*2)+1)<aEnd do begin
+    Child:=(aRoot*2)+1;
+    if ((Child+1)<aEnd) and Before(Child,Child+1) then begin
+     inc(Child);
+    end;
+    if Before(aRoot,Child) then begin
+     Swap(aRoot,Child);
+     aRoot:=Child;
+    end else begin
+     break;
+    end;
+   end;
+  end;
+ var Start,EndIndex:TpvSizeInt;
+ begin
+  if CountEntries<2 then begin
+   exit;
+  end;
+  for Start:=(CountEntries div 2)-1 downto 0 do begin
+   SiftDown(Start,CountEntries);
+  end;
+  for EndIndex:=CountEntries-1 downto 1 do begin
+   Swap(0,EndIndex);
+   SiftDown(0,EndIndex);
+  end;
+ end;
+
+begin
+ result:=0;
+ aSamples:=nil;
+ Journal:=FindJournal(aID);
+ if not assigned(Journal) then begin
+  exit;
+ end;
+
+ // The entries that name a sample of this grid, by sample and in the order of the journal
+ Numbers:=nil;
+ Indices:=nil;
+ SetLength(Numbers,Journal^.CountEntries);
+ SetLength(Indices,Journal^.CountEntries);
+ CountEntries:=0;
+ for EntryIndex:=0 to Journal^.CountEntries-1 do begin
+  Entry:=@Journal^.Entries[EntryIndex];
+  if ValidJournalPlace(Entry^.Key,Entry^.SampleIndex) then begin
+   Numbers[CountEntries]:=(TpvUInt64(Entry^.Key) shl (PageShift*3)) or TpvUInt64(Entry^.SampleIndex);
+   Indices[CountEntries]:=EntryIndex;
+   inc(CountEntries);
+  end;
+ end;
+ Sort;
+
+ // Each sample from its current value, its entries backwards
+ First:=0;
+ while First<CountEntries do begin
+  Last:=First;
+  while ((Last+1)<CountEntries) and (Numbers[Last+1]=Numbers[First]) do begin
+   inc(Last);
+  end;
+  Entry:=@Journal^.Entries[Indices[First]];
+  KeyToPage(Entry^.Key,PageX,PageY,PageZ);
+  ColumnX:=(PageX shl PageShift)+(Entry^.SampleIndex and PageMask);
+  ColumnY:=(PageY shl PageShift)+((Entry^.SampleIndex shr PageShift) and PageMask);
+  Level:=(PageZ shl PageShift)+(Entry^.SampleIndex shr (PageShift*2));
+  GetSample(ColumnX,ColumnY,Level,Current);
+  Restored:=Current;
+  for Index:=Last downto First do begin
+   Entry:=@Journal^.Entries[Indices[Index]];
+   if Restored.Carve=Entry^.After.Carve then begin
+    Restored.Carve:=Entry^.Before.Carve;
+   end;
+   if Restored.Fill=Entry^.After.Fill then begin
+    Restored.Fill:=Entry^.Before.Fill;
+   end;
+   if Restored.Delta=Entry^.After.Delta then begin
+    Restored.Delta:=Entry^.Before.Delta;
+   end;
+  end;
+  if (Restored.Carve<>Current.Carve) or (Restored.Fill<>Current.Fill) or (Restored.Delta<>Current.Delta) then begin
+   if length(aSamples)<=result then begin
+    SetLength(aSamples,(result*2)+16);
+   end;
+   UndoSample:=@aSamples[result];
+   UndoSample^.Key:=Entry^.Key;
+   UndoSample^.SampleIndex:=Entry^.SampleIndex;
+   UndoSample^.Current:=Current;
+   UndoSample^.Restored:=Restored;
+   inc(result);
+  end;
+  First:=Last+1;
+ end;
+
+end;
+
+// The first aCount keys of aKeys sorted, each once; the number of them. Raises for a count beyond aKeys.
+class function TpvScene3DPlanetVolumeData.SortUniqueKeys(const aKeys:TPageKeys;const aCount:TpvSizeInt;out aSorted:TPageKeys):TpvSizeInt;
+var Index,Other,Gap:TpvSizeInt;
+    Key:TpvUInt32;
+begin
+ if (aCount<0) or (aCount>length(aKeys)) then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume page keys counted beyond their list');
+ end;
+ aSorted:=nil;
+ SetLength(aSorted,aCount);
+ for Index:=0 to aCount-1 do begin
+  aSorted[Index]:=aKeys[Index];
+ end;
+ if aCount>1 then begin
+  Gap:=1;
+  while Gap<(aCount div 3) do begin
+   Gap:=(Gap*3)+1;
+  end;
+  while Gap>=1 do begin
+   for Index:=Gap to aCount-1 do begin
+    Key:=aSorted[Index];
+    Other:=Index;
+    while (Other>=Gap) and (aSorted[Other-Gap]>Key) do begin
+     aSorted[Other]:=aSorted[Other-Gap];
+     dec(Other,Gap);
+    end;
+    aSorted[Other]:=Key;
+   end;
+   Gap:=Gap div 3;
+  end;
+ end;
+ result:=0;
+ for Index:=0 to aCount-1 do begin
+  if (result=0) or (aSorted[result-1]<>aSorted[Index]) then begin
+   aSorted[result]:=aSorted[Index];
+   inc(result);
+  end;
+ end;
+end;
+
+// The pages the pool can still hand out
+function TpvScene3DPlanetVolumeData.FreePageSlots:TpvSizeInt;
+begin
+ result:=Max(0,fPagePool.MaximumSlots-fPagePool.CountUsed);
+end;
+
+// The number of pages of the first aCount keys of aKeys (doubles allowed) that are not stored yet, each once; -1 where
+// a key lies outside of the grid. Raises for a count beyond aKeys.
+function TpvScene3DPlanetVolumeData.CountMissingPages(const aKeys:TPageKeys;const aCount:TpvSizeInt):TpvSizeInt;
+var Keys:TPageKeys;
+    CountKeys,Index:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+begin
+ CountKeys:=SortUniqueKeys(aKeys,aCount,Keys);
+ result:=0;
+ for Index:=0 to CountKeys-1 do begin
+  KeyToPage(Keys[Index],PageX,PageY,PageZ);
+  if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ>=fPageLayers) then begin
+   result:=-1;
+   exit;
+  end;
+  if not assigned(FindPage(PageX,PageY,PageZ)) then begin
+   inc(result);
+  end;
+ end;
+end;
+
+// The completion of a change of the pages of the first aCount keys of aKeys (doubles allowed), the same as the GPU side
+// gives a batch (TpvScene3DPlanet.TVolumeUpdate.PrepareBatch and FinishReadback): every stored page among them and
+// their 26 neighbors (across the folds of the map) gathered once, the normals of each renewed once, then each given
+// up where it says nothing a uniform entry would not (CompactPage), so that what comes after sees the same pages
+// whichever side made the change
+procedure TpvScene3DPlanetVolumeData.CompletePages(const aKeys:TPageKeys;const aCount:TpvSizeInt);
+var Around:TPageKeys;
+    CountAround,Index:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+begin
+ CountAround:=PagesAround(aKeys,aCount,Around);
+ for Index:=0 to CountAround-1 do begin
+  KeyToPage(Around[Index],PageX,PageY,PageZ);
+  UpdatePageNormals(PageX,PageY,PageZ);
+ end;
+ CompactPages(Around,CountAround);
+end;
+
+// The stored pages among the first aCount keys of aKeys (doubles allowed) and their 26 neighbors (across the folds of
+// the map), sorted, each once: the pages whose normals a change of those pages renews and that the GPU side reads
+// back after it (TpvScene3DPlanet.TVolumeUpdate.PrepareBatch); their number
+function TpvScene3DPlanetVolumeData.PagesAround(const aKeys:TPageKeys;const aCount:TpvSizeInt;out aAround:TPageKeys):TpvSizeInt;
+var Keys,Around:TPageKeys;
+    CountKeys,CountAround,Index:TpvSizeInt;
+    PageX,PageY,PageZ,OffsetX,OffsetY,OffsetZ,ColumnX,ColumnY:TpvInt32;
+begin
+ CountKeys:=SortUniqueKeys(aKeys,aCount,Keys);
+ Around:=nil;
+ SetLength(Around,CountKeys*27);
+ CountAround:=0;
+ for Index:=0 to CountKeys-1 do begin
+  KeyToPage(Keys[Index],PageX,PageY,PageZ);
+  for OffsetZ:=-1 to 1 do begin
+   for OffsetY:=-1 to 1 do begin
+    for OffsetX:=-1 to 1 do begin
+     WrapColumn((PageX+OffsetX) shl PageShift,(PageY+OffsetY) shl PageShift,fColumnResolution,ColumnX,ColumnY);
+     if assigned(FindPage(ColumnX shr PageShift,ColumnY shr PageShift,PageZ+OffsetZ)) then begin
+      Around[CountAround]:=PageKey(ColumnX shr PageShift,ColumnY shr PageShift,PageZ+OffsetZ);
+      inc(CountAround);
+     end;
+    end;
+   end;
+  end;
+ end;
+ result:=SortUniqueKeys(Around,CountAround,aAround);
+end;
+
+// Makes the room giving up aCount pages takes (marks for the GPU, slots given back), so that CompactPage cannot fail
+// for want of memory for that many afterwards; may be called within a transaction, to be sure of it before the commit
+procedure TpvScene3DPlanetVolumeData.ReserveCompaction(const aCount:TpvSizeInt);
+begin
+ if length(fDirtyKeys)<(fCountDirtyKeys+aCount) then begin
+  SetLength(fDirtyKeys,((fCountDirtyKeys+aCount)*2)+16);
+ end;
+ fPagePool.ReserveReleases(aCount);
+ fColorPagePool.ReserveReleases(aCount);
+end;
+
+// Gives up the pages of the first aCount keys of aKeys that say nothing a uniform entry would not (CompactPage), the
+// room for it made first, so that this cannot fail halfway for want of memory; not within a transaction
+procedure TpvScene3DPlanetVolumeData.CompactPages(const aKeys:TPageKeys;const aCount:TpvSizeInt);
+var Index:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+begin
+{if length(fDirtyKeys)<(fCountDirtyKeys+aCount) then begin
+  SetLength(fDirtyKeys,((fCountDirtyKeys+aCount)*2)+16);
+ end;
+ fPagePool.ReserveReleases(aCount);
+ fColorPagePool.ReserveReleases(aCount);}
+ ReserveCompaction(aCount);
+ for Index:=0 to aCount-1 do begin
+  KeyToPage(aKeys[Index],PageX,PageY,PageZ);
+  CompactPage(PageX,PageY,PageZ);
+ end;
+end;
+
+// Opens a transaction: from here on everything this volume changes in its pages, entries, tables, marks for the GPU,
+// initializations for the GPU and journals is noted, so that RollbackTransaction puts it back as it was, as if nothing
+// had been done; CommitTransaction keeps it. Giving pages up (SetUniform, CompactPage) is not allowed meanwhile. A
+// transaction cannot be nested.
+procedure TpvScene3DPlanetVolumeData.BeginTransaction;
+begin
+ if fTransactionActive then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume transaction begun twice');
+ end;
+ fCountTransactionEntries:=0;
+ fCountTransactionPages:=0;
+ fCountTransactionMade:=0;
+ fCountTransactionTables:=0;
+ fCountTransactionJournals:=0;
+ fTransactionSlotBits:=nil;
+ fTransactionCountJournals:=fCountJournals;
+ fTransactionCountDirtyKeys:=fCountDirtyKeys;
+ fTransactionCountDirtyTiles:=fCountDirtyTiles;
+ fTransactionCountGPUInitializations:=fCountGPUInitializations;
+ fTransactionCountPages:=fCountPages;
+ fTransactionActive:=true;
+end;
+
+// Keeps what the transaction did and closes it
+procedure TpvScene3DPlanetVolumeData.CommitTransaction;
+begin
+ fTransactionActive:=false;
+ fTransactionPages:=nil;
+ fCountTransactionPages:=0;
+ fCountTransactionEntries:=0;
+ fCountTransactionMade:=0;
+ fCountTransactionTables:=0;
+ fCountTransactionJournals:=0;
+ fTransactionSlotBits:=nil;
+end;
+
+// Puts everything the transaction changed back as it was and closes it: the journals to their counts, the stored pages
+// to their copies, the pages it made given up again, the entries to their first noted values, the tables it made
+// freed, the lists for the GPU to their counts. Needs no memory of its own (the room was made while noting), so that
+// it also works where the transaction failed for want of memory.
+procedure TpvScene3DPlanetVolumeData.RollbackTransaction;
+var Index:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Entry:PpvUInt32;
+    Table:PTileTable;
+begin
+ if not fTransactionActive then begin
+  exit;
+ end;
+ fTransactionActive:=false;
+
+ // The journals
+ for Index:=fCountTransactionJournals-1 downto 0 do begin
+  fJournals[fTransactionJournals[Index].Index].CountEntries:=fTransactionJournals[Index].CountEntries;
+ end;
+ for Index:=fCountJournals-1 downto fTransactionCountJournals do begin
+  fJournals[Index].Entries:=nil;
+  fJournals[Index].CountEntries:=0;
+ end;
+ fCountJournals:=fTransactionCountJournals;
+
+ // The stored pages as they were
+ for Index:=fCountTransactionPages-1 downto 0 do begin
+  GetSlotPage(fTransactionPages[Index].Slot)^:=fTransactionPages[Index].Page;
+ end;
+
+ // The pages made given up
+ for Index:=fCountTransactionMade-1 downto 0 do begin
+  KeyToPage(fTransactionMade[Index].Key,PageX,PageY,PageZ);
+  Table:=GetTileTable(PageX,PageY,false);
+  if assigned(Table) then begin
+   dec(Table^.CountPages);
+  end;
+  fPagePool.Release(fTransactionMade[Index].Slot);
+ end;
+ fCountPages:=fTransactionCountPages;
+
+ // The entries as first noted
+ for Index:=fCountTransactionEntries-1 downto 0 do begin
+  KeyToPage(fTransactionEntries[Index].Key,PageX,PageY,PageZ);
+  Entry:=GetEntryPointer(PageX,PageY,PageZ,false);
+  if assigned(Entry) then begin
+   Entry^:=fTransactionEntries[Index].Value;
+  end;
+ end;
+
+ // The tables made
+ for Index:=fCountTransactionTables-1 downto 0 do begin
+  Table:=fTileTables[fTransactionTables[Index]];
+  if assigned(Table) then begin
+   fTileTables[fTransactionTables[Index]]:=nil;
+   System.Finalize(Table^);
+   FreeMem(Table);
+  end;
+ end;
+
+ // The lists for the GPU
+ fCountDirtyKeys:=fTransactionCountDirtyKeys;
+ fCountDirtyTiles:=fTransactionCountDirtyTiles;
+ fCountGPUInitializations:=fTransactionCountGPUInitializations;
+
+ fTransactionPages:=nil;
+ fCountTransactionPages:=0;
+ fCountTransactionEntries:=0;
+ fCountTransactionMade:=0;
+ fCountTransactionTables:=0;
+ fCountTransactionJournals:=0;
+ fTransactionSlotBits:=nil;
+end;
+
+// Notes an entry as it is, before it is changed in an open transaction
+procedure TpvScene3DPlanetVolumeData.NoteEntry(const aKey,aValue:TpvUInt32);
+begin
+ if length(fTransactionEntries)<=fCountTransactionEntries then begin
+  SetLength(fTransactionEntries,(fCountTransactionEntries*2)+64);
+ end;
+ fTransactionEntries[fCountTransactionEntries].Key:=aKey;
+ fTransactionEntries[fCountTransactionEntries].Value:=aValue;
+ inc(fCountTransactionEntries);
+end;
+
+// Notes a stored page as it is, before it is changed in an open transaction, once (a page made in it needs no copy)
+procedure TpvScene3DPlanetVolumeData.NotePage(const aPageX,aPageY,aPageZ:TpvInt32);
+var Value,Slot:TpvUInt32;
+    Bit:TpvSizeInt;
+begin
+ Value:=GetEntry(aPageX,aPageY,aPageZ) and EntryPageMask;
+ if Value<EntryFirstPage then begin
+  exit;
+ end;
+ Slot:=Value-EntryFirstPage;
+ Bit:=Slot shr 5;
+ if length(fTransactionSlotBits)<=Bit then begin
+  SetLength(fTransactionSlotBits,Bit+1024);
+ end;
+ if (fTransactionSlotBits[Bit] and (TpvUInt32(1) shl (Slot and 31)))<>0 then begin
+  exit;
+ end;
+ if length(fTransactionPages)<=fCountTransactionPages then begin
+  SetLength(fTransactionPages,(fCountTransactionPages*2)+16);
+ end;
+ fTransactionPages[fCountTransactionPages].Slot:=Slot;
+ fTransactionPages[fCountTransactionPages].Page:=GetSlotPage(Slot)^;
+ inc(fCountTransactionPages);
+ fTransactionSlotBits[Bit]:=fTransactionSlotBits[Bit] or (TpvUInt32(1) shl (Slot and 31));
+end;
+
+// Notes a page made in an open transaction, so that it is given up again on a rollback and never copied; the room for
+// it was made before (ReserveMaking)
+procedure TpvScene3DPlanetVolumeData.NoteMade(const aKey,aSlot:TpvUInt32);
+var Bit:TpvSizeInt;
+begin
+ fTransactionMade[fCountTransactionMade].Key:=aKey;
+ fTransactionMade[fCountTransactionMade].Slot:=aSlot;
+ inc(fCountTransactionMade);
+ Bit:=aSlot shr 5;
+ if Bit<length(fTransactionSlotBits) then begin
+  fTransactionSlotBits[Bit]:=fTransactionSlotBits[Bit] or (TpvUInt32(1) shl (aSlot and 31));
+ end;
+end;
+
+// Notes a table made in an open transaction
+procedure TpvScene3DPlanetVolumeData.NoteTable(const aTileIndex:TpvSizeInt);
+begin
+ if length(fTransactionTables)<=fCountTransactionTables then begin
+  SetLength(fTransactionTables,(fCountTransactionTables*2)+16);
+ end;
+ fTransactionTables[fCountTransactionTables]:=aTileIndex;
+ inc(fCountTransactionTables);
+end;
+
+// Notes how many entries a journal has, before an open transaction adds to it
+procedure TpvScene3DPlanetVolumeData.NoteJournal(const aIndex:TpvSizeInt);
+begin
+ if length(fTransactionJournals)<=fCountTransactionJournals then begin
+  SetLength(fTransactionJournals,(fCountTransactionJournals*2)+16);
+ end;
+ fTransactionJournals[fCountTransactionJournals].Index:=aIndex;
+ fTransactionJournals[fCountTransactionJournals].CountEntries:=fJournals[aIndex].CountEntries;
+ inc(fCountTransactionJournals);
+end;
+
+// Makes the room making aCount pages takes in the lists (marks and initializations for the GPU, slots given back,
+// what an open transaction notes for them), so that nothing fails for want of memory once the first is changed
+procedure TpvScene3DPlanetVolumeData.ReserveMaking(const aCount:TpvSizeInt;const aForGPU:Boolean);
+var Bit:TpvSizeInt;
+begin
+ if length(fDirtyKeys)<(fCountDirtyKeys+aCount) then begin
+  SetLength(fDirtyKeys,((fCountDirtyKeys+aCount)*2)+16);
+ end;
+ if aForGPU and (length(fGPUInitializations)<(fCountGPUInitializations+aCount)) then begin
+  SetLength(fGPUInitializations,((fCountGPUInitializations+aCount)*2)+16);
+ end;
+ if length(fDirtyTiles)<(fCountDirtyTiles+aCount) then begin
+  SetLength(fDirtyTiles,((fCountDirtyTiles+aCount)*2)+16);
+ end;
+//fPagePool.ReserveReleases(aCount);
+ // Room for giving back every slot an open transaction made so far as well, as its rollback gives them all back
+ if fTransactionActive then begin
+  fPagePool.ReserveReleases(fCountTransactionMade+aCount);
+ end else begin
+  fPagePool.ReserveReleases(aCount);
+ end;
+ if fTransactionActive then begin
+  if length(fTransactionEntries)<(fCountTransactionEntries+(aCount*2)) then begin
+   SetLength(fTransactionEntries,((fCountTransactionEntries+(aCount*2))*2)+64);
+  end;
+  if length(fTransactionMade)<(fCountTransactionMade+aCount) then begin
+   SetLength(fTransactionMade,((fCountTransactionMade+aCount)*2)+16);
+  end;
+  if length(fTransactionTables)<(fCountTransactionTables+aCount) then begin
+   SetLength(fTransactionTables,((fCountTransactionTables+aCount)*2)+16);
+  end;
+  Bit:=(fPagePool.fCountSlots+aCount) shr 5;
+  if length(fTransactionSlotBits)<=Bit then begin
+   SetLength(fTransactionSlotBits,Bit+1024);
+  end;
+ end;
+end;
+
+// Notes a page as changed for the GPU as this side holds it, its data with it where it is stored, so that the GPU takes
+// it over again (as after a change there that was not confirmed); nothing for a page outside of the grid or of a tile
+// without table
+procedure TpvScene3DPlanetVolumeData.MarkPageForGPU(const aKey:TpvUInt32);
+var PageX,PageY,PageZ:TpvInt32;
+    Entry:PpvUInt32;
+begin
+ KeyToPage(aKey,PageX,PageY,PageZ);
+ Entry:=GetEntryPointer(PageX,PageY,PageZ,false);
+ if assigned(Entry) then begin
+  MarkDirty(Entry,aKey,(Entry^ and EntryPageMask)>=EntryFirstPage);
+ end;
+end;
+
+// Notes the table of a tile as new for the GPU again (as after a batch that took it and never ran); nothing for a tile
+// without table
+procedure TpvScene3DPlanetVolumeData.MarkTileForGPU(const aTileIndex:TpvSizeInt);
+var Index:TpvSizeInt;
+begin
+ if (aTileIndex>=0) and (aTileIndex<length(fTileTables)) and assigned(fTileTables[aTileIndex]) then begin
+  // Once only, however often it is noted again (each listing uploads the whole table)
+  for Index:=0 to fCountDirtyTiles-1 do begin
+   if fDirtyTiles[Index]=aTileIndex then begin
+    exit;
+   end;
+  end;
+  if length(fDirtyTiles)<=fCountDirtyTiles then begin
+   SetLength(fDirtyTiles,(fCountDirtyTiles*2)+16);
+  end;
+  fDirtyTiles[fCountDirtyTiles]:=aTileIndex;
+  inc(fCountDirtyTiles);
+ end;
+end;
+
+// Notes every page this side holds as changed for the GPU, its data with it where it is stored (for a GPU side made
+// anew, whose page slots hold nothing yet)
+procedure TpvScene3DPlanetVolumeData.MarkAllPagesForGPU;
+var TileIndex,EntryIndex:TpvSizeInt;
+    Table:PTileTable;
+    TileX,TileY,LocalX,LocalY,PageZ:TpvInt32;
+begin
+ for TileIndex:=0 to (fTileMapResolution*fTileMapResolution)-1 do begin
+  Table:=GetTileTableByIndex(TileIndex);
+  if not assigned(Table) then begin
+   continue;
+  end;
+  TileX:=TileIndex mod fTileMapResolution;
+  TileY:=TileIndex div fTileMapResolution;
+  for EntryIndex:=0 to fEntriesPerTile-1 do begin
+   if (Table^.Entries[EntryIndex] and EntryPageMask)=EntryUntouched then begin
+    continue;
+   end;
+   LocalX:=EntryIndex mod fPagesPerTileAxis;
+   LocalY:=(EntryIndex div fPagesPerTileAxis) mod fPagesPerTileAxis;
+   PageZ:=EntryIndex div (fPagesPerTileAxis*fPagesPerTileAxis);
+   MarkPageForGPU(PageKey((TileX*fPagesPerTileAxis)+LocalX,(TileY*fPagesPerTileAxis)+LocalY,PageZ));
+  end;
+ end;
+end;
+
+// Makes sure the pages of the first aCount keys of aKeys (doubles allowed) are stored, before anything is changed: all
+// of them or none. A missing page is made as AcquirePage makes it, or with aForGPU as AcquirePageForGPU does. False,
+// with nothing made, where a key lies outside of the grid or the pool cannot hold all of the missing pages. Where
+// making a page raises (no memory, the height or material callback), the pages made so far are given up again, with
+// their entries, tables, marks for the GPU and initializations, before the exception goes on.
+function TpvScene3DPlanetVolumeData.ReservePages(const aKeys:TPageKeys;const aCount:TpvSizeInt;const aForGPU:Boolean):Boolean;
+var Keys:TPageKeys;
+    CountKeys,Index,Missing:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Page:PPage;
+    Own:Boolean;
+begin
+ result:=false;
+
+ // The missing pages, all within the grid, and room for them
+ CountKeys:=SortUniqueKeys(aKeys,aCount,Keys);
+ Missing:=CountMissingPages(Keys,CountKeys);
+ if Missing<0 then begin
+  exit;
+ end;
+ if Missing=0 then begin
+  result:=true;
+  exit;
+ end;
+ if Missing>FreePageSlots then begin
+  exit;
+ end;
+
+ // Made in a transaction of their own (or the one open already, which then gives them up where it is rolled back), the
+ // room in the lists made first
+ Own:=not fTransactionActive;
+ if Own then begin
+  BeginTransaction;
+ end;
+ try
+  ReserveMaking(Missing,aForGPU);
+  for Index:=0 to CountKeys-1 do begin
+   KeyToPage(Keys[Index],PageX,PageY,PageZ);
+   if not assigned(FindPage(PageX,PageY,PageZ)) then begin
+    if aForGPU then begin
+     Page:=AcquirePageForGPU(PageX,PageY,PageZ);
+    end else begin
+     Page:=AcquirePage(PageX,PageY,PageZ,false);
+    end;
+    if not assigned(Page) then begin
+     raise EpvScene3DPlanetVolume.Create('Planet volume page reserved but not made');
+    end;
+   end;
+  end;
+  if Own then begin
+   CommitTransaction;
+  end;
+ except
+  if Own then begin
+   RollbackTransaction;
+  end;
+  raise;
+ end;
+
+ result:=true;
+end;
+
+// Takes back what the strokes of aID did, each of the three fields of a sample only where it still holds what they
+// made of it, so that what somebody else changed since stays (see CollectUndoSamples); the journal is gone afterwards.
+// A page given up as uniform since still holds its values as its entry stands for them and is made anew where a
+// sample of it changes. The pages changed get new normals. The number of samples restored (zero for a journal that
+// takes nothing back any more, or for no journal of aID); -1 where a page to be made anew cannot be had, in which case
+// nothing is changed and the journal stays, so that the undo can be tried again. The change is a transaction: where
+// anything raises halfway (a callback while a page is made or the normals are worked out), the volume is as before and
+// the journal stays. Only then are the pages given up that say nothing more, and the journal dropped.
+function TpvScene3DPlanetVolumeData.UndoJournal(const aID:TpvUInt64):TpvSizeInt;
+var Samples:TUndoSamples;
+    Keys,Around:TPageKeys;
+    Count,CountKeys,CountAround,Index,Missing:TpvSizeInt;
+    UndoSample:PUndoSample;
+    PageX,PageY,PageZ,ColumnX,ColumnY,Level:TpvInt32;
+begin
+ result:=0;
+ if not assigned(FindJournal(aID)) then begin
+  exit;
+ end;
+ Count:=CollectUndoSamples(aID,Samples);
+
+ // The pages first, all or none, each once (the samples come by page)
+ Keys:=nil;
+ SetLength(Keys,Count);
+ CountKeys:=0;
+ for Index:=0 to Count-1 do begin
+  if (Index=0) or (Samples[Index].Key<>Samples[Index-1].Key) then begin
+   Keys[CountKeys]:=Samples[Index].Key;
+   inc(CountKeys);
+  end;
+ end;
+ Missing:=CountMissingPages(Keys,CountKeys);
+ if (Missing<0) or ((Missing>0) and (Missing>FreePageSlots)) then begin
+  result:=-1;
+  exit;
+ end;
+
+ Around:=nil;
+ CountAround:=0;
+ BeginTransaction;
+ try
+
+  // The pages, the samples
+  if not ReservePages(Keys,CountKeys,false) then begin
+   raise EpvScene3DPlanetVolume.Create('Planet volume pages of an undo not made');
+  end;
+  for Index:=0 to Count-1 do begin
+   UndoSample:=@Samples[Index];
+   KeyToPage(UndoSample^.Key,PageX,PageY,PageZ);
+   ColumnX:=(PageX shl PageShift)+(UndoSample^.SampleIndex and PageMask);
+   ColumnY:=(PageY shl PageShift)+((UndoSample^.SampleIndex shr PageShift) and PageMask);
+   Level:=(PageZ shl PageShift)+(UndoSample^.SampleIndex shr (PageShift*2));
+   if not TrySetSample(ColumnX,ColumnY,Level,UndoSample^.Restored) then begin
+    raise EpvScene3DPlanetVolume.Create('Planet volume sample of a reserved page not written');
+   end;
+  end;
+
+  // The normals of the pages changed and of their neighbors, whose border values changed with them, each once, as the
+  // GPU side completes an undo (see CompletePages)
+  CountAround:=PagesAround(Keys,CountKeys,Around);
+  for Index:=0 to CountAround-1 do begin
+   KeyToPage(Around[Index],PageX,PageY,PageZ);
+   UpdatePageNormals(PageX,PageY,PageZ);
+  end;
+
+  // The room for giving the pages up afterwards, before the commit, so that nothing after it can fail for want of
+  // memory
+  ReserveCompaction(CountAround);
+
+  CommitTransaction;
+ except
+  RollbackTransaction;
+  raise;
+ end;
+
+ // The pages given up where they say nothing more, and the journal dropped
+ CompactPages(Around,CountAround);
+ ForgetJournal(aID);
+ result:=Count;
+end;
+
+{
 // Takes back what the strokes of aID did, each of the three fields of a sample only where it still holds what they
 // made of it, so that what somebody else changed since stays; the journal is gone afterwards. A page given up as
 // uniform since still holds its values as its entry stands for them. The pages changed get new normals. The number
@@ -2112,6 +2980,7 @@ begin
 
  ForgetJournal(aID);
 end;
+}
 
 // Drops the journal of aID without taking anything back
 procedure TpvScene3DPlanetVolumeData.ForgetJournal(const aID:TpvUInt64);
@@ -2198,23 +3067,31 @@ begin
   exit;
  end;
 
- // A new page, initialized by the GPU
+ // A new page, initialized by the GPU; the room in the lists first, and the slot given back where the copy here raises
+ // (no memory, the height or material callback), with the entry as it was
+ ReserveMaking(1,true);
  if not fPagePool.Allocate(Slot) then begin
   result:=nil;
   exit;
  end;
- Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,true);
- Previous:=Entry^ and EntryPageMask;
- result:=GetSlotPage(Slot);
- InitializePage(result,aPageX,aPageY,aPageZ,Previous);
+ try
+  Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,true);
+  Previous:=Entry^ and EntryPageMask;
+  result:=GetSlotPage(Slot);
+  InitializePage(result,aPageX,aPageY,aPageZ,Previous);
+ except
+  fPagePool.Release(Slot);
+  raise;
+ end;
+ if fTransactionActive then begin
+  NoteEntry(PageKey(aPageX,aPageY,aPageZ),Entry^);
+  NoteMade(PageKey(aPageX,aPageY,aPageZ),Slot);
+ end;
  Entry^:=(Entry^ and EntryFlagsMask) or (Slot+EntryFirstPage);
  Table:=GetTileTable(aPageX,aPageY,false);
  inc(Table^.CountPages);
  inc(fCountPages);
  MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),false);
- if length(fGPUInitializations)<=fCountGPUInitializations then begin
-  SetLength(fGPUInitializations,(fCountGPUInitializations*2)+16);
- end;
  GPUInitialization:=@fGPUInitializations[fCountGPUInitializations];
  GPUInitialization^.Key:=PageKey(aPageX,aPageY,aPageZ);
  GPUInitialization^.Slot:=Slot;
@@ -2240,6 +3117,10 @@ begin
  Page:=FindPage(aPageX,aPageY,aPageZ);
  result:=assigned(Page);
  if result then begin
+  // As it was, for a rollback of an open transaction
+  if fTransactionActive then begin
+   NotePage(aPageX,aPageY,aPageZ);
+  end;
   ColorPage:=Page^.ColorPage;
   Page^:=aPage;
   Page^.ColorPage:=ColorPage;
@@ -2329,6 +3210,7 @@ var Header:TVolumeStreamHeader;
     ID:TpvUInt64;
     Page:TPage;
     ColorPage:PColorPage;
+    Written,Piece:TpvSizeInt;
 begin
 
  // The number of entries to write
@@ -2355,6 +3237,9 @@ begin
  Header.BottomRadius:=fBottomRadius;
  Header.TopRadius:=fTopRadius;
  Header.CountEntries:=CountEntries;
+ if TpvUInt64(fCountJournals)>TpvUInt64(High(TpvUInt32)) then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume with too many journals to be saved');
+ end;
  Header.CountJournals:=fCountJournals;
  Header.CountPieces:=0;
  aStream.WriteBuffer(Header,SizeOf(TVolumeStreamHeader));
@@ -2396,15 +3281,21 @@ begin
   end;
  end;
 
- // The journals
+ // The journals, each count checked before it is narrowed to 32 bits, the entries written in pieces
  for JournalIndex:=0 to fCountJournals-1 do begin
   Journal:=@fJournals[JournalIndex];
   ID:=Journal^.ID;
+  if TpvUInt64(Journal^.CountEntries)>TpvUInt64(High(TpvUInt32)) then begin
+   raise EpvScene3DPlanetVolume.Create('Planet volume journal too large to be saved');
+  end;
   CountEntries:=Journal^.CountEntries;
   aStream.WriteBuffer(ID,SizeOf(TpvUInt64));
   aStream.WriteBuffer(CountEntries,SizeOf(TpvUInt32));
-  if CountEntries>0 then begin
-   aStream.WriteBuffer(Journal^.Entries[0],CountEntries*SizeOf(TJournalEntry));
+  Written:=0;
+  while Written<Journal^.CountEntries do begin
+   Piece:=Min(Journal^.CountEntries-Written,65536);
+   aStream.WriteBuffer(Journal^.Entries[Written],Piece*SizeOf(TJournalEntry));
+   inc(Written,Piece);
   end;
  end;
 
@@ -2420,6 +3311,7 @@ var StreamEntry:TVolumeStreamEntry;
     Journal:PJournal;
     ID:TpvUInt64;
     CountEntries:TpvUInt32;
+    EntryIndex,Piece:TpvSizeInt;
 begin
 
  // The entries and their pages
@@ -2454,6 +3346,15 @@ begin
  for JournalIndex:=1 to aCountJournals do begin
   aStream.ReadBuffer(ID,SizeOf(TpvUInt64));
   aStream.ReadBuffer(CountEntries,SizeOf(TpvUInt32));
+  // No more entries than the rest of the data can hold, before anything is allocated for them
+  if (TpvInt64(CountEntries)*SizeOf(TJournalEntry))>(aStream.Size-aStream.Position) then begin
+   raise EpvScene3DPlanetVolume.Create('Planet volume journal longer than its data');
+  end;
+  // And no more than an array can hold on this platform (32 bit too), in count and in bytes
+  if (TpvUInt64(CountEntries)>TpvUInt64(High(TpvSizeInt))) or
+     ((TpvUInt64(CountEntries)*SizeOf(TJournalEntry))>TpvUInt64(High(TpvSizeInt))) then begin
+   raise EpvScene3DPlanetVolume.Create('Planet volume journal too large for this platform');
+  end;
   if length(fJournals)<=fCountJournals then begin
    SetLength(fJournals,(fCountJournals*2)+16);
   end;
@@ -2463,8 +3364,18 @@ begin
   Journal^.Entries:=nil;
   SetLength(Journal^.Entries,CountEntries);
   Journal^.CountEntries:=CountEntries;
-  if CountEntries>0 then begin
-   aStream.ReadBuffer(Journal^.Entries[0],CountEntries*SizeOf(TJournalEntry));
+  // Read in pieces, so that no single read is larger than a stream takes at once on any platform
+  EntryIndex:=0;
+  while EntryIndex<TpvSizeInt(CountEntries) do begin
+   Piece:=Min(TpvSizeInt(CountEntries)-EntryIndex,65536);
+   aStream.ReadBuffer(Journal^.Entries[EntryIndex],Piece*SizeOf(TJournalEntry));
+   inc(EntryIndex,Piece);
+  end;
+  // Every entry names a sample of this grid, so that an undo of it never reaches beyond the grid or a page
+  for EntryIndex:=0 to TpvSizeInt(CountEntries)-1 do begin
+   if not ValidJournalPlace(Journal^.Entries[EntryIndex].Key,Journal^.Entries[EntryIndex].SampleIndex) then begin
+    raise EpvScene3DPlanetVolume.Create('Planet volume journal entry outside of the grid');
+   end;
   end;
  end;
 

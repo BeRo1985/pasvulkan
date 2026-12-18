@@ -422,6 +422,14 @@ function pvScene3DRendererRenderPassesToMask(const aPasses:TpvScene3DRendererRen
 
 var pvScene3DShaderVirtualFileSystem:TpvVirtualFileSystem=nil;
 
+    // Where pvScene3DShaderVirtualFileSystem reads the shader package from: a file (named by the environment
+    // variable PASVULKAN_SCENE3D_SHADER_PACKAGE, or the one in the source tree where it exists) or "built-in"
+    pvScene3DShaderPackageSource:string='';
+
+// A shader file system of only the shader package built into the binary (pvScene3DShaderVirtualFileSystem reads the
+// package from its file in the source tree instead where that exists), to compare against; the caller frees it
+function pvCreateBuiltInScene3DShaderVirtualFileSystem:TpvVirtualFileSystem;
+
 implementation
 
 uses PasVulkan.Scene3D.Assets;
@@ -843,13 +851,49 @@ begin
          TpvUInt32(ord(TpvScene3DRendererRenderPass.Voxelization in aPasses) and 1) shl TpvUInt32(ord(TpvScene3DRendererRenderPass.Voxelization));
 end;
 
+function pvCreateBuiltInScene3DShaderVirtualFileSystem:TpvVirtualFileSystem;
+begin
+{$if declared(get_pasvulkan_scene3dshaders_spk_data) and declared(get_pasvulkan_scene3dshaders_spk_size)}
+ result:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,'',true);
+{$elseif declared(get_pasvulkan_scene3dshaders_zip_data) and declared(get_pasvulkan_scene3dshaders_zip_size)}
+ result:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_zip_data,get_pasvulkan_scene3dshaders_zip_size,'',true);
+{$else}
+ result:=TpvVirtualFileSystem.Create(@PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersData[0],PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersDataSize,'');
+{$ifend}
+end;
+
+// The file the shader package is read from instead of the one built into the binary: the one the environment
+// variable PASVULKAN_SCENE3D_SHADER_PACKAGE names where it is set (it has to exist, else this raises), else aDefault
+// where it exists, else none (the built-in package); noted in pvScene3DShaderPackageSource
+function ShaderPackageFileName(const aDefault:string):string;
+var Override_:string;
+begin
+ Override_:=GetEnvironmentVariable('PASVULKAN_SCENE3D_SHADER_PACKAGE');
+ if length(Override_)>0 then begin
+  if not FileExists(Override_) then begin
+   raise Exception.Create('PASVULKAN_SCENE3D_SHADER_PACKAGE names "'+Override_+'", which does not exist or cannot be read');
+  end;
+  result:=Override_;
+  pvScene3DShaderPackageSource:=Override_+' (PASVULKAN_SCENE3D_SHADER_PACKAGE)';
+ end else if FileExists(aDefault) then begin
+  result:=aDefault;
+  pvScene3DShaderPackageSource:=aDefault;
+ end else begin
+  result:='';
+  pvScene3DShaderPackageSource:='built-in';
+ end;
+end;
+
 initialization
 {$if declared(get_pasvulkan_scene3dshaders_spk_data) and declared(get_pasvulkan_scene3dshaders_spk_size)}
- pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.spk'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.spk'{$endif},true);
+//pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.spk'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.spk'{$endif},true);
+ pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,ShaderPackageFileName({$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.spk'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.spk'{$endif}),true);
 {$elseif declared(get_pasvulkan_scene3dshaders_zip_data) and declared(get_pasvulkan_scene3dshaders_zip_size)}
- pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_zip_data,get_pasvulkan_scene3dshaders_zip_size,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.zip'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.zip'{$endif},true);
+//pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_zip_data,get_pasvulkan_scene3dshaders_zip_size,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.zip'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.zip'{$endif},true);
+ pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_zip_data,get_pasvulkan_scene3dshaders_zip_size,ShaderPackageFileName({$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.zip'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.zip'{$endif}),true);
 {$else}
- pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(@PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersData[0],PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersDataSize,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.zip'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.zip'{$endif});
+//pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(@PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersData[0],PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersDataSize,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.zip'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.zip'{$endif});
+ pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(@PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersData[0],PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersDataSize,ShaderPackageFileName({$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.zip'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.zip'{$endif}));
 {$ifend}
 finalization
  FreeAndNil(pvScene3DShaderVirtualFileSystem);

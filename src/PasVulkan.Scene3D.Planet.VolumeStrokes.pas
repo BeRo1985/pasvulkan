@@ -92,6 +92,7 @@ interface
 uses SysUtils,
      Classes,
      Math,
+     PasMP,
      PasVulkan.Types,
      PasVulkan.Math,
      PasVulkan.Math.Double,
@@ -275,8 +276,11 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
 
             // What the GPU needs to run a stroke: the pages it may write (made where missing), the columns of the
             // kinds that work column by column, the cells of the grid of a wall, the blur of a smoothing, the frame
-            // and the reach of the brush shape, and the hull
+            // and the reach of the brush shape, and the hull. Complete where every page of it is stored; otherwise
+            // MissingPages could not be had, nothing was made and the stroke is not to run (see Plan).
             TStrokePlan=record
+             Complete:Boolean;
+             MissingPages:TpvSizeInt;
              Pages:TPlanPages;
              CountPages:TpvSizeInt;
              Columns:TColumns;
@@ -305,8 +309,21 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
               function Find(const aKey:TpvInt64):TpvInt32;
               procedure Add(const aKey:TpvInt64;const aIndex:TpvInt32);
               procedure Clear;
+              procedure Assign(const aOther:TColumnTable);
              public
               property Count:TpvInt32 read fCount;
+            end;
+
+            // The state of the gestures as SaveGestureState took it: the columns of the flattenings, and the pictures
+            // of the smoothing where taken
+            TGestureState=record
+             FlattenTable:TColumnTable;
+             FlattenColumns:TFlattenColumns;
+             CountFlattenColumns:TpvSizeInt;
+             WithSmooth:Boolean;
+             SmoothTable:TColumnTable;
+             SmoothColumns:TSmoothColumns;
+             CountSmoothColumns:TpvSizeInt;
             end;
 
       private
@@ -335,11 +352,20 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        fPlanning:Boolean;
        fPlan:TStrokePlan;
        fPlanPageTable:TColumnTable;
+       // What the flattenings kept of their columns before a walk that may not end in a stroke (see SaveGesture)
+       fSavedFlattenTable:TColumnTable;
+       fSavedFlattenColumns:TFlattenColumns;
+       fSavedCountFlattenColumns:TpvSizeInt;
+       fGestureSaved:Boolean;
        // The pages written since the last TakeWrittenKeys, with doubles
        fWrittenKeys:TPageKeys;
        fCountWrittenKeys:TpvSizeInt;
        procedure PlanLevels(const aColumnX,aColumnY,aFirstLevel,aLastLevel:TpvInt32;const aOnlyExisting:Boolean);
        procedure PlanColumn(const aColumnX,aColumnY:TpvInt32);
+       procedure SaveGesture;
+       procedure RestoreGesture;
+       procedure Walk(const aStroke:TpvScene3DPlanetVolumeStroke;const aSaveGesture:Boolean);
+       procedure ApplyStroke(const aStroke:TpvScene3DPlanetVolumeStroke);
        procedure NoteChanged(const aColumnX,aColumnY,aLevel:TpvInt32);
        procedure FinishChanged;
        function CollectColumns(const aCenter:TpvVector3D;const aOuter:TpvDouble):TColumns;
@@ -355,6 +381,8 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
       public
        constructor Create(const aData:TpvScene3DPlanetVolumeData); reintroduce;
        destructor Destroy; override;
+       class function KindTakesJournal(const aKind:TpvScene3DPlanetVolumeStrokeKind):Boolean; static;
+       class procedure CheckJournal(const aStroke:TpvScene3DPlanetVolumeStroke); static;
        class function Smoothstep(const aValue:TpvDouble):TpvDouble; static; inline;
        class function ClosestOnSegment(const aPoint,aFrom,aTo:TpvVector3D):TpvVector3D; static;
        class function RaySegmentDistance(const aDirection,aFrom,aTo:TpvVector3D;out aClosest:TpvVector3D):TpvDouble; static;
@@ -365,8 +393,12 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        function ShapeWeight(const aStroke:TpvScene3DPlanetVolumeStroke;const aFrame:TFrame;const aPosition:TpvVector3D):TpvDouble;
        function FalloffWeight(const aStroke:TpvScene3DPlanetVolumeStroke;const aDistance:TpvDouble):TpvDouble;
        function SampleAt(const aPosition:TpvVector3D):TpvDouble;
-       procedure Apply(const aStroke:TpvScene3DPlanetVolumeStroke);
+       function Apply(const aStroke:TpvScene3DPlanetVolumeStroke):Boolean;
        procedure Plan(const aStroke:TpvScene3DPlanetVolumeStroke;out aPlan:TStrokePlan);
+       function MissingPages(const aStroke:TpvScene3DPlanetVolumeStroke):TpvSizeInt;
+       procedure SaveGestureState(out aState:TGestureState;const aWithSmooth:Boolean);
+       procedure RestoreGestureState(var aState:TGestureState);
+       procedure FreeGestureState(var aState:TGestureState);
        function TakeWrittenKeys(out aKeys:TPageKeys):TpvSizeInt;
        procedure ForgetFlattenColumns;
       public
@@ -374,6 +406,106 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        property OnShape:TpvScene3DPlanetVolumeShapeEvent read fOnShape write fOnShape;
        property OnMask:TpvScene3DPlanetVolumeMaskEvent read fOnMask write fOnMask;
        property CountShapes:TpvInt32 read fCountShapes write fCountShapes;
+     end;
+
+     // What a queued operation on the volume does
+     TpvScene3DPlanetVolumeOperationKind=
+      (
+       Stroke=0,
+       Undo=1,
+       ForgetFlatten=2
+      );
+
+     // What became of a queued operation: waiting with all after it (its pages cannot be had yet), carried out, refused
+     // for good without any change (its pages can never be had, or refused by whoever queued it, or its world was
+     // replaced), failed without a change that stays (its batch did not complete or did not come back as expected;
+     // the journal of an undo stays, so that it can be queued again), or handed to a batch whose result is told
+     // later (Complete), which only an executor gives
+     TpvScene3DPlanetVolumeOperationState=
+      (
+       Deferred=0,
+       Done=1,
+       Rejected=2,
+       Failed=3,
+       Pending=4
+      );
+
+     // A queued operation on the volume, with the number it was queued under, the in-flight frame it was queued for and
+     // whether that frame has released it
+     TpvScene3DPlanetVolumeOperation=record
+      Serial:TpvUInt64;
+      Kind:TpvScene3DPlanetVolumeOperationKind;
+      Stroke:TpvScene3DPlanetVolumeStroke;
+      JournalID:TpvUInt64;
+      Frame:TpvSizeInt;
+      Released:Boolean;
+      // Whether its waiting was told already, so that it is told once
+      DeferredReported:Boolean;
+     end;
+     PpvScene3DPlanetVolumeOperation=^TpvScene3DPlanetVolumeOperation;
+     TpvScene3DPlanetVolumeOperations=array of TpvScene3DPlanetVolumeOperation;
+
+     // What became of a queued operation, for whoever queued it: its number, its kind, its journal, its state and,
+     // where it waits or was refused, the pages it lacked
+     TpvScene3DPlanetVolumeOperationResult=record
+      Serial:TpvUInt64;
+      Kind:TpvScene3DPlanetVolumeOperationKind;
+      JournalID:TpvUInt64;
+      State:TpvScene3DPlanetVolumeOperationState;
+      MissingPages:TpvSizeInt;
+     end;
+     PpvScene3DPlanetVolumeOperationResult=^TpvScene3DPlanetVolumeOperationResult;
+     TpvScene3DPlanetVolumeOperationResults=array of TpvScene3DPlanetVolumeOperationResult;
+     // Numbers of queued operations
+     TpvScene3DPlanetVolumeOperationSerials=array of TpvUInt64;
+
+     // Carries out one operation and tells what became of it (Deferred to stop here and keep it with all after it;
+     // Pending where its result is told later through Complete)
+     TpvScene3DPlanetVolumeOperationExecutor=function(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState of object;
+
+     { TpvScene3DPlanetVolumeOperationQueue }
+
+     // The operations on the volume in one order over all in-flight frames, the order they were queued in. Processing a
+     // frame releases the operations queued for it; then the longest run of released operations from the front is
+     // carried out, so that no operation of a frame not processed yet runs early and none overtakes another. An
+     // operation that has to wait (its pages cannot be had yet) stops the run and stays at the front with everything
+     // after it. RejectHead refuses the waiting front one for good, RejectAll every queued one (as when its world is
+     // replaced). What became of each operation is kept for whoever queued it (TakeResults), by its number.
+     TpvScene3DPlanetVolumeOperationQueue=class
+      private
+       fLock:TPasMPCriticalSection;
+       fCountFrames:TpvSizeInt;
+       fOperations:TpvScene3DPlanetVolumeOperations;
+       fCountOperations:TpvSizeInt;
+       fResults:TpvScene3DPlanetVolumeOperationResults;
+       fCountResults:TpvSizeInt;
+       fNextSerial:TpvUInt64;
+       // The numbers of the operations handed over to a batch, whose result the batch tells (see HandOver)
+       fHandedOver:TpvScene3DPlanetVolumeOperationSerials;
+       fCountHandedOver:TpvSizeInt;
+       // The operations handed over whose batch did not tell them yet, each with a place kept in the results
+       fCountOutstanding:TpvSizeInt;
+       // The operations Process took from the front and carries out, whose places in the queue stay kept for those it
+       // puts back (Enqueue grows the queue past them)
+       fCountTakenOut:TpvSizeInt;
+       procedure ReserveResults(const aMore:TpvSizeInt);
+       procedure AddResult(const aOperation:TpvScene3DPlanetVolumeOperation;const aState:TpvScene3DPlanetVolumeOperationState;const aMissingPages:TpvSizeInt);
+       function TakeHandedOver(const aSerial:TpvUInt64):Boolean;
+      public
+       constructor Create(const aCountFrames:TpvSizeInt); reintroduce;
+       destructor Destroy; override;
+       class function PagesState(const aMissingPages,aNeededPages,aMaximumPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState; static;
+       function Enqueue(const aFrame:TpvSizeInt;const aOperation:TpvScene3DPlanetVolumeOperation):TpvUInt64;
+       function HasWork(const aFrame:TpvSizeInt):Boolean;
+       function Process(const aFrame:TpvSizeInt;const aExecutor:TpvScene3DPlanetVolumeOperationExecutor):TpvSizeInt;
+       procedure Complete(const aSerial:TpvUInt64;const aKind:TpvScene3DPlanetVolumeOperationKind;const aJournalID:TpvUInt64;
+                          const aState:TpvScene3DPlanetVolumeOperationState);
+       procedure HandOver(const aSerial:TpvUInt64);
+       function CountDeferred:TpvSizeInt;
+       function RejectHead:TpvSizeInt;
+       function RejectAll:TpvSizeInt;
+       function TakeResults(out aResults:TpvScene3DPlanetVolumeOperationResults):TpvSizeInt;
+       procedure Clear;
      end;
 
 implementation
@@ -468,6 +600,15 @@ begin
  fMask:=-1;
 end;
 
+// Becomes a copy of another table, with arrays of its own
+procedure TpvScene3DPlanetVolumeStrokes.TColumnTable.Assign(const aOther:TColumnTable);
+begin
+ fKeys:=Copy(aOther.fKeys,0,length(aOther.fKeys));
+ fSlots:=Copy(aOther.fSlots,0,length(aOther.fSlots));
+ fCount:=aOther.fCount;
+ fMask:=aOther.fMask;
+end;
+
 { TpvScene3DPlanetVolumeStrokes }
 
 // The strokes on aData
@@ -490,6 +631,10 @@ begin
  fSmoothColumns:=nil;
  fPlanning:=false;
  fPlanPageTable:=TColumnTable.Create;
+ fSavedFlattenTable:=TColumnTable.Create;
+ fSavedFlattenColumns:=nil;
+ fSavedCountFlattenColumns:=0;
+ fGestureSaved:=false;
 end;
 
 // Frees the tables of the flattenings and the smoothing
@@ -504,15 +649,18 @@ begin
  FreeAndNil(fSmoothTable);
  fSmoothColumns:=nil;
  FreeAndNil(fPlanPageTable);
+ FreeAndNil(fSavedFlattenTable);
+ fSavedFlattenColumns:=nil;
  inherited Destroy;
 end;
 
-// Notes the pages of a column between two levels as pages the stroke may write, each once, made for the GPU where
-// missing; with aOnlyExisting only pages whose entry is not untouched
+// Notes the pages of a column between two levels as pages the stroke may write, each once; with aOnlyExisting only
+// pages whose entry is not untouched (or that the plan has noted already). Nothing is made here: the plan counts as
+// having made its pages while it is walked (see ColumnUntouched), and Plan makes them all at once afterwards, or none.
 procedure TpvScene3DPlanetVolumeStrokes.PlanLevels(const aColumnX,aColumnY,aFirstLevel,aLastLevel:TpvInt32;const aOnlyExisting:Boolean);
 var ColumnX,ColumnY,PageX,PageY,PageZ:TpvInt32;
     Key,Entry:TpvUInt32;
-    Page:TpvScene3DPlanetVolumeData.PPage;
+//  Page:TpvScene3DPlanetVolumeData.PPage;
     ColumnBit:TpvUInt64;
     PlanIndex:TpvInt32;
     PlanPage:PPlanPage;
@@ -534,8 +682,13 @@ begin
   if aOnlyExisting and (Entry=TpvScene3DPlanetVolumeData.EntryUntouched) then begin
    continue;
   end;
+  {
   Page:=fData.AcquirePageForGPU(PageX,PageY,PageZ);
   if not assigned(Page) then begin
+   continue;
+  end;
+  }
+  if (PageZ<0) or (PageZ>=fData.PageLayers) then begin
    continue;
   end;
   if length(fPlan.Pages)<=fPlan.CountPages then begin
@@ -543,8 +696,12 @@ begin
   end;
   PlanPage:=@fPlan.Pages[fPlan.CountPages];
   PlanPage^.Key:=Key;
+  // The slot once Plan has made the page
+  PlanPage^.Slot:=0;
+  {
   PlanPage^.Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
                   TpvScene3DPlanetVolumeData.EntryFirstPage;
+  }
   PlanPage^.Untouched:=Entry=TpvScene3DPlanetVolumeData.EntryUntouched;
   PlanPage^.ColumnMask:=ColumnBit;
   fPlanPageTable.Add(Key,fPlan.CountPages);
@@ -573,12 +730,111 @@ begin
  inc(fPlan.CountColumns);
 end;
 
-// The plan of a stroke for the GPU: the same walk as Apply, writing nothing, noting the pages (made where missing)
-// and the columns instead. A flattening keeps the stroke ids of its columns while planned, as the GPU does in its
-// table. The pages of the plan are the only ones the GPU writes.
+// The plan of a stroke for the GPU: the same walk as Apply, writing nothing, noting the pages and the columns instead.
+// A flattening keeps the stroke ids of its columns while planned, as the GPU does in its table. The pages of the plan
+// are the only ones the GPU writes. They are made after the walk, all of them or none: where the pool cannot hold the
+// missing ones (or making one raises), nothing is made, the stroke ids of the flattening are as before and the plan is
+// not Complete, so that the stroke does not run in part.
 procedure TpvScene3DPlanetVolumeStrokes.Plan(const aStroke:TpvScene3DPlanetVolumeStroke;out aPlan:TStrokePlan);
+var Keys:TpvScene3DPlanetVolumeData.TPageKeys;
+    Index:TpvSizeInt;
+    PlanPage:PPlanPage;
+    PageX,PageY,PageZ:TpvInt32;
+begin
+ Walk(aStroke,true);
+ fPlan.Complete:=false;
+ try
+
+  // The pages, all or none
+  Keys:=nil;
+  SetLength(Keys,fPlan.CountPages);
+  for Index:=0 to fPlan.CountPages-1 do begin
+   Keys[Index]:=fPlan.Pages[Index].Key;
+  end;
+  fPlan.MissingPages:=fData.CountMissingPages(Keys,fPlan.CountPages);
+  if (fPlan.MissingPages>=0) and fData.ReservePages(Keys,fPlan.CountPages,true) then begin
+   fPlan.Complete:=true;
+   for Index:=0 to fPlan.CountPages-1 do begin
+    PlanPage:=@fPlan.Pages[Index];
+    fData.KeyToPage(PlanPage^.Key,PageX,PageY,PageZ);
+    PlanPage^.Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
+                    TpvScene3DPlanetVolumeData.EntryFirstPage;
+   end;
+  end;
+
+ finally
+  // What the walk kept of the columns of a flattening only stays with the pages
+  if fPlan.Complete then begin
+   fSavedFlattenTable.Clear;
+   fSavedFlattenColumns:=nil;
+   fGestureSaved:=false;
+  end else begin
+   RestoreGesture;
+  end;
+ end;
+
+ aPlan:=fPlan;
+ SetLength(aPlan.Pages,aPlan.CountPages);
+ SetLength(aPlan.Columns,aPlan.CountColumns);
+ fPlan.Pages:=nil;
+ fPlan.Columns:=nil;
+end;
+
+// The pages a stroke would have to make to run, by the walk of Plan without making any; the flattening table as
+// before. -1 where one of them lies outside of the grid.
+function TpvScene3DPlanetVolumeStrokes.MissingPages(const aStroke:TpvScene3DPlanetVolumeStroke):TpvSizeInt;
+var Keys:TpvScene3DPlanetVolumeData.TPageKeys;
+    Index:TpvSizeInt;
+begin
+ Walk(aStroke,true);
+ try
+  Keys:=nil;
+  SetLength(Keys,fPlan.CountPages);
+  for Index:=0 to fPlan.CountPages-1 do begin
+   Keys[Index]:=fPlan.Pages[Index].Key;
+  end;
+  result:=fData.CountMissingPages(Keys,fPlan.CountPages);
+ finally
+  RestoreGesture;
+  fPlan.Pages:=nil;
+  fPlan.Columns:=nil;
+ end;
+end;
+
+// Keeps what the flattenings kept of their columns, so that a walk that does not end in a stroke can leave it as it
+// was; the only state of a gesture a walk changes (a smoothing takes its pictures only when it runs)
+procedure TpvScene3DPlanetVolumeStrokes.SaveGesture;
+begin
+ fSavedFlattenTable.Assign(fFlattenTable);
+ fSavedFlattenColumns:=Copy(fFlattenColumns,0,length(fFlattenColumns));
+ fSavedCountFlattenColumns:=fCountFlattenColumns;
+ fGestureSaved:=true;
+end;
+
+// Puts back what SaveGesture kept
+procedure TpvScene3DPlanetVolumeStrokes.RestoreGesture;
+begin
+ if fGestureSaved then begin
+  fFlattenTable.Assign(fSavedFlattenTable);
+  fFlattenColumns:=fSavedFlattenColumns;
+  fCountFlattenColumns:=fSavedCountFlattenColumns;
+  fSavedFlattenTable.Clear;
+  fSavedFlattenColumns:=nil;
+  fGestureSaved:=false;
+ end;
+end;
+
+// The walk of a plan: the pages and columns noted in fPlan, nothing made, the flattening table saved before (see
+// SaveGesture); where the walk raises, the table is put back
+procedure TpvScene3DPlanetVolumeStrokes.Walk(const aStroke:TpvScene3DPlanetVolumeStroke;const aSaveGesture:Boolean);
 var Center:TpvVector3D;
 begin
+ fGestureSaved:=false;
+ if aSaveGesture and (aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Flatten) then begin
+  SaveGesture;
+ end;
+ fPlan.Complete:=false;
+ fPlan.MissingPages:=0;
  fPlan.Pages:=nil;
  fPlan.CountPages:=0;
  fPlan.Columns:=nil;
@@ -621,16 +877,17 @@ begin
  // The walk
  fPlanning:=true;
  try
-  Apply(aStroke);
+  try
+   ApplyStroke(aStroke);
+  except
+   if aSaveGesture then begin
+    RestoreGesture;
+   end;
+   raise;
+  end;
  finally
   fPlanning:=false;
  end;
-
- aPlan:=fPlan;
- SetLength(aPlan.Pages,aPlan.CountPages);
- SetLength(aPlan.Columns,aPlan.CountColumns);
- fPlan.Pages:=nil;
- fPlan.Columns:=nil;
 end;
 
 // Forgets what the flattenings kept of their columns, as when a new flattening stroke begins
@@ -942,7 +1199,8 @@ begin
  end;
 end;
 
-// Whether a column has no stored page and no uniform entry between two levels: the height map alone decides there
+// Whether a column has no stored page and no uniform entry between two levels: the height map alone decides there.
+// While planned, a page the plan has noted counts as stored, as Plan makes it before the stroke runs.
 function TpvScene3DPlanetVolumeStrokes.ColumnUntouched(const aColumnX,aColumnY,aFirstLevel,aLastLevel:TpvInt32):Boolean;
 var PageZ:TpvInt32;
 begin
@@ -955,6 +1213,13 @@ begin
    result:=false;
    exit;
   end;
+  if fPlanning and
+     (fPlanPageTable.Find(fData.PageKey(aColumnX shr TpvScene3DPlanetVolumeData.PageShift,
+                                        aColumnY shr TpvScene3DPlanetVolumeData.PageShift,
+                                        PageZ))>=0) then begin
+   result:=false;
+   exit;
+  end;
  end;
 end;
 
@@ -964,7 +1229,11 @@ begin
  if (aBefore.Carve=aAfter.Carve) and (aBefore.Fill=aAfter.Fill) and (aBefore.Delta=aAfter.Delta) then begin
   exit;
  end;
- fData.SetSample(aColumnX,aColumnY,aLevel,aAfter);
+ // A sample that cannot be written (its page missing and the pool at its limit, which Apply has ruled out before) ends
+ // the stroke with an exception, so that Apply puts everything back instead of leaving a part of it
+ if not fData.TrySetSample(aColumnX,aColumnY,aLevel,aAfter) then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume sample of a stroke not written');
+ end;
  NoteChanged(aColumnX,aColumnY,aLevel);
  if length(fWrittenKeys)<=fCountWrittenKeys then begin
   SetLength(fWrittenKeys,(fCountWrittenKeys*2)+16);
@@ -973,12 +1242,7 @@ begin
                                                 aColumnY shr TpvScene3DPlanetVolumeData.PageShift,
                                                 aLevel shr TpvScene3DPlanetVolumeData.PageShift);
  inc(fCountWrittenKeys);
- if (aStroke.JournalID<>0) and
-    (aStroke.Kind in [TpvScene3DPlanetVolumeStrokeKind.Dig,
-                      TpvScene3DPlanetVolumeStrokeKind.Fill,
-                      TpvScene3DPlanetVolumeStrokeKind.Bore,
-                      TpvScene3DPlanetVolumeStrokeKind.Form,
-                      TpvScene3DPlanetVolumeStrokeKind.Flatten]) then begin
+ if (aStroke.JournalID<>0) and KindTakesJournal(aStroke.Kind) then begin
   fData.AddJournalEntry(aStroke.JournalID,
                         fData.PageKey(aColumnX shr TpvScene3DPlanetVolumeData.PageShift,
                                       aColumnY shr TpvScene3DPlanetVolumeData.PageShift,
@@ -2166,8 +2430,112 @@ begin
  FinishChanged;
 end;
 
-// Applies a stroke to the volume
-procedure TpvScene3DPlanetVolumeStrokes.Apply(const aStroke:TpvScene3DPlanetVolumeStroke);
+// Whether strokes of a kind may carry a journal: the kinds that write each sample from itself and the stroke (Dig,
+// Fill, Bore, Form) and Flatten, the same on the CPU and on the GPU (TpvScene3DPlanet.EnqueueVolumeStroke). Melt,
+// Wall, Smooth and Push read their neighbors or a picture taken before, and refuse one.
+class function TpvScene3DPlanetVolumeStrokes.KindTakesJournal(const aKind:TpvScene3DPlanetVolumeStrokeKind):Boolean;
+begin
+ result:=aKind in [TpvScene3DPlanetVolumeStrokeKind.Dig,
+                   TpvScene3DPlanetVolumeStrokeKind.Fill,
+                   TpvScene3DPlanetVolumeStrokeKind.Bore,
+                   TpvScene3DPlanetVolumeStrokeKind.Form,
+                   TpvScene3DPlanetVolumeStrokeKind.Flatten];
+end;
+
+// Raises for a stroke with a journal of a kind that takes none (see KindTakesJournal), before anything is changed
+class procedure TpvScene3DPlanetVolumeStrokes.CheckJournal(const aStroke:TpvScene3DPlanetVolumeStroke);
+begin
+ if (aStroke.JournalID<>0) and not KindTakesJournal(aStroke.Kind) then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume stroke of a kind that takes no journal, with a journal');
+ end;
+end;
+
+// Applies a stroke to the volume, whole or not at all: a stroke with a journal of a kind that takes none raises (see
+// CheckJournal), and one that would have to make more pages than the pool can still hand out (the pages of its plan,
+// see MissingPages, which hold every page it writes) changes nothing and gives false. The stroke runs as a transaction
+// of the volume together with the state of the gestures (the columns of the flattenings, the pictures of the
+// smoothing) and the lists of pages written: where anything raises halfway (a callback while a page is made, a sample
+// that cannot be written), all of it is put back as it was before the exception goes on.
+function TpvScene3DPlanetVolumeStrokes.Apply(const aStroke:TpvScene3DPlanetVolumeStroke):Boolean;
+var Missing,SavedWrittenKeys:TpvSizeInt;
+    Gesture:TGestureState;
+begin
+ CheckJournal(aStroke);
+ Missing:=MissingPages(aStroke);
+ if (Missing<0) or (Missing>fData.FreePageSlots) then begin
+  result:=false;
+  exit;
+ end;
+ SaveGestureState(Gesture,aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth);
+ SavedWrittenKeys:=fCountWrittenKeys;
+ fData.BeginTransaction;
+ try
+  ApplyStroke(aStroke);
+  fData.CommitTransaction;
+  FreeGestureState(Gesture);
+ except
+  fData.RollbackTransaction;
+  RestoreGestureState(Gesture);
+  fCountWrittenKeys:=SavedWrittenKeys;
+  fCountChangedKeys:=0;
+  fChangedTable.Clear;
+  raise;
+ end;
+ result:=true;
+end;
+
+// The state of the gestures as it is now, a copy of its own (with the pictures of the smoothing only where asked for,
+// as only a smoothing changes them), for RestoreGestureState
+procedure TpvScene3DPlanetVolumeStrokes.SaveGestureState(out aState:TGestureState;const aWithSmooth:Boolean);
+var Index:TpvSizeInt;
+begin
+ aState.FlattenTable:=TColumnTable.Create;
+ aState.FlattenTable.Assign(fFlattenTable);
+ aState.FlattenColumns:=Copy(fFlattenColumns,0,length(fFlattenColumns));
+ aState.CountFlattenColumns:=fCountFlattenColumns;
+ aState.WithSmooth:=aWithSmooth;
+ aState.SmoothTable:=nil;
+ aState.SmoothColumns:=nil;
+ aState.CountSmoothColumns:=0;
+ if aWithSmooth then begin
+  aState.SmoothTable:=TColumnTable.Create;
+  aState.SmoothTable.Assign(fSmoothTable);
+  SetLength(aState.SmoothColumns,fCountSmoothColumns);
+  for Index:=0 to fCountSmoothColumns-1 do begin
+   aState.SmoothColumns[Index].Before:=Copy(fSmoothColumns[Index].Before,0,length(fSmoothColumns[Index].Before));
+   aState.SmoothColumns[Index].Target:=Copy(fSmoothColumns[Index].Target,0,length(fSmoothColumns[Index].Target));
+  end;
+  aState.CountSmoothColumns:=fCountSmoothColumns;
+ end;
+end;
+
+// Puts the state of the gestures back as SaveGestureState took it, and frees what it took
+procedure TpvScene3DPlanetVolumeStrokes.RestoreGestureState(var aState:TGestureState);
+begin
+ if assigned(aState.FlattenTable) then begin
+  fFlattenTable.Assign(aState.FlattenTable);
+  fFlattenColumns:=aState.FlattenColumns;
+  fCountFlattenColumns:=aState.CountFlattenColumns;
+ end;
+ if aState.WithSmooth and assigned(aState.SmoothTable) then begin
+  fSmoothTable.Assign(aState.SmoothTable);
+  fSmoothColumns:=aState.SmoothColumns;
+  fCountSmoothColumns:=aState.CountSmoothColumns;
+ end;
+ FreeGestureState(aState);
+end;
+
+// Frees what SaveGestureState took, without putting it back
+procedure TpvScene3DPlanetVolumeStrokes.FreeGestureState(var aState:TGestureState);
+begin
+ FreeAndNil(aState.FlattenTable);
+ FreeAndNil(aState.SmoothTable);
+ aState.FlattenColumns:=nil;
+ aState.SmoothColumns:=nil;
+end;
+
+// The walk of a stroke, writing where not planned
+procedure TpvScene3DPlanetVolumeStrokes.ApplyStroke(const aStroke:TpvScene3DPlanetVolumeStroke);
 begin
  fCountChangedKeys:=0;
  fChangedTable.Clear;
@@ -2193,6 +2561,387 @@ begin
   TpvScene3DPlanetVolumeStrokeKind.Push:begin
    ApplyPush(aStroke);
   end;
+ end;
+end;
+
+{ TpvScene3DPlanetVolumeOperationQueue }
+
+// An empty queue for aCountFrames in-flight frames
+constructor TpvScene3DPlanetVolumeOperationQueue.Create(const aCountFrames:TpvSizeInt);
+begin
+ inherited Create;
+ fLock:=TPasMPCriticalSection.Create;
+ fCountFrames:=Max(aCountFrames,1);
+ fOperations:=nil;
+ fCountOperations:=0;
+ fResults:=nil;
+ fCountResults:=0;
+ fNextSerial:=1;
+ fHandedOver:=nil;
+ fCountHandedOver:=0;
+ fCountOutstanding:=0;
+ fCountTakenOut:=0;
+end;
+
+// Makes room in the results for the outstanding operations and aMore further ones (the lock is held), so that telling
+// them cannot fail for want of memory once they were carried out
+procedure TpvScene3DPlanetVolumeOperationQueue.ReserveResults(const aMore:TpvSizeInt);
+begin
+ if length(fResults)<(fCountResults+fCountOutstanding+aMore) then begin
+  SetLength(fResults,((fCountResults+fCountOutstanding+aMore)*2)+16);
+ end;
+end;
+
+// Frees the queue
+destructor TpvScene3DPlanetVolumeOperationQueue.Destroy;
+begin
+ fOperations:=nil;
+ fResults:=nil;
+ FreeAndNil(fLock);
+ inherited Destroy;
+end;
+
+// What becomes of an operation whose pages could not be had: refused for good where it needs a page outside of the
+// grid (aMissingPages<0) or more pages at once than the pool may ever hold (aNeededPages, every distinct page it needs,
+// not only the missing ones), otherwise it waits
+class function TpvScene3DPlanetVolumeOperationQueue.PagesState(const aMissingPages,aNeededPages,aMaximumPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+begin
+ if (aMissingPages<0) or (aNeededPages>aMaximumPages) then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+ end else begin
+  result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+ end;
+end;
+
+// Notes what became of an operation; the lock is held
+procedure TpvScene3DPlanetVolumeOperationQueue.AddResult(const aOperation:TpvScene3DPlanetVolumeOperation;
+                                                        const aState:TpvScene3DPlanetVolumeOperationState;
+                                                        const aMissingPages:TpvSizeInt);
+var Item:PpvScene3DPlanetVolumeOperationResult;
+begin
+ // Never into the places kept for the results batches still owe (where room was made before, this allocates nothing)
+//if length(fResults)<=fCountResults then begin
+//SetLength(fResults,(fCountResults*2)+16);
+//end;
+ ReserveResults(1);
+ Item:=@fResults[fCountResults];
+ inc(fCountResults);
+ Item^.Serial:=aOperation.Serial;
+ Item^.Kind:=aOperation.Kind;
+ Item^.JournalID:=aOperation.JournalID;
+ Item^.State:=aState;
+ Item^.MissingPages:=aMissingPages;
+end;
+
+// Queues an operation for an in-flight frame; the number it is queued under, by which its result is told
+function TpvScene3DPlanetVolumeOperationQueue.Enqueue(const aFrame:TpvSizeInt;const aOperation:TpvScene3DPlanetVolumeOperation):TpvUInt64;
+var Operation:PpvScene3DPlanetVolumeOperation;
+begin
+ if (aFrame<0) or (aFrame>=fCountFrames) then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume operation queued for no in-flight frame');
+ end;
+ fLock.Acquire;
+ try
+  // With room kept for the operations Process may put back at the front
+//if length(fOperations)<=fCountOperations then begin
+// SetLength(fOperations,(fCountOperations*2)+16);
+//end;
+  if length(fOperations)<=(fCountOperations+fCountTakenOut) then begin
+   SetLength(fOperations,((fCountOperations+fCountTakenOut)*2)+16);
+  end;
+  Operation:=@fOperations[fCountOperations];
+  Operation^:=aOperation;
+  Operation^.Serial:=fNextSerial;
+  Operation^.Frame:=aFrame;
+  Operation^.Released:=false;
+  Operation^.DeferredReported:=false;
+  inc(fCountOperations);
+  result:=fNextSerial;
+  inc(fNextSerial);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Whether Process would find anything for the frame: an operation released already or one queued for it
+function TpvScene3DPlanetVolumeOperationQueue.HasWork(const aFrame:TpvSizeInt):Boolean;
+var Index:TpvSizeInt;
+begin
+ result:=false;
+ fLock.Acquire;
+ try
+  for Index:=0 to fCountOperations-1 do begin
+   if fOperations[Index].Released or (fOperations[Index].Frame=aFrame) then begin
+    result:=true;
+    break;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Tells what became of an operation an executor handed to a batch (Pending), once the batch is done
+procedure TpvScene3DPlanetVolumeOperationQueue.Complete(const aSerial:TpvUInt64;const aKind:TpvScene3DPlanetVolumeOperationKind;
+                                                        const aJournalID:TpvUInt64;const aState:TpvScene3DPlanetVolumeOperationState);
+var Operation:TpvScene3DPlanetVolumeOperation;
+begin
+ FillChar(Operation,SizeOf(TpvScene3DPlanetVolumeOperation),#0);
+ Operation.Serial:=aSerial;
+ Operation.Kind:=aKind;
+ Operation.JournalID:=aJournalID;
+ fLock.Acquire;
+ try
+  // Into the place kept for it when it was handed over
+  if fCountOutstanding>0 then begin
+   dec(fCountOutstanding);
+  end;
+  AddResult(Operation,aState,0);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Notes that a batch took the operation of aSerial over, while the executor carries it out: from here on only the
+// batch tells its result (through Complete, also where it gives the batch up), also where the executor raises
+// afterwards; the note lasts as long as the executor runs for it (see Process)
+procedure TpvScene3DPlanetVolumeOperationQueue.HandOver(const aSerial:TpvUInt64);
+begin
+ fLock.Acquire;
+ try
+  // The room first (the note, and the place of its result for its batch), so that nothing is noted where it fails
+  if length(fHandedOver)<=fCountHandedOver then begin
+   SetLength(fHandedOver,(fCountHandedOver*2)+16);
+  end;
+  ReserveResults(1);
+  fHandedOver[fCountHandedOver]:=aSerial;
+  inc(fCountHandedOver);
+  inc(fCountOutstanding);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Whether the operation of aSerial was handed over to a batch and not yet told; forgets it (the lock is held)
+function TpvScene3DPlanetVolumeOperationQueue.TakeHandedOver(const aSerial:TpvUInt64):Boolean;
+var Index:TpvSizeInt;
+begin
+ result:=false;
+ for Index:=0 to fCountHandedOver-1 do begin
+  if fHandedOver[Index]=aSerial then begin
+   dec(fCountHandedOver);
+   fHandedOver[Index]:=fHandedOver[fCountHandedOver];
+   result:=true;
+   exit;
+  end;
+ end;
+end;
+
+// Releases the operations queued for the frame (none outside of the in-flight frames) and carries out the longest run of
+// released operations from the front, in order, through aExecutor; where one has to wait (Deferred), it and every one
+// after it stay at the front for the next call, the first told once. The number carried out (done, refused, failed or
+// handed to a batch).
+function TpvScene3DPlanetVolumeOperationQueue.Process(const aFrame:TpvSizeInt;const aExecutor:TpvScene3DPlanetVolumeOperationExecutor):TpvSizeInt;
+var Operations:TpvScene3DPlanetVolumeOperations;
+    Count,Index,Other,MissingPages:TpvSizeInt;
+    State:TpvScene3DPlanetVolumeOperationState;
+begin
+ result:=0;
+
+ // Released, then the released run from the front taken over, so that the queue can fill again meanwhile
+ fLock.Acquire;
+ try
+  for Index:=0 to fCountOperations-1 do begin
+   if fOperations[Index].Frame=aFrame then begin
+    fOperations[Index].Released:=true;
+   end;
+  end;
+  Count:=0;
+  while (Count<fCountOperations) and fOperations[Count].Released do begin
+   inc(Count);
+  end;
+  Operations:=Copy(fOperations,0,Count);
+  for Index:=Count to fCountOperations-1 do begin
+   fOperations[Index-Count]:=fOperations[Index];
+  end;
+  dec(fCountOperations,Count);
+  // Their places kept, so that putting them back below needs no memory
+  fCountTakenOut:=Count;
+ finally
+  fLock.Release;
+ end;
+
+ Index:=0;
+ MissingPages:=0;
+ State:=TpvScene3DPlanetVolumeOperationState.Done;
+ try
+  while Index<Count do begin
+   MissingPages:=0;
+   // The place of its result first, so that telling it cannot fail once it was carried out
+   fLock.Acquire;
+   try
+    ReserveResults(1);
+   finally
+    fLock.Release;
+   end;
+   try
+    State:=aExecutor(Operations[Index],MissingPages);
+   except
+    // Told as failed, not carried out again; the rest goes back to the front (see below); where it was handed over
+    // to a batch, the batch tells it (it gave the batch up), not this
+    State:=TpvScene3DPlanetVolumeOperationState.Failed;
+    fLock.Acquire;
+    try
+//   AddResult(Operations[Index],TpvScene3DPlanetVolumeOperationState.Failed,MissingPages);
+     if not TakeHandedOver(Operations[Index].Serial) then begin
+      AddResult(Operations[Index],TpvScene3DPlanetVolumeOperationState.Failed,MissingPages);
+     end;
+    finally
+     fLock.Release;
+    end;
+    inc(Index);
+    MissingPages:=0;
+    raise;
+   end;
+   // Its note of being handed over done with (the batch tells it)
+   fLock.Acquire;
+   try
+    TakeHandedOver(Operations[Index].Serial);
+   finally
+    fLock.Release;
+   end;
+   if State=TpvScene3DPlanetVolumeOperationState.Deferred then begin
+    break;
+   end;
+   // A Pending one is told later by whoever runs its batch (Complete)
+   if State<>TpvScene3DPlanetVolumeOperationState.Pending then begin
+    fLock.Acquire;
+    try
+     AddResult(Operations[Index],State,MissingPages);
+    finally
+     fLock.Release;
+    end;
+   end;
+   inc(Index);
+   inc(result);
+  end;
+ finally
+  // The rest back at the front, the first of it told once as waiting (not where the executor raised); before
+  // everything queued meanwhile
+  if Index<Count then begin
+   fLock.Acquire;
+   try
+    if (State=TpvScene3DPlanetVolumeOperationState.Deferred) and not Operations[Index].DeferredReported then begin
+     Operations[Index].DeferredReported:=true;
+     AddResult(Operations[Index],TpvScene3DPlanetVolumeOperationState.Deferred,MissingPages);
+    end;
+    if length(fOperations)<(fCountOperations+(Count-Index)) then begin
+     SetLength(fOperations,((fCountOperations+(Count-Index))*2)+16);
+    end;
+    for Other:=fCountOperations-1 downto 0 do begin
+     fOperations[Other+(Count-Index)]:=fOperations[Other];
+    end;
+    for Other:=Index to Count-1 do begin
+     fOperations[Other-Index]:=Operations[Other];
+    end;
+    inc(fCountOperations,Count-Index);
+   finally
+    fLock.Release;
+   end;
+  end;
+  // The places of those taken out given up
+  fLock.Acquire;
+  try
+   fCountTakenOut:=0;
+  finally
+   fLock.Release;
+  end;
+ end;
+end;
+
+// The number of operations held up by a waiting one at the front (it included, those released behind it): zero where
+// nothing waits
+function TpvScene3DPlanetVolumeOperationQueue.CountDeferred:TpvSizeInt;
+var Index:TpvSizeInt;
+begin
+ result:=0;
+ fLock.Acquire;
+ try
+  if (fCountOperations>0) and fOperations[0].DeferredReported then begin
+   for Index:=0 to fCountOperations-1 do begin
+    if fOperations[Index].Released then begin
+     inc(result);
+    end;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Refuses the waiting operation at the front for good, without changing anything; the ones behind it stay queued and
+// run at the next call. The number refused (zero or one).
+function TpvScene3DPlanetVolumeOperationQueue.RejectHead:TpvSizeInt;
+var Index:TpvSizeInt;
+begin
+ result:=0;
+ fLock.Acquire;
+ try
+  if (fCountOperations>0) and fOperations[0].DeferredReported then begin
+   ReserveResults(1);
+   AddResult(fOperations[0],TpvScene3DPlanetVolumeOperationState.Rejected,0);
+   for Index:=1 to fCountOperations-1 do begin
+    fOperations[Index-1]:=fOperations[Index];
+   end;
+   dec(fCountOperations);
+   result:=1;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Refuses every queued operation for good, released or not, in order, without changing anything (as when the world
+// they were meant for is replaced); those queued afterwards are kept. The number refused.
+function TpvScene3DPlanetVolumeOperationQueue.RejectAll:TpvSizeInt;
+var Index:TpvSizeInt;
+begin
+ fLock.Acquire;
+ try
+  // The places of all of their results first, so that either every one is told and removed or none
+  ReserveResults(fCountOperations);
+  for Index:=0 to fCountOperations-1 do begin
+   AddResult(fOperations[Index],TpvScene3DPlanetVolumeOperationState.Rejected,0);
+  end;
+  result:=fCountOperations;
+  fCountOperations:=0;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Hands out what became of the operations since the last call, in the order it happened
+function TpvScene3DPlanetVolumeOperationQueue.TakeResults(out aResults:TpvScene3DPlanetVolumeOperationResults):TpvSizeInt;
+begin
+ fLock.Acquire;
+ try
+  result:=fCountResults;
+  aResults:=Copy(fResults,0,fCountResults);
+  fCountResults:=0;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Forgets every queued operation and every result, without telling anything (for the end of the queue)
+procedure TpvScene3DPlanetVolumeOperationQueue.Clear;
+begin
+ fLock.Acquire;
+ try
+  fCountOperations:=0;
+  fCountResults:=0;
+ finally
+  fLock.Release;
  end;
 end;
 

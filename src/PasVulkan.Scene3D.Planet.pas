@@ -235,6 +235,7 @@ type TpvScene3DPlanets=class;
              SurfaceDisocclusionCommands:TpvUInt32;
              SurfaceDisocclusionCutCommands:TpvUInt32;
             end;
+            {
             // What a queued volume operation does
             TVolumeOperationKind=
              (
@@ -253,6 +254,49 @@ type TpvScene3DPlanets=class;
             // The queue of volume operations of each in-flight frame, and their counts
             TVolumeOperationQueues=array[0..MaxInFlightFrames-1] of TVolumeOperations;
             TVolumeOperationCounts=array[0..MaxInFlightFrames-1] of TpvSizeInt;
+            }
+            // A failure the volume self test injects into the next batch of the volume with queued operations: none, an
+            // exception once the batch is recorded and before it is submitted, or a readback of the batch that does not
+            // come back as expected; FirstBatch: an exception before the next batch of any kind is submitted;
+            // CorruptUndoSamples: two samples of an undo read back with values other than those it was to bring about;
+            // AfterFirstJournalEntry and AfterFirstPage: an exception while the batch is taken over, after the first
+            // entry of a journal and after the first page read back; BlockCreation and AddressCreation: an exception
+            // while the next block of pages, or the second of two new address tables, is made (any batch);
+            // AfterSubmit: an exception once the batch was submitted and waited for, so that whether it ran counts as
+            // not known; SnapshotCopyCreation: an exception where a new copy of the snapshots of the press is to be made
+            // before the recording; MeshletPoolCreation and MeshBatchBeforeSubmit (batches of the meshing, which have
+            // no operations): an exception while the third buffer of a new pool of meshlets is made, and once a batch
+            // of the meshing is recorded and before it is submitted; BlockTableCreation: an exception where a block
+            // table of the meshing is to be made (after a number of them, see SetVolumeFaultInjectionSkip);
+            // MeshBatchAfterSubmit: an exception once a batch of the meshing was submitted (whether it ran not known)
+            TVolumeFaultInjection=
+             (
+              None,
+              BeforeSubmit,
+              AtReadback,
+              FirstBatch,
+              CorruptUndoSamples,
+              AfterFirstJournalEntry,
+              AfterFirstPage,
+              BlockCreation,
+              AddressCreation,
+              AfterSubmit,
+              SnapshotCopyCreation,
+              MeshletPoolCreation,
+              MeshBatchBeforeSubmit,
+              BlockTableCreation,
+              MeshBatchAfterSubmit
+             );
+            // Whether a batch of the volume ran on the GPU: not at all (it failed before it was submitted), yes (it
+            // completed), or not known (its submission or the wait for it failed)
+            TVolumeBatchExecution=
+             (
+              NotRun,
+              Ran,
+              Uncertain
+             );
+            // Raised by an injected failure before a batch of the volume is submitted
+            EpvScene3DPlanetVolumeFault=class(Exception);
             // One mask map overlay as the planet render pass reads it from the planet data.
             TMaskMapOverlayData=packed record
              Bits:TpvUInt32; // layers, 0 = overlay off
@@ -2187,6 +2231,8 @@ type TpvScene3DPlanets=class;
                     WallCells:TVkDeviceAddress;
                     StrokeIndex:TpvUInt32;
                     CellCount:TpvInt32;
+                    CellBase:TpvUInt32;
+                    Unused0:TpvUInt32;
                    end;
                    TListPushConstants=packed record
                     Info:TVkDeviceAddress;
@@ -2222,6 +2268,38 @@ type TpvScene3DPlanets=class;
                     Unused1:TpvUInt32;
                    end;
                    TUndoItems=array of TUndoItem;
+                   // A queued operation a batch carries out, by what its result is told under
+                   TBatchOperation=record
+                    Serial:TpvUInt64;
+                    Kind:TpvScene3DPlanetVolumeOperationKind;
+                    JournalID:TpvUInt64;
+                   end;
+                   TBatchOperations=array of TBatchOperation;
+                   // An upload of what the GPU has to know about the blocks, tables and buffers of the volume (an
+                   // address in a directory or an address table, the info): staged again for every batch until a batch
+                   // with it has run, so that a batch that never ran cannot lose it
+                   TLastingUpload=record
+                    Buffer:TpvVulkanBuffer;
+                    Offset:TVkDeviceSize;
+                    Data:TStagingBytes;
+                    Batch:TpvUInt64;
+                   end;
+                   PLastingUpload=^TLastingUpload;
+                   TLastingUploads=array of TLastingUpload;
+                   // What the recording of a batch changes of the state of the GPU side, as it was before the batch,
+                   // put back where the batch never ran (see AbortBatch)
+                   TBatchStart=record
+                    ClearCount:TpvUInt64;
+                    UploadAllTables:Boolean;
+                    CountClearedSquareTableBlocks:TpvSizeInt;
+                    CutMaskCleared:Boolean;
+                    CountClearedBlockTableBuffers:TpvSizeInt;
+                    MeshletControlCleared:Boolean;
+                    CountSnapshots:TpvSizeInt;
+                    ClearSnapshotMap:Boolean;
+                    RestoreFlattenTable:Boolean;
+                    SmoothPressEnded:Boolean;
+                   end;
                    // Snapshot indices of page slots, -1 for none
                    TSnapshotIndices=array of TpvInt32;
                    // The coordinates of both squares of the merged pairs, four integers each
@@ -2376,6 +2454,111 @@ type TpvScene3DPlanets=class;
               fUndoItems:TUndoItems;
               fUndoOffset:TpvSizeInt;
               fCountUndoItems:TpvSizeInt;
+              // The journal the undo of the batch takes back, with the batch it is in and what it changes; dropped only
+              // once that very batch has completed and every sample came back as expected (see FinishBatch), and
+              // what became of it
+              fUndoJournalPending:Boolean;
+              fUndoJournalID:TpvUInt64;
+              fUndoBatch:TpvUInt64;
+              fUndoSamples:TpvScene3DPlanetVolumeData.TUndoSamples;
+              fCountUndoSamples:TpvSizeInt;
+              fUndoOutcome:TpvScene3DPlanetVolumeOperationState;
+              // The number of the batch begun last
+              fBatchNumber:TpvUInt64;
+              // The queued operations the batch carries out (their results are told once it is done, see
+              // CompleteBatchOperations), and whether the last batch failed
+              fBatchOperations:TBatchOperations;
+              fCountBatchOperations:TpvSizeInt;
+              fBatchFailed:Boolean;
+              // What Prepare took for the batch from the CPU side, to put it back where the batch fails: the pages
+              // changed for the GPU, the tables of new tiles, the pages the GPU initializes
+              fBatchDirtyKeys:TReadbackKeys;
+              fCountBatchDirtyKeys:TpvSizeInt;
+              fBatchDirtyTiles:TpvScene3DPlanetVolumeData.TTileIndices;
+              fBatchInitializations:TpvScene3DPlanetVolumeData.TGPUInitializations;
+              // Whether the recording consumed the clears of the snapshot map and the flattening table, the copy of the
+              // flattening table from before the strokes of the batch, and whether the next batch puts it back
+              fClearSnapshotMapRecorded:Boolean;
+              fClearFlattenTableRecorded:Boolean;
+              fFlattenTableBackupBuffer:TpvVulkanBuffer;
+              fFlattenTableBackedUp:Boolean;
+              fRestoreFlattenTable:Boolean;
+              // Whether the batch had smoothing strokes (whose press ends where it fails)
+              fBatchSmooth:Boolean;
+              // The uploads of what the GPU has to know about blocks, tables and buffers, staged again until a batch
+              // with them ran (see AddLastingUpload), and the buffers they replaced, freed only then
+              fLastingUploads:TLastingUploads;
+              fCountLastingUploads:TpvSizeInt;
+              fRetiredBuffers:TBuffers;
+              fCountRetiredBuffers:TpvSizeInt;
+              // The state of the GPU side the recording of the batch changes, as it was before (see TBatchStart), and
+              // whether the batch ran (see ConfirmBatchRan)
+              fBatchStart:TBatchStart;
+              fBatchRan:Boolean;
+              fBatchPrepared:Boolean;
+              // The tiles whose whole table the batch uploads, and the page slots whose snapshot it forgets (both
+              // noted again where it never runs)
+              fBatchUploadedTiles:TpvScene3DPlanetVolumeData.TTileIndices;
+              fCountBatchUploadedTiles:TpvSizeInt;
+              fBatchSnapshotClears:TReadbackKeys;
+              fCountBatchSnapshotClears:TpvSizeInt;
+              // The page slots that got a snapshot of the smoothing press in the batch, and the snapshot indices as
+              // they were before a smoothing of the batch began a new press (Restart), to put back where the batch
+              // never ran
+              fBatchSnapshotSlots:TReadbackKeys;
+              fCountBatchSnapshotSlots:TpvSizeInt;
+              fBatchSnapshotRestart:Boolean;
+              fBatchSnapshotIndices:TSnapshotIndices;
+              // The highest snapshot index any page list of the batch refers to (-1 for none)
+              fBatchMaxSnapshotIndex:TpvInt64;
+              // How many blocks of each pool have their address noted for the current address tables, and whether the
+              // self test forces the address tables to grow with the next batch
+              fCountAddressedPageBlocks:TpvSizeInt;
+              fCountAddressedColorPageBlocks:TpvSizeInt;
+              fForceAddressGrowth:Boolean;
+              // The self test forces a new copy of the snapshots of the press with the next smoothing that goes on
+              // with a press (only while they are still to be put back from the copy before, where asked so)
+              fForceSnapshotCopyGrowth:Boolean;
+              fForceSnapshotCopyGrowthWhileRestoring:Boolean;
+              // The self test forces the snapshot buffer of the press to grow with the next smoothing that goes on with
+              // a press; how often it grew so far
+              fForceSnapshotGrowth:Boolean;
+              fCountSnapshotGrowths:TpvInt64;
+              // The copy of the snapshots of the press from before a smoothing batch that goes on with a press, and
+              // whether the next batch puts them back (after such a batch failed once it ran), recorded or not
+              fSnapshotBackupBuffer:TpvVulkanBuffer;
+              // The copy the snapshots are still to be put back from, where the copy above had to be replaced by a
+              // larger one before that was done (kept until a batch that put them back ran)
+              fSnapshotRestoreBuffer:TpvVulkanBuffer;
+              // A number for each copy made (counted on), of the two above, and of the copy the recording put the
+              // snapshots back from (zero where it did not), so that a copy freed while the recording refers to it is
+              // found before the batch is submitted (see RecordBatch)
+              fSnapshotCopyGenerations:TpvUInt64;
+              fSnapshotBackupGeneration:TpvUInt64;
+              fSnapshotRestoreGeneration:TpvUInt64;
+              fRecordedRestoreGeneration:TpvUInt64;
+              fSnapshotsBackedUp:Boolean;
+              fRestoreSnapshots:Boolean;
+              fRestoreSnapshotsRecorded:Boolean;
+              // Whether the recording copied the snapshots of the press into a larger buffer, the old pool of meshlets
+              // into a new one, and the flattening table back from its copy (each done only once a batch with it ran)
+              fSnapshotCopyRecorded:Boolean;
+              fMeshletPoolCopyRecorded:Boolean;
+              fRestoreFlattenTableRecorded:Boolean;
+              // Whether the press of the smoothing ended without a new one begun (after a batch that may have run
+              // failed, or a new world): a smoothing that goes on with it is refused until one begins anew
+              fSmoothPressEnded:Boolean;
+              // The batches given up so far (for the self test)
+              fCountGivenUpBatches:TpvInt64;
+              // For the self test: a failure to inject into the next batch, and a lower limit of work groups per
+              // dispatch than the device has (zero for the device limit)
+              fFaultInjection:TVolumeFaultInjection;
+              // A second failure, injected into the batch after the one the first went into (taken up by the first
+              // batch that begins once the first was injected)
+              fFaultInjectionNext:TVolumeFaultInjection;
+              // How many occasions the failure lets pass before it is injected (BlockTableCreation)
+              fFaultInjectionSkip:TpvSizeInt;
+              fDispatchGroupLimit:TpvInt64;
               // The page slots whose snapshot is to be forgotten, as their pages were given up
               fPendingSnapshotClears:TReadbackKeys;
               fCountPendingSnapshotClears:TpvSizeInt;
@@ -2451,6 +2634,10 @@ type TpvScene3DPlanets=class;
               // pass with its work buffer
               fMeshBlockKeys:TReadbackKeys;
               fCountMeshBlockKeys:TpvSizeInt;
+              // The blocks whose cells the recording of the batch holds, kept until the batch ran (pending again where
+              // it never runs, see AbortBatch)
+              fRecordedMeshBlockKeys:TReadbackKeys;
+              fCountRecordedMeshBlockKeys:TpvSizeInt;
               fMeshBlockListOffset:TpvSizeInt;
               fCellBlocksBuffer:TpvVulkanBuffer;
               fKeepCellSolutions:Boolean; // see KeepCellSolutions
@@ -2538,6 +2725,7 @@ type TpvScene3DPlanets=class;
               procedure ReadMeshletStatus;
               procedure UpdateMeshInfoParameters;
               procedure AddPendingMeshBlock(const aBlockKey:TpvUInt32);
+              function PutBackMeshBlocks:TpvSizeInt;
               procedure AddDirtyBlocksOfPage(const aKey:TpvUInt32);
               procedure PrepareCells;
               procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -2552,6 +2740,12 @@ type TpvScene3DPlanets=class;
               function CreateHostBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
               function Stage(const aData;const aSize:TpvSizeInt):TpvSizeInt;
               procedure AddUpload(const aBuffer:TpvVulkanBuffer;const aDestinationOffset:TVkDeviceSize;const aData;const aSize:TpvSizeInt);
+              procedure AddLastingUpload(const aBuffer:TpvVulkanBuffer;const aDestinationOffset:TVkDeviceSize;const aData;const aSize:TpvSizeInt);
+              procedure DropLastingUploads(const aBuffer:TpvVulkanBuffer);
+              procedure StageLastingUploads;
+              procedure ReserveRetiredBuffers(const aMore:TpvSizeInt);
+              procedure RetireBuffer(var aBuffer:TpvVulkanBuffer);
+              procedure ConfirmBatchRan;
               procedure EnsureBlockAddressCapacity(const aCountBlocks:TpvSizeInt);
               procedure EnsureBlocks;
               function TableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
@@ -2570,7 +2764,19 @@ type TpvScene3DPlanets=class;
               function HasWork:Boolean;
               procedure BeginBatch;
               procedure AddStroke(const aStroke:TpvScene3DPlanetVolumeStroke;const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan);
-              procedure AddUndo(const aJournalID:TpvUInt64);
+              function AddUndo(const aJournalID:TpvUInt64;out aMissingPages,aNeededPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+              procedure AbortUndo;
+              procedure AddBatchOperation(const aOperation:TpvScene3DPlanetVolumeOperation);
+              procedure CompleteBatchOperations(const aState:TpvScene3DPlanetVolumeOperationState);
+//            function ValidateBatch:Boolean;
+              function ValidateBatch(const aReadbackPointer,aJournalPointer:Pointer):Boolean;
+              procedure TakeOverBatch(const aReadbackPointer,aJournalPointer:Pointer);
+//            procedure AbortBatch(const aSubmitted:Boolean);
+              procedure AbortBatch(const aExecution:TVolumeBatchExecution);
+              procedure FinishEmptyBatch;
+              procedure EndGestures;
+              function CheckStructure(out aMessage:string):Boolean;
+              function MaximumDispatchGroups:TpvInt64;
               procedure AddClearFlattenTable;
               procedure PrepareBatch;
               procedure RecordBatch(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -2612,6 +2818,15 @@ type TpvScene3DPlanets=class;
               procedure GetStrokeGPUTiming(out aBatches,aNormalsPages:TpvInt64;out aStrokes,aStrokesMaximum,aNormals,aNormalsMaximum:TpvDouble;
                                            const aReset:Boolean);
               property CountBatchStrokes:TpvSizeInt read fCountBatchStrokes;
+              property UndoPending:Boolean read fUndoJournalPending;
+              property UndoOutcome:TpvScene3DPlanetVolumeOperationState read fUndoOutcome;
+              property BatchFailed:Boolean read fBatchFailed;
+              property CountBatchOperations:TpvSizeInt read fCountBatchOperations;
+              property FaultInjection:TVolumeFaultInjection read fFaultInjection write fFaultInjection;
+              property FaultInjectionNext:TVolumeFaultInjection read fFaultInjectionNext write fFaultInjectionNext;
+              property DispatchGroupLimit:TpvInt64 read fDispatchGroupLimit write fDispatchGroupLimit;
+              property SmoothPressEnded:Boolean read fSmoothPressEnded;
+              property CountGivenUpBatches:TpvInt64 read fCountGivenUpBatches;
               // Whether the GPU time of the square pass is measured (off unless asked for)
               property GPUTimingEnabled:Boolean read fGPUTimingEnabled write fGPUTimingEnabled;
               // Whether the cell pass keeps the point of least error and the flag to project of each vertex in its
@@ -6057,10 +6272,20 @@ type TpvScene3DPlanets=class;
        fVolumeMeshParametersSet:Boolean; // whether they were set (else the GPU side keeps the defaults of its mesher)
        fVolumeGPUTimingEnabled:Boolean; // see VolumeGPUTimingEnabled
        fVolumeStrokes:TpvScene3DPlanetVolumeStrokes; // plans the strokes for the GPU, made with the volume
-       fVolumeOperationLock:TPasMPCriticalSection; // guards the queues of volume operations
-       fVolumeOperations:TVolumeOperationQueues; // the queue of each in-flight frame
-       fCountVolumeOperations:TVolumeOperationCounts;
-       fVolumeProcessOperations:TVolumeOperations; // the operations being processed, taken from a queue
+//     fVolumeOperationLock:TPasMPCriticalSection; // guards the queues of volume operations
+//     fVolumeOperations:TVolumeOperationQueues; // the queue of each in-flight frame
+//     fCountVolumeOperations:TVolumeOperationCounts;
+//     fVolumeProcessOperations:TVolumeOperations; // the operations being processed, taken from a queue
+       fVolumeQueue:TpvScene3DPlanetVolumeOperationQueue; // the operations on the volume of each in-flight frame and those waiting, in order
+       fVolumeBatchGesture:TpvScene3DPlanetVolumeStrokes.TGestureState; // the gestures of the strokes before the batch of the volume being built, see TakeVolumeBatchGesture
+       fVolumeBatchGestureTaken:Boolean;
+       fVolumeFaultInjection:TVolumeFaultInjection; // for the self test, see SetVolumeFaultInjection
+       fVolumeDispatchGroupLimit:TpvInt64; // for the self test, see SetVolumeDispatchGroupLimit
+       fVolumeGivenUpBatches:TpvInt64; // for the self test, see CountVolumeGivenUpBatches
+       fVolumeUpdateRebuild:Boolean; // the GPU side is made anew before its next use (after a batch whose execution is not known)
+       fVolumeRebuilds:TpvInt64; // for the self test, see CountVolumeRebuilds
+       fVolumeMeshBatchesGivenUp:TpvInt64; // for the self test, see CountVolumeMeshBatchesGivenUp
+       fVolumeMeshletCapacityAfterGivenUp:TpvUInt32; // for the self test, see RequestVolumeMeshletCapacityAfterGivenUp
        fMaskMapDataGeneration:TpvUInt64;
        fMaskMapOverlays:array[0..CountMaskMapOverlays-1] of TMaskMapOverlay;
        fPrecipitationMapInitialization:TPrecipitationMapInitialization;
@@ -6214,7 +6439,16 @@ type TpvScene3DPlanets=class;
        procedure ProcessMaskMapModifications(const aInFlightFrameIndex:TpvSizeInt);
        // The volume on the GPU for this frame: its uploads, the initialization of new pages and the readback into
        // the CPU side; the GPU side is made on first need and given up once the planet has no volume left
-       function AddVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TVolumeOperationKind):PVolumeOperation;
+//     function AddVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TVolumeOperationKind):PVolumeOperation;
+       function EnqueueVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TpvScene3DPlanetVolumeOperationKind;
+                                       const aStroke:TpvScene3DPlanetVolumeStroke;const aJournalID:TpvUInt64):TpvUInt64;
+       procedure FlushVolumeBatch;
+       procedure EndVolumeGeneration;
+       procedure TakeVolumeBatchGesture;
+       procedure RestoreVolumeBatchGesture;
+       procedure DropVolumeBatchGesture;
+       function VolumePagesState(const aMissingPages,aNeededPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+       function ExecuteVolumeOperation(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
        procedure ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
        procedure WaitVolumeMeshBatch;
        procedure ProcessVolumeMeshing;
@@ -6280,9 +6514,11 @@ type TpvScene3DPlanets=class;
        class function CreatePlanetRainStreakMeshGenerationDescriptorSetLayout(const aVulkanDevice:TpvVulkanDevice):TpvVulkanDescriptorSetLayout; static;
        class function CreatePlanetRainStreakMeshGenerationDescriptorPool(const aVulkanDevice:TpvVulkanDevice;const aCountInFlightFrames:TpvSizeInt):TpvVulkanDescriptorPool; static;       
        procedure BeginUpdate;
+       function BeginOutermostUpdate:Boolean;
        procedure SubmitOnUpdateQueue(const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aWaitOnHost:Boolean);
        procedure SubmitUpdateCommandBuffer;
        procedure EndUpdate;
+       function AbortUpdate:Boolean;
        procedure FlushUpdate;
        procedure Initialize(const aPasMPInstance:TPasMP=nil;const aData:TStream=nil;const aDataFreeOnDestroy:boolean=false);
        procedure Flatten(const aVector:TpvVector3;const aInnerRadius,aOuterRadius,aTargetHeight:TpvFloat;const aBrushIndex:TpvUInt32;const aBrushRotation:TpvFloat);
@@ -6360,13 +6596,63 @@ type TpvScene3DPlanets=class;
        procedure VolumeColumnMaterial(const aColumnX,aColumnY,aResolution:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
        // The mask at a column of the volume grid, see GetMaskMapDistanceAndCoverage
        procedure VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
-       // A stroke on the volume, applied in order with the others of the same in-flight frame by the GPU
-       procedure EnqueueVolumeStroke(const aInFlightFrameIndex:TpvSizeInt;const aStroke:TpvScene3DPlanetVolumeStroke);
+       // A stroke on the volume, applied in order with the others of the same in-flight frame by the GPU; the number
+       // its result is told under (see TakeVolumeOperationResults)
+       function EnqueueVolumeStroke(const aInFlightFrameIndex:TpvSizeInt;const aStroke:TpvScene3DPlanetVolumeStroke):TpvUInt64;
        // Takes a journal back on the GPU (each field where it still holds what the journal made of it), in order with
-       // the strokes of the same in-flight frame
-       procedure EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64);
+       // the strokes of the same in-flight frame; the number its result is told under. Only a result Done means the
+       // journal was taken back; whoever removes what made the journal waits for it.
+       function EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64):TpvUInt64;
        // Forgets what the flattenings kept of their columns, as a new flattening stroke begins
-       procedure EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt);
+       function EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt):TpvUInt64;
+       // What became of the queued volume operations since the last call, in the order it happened: done, refused for
+       // good, failed (an undo not confirmed by the readback, its journal kept) or waiting for pages (told once)
+       function TakeVolumeOperationResults(out aResults:TpvScene3DPlanetVolumeOperationResults):TpvSizeInt;
+       // The number of volume operations held up by one waiting for pages at the front (zero where none waits), and
+       // refusing that one for good (told as refused; the ones behind it run at the next frame)
+       function CountDeferredVolumeOperations:TpvSizeInt;
+       function RejectWaitingVolumeOperation:TpvSizeInt;
+       // For the self test: a failure injected into the next batch of the volume, and a lower limit of work groups per
+       // dispatch than the device has (zero for the device limit), to check the pieces dispatches are split into
+       procedure SetVolumeFaultInjection(const aFaultInjection:TVolumeFaultInjection);
+       // For the self test: a first failure and a second one into the batch after it (only with a GPU side)
+       procedure SetVolumeFaultInjections(const aFirst,aSecond:TVolumeFaultInjection);
+       // For the self test: the snapshot buffer of the press grows with the next smoothing that goes on with a press
+       // while its snapshots are still to be put back (a larger one, the snapshots copied over), and how often it grew
+       // so far
+       procedure ForceVolumeSnapshotGrowth;
+       function CountVolumeSnapshotGrowths:TpvInt64;
+       // For the self test: how many occasions a failure lets pass before it is injected (BlockTableCreation); a
+       // capacity of the pool of meshlets asked for once a batch of the meshing is given up before it was submitted;
+       // the batches of the meshing given up so far; the number of the render data published last
+       procedure SetVolumeFaultInjectionSkip(const aSkip:TpvSizeInt);
+       procedure RequestVolumeMeshletCapacityAfterGivenUp(const aCapacity:TpvUInt32);
+       function CountVolumeMeshBatchesGivenUp:TpvInt64;
+       function VolumePublishedNumber:TpvUInt64;
+       procedure SetVolumeDispatchGroupLimit(const aLimit:TpvInt64);
+       // For the self test: the batches of the volume given up so far, whether a smoothing has to begin a new press,
+       // the end of the operations and gestures of the volume as at a new world (see EndVolumeGeneration), and the
+       // check of what the GPU side has to know about blocks, tables and buffers (the directories, the address tables
+       // and the info read back against what this side expects, and the tables of the tiles against the entries of the
+       // CPU side), waited for; false with what differs
+       function CountVolumeGivenUpBatches:TpvInt64;
+       function VolumeSmoothPressEnded:Boolean;
+       procedure EndVolumeGestures;
+       // For the self test: the address tables of the blocks grow with the next batch of the GPU side (by one block
+       // at least), to check a growth that fails halfway; a world replaced by aStream as a load does it (see
+       // TpvScene3DPlanet.TLoadData), the queued operations refused and the gestures ended; and whether the GPU side was
+       // made anew after a batch whose execution is not known (counted)
+       procedure ForceVolumeAddressGrowth;
+       // For the self test: a new copy of the snapshots of the press with the next smoothing that goes on with a press
+       // (with aWhileRestoring only one while they are still to be put back from the copy before)
+       procedure ForceVolumeSnapshotCopyGrowth(const aWhileRestoring:Boolean);
+       procedure ReplaceVolume(const aStream:TStream);
+       function CountVolumeRebuilds:TpvInt64;
+       function CheckVolumeStructure(out aMessage:string):Boolean;
+       // For the self test: the shader modules of the volume as loaded (pvScene3DShaderVirtualFileSystem) against those
+       // built into the binary, by their xxHash64; false with the names of those that differ (as where the shader file
+       // system read a package of another tree); aMessage lists every module with both hashes
+       class function CheckVolumeShaderModules(out aMessage:string):Boolean; static;
        // The height map the volume and the surface are made of (the smoothed one where the planet smooths), normalized
        // between the radii, read back from the GPU and waited for; for checks
        procedure DownloadVolumeHeightMap(out aHeights:THeightMap);
@@ -7023,6 +7309,8 @@ var StrokePipeline:TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline;
    Copy:=TMemoryStream.Create;
    Copy.CopyFrom(Stream,0);
    Copy.Seek(0,soBeginning);
+   // Which module was loaded, by its hash (the shader file system may read a package other than the built-in one)
+   pvApplication.Log(LOG_INFO,'TVolumePipelineWarmUp.Create',aName+' '+IntToHex(TpvHashXXHash64.Process(Copy.Memory,Copy.Size),16));
    SetLength(fStreams,length(fStreams)+1);
    fStreams[length(fStreams)-1]:=Copy;
   finally
@@ -15238,6 +15526,7 @@ begin
    fPlanet.GetVolume;
    fPlanet.fVolumeLock.Acquire;
    try
+    fPlanet.EndVolumeGeneration;
     FreeAndNil(fPlanet.fPendingVolumeData);
     fVolumeData.Seek(0,soBeginning);
     if fPlanet.fVolume.StreamNeedsConversion(fVolumeData) then begin
@@ -15253,6 +15542,7 @@ begin
   end else if assigned(fPlanet.fVolume) then begin
    fPlanet.fVolumeLock.Acquire;
    try
+    fPlanet.EndVolumeGeneration;
     FreeAndNil(fPlanet.fPendingVolumeData);
     fPlanet.fVolume.Clear;
    finally
@@ -21266,6 +21556,8 @@ begin
  end;
  fMeshBlockKeys:=nil;
  fCountMeshBlockKeys:=0;
+ fRecordedMeshBlockKeys:=nil;
+ fCountRecordedMeshBlockKeys:=0;
  fMeshBlockListOffset:=0;
  fCellBlocksBuffer:=nil;
  fKeepCellSolutions:=false;
@@ -21326,6 +21618,39 @@ begin
  // A new update side starts the page mirror over (its render data was cleared with the one before)
  fRenderReset:=true;
  fRenderResetSnapshot:=0;
+ fLastingUploads:=nil;
+ fCountLastingUploads:=0;
+ fRetiredBuffers:=nil;
+ fCountRetiredBuffers:=0;
+ FillChar(fBatchStart,SizeOf(TBatchStart),#0);
+ fBatchRan:=false;
+ fBatchPrepared:=false;
+ fBatchUploadedTiles:=nil;
+ fCountBatchUploadedTiles:=0;
+ fBatchSnapshotClears:=nil;
+ fCountBatchSnapshotClears:=0;
+ fBatchSnapshotSlots:=nil;
+ fCountBatchSnapshotSlots:=0;
+ fBatchSnapshotRestart:=false;
+ fBatchSnapshotIndices:=nil;
+ fBatchMaxSnapshotIndex:=-1;
+ fSnapshotBackupBuffer:=nil;
+ fSnapshotRestoreBuffer:=nil;
+ fSnapshotCopyGenerations:=0;
+ fSnapshotBackupGeneration:=0;
+ fSnapshotRestoreGeneration:=0;
+ fRecordedRestoreGeneration:=0;
+ fSnapshotsBackedUp:=false;
+ fRestoreSnapshots:=false;
+ fRestoreSnapshotsRecorded:=false;
+ fSnapshotCopyRecorded:=false;
+ fMeshletPoolCopyRecorded:=false;
+ fRestoreFlattenTableRecorded:=false;
+//fSmoothPressEnded:=false;
+ // A new GPU side holds no press (no snapshots): a smoothing has to begin one (also after the GPU side was made anew,
+ // or a world was replaced while there was none)
+ fSmoothPressEnded:=true;
+ fCountGivenUpBatches:=0;
 
 end;
 
@@ -21399,7 +21724,17 @@ begin
  FreeAndNil(fOldSnapshotBuffer);
  FreeAndNil(fSnapshotMapBuffer);
  FreeAndNil(fFlattenTableBuffer);
+ FreeAndNil(fFlattenTableBackupBuffer);
+ FreeAndNil(fSnapshotBackupBuffer);
+ FreeAndNil(fSnapshotRestoreBuffer);
  FreeAndNil(fJournalBuffer);
+ for Index:=0 to fCountRetiredBuffers-1 do begin
+  FreeAndNil(fRetiredBuffers[Index]);
+ end;
+ fRetiredBuffers:=nil;
+ fCountRetiredBuffers:=0;
+ fLastingUploads:=nil;
+ fCountLastingUploads:=0;
  FreeAndNil(fInitializationPipeline);
  FreeAndNil(fInitializationDescriptorSet);
  FreeAndNil(fInitializationDescriptorPool);
@@ -21538,7 +21873,212 @@ begin
  inc(Upload^.CountCopies);
 end;
 
-// Address tables for at least aCountBlocks blocks of each pool; a larger one takes over the addresses it had
+// Stages and notes an upload of what the GPU has to know about the blocks, tables and buffers (an address in a
+// directory or an address table, the info), kept until a batch with it ran (see ConfirmBatchRan) and staged again for
+// every batch until then (see StageLastingUploads), so that a batch given up before it ran cannot lose it; an earlier
+// one into the same bytes or into a part of them is replaced
+procedure TpvScene3DPlanet.TVolumeUpdate.AddLastingUpload(const aBuffer:TpvVulkanBuffer;const aDestinationOffset:TVkDeviceSize;const aData;const aSize:TpvSizeInt);
+var Index,Kept:TpvSizeInt;
+    LastingUpload:PLastingUpload;
+    Data:TStagingBytes;
+begin
+ // Everything that needs memory first (the room in the list, the copy of the data, the upload of this batch), so that
+ // a failure leaves the kept uploads as they were
+ if length(fLastingUploads)<=fCountLastingUploads then begin
+  SetLength(fLastingUploads,(fCountLastingUploads*2)+16);
+ end;
+ Data:=nil;
+ SetLength(Data,aSize);
+ if aSize>0 then begin
+  Move(aData,Data[0],aSize);
+ end;
+ AddUpload(aBuffer,aDestinationOffset,aData,aSize);
+ Kept:=0;
+ for Index:=0 to fCountLastingUploads-1 do begin
+  LastingUpload:=@fLastingUploads[Index];
+  if not ((LastingUpload^.Buffer=aBuffer) and
+          (LastingUpload^.Offset>=aDestinationOffset) and
+          ((LastingUpload^.Offset+TVkDeviceSize(length(LastingUpload^.Data)))<=(aDestinationOffset+TVkDeviceSize(aSize)))) then begin
+   if Kept<>Index then begin
+    fLastingUploads[Kept]:=fLastingUploads[Index];
+   end;
+   inc(Kept);
+  end;
+ end;
+ for Index:=Kept to fCountLastingUploads-1 do begin
+  fLastingUploads[Index].Data:=nil;
+ end;
+ fCountLastingUploads:=Kept;
+ LastingUpload:=@fLastingUploads[fCountLastingUploads];
+ LastingUpload^.Buffer:=aBuffer;
+ LastingUpload^.Offset:=aDestinationOffset;
+{LastingUpload^.Data:=nil;
+ SetLength(LastingUpload^.Data,aSize);
+ if aSize>0 then begin
+  Move(aData,LastingUpload^.Data[0],aSize);
+ end;}
+ LastingUpload^.Data:=Data;
+ LastingUpload^.Batch:=fBatchNumber;
+ inc(fCountLastingUploads);
+end;
+
+// Forgets the kept uploads into a buffer (one that is cleared or freed)
+procedure TpvScene3DPlanet.TVolumeUpdate.DropLastingUploads(const aBuffer:TpvVulkanBuffer);
+var Index,Kept:TpvSizeInt;
+begin
+ Kept:=0;
+ for Index:=0 to fCountLastingUploads-1 do begin
+  if fLastingUploads[Index].Buffer<>aBuffer then begin
+   if Kept<>Index then begin
+    fLastingUploads[Kept]:=fLastingUploads[Index];
+   end;
+   inc(Kept);
+  end;
+ end;
+ for Index:=Kept to fCountLastingUploads-1 do begin
+  fLastingUploads[Index].Data:=nil;
+ end;
+ fCountLastingUploads:=Kept;
+end;
+
+// Stages the kept uploads no batch with them ran yet, in the order they were made, before anything else of the batch
+procedure TpvScene3DPlanet.TVolumeUpdate.StageLastingUploads;
+var Index:TpvSizeInt;
+    LastingUpload:PLastingUpload;
+begin
+ for Index:=0 to fCountLastingUploads-1 do begin
+  LastingUpload:=@fLastingUploads[Index];
+  if LastingUpload^.Batch<>fBatchNumber then begin
+   AddUpload(LastingUpload^.Buffer,LastingUpload^.Offset,LastingUpload^.Data[0],length(LastingUpload^.Data));
+   LastingUpload^.Batch:=fBatchNumber;
+  end;
+ end;
+end;
+
+// Room for aMore further buffers to retire, so that retiring them cannot fail
+procedure TpvScene3DPlanet.TVolumeUpdate.ReserveRetiredBuffers(const aMore:TpvSizeInt);
+begin
+ if length(fRetiredBuffers)<(fCountRetiredBuffers+aMore) then begin
+  SetLength(fRetiredBuffers,((fCountRetiredBuffers+aMore)*2)+16);
+ end;
+end;
+
+// A buffer the GPU may still be told of (its address in the info or a directory not yet replaced on the GPU), freed
+// once a batch ran with every kept upload (see ConfirmBatchRan)
+procedure TpvScene3DPlanet.TVolumeUpdate.RetireBuffer(var aBuffer:TpvVulkanBuffer);
+begin
+ if not assigned(aBuffer) then begin
+  exit;
+ end;
+//DropLastingUploads(aBuffer);
+ // The room first, then its kept uploads forgotten (where the room cannot be had, nothing is changed)
+ ReserveRetiredBuffers(1);
+ DropLastingUploads(aBuffer);
+{if length(fRetiredBuffers)<=fCountRetiredBuffers then begin
+  SetLength(fRetiredBuffers,(fCountRetiredBuffers*2)+16);
+ end;}
+ fRetiredBuffers[fCountRetiredBuffers]:=aBuffer;
+ inc(fCountRetiredBuffers);
+ aBuffer:=nil;
+end;
+
+// The batch ran on the GPU (it completed): the kept uploads it staged are done, the buffers they replaced are freed
+// where nothing is kept any more, and the copies and the restore of the flattening table it recorded are done
+procedure TpvScene3DPlanet.TVolumeUpdate.ConfirmBatchRan;
+var Index,Kept:TpvSizeInt;
+begin
+ if fBatchRan then begin
+  exit;
+ end;
+ fBatchRan:=true;
+ // The blocks it recorded are meshed
+ fCountRecordedMeshBlockKeys:=0;
+ Kept:=0;
+ for Index:=0 to fCountLastingUploads-1 do begin
+  if fLastingUploads[Index].Batch<>fBatchNumber then begin
+   if Kept<>Index then begin
+    fLastingUploads[Kept]:=fLastingUploads[Index];
+   end;
+   inc(Kept);
+  end;
+ end;
+ for Index:=Kept to fCountLastingUploads-1 do begin
+  fLastingUploads[Index].Data:=nil;
+ end;
+ fCountLastingUploads:=Kept;
+ if fCountLastingUploads=0 then begin
+  for Index:=0 to fCountRetiredBuffers-1 do begin
+   FreeAndNil(fRetiredBuffers[Index]);
+  end;
+  fCountRetiredBuffers:=0;
+ end;
+ if fSnapshotCopyRecorded then begin
+  fSnapshotCopyRecorded:=false;
+  FreeAndNil(fOldSnapshotBuffer);
+ end;
+ if fRestoreFlattenTableRecorded then begin
+  fRestoreFlattenTableRecorded:=false;
+  fRestoreFlattenTable:=false;
+ end;
+ if fRestoreSnapshotsRecorded then begin
+  fRestoreSnapshotsRecorded:=false;
+  fRestoreSnapshots:=false;
+  // The copy they were put back from where it was replaced before, no longer needed
+  FreeAndNil(fSnapshotRestoreBuffer);
+  fSnapshotRestoreGeneration:=0;
+  fRecordedRestoreGeneration:=0;
+ end;
+end;
+
+// Address tables for at least aCountBlocks blocks of each pool (or larger by one where the self test forces a growth):
+// both new ones made first (where that fails, everything stays as it was), then they replace the old ones (kept until a
+// batch with the new ones in the info ran, see RetireBuffer), the addresses of the blocks to be noted into them anew
+// (see EnsureBlocks, which resumes that where it failed halfway)
+procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlockAddressCapacity(const aCountBlocks:TpvSizeInt);
+var Capacity:TpvSizeInt;
+    NewPageBlockAddressBuffer,NewColorPageBlockAddressBuffer:TpvVulkanBuffer;
+begin
+ if (aCountBlocks<=fCapacityBlockAddresses) and not (fForceAddressGrowth and (fCountBatchOperations>0)) then begin
+  exit;
+ end;
+ Capacity:=Max(Max(aCountBlocks,fCapacityBlockAddresses*2),fCapacityBlockAddresses+1);
+ NewPageBlockAddressBuffer:=CreateDeviceBuffer(TVkDeviceSize(Capacity)*SizeOf(TVkDeviceAddress),
+                                               'TpvScene3DPlanet.TVolumeUpdate.fPageBlockAddressBuffer');
+ try
+  // A failure the self test injects while the second one is made (in a batch with queued operations)
+  if (fFaultInjection=TVolumeFaultInjection.AddressCreation) and (fCountBatchOperations>0) then begin
+   fFaultInjection:=TVolumeFaultInjection.None;
+   raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected while an address table is made');
+  end;
+  NewColorPageBlockAddressBuffer:=CreateDeviceBuffer(TVkDeviceSize(Capacity)*SizeOf(TVkDeviceAddress),
+                                                     'TpvScene3DPlanet.TVolumeUpdate.fColorPageBlockAddressBuffer');
+  try
+   // The room to retire both old ones, before anything is changed
+   ReserveRetiredBuffers(2);
+  except
+   FreeAndNil(NewColorPageBlockAddressBuffer);
+   raise;
+  end;
+ except
+  FreeAndNil(NewPageBlockAddressBuffer);
+  raise;
+ end;
+ RetireBuffer(fPageBlockAddressBuffer);
+ RetireBuffer(fColorPageBlockAddressBuffer);
+ fPageBlockAddressBuffer:=NewPageBlockAddressBuffer;
+ fColorPageBlockAddressBuffer:=NewColorPageBlockAddressBuffer;
+ fCapacityBlockAddresses:=Capacity;
+ fForceAddressGrowth:=false;
+ fInfo.PageBlocks:=fPageBlockAddressBuffer.DeviceAddress;
+ fInfo.ColorPageBlocks:=fColorPageBlockAddressBuffer.DeviceAddress;
+ fInfoChanged:=true;
+ fCountAddressedPageBlocks:=0;
+ fCountAddressedColorPageBlocks:=0;
+end;
+
+{
+// Address tables for at least aCountBlocks blocks of each pool; a larger one takes over the addresses it had (the old
+// ones kept until a batch with the new ones in the info ran, see RetireBuffer)
 procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlockAddressCapacity(const aCountBlocks:TpvSizeInt);
 var Index:TpvSizeInt;
     Address:TVkDeviceAddress;
@@ -21547,8 +22087,10 @@ begin
   exit;
  end;
  fCapacityBlockAddresses:=Max(aCountBlocks,fCapacityBlockAddresses*2);
- FreeAndNil(fPageBlockAddressBuffer);
- FreeAndNil(fColorPageBlockAddressBuffer);
+//FreeAndNil(fPageBlockAddressBuffer);
+//FreeAndNil(fColorPageBlockAddressBuffer);
+ RetireBuffer(fPageBlockAddressBuffer);
+ RetireBuffer(fColorPageBlockAddressBuffer);
  fPageBlockAddressBuffer:=CreateDeviceBuffer(TVkDeviceSize(fCapacityBlockAddresses)*SizeOf(TVkDeviceAddress),
                                              'TpvScene3DPlanet.TVolumeUpdate.fPageBlockAddressBuffer');
  fColorPageBlockAddressBuffer:=CreateDeviceBuffer(TVkDeviceSize(fCapacityBlockAddresses)*SizeOf(TVkDeviceAddress),
@@ -21558,15 +22100,77 @@ begin
  fInfoChanged:=true;
  for Index:=0 to length(fPageBlocks)-1 do begin
   Address:=fPageBlocks[Index].DeviceAddress;
-  AddUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+//AddUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+  AddLastingUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
  end;
  for Index:=0 to length(fColorPageBlocks)-1 do begin
   Address:=fColorPageBlocks[Index].DeviceAddress;
-  AddUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
-            Address,SizeOf(TVkDeviceAddress));
+//AddUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
+//          Address,SizeOf(TVkDeviceAddress));
+  AddLastingUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
+                   Address,SizeOf(TVkDeviceAddress));
  end;
 end;
 
+}
+
+// Blocks for every block the pools of the CPU side have, with their addresses in the address tables: a block counts
+// only once it is made (where making one fails, the ones before it stay and the next call goes on from there), and its
+// address is noted for the GPU after that, counted separately, so that a failure halfway is taken up again
+procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlocks;
+var Address:TVkDeviceAddress;
+    Index:TpvSizeInt;
+    Block:TpvVulkanBuffer;
+begin
+ EnsureBlockAddressCapacity(Max(fData.PagePool.CountBlocks,fData.ColorPagePool.CountBlocks));
+
+ // The page blocks, each made before it is counted
+ while length(fPageBlocks)<fData.PagePool.CountBlocks do begin
+  Index:=length(fPageBlocks);
+  // A failure the self test injects while a block is made (in a batch with queued operations)
+  if (fFaultInjection=TVolumeFaultInjection.BlockCreation) and (fCountBatchOperations>0) then begin
+   fFaultInjection:=TVolumeFaultInjection.None;
+   raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected while a block of pages is made');
+  end;
+  Block:=CreateDeviceBuffer(TVkDeviceSize(TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TPage),
+                            'TpvScene3DPlanet.TVolumeUpdate.fPageBlocks['+IntToStr(Index)+']');
+  try
+   SetLength(fPageBlocks,Index+1);
+  except
+   FreeAndNil(Block);
+   raise;
+  end;
+  fPageBlocks[Index]:=Block;
+ end;
+
+ // The color page blocks likewise
+ while length(fColorPageBlocks)<fData.ColorPagePool.CountBlocks do begin
+  Index:=length(fColorPageBlocks);
+  Block:=CreateDeviceBuffer(TVkDeviceSize(TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TColorPage),
+                            'TpvScene3DPlanet.TVolumeUpdate.fColorPageBlocks['+IntToStr(Index)+']');
+  try
+   SetLength(fColorPageBlocks,Index+1);
+  except
+   FreeAndNil(Block);
+   raise;
+  end;
+  fColorPageBlocks[Index]:=Block;
+ end;
+
+ // Their addresses, from the first one not yet noted for the current address tables on
+ while fCountAddressedPageBlocks<length(fPageBlocks) do begin
+  Address:=fPageBlocks[fCountAddressedPageBlocks].DeviceAddress;
+  AddLastingUpload(fPageBlockAddressBuffer,TVkDeviceSize(fCountAddressedPageBlocks)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+  inc(fCountAddressedPageBlocks);
+ end;
+ while fCountAddressedColorPageBlocks<length(fColorPageBlocks) do begin
+  Address:=fColorPageBlocks[fCountAddressedColorPageBlocks].DeviceAddress;
+  AddLastingUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(fCountAddressedColorPageBlocks)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+  inc(fCountAddressedColorPageBlocks);
+ end;
+end;
+
+{
 // Blocks for every block the pools of the CPU side have, with their addresses in the address tables
 procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlocks;
 var Address:TVkDeviceAddress;
@@ -21584,7 +22188,8 @@ begin
                              'TpvScene3DPlanet.TVolumeUpdate.fPageBlocks['+IntToStr(Index)+']');
    fPageBlocks[Index]:=Block;
    Address:=Block.DeviceAddress;
-   AddUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+// AddUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+   AddLastingUpload(fPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
   end;
  end;
 
@@ -21597,11 +22202,14 @@ begin
                              'TpvScene3DPlanet.TVolumeUpdate.fColorPageBlocks['+IntToStr(Index)+']');
    fColorPageBlocks[Index]:=Block;
    Address:=Block.DeviceAddress;
-   AddUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
-             Address,SizeOf(TVkDeviceAddress));
+// AddUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
+//           Address,SizeOf(TVkDeviceAddress));
+   AddLastingUpload(fColorPageBlockAddressBuffer,TVkDeviceSize(Index)*SizeOf(TVkDeviceAddress),
+                    Address,SizeOf(TVkDeviceAddress));
   end;
  end;
 end;
+}
 
 // The offset of a table in its table block
 function TpvScene3DPlanet.TVolumeUpdate.TableBlockOffset(const aSlot:TpvSizeInt):TVkDeviceSize;
@@ -21629,6 +22237,7 @@ var Table:TpvScene3DPlanetVolumeData.PTileTable;
     Slot,Index,First:TpvSizeInt;
     Address:TVkDeviceAddress;
     Words:TEntryWords;
+    Block:TpvVulkanBuffer;
 begin
  Table:=fData.GetTileTableByIndex(aTileIndex);
  if not assigned(Table) then begin
@@ -21638,7 +22247,7 @@ begin
  // The slot, with a new table block where the last one is full
  Slot:=fTileTableSlots[aTileIndex];
  if Slot<0 then begin
-  Slot:=fCountTableSlots;
+{ Slot:=fCountTableSlots;
   inc(fCountTableSlots);
   fTileTableSlots[aTileIndex]:=Slot;
   // The table blocks up to the one of this slot, the count known beforehand
@@ -21651,8 +22260,35 @@ begin
    end;
   end;
   Address:=TableAddress(Slot);
-  AddUpload(fDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+//AddUpload(fDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+  AddLastingUpload(fDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));}
+  // The next slot: its table block made first (each block counted only once made), then its directory entry noted,
+  // then the slot handed out, so that a failure halfway leaves the slot free and the tile without one
+  Slot:=fCountTableSlots;
+  while length(fTableBlocks)<=(Slot div TablesPerBlock) do begin
+   Index:=length(fTableBlocks);
+   Block:=CreateDeviceBuffer(TVkDeviceSize(TablesPerBlock)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32),
+                             'TpvScene3DPlanet.TVolumeUpdate.fTableBlocks['+IntToStr(Index)+']');
+   try
+    SetLength(fTableBlocks,Index+1);
+   except
+    FreeAndNil(Block);
+    raise;
+   end;
+   fTableBlocks[Index]:=Block;
+  end;
+  Address:=TableAddress(Slot);
+  AddLastingUpload(fDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+  fTileTableSlots[aTileIndex]:=Slot;
+  inc(fCountTableSlots);
  end;
+
+ // The tile noted for the batch, so that its whole table is uploaded again where the batch never runs
+ if length(fBatchUploadedTiles)<=fCountBatchUploadedTiles then begin
+  SetLength(fBatchUploadedTiles,(fCountBatchUploadedTiles*2)+16);
+ end;
+ fBatchUploadedTiles[fCountBatchUploadedTiles]:=aTileIndex;
+ inc(fCountBatchUploadedTiles);
 
  // The table for the page mirror as well
  AddRenderChange(fRenderTileChanges,fCountRenderTileChanges,TpvUInt32(aTileIndex));
@@ -21680,7 +22316,8 @@ begin
  Zeros:=nil;
  SetLength(Zeros,length(fTileTableSlots));
  FillChar(Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress),#0);
- AddUpload(fDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+//AddUpload(fDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+ AddLastingUpload(fDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
 
  // The page mirror resets its tables as well, with the next snapshot it takes (the tables and pages uploaded again
  // after this are taken as changes)
@@ -21693,7 +22330,8 @@ begin
  end;
  fCountSquareSlots:=0;
  fCountClearedSquareTableBlocks:=0;
- AddUpload(fSquareDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+//AddUpload(fSquareDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+ AddLastingUpload(fSquareDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
  fCutMaskCleared:=false;
  fCountSquareKeys:=0;
  fCountCornerKeys:=0;
@@ -21704,7 +22342,8 @@ begin
  end;
  fCountBlockSlots:=0;
  fCountClearedBlockTableBuffers:=0;
- AddUpload(fBlockDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+//AddUpload(fBlockDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+ AddLastingUpload(fBlockDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
  fMeshletControlCleared:=false;
  fCountMeshedBlockKeys:=0;
  fCountPendingMeshBlockKeys:=0;
@@ -21721,13 +22360,14 @@ end;
 // to unknown states before its first use) and its directory entry. Every tile a listed square lies in gets one, also
 // one without volume, as a square there can be cut by a worked on square next to it.
 procedure TpvScene3DPlanet.TVolumeUpdate.EnsureSquareTable(const aTileIndex:TpvInt32);
-var Slot,First,Index:TpvSizeInt;
+var Slot,Index:TpvSizeInt;
     Address:TVkDeviceAddress;
+    Block:TpvVulkanBuffer;
 begin
  if fTileSquareSlots[aTileIndex]>=0 then begin
   exit;
  end;
- Slot:=fCountSquareSlots;
+{Slot:=fCountSquareSlots;
  inc(fCountSquareSlots);
  fTileSquareSlots[aTileIndex]:=Slot;
  First:=length(fSquareTableBlocks);
@@ -21740,7 +22380,27 @@ begin
   end;
  end;
  Address:=SquareTableAddress(Slot);
- AddUpload(fSquareDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+//AddUpload(fSquareDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+ AddLastingUpload(fSquareDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));}
+ // The block of the next slot made first (each block counted only once made), then the directory entry noted, then
+ // the slot handed out, so that a failure halfway leaves the slot free and the tile without one
+ Slot:=fCountSquareSlots;
+ while length(fSquareTableBlocks)<=(Slot div SquareTablesPerBlock) do begin
+  Index:=length(fSquareTableBlocks);
+  Block:=CreateDeviceBuffer(TVkDeviceSize(SquareTablesPerBlock)*TVkDeviceSize(fSquaresPerTile)*SizeOf(TpvUInt32),
+                            'TpvScene3DPlanet.TVolumeUpdate.fSquareTableBlocks['+IntToStr(Index)+']');
+  try
+   SetLength(fSquareTableBlocks,Index+1);
+  except
+   FreeAndNil(Block);
+   raise;
+  end;
+  fSquareTableBlocks[Index]:=Block;
+ end;
+ Address:=SquareTableAddress(Slot);
+ AddLastingUpload(fSquareDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+ fTileSquareSlots[aTileIndex]:=Slot;
+ inc(fCountSquareSlots);
 end;
 
 // Lists a square of the meshing grid by its key for the square pass, with a square table for its tile
@@ -21835,7 +22495,7 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.AddMeshBlock(const aBlockKey:TpvUInt32);
 var BlocksPerAxis,BlockX,BlockY:TpvInt32;
 begin
- if length(fMeshBlockKeys)<=fCountMeshBlockKeys then begin
+{if length(fMeshBlockKeys)<=fCountMeshBlockKeys then begin
   SetLength(fMeshBlockKeys,(fCountMeshBlockKeys*2)+16);
  end;
  fMeshBlockKeys[fCountMeshBlockKeys]:=aBlockKey;
@@ -21843,7 +22503,17 @@ begin
  BlocksPerAxis:=fMesher.BlocksPerAxis;
  BlockX:=TpvInt32(aBlockKey mod TpvUInt32(BlocksPerAxis));
  BlockY:=TpvInt32((aBlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
+ EnsureBlockTable(((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis));}
+ // Its block table and the room first, then it is listed (nothing listed where either fails)
+ BlocksPerAxis:=fMesher.BlocksPerAxis;
+ BlockX:=TpvInt32(aBlockKey mod TpvUInt32(BlocksPerAxis));
+ BlockY:=TpvInt32((aBlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
  EnsureBlockTable(((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis));
+ if length(fMeshBlockKeys)<=fCountMeshBlockKeys then begin
+  SetLength(fMeshBlockKeys,(fCountMeshBlockKeys*2)+16);
+ end;
+ fMeshBlockKeys[fCountMeshBlockKeys]:=aBlockKey;
+ inc(fCountMeshBlockKeys);
 end;
 
 // The device address of a block table
@@ -21856,13 +22526,14 @@ end;
 // Gives a tile its block table where it has none, with a new buffer of block tables where the last one is full
 // (cleared to blocks without meshlets before its first use) and its directory entry
 procedure TpvScene3DPlanet.TVolumeUpdate.EnsureBlockTable(const aTileIndex:TpvInt32);
-var Slot,First,Index:TpvSizeInt;
+var Slot,Index:TpvSizeInt;
     Address:TVkDeviceAddress;
+    Block:TpvVulkanBuffer;
 begin
  if fTileBlockSlots[aTileIndex]>=0 then begin
   exit;
  end;
- Slot:=fCountBlockSlots;
+{Slot:=fCountBlockSlots;
  inc(fCountBlockSlots);
  fTileBlockSlots[aTileIndex]:=Slot;
  First:=length(fBlockTableBuffers);
@@ -21875,7 +22546,36 @@ begin
   end;
  end;
  Address:=BlockTableAddress(Slot);
- AddUpload(fBlockDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+//AddUpload(fBlockDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+ AddLastingUpload(fBlockDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));}
+ // A failure the self test injects where a block table is to be made (after as many as asked for were made)
+ if fFaultInjection=TVolumeFaultInjection.BlockTableCreation then begin
+  if fFaultInjectionSkip>0 then begin
+   dec(fFaultInjectionSkip);
+  end else begin
+   fFaultInjection:=TVolumeFaultInjection.None;
+   raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected while a block table is made');
+  end;
+ end;
+ // The buffer of the next slot made first (each buffer counted only once made), then the directory entry noted, then
+ // the slot handed out, so that a failure halfway leaves the slot free and the tile without one
+ Slot:=fCountBlockSlots;
+ while length(fBlockTableBuffers)<=(Slot div BlockTablesPerBuffer) do begin
+  Index:=length(fBlockTableBuffers);
+  Block:=CreateDeviceBuffer(TVkDeviceSize(BlockTablesPerBuffer)*TVkDeviceSize(fBlocksPerTile)*BlockEntryWords*SizeOf(TpvUInt32),
+                            'TpvScene3DPlanet.TVolumeUpdate.fBlockTableBuffers['+IntToStr(Index)+']');
+  try
+   SetLength(fBlockTableBuffers,Index+1);
+  except
+   FreeAndNil(Block);
+   raise;
+  end;
+  fBlockTableBuffers[Index]:=Block;
+ end;
+ Address:=BlockTableAddress(Slot);
+ AddLastingUpload(fBlockDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+ fTileBlockSlots[aTileIndex]:=Slot;
+ inc(fCountBlockSlots);
 end;
 
 // The location of the entry of a block in the block tables
@@ -21954,6 +22654,41 @@ begin
  result.FoldSampling:=fMesher.FoldSampling;
  result.CrossingInterpolation:=fMesher.CrossingInterpolation;
  result.FieldOfParts:=fMesher.FieldOfParts;
+end;
+
+{procedure TpvScene3DPlanet.TVolumeUpdate.PutBackMeshBlocks;
+var Index:TpvSizeInt;
+begin
+ if length(fPendingMeshBlockKeys)<(fCountPendingMeshBlockKeys+fCountMeshBlockKeys) then begin
+  SetLength(fPendingMeshBlockKeys,((fCountPendingMeshBlockKeys+fCountMeshBlockKeys)*2)+16);
+ end;
+ for Index:=0 to fCountMeshBlockKeys-1 do begin
+  fPendingMeshBlockKeys[fCountPendingMeshBlockKeys]:=fMeshBlockKeys[Index];
+  inc(fCountPendingMeshBlockKeys);
+ end;
+ fCountMeshBlockKeys:=0;
+end;}
+
+// The blocks a batch took (TakePendingMeshBlocks) and that never ran, pending again: both those it did not record yet
+// and those its recording of the cells holds (see RecordCells); the room for them made first, so that nothing is
+// changed where that fails; the batch lists none any more. The number put back.
+function TpvScene3DPlanet.TVolumeUpdate.PutBackMeshBlocks:TpvSizeInt;
+var Index:TpvSizeInt;
+begin
+ result:=fCountMeshBlockKeys+fCountRecordedMeshBlockKeys;
+ if length(fPendingMeshBlockKeys)<(fCountPendingMeshBlockKeys+result) then begin
+  SetLength(fPendingMeshBlockKeys,((fCountPendingMeshBlockKeys+result)*2)+16);
+ end;
+ for Index:=0 to fCountMeshBlockKeys-1 do begin
+  fPendingMeshBlockKeys[fCountPendingMeshBlockKeys]:=fMeshBlockKeys[Index];
+  inc(fCountPendingMeshBlockKeys);
+ end;
+ fCountMeshBlockKeys:=0;
+ for Index:=0 to fCountRecordedMeshBlockKeys-1 do begin
+  fPendingMeshBlockKeys[fCountPendingMeshBlockKeys]:=fRecordedMeshBlockKeys[Index];
+  inc(fCountPendingMeshBlockKeys);
+ end;
+ fCountRecordedMeshBlockKeys:=0;
 end;
 
 // A block to mesh (each once only after TakePendingMeshBlocks)
@@ -22047,13 +22782,24 @@ begin
 end;
 
 // Lists up to aBudget of the pending blocks for the cell pass of the batch, the rest stay pending
+// (all of them or none: where taking one fails, as when its block table cannot be made, the batch lists those it had
+// before again, and all stay pending)
 function TpvScene3DPlanet.TVolumeUpdate.TakePendingMeshBlocks(const aBudget:TpvSizeInt):TpvSizeInt;
-var Index:TpvSizeInt;
+var Index,CountBefore:TpvSizeInt;
 begin
  fCountPendingMeshBlockKeys:=SortUniqueKeys(fPendingMeshBlockKeys,fCountPendingMeshBlockKeys);
  result:=Min(aBudget,fCountPendingMeshBlockKeys);
- for Index:=0 to result-1 do begin
+{for Index:=0 to result-1 do begin
   AddMeshBlock(fPendingMeshBlockKeys[Index]);
+ end;}
+ CountBefore:=fCountMeshBlockKeys;
+ try
+  for Index:=0 to result-1 do begin
+   AddMeshBlock(fPendingMeshBlockKeys[Index]);
+  end;
+ except
+  fCountMeshBlockKeys:=CountBefore;
+  raise;
  end;
  for Index:=result to fCountPendingMeshBlockKeys-1 do begin
   fPendingMeshBlockKeys[Index-result]:=fPendingMeshBlockKeys[Index];
@@ -22099,7 +22845,109 @@ end;
 // The pool of meshlets with its counts and free list at a capacity: at the first block to mesh a new one (its counts
 // cleared and the capacity set before their first use), later a new one into which RecordCells copies the old one
 // with its counts and free list (the meshlets keep their indices, so that the block tables stay as they are) before
-// it sets the new capacity; the old one is freed after the batch
+// it sets the new capacity; the old one is freed after the batch. All new buffers are made first, in local variables
+// (where one of them fails, those made are freed and nothing else is changed), then capacity, buffers and info change
+// together.
+procedure TpvScene3DPlanet.TVolumeUpdate.ResizeMeshletPool(const aCapacity:TpvUInt32);
+var NewPoolBuffer,NewControlBuffer,NewLiveBuffer,NewRetiredBuffer,NewStatusBuffer:TpvVulkanBuffer;
+begin
+ if assigned(fMeshletPoolBuffer) and (aCapacity=fMeshletCapacity) then begin
+  exit;
+ end;
+ NewPoolBuffer:=nil;
+ NewControlBuffer:=nil;
+ NewLiveBuffer:=nil;
+ NewRetiredBuffer:=nil;
+ NewStatusBuffer:=nil;
+ try
+  // The vertex buffer and the index buffer of the vertex path of the volume as well
+  NewPoolBuffer:=CreateDeviceBuffer(TVkDeviceSize(aCapacity)*MeshletBytes,
+                                    'TpvScene3DPlanet.TVolumeUpdate.fMeshletPoolBuffer',
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT));
+  NewControlBuffer:=CreateDeviceBuffer((MeshletControlWords+TVkDeviceSize(aCapacity))*SizeOf(TpvUInt32),
+                                       'TpvScene3DPlanet.TVolumeUpdate.fMeshletControlBuffer');
+  // A failure the self test injects here (a batch of the meshing)
+  if fFaultInjection=TVolumeFaultInjection.MeshletPoolCreation then begin
+   fFaultInjection:=TVolumeFaultInjection.None;
+   raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected while a pool of meshlets is made');
+  end;
+  NewLiveBuffer:=CreateDeviceBuffer(MeshletLiveBytes(aCapacity),
+                                    'TpvScene3DPlanet.TVolumeUpdate.fMeshletLiveBuffer');
+  NewRetiredBuffer:=CreateDeviceBuffer((MeshletRetiredHeaderWords+(TVkDeviceSize(aCapacity)*MeshletRetiredEntryWords))*SizeOf(TpvUInt32),
+                                       'TpvScene3DPlanet.TVolumeUpdate.fMeshletRetiredBuffer');
+  if not assigned(fMeshletStatusBuffer) then begin
+   NewStatusBuffer:=CreateHostBuffer(MeshletControlWords*SizeOf(TpvUInt32),
+                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                     'TpvScene3DPlanet.TVolumeUpdate.fMeshletStatusBuffer');
+  end;
+ except
+  FreeAndNil(NewStatusBuffer);
+  FreeAndNil(NewRetiredBuffer);
+  FreeAndNil(NewLiveBuffer);
+  FreeAndNil(NewControlBuffer);
+  FreeAndNil(NewPoolBuffer);
+  raise;
+ end;
+{if assigned(fMeshletPoolBuffer) then begin
+  // An old pool still waiting for its batch goes to the render data at once (frames may draw it until a snapshot of
+  // the newest pool is safe), the rest of it is no longer needed
+  if assigned(fOldMeshletPoolBuffer) then begin
+   fPlanet.fVolumeRender.RetireBuffer(fOldMeshletPoolBuffer,fPlanet.fVolumeRender.NextNumber);
+   fOldMeshletPoolBuffer:=nil;
+  end;
+  FreeAndNil(fOldMeshletControlBuffer);
+  FreeAndNil(fOldMeshletLiveBuffer);
+  FreeAndNil(fOldMeshletRetiredBuffer);
+  fOldMeshletPoolBuffer:=fMeshletPoolBuffer;
+  fOldMeshletControlBuffer:=fMeshletControlBuffer;
+  fOldMeshletLiveBuffer:=fMeshletLiveBuffer;
+  fOldMeshletRetiredBuffer:=fMeshletRetiredBuffer;
+  fOldMeshletCapacity:=fMeshletCapacity;
+  fOldMeshletPoolFreeNumber:=fPlanet.fVolumeRender.NextNumber;
+ end else begin
+  fOldMeshletCapacity:=0;
+  fMeshletControlCleared:=false;
+ end;}
+ if assigned(fMeshletPoolBuffer) then begin
+  if assigned(fOldMeshletPoolBuffer) then begin
+   // An old pool whose copy into the current one no batch ran yet stays the one copied from: the current one never
+   // held anything a batch ran with, it goes (its pool to the render data, frames may still be told of it)
+   fPlanet.fVolumeRender.RetireBuffer(fMeshletPoolBuffer,fPlanet.fVolumeRender.NextNumber);
+   fMeshletPoolBuffer:=nil;
+   FreeAndNil(fMeshletControlBuffer);
+   FreeAndNil(fMeshletLiveBuffer);
+   FreeAndNil(fMeshletRetiredBuffer);
+  end else begin
+   // The current pool (one a batch ran with) becomes the one copied from
+   fOldMeshletPoolBuffer:=fMeshletPoolBuffer;
+   fOldMeshletControlBuffer:=fMeshletControlBuffer;
+   fOldMeshletLiveBuffer:=fMeshletLiveBuffer;
+   fOldMeshletRetiredBuffer:=fMeshletRetiredBuffer;
+   fOldMeshletCapacity:=fMeshletCapacity;
+   fOldMeshletPoolFreeNumber:=fPlanet.fVolumeRender.NextNumber;
+  end;
+ end else begin
+  fOldMeshletCapacity:=0;
+  fMeshletControlCleared:=false;
+ end;
+ fMeshletCapacity:=aCapacity;
+ fMeshletPoolBuffer:=NewPoolBuffer;
+ fMeshletControlBuffer:=NewControlBuffer;
+ fMeshletLiveBuffer:=NewLiveBuffer;
+ fMeshletRetiredBuffer:=NewRetiredBuffer;
+ if assigned(NewStatusBuffer) then begin
+  fMeshletStatusBuffer:=NewStatusBuffer;
+ end;
+ fMeshInfo.MeshletLive:=fMeshletLiveBuffer.DeviceAddress;
+ fMeshInfo.MeshletRetired:=fMeshletRetiredBuffer.DeviceAddress;
+ fMeshInfo.MeshletPool:=fMeshletPoolBuffer.DeviceAddress;
+ fMeshInfo.MeshletControl:=fMeshletControlBuffer.DeviceAddress;
+ fMeshInfo.MeshletCapacity:=fMeshletCapacity;
+ fMeshInfoChanged:=true;
+end;
+
+{
 procedure TpvScene3DPlanet.TVolumeUpdate.ResizeMeshletPool(const aCapacity:TpvUInt32);
 begin
  if assigned(fMeshletPoolBuffer) then begin
@@ -22149,6 +22997,7 @@ begin
  fMeshInfo.MeshletCapacity:=fMeshletCapacity;
  fMeshInfoChanged:=true;
 end;
+}
 
 // The bytes of the bits of the live meshlets of a pool of a capacity (at least one word)
 class function TpvScene3DPlanet.TVolumeUpdate.MeshletLiveBytes(const aCapacity:TpvUInt32):TVkDeviceSize;
@@ -22361,6 +23210,7 @@ var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
     Pass,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
     BufferCopy:TVkBufferCopy;
+    Keys:TReadbackKeys;
 begin
  if fCountMeshBlockKeys=0 then begin
   exit;
@@ -22401,6 +23251,8 @@ begin
                                     0,1,@MemoryBarrier,0,nil,0,nil);
   aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlCapacity*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
                                fMeshletCapacity);
+  // The old pool given up once a batch with the copy ran (see FinishBatch)
+  fMeshletPoolCopyRecorded:=true;
  end else if not fMeshletControlCleared then begin
   aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,0,MeshletControlWords*SizeOf(TpvUInt32),0);
   aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlCapacity*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
@@ -22408,6 +23260,11 @@ begin
   aCommandBuffer.CmdFillBuffer(fMeshletLiveBuffer.Handle,0,VK_WHOLE_SIZE,0);
   aCommandBuffer.CmdFillBuffer(fMeshletRetiredBuffer.Handle,0,MeshletRetiredHeaderWords*SizeOf(TpvUInt32),0);
   fMeshletControlCleared:=true;
+  // An old pool here never held anything a batch ran with (the first pool, given up before a batch with it ran, then
+  // replaced): given up once this batch ran, so that no later batch copies from it
+  if assigned(fOldMeshletPoolBuffer) then begin
+   fMeshletPoolCopyRecorded:=true;
+  end;
  end;
 
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
@@ -22499,6 +23356,12 @@ begin
  // The snapshot of the render data, where the batch takes one
  RecordSnapshot(aCommandBuffer);
 
+//fCountMeshBlockKeys:=0;
+ // The blocks recorded, held by the batch until it ran (exchanged, so that this needs no memory)
+ Keys:=fRecordedMeshBlockKeys;
+ fRecordedMeshBlockKeys:=fMeshBlockKeys;
+ fMeshBlockKeys:=Keys;
+ fCountRecordedMeshBlockKeys:=fCountMeshBlockKeys;
  fCountMeshBlockKeys:=0;
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 end;
@@ -22925,8 +23788,10 @@ begin
   fSquareListOffset:=Stage(fSquareKeys[0],fCountSquareKeys*SizeOf(TpvUInt32));
  end;
  if fMeshInfoChanged then begin
+//fMeshInfoChanged:=false;
+//AddUpload(fMeshInfoBuffer,0,fMeshInfo,SizeOf(TMeshInfo));
+  AddLastingUpload(fMeshInfoBuffer,0,fMeshInfo,SizeOf(TMeshInfo));
   fMeshInfoChanged:=false;
-  AddUpload(fMeshInfoBuffer,0,fMeshInfo,SizeOf(TMeshInfo));
  end;
 end;
 
@@ -23197,6 +24062,11 @@ var Tiles:TpvScene3DPlanetVolumeData.TTileIndices;
     GPUInitialization:TpvScene3DPlanetVolumeData.PGPUInitialization;
 begin
  fCountInitializations:=0;
+ fBatchPrepared:=true;
+
+ // What the GPU has to know about blocks, tables and buffers and no batch with it ran yet, first (in the order it was
+ // made, before what this batch adds)
+ StageLastingUploads;
 
  // A cleared volume starts over with empty tables
  if fClearCount<>fData.ClearCount then begin
@@ -23219,16 +24089,34 @@ begin
   QueueAllPages;
  end;
 
- // The tables of new tiles, whole
+ // The tables of new tiles, whole (noted for the batch, to be noted again where it never runs)
+ // Noted for the batch before any of them is uploaded (an upload that fails leaves them noted, to be noted again), the
+ // room for that made before they are taken
+ Other:=length(fBatchDirtyTiles);
+ SetLength(fBatchDirtyTiles,Other+fData.CountDirtyTiles);
  fData.TakeDirtyTiles(Tiles);
+ SetLength(fBatchDirtyTiles,Other+length(Tiles));
+ for Index:=0 to length(Tiles)-1 do begin
+  fBatchDirtyTiles[Other+Index]:=Tiles[Index];
+ end;
  for Index:=0 to length(Tiles)-1 do begin
   UploadTile(Tiles[Index]);
  end;
+{Other:=length(fBatchDirtyTiles);
+ SetLength(fBatchDirtyTiles,Other+length(Tiles));
+ for Index:=0 to length(Tiles)-1 do begin
+  fBatchDirtyTiles[Other+Index]:=Tiles[Index];
+ end;}
 
- // The changed entries, and the data of pages the CPU changed
+ // The changed entries, and the data of pages the CPU changed (noted for the batch as well)
  fData.TakeDirtyPages(Pages);
  for Index:=0 to length(Pages)-1 do begin
   DirtyPage:=@Pages[Index];
+  if length(fBatchDirtyKeys)<=fCountBatchDirtyKeys then begin
+   SetLength(fBatchDirtyKeys,(fCountBatchDirtyKeys*2)+16);
+  end;
+  fBatchDirtyKeys[fCountBatchDirtyKeys]:=DirtyPage^.Key;
+  inc(fCountBatchDirtyKeys);
   fData.KeyToPage(DirtyPage^.Key,PageX,PageY,PageZ);
   TileIndex:=((PageY div fData.PagesPerTileAxis)*fData.TileMapResolution)+(PageX div fData.PagesPerTileAxis);
   Slot:=fTileTableSlots[TileIndex];
@@ -23260,6 +24148,11 @@ begin
  // The pages the GPU initializes itself, read by the pass straight from the staging buffer, and read back afterwards
  fData.TakeGPUInitializations(Initializations);
  fCountInitializations:=length(Initializations);
+ Other:=length(fBatchInitializations);
+ SetLength(fBatchInitializations,Other+fCountInitializations);
+ for Index:=0 to fCountInitializations-1 do begin
+  fBatchInitializations[Other+Index]:=Initializations[Index];
+ end;
  if fCountInitializations>0 then begin
   for Index:=0 to fCountInitializations-1 do begin
    GPUInitialization:=@Initializations[Index];
@@ -23284,8 +24177,10 @@ begin
 
  // The info last, as the addresses above may have changed it
  if fInfoChanged then begin
+//fInfoChanged:=false;
+//AddUpload(fInfoBuffer,0,fInfo,SizeOf(TInfo));
+  AddLastingUpload(fInfoBuffer,0,fInfo,SizeOf(TInfo));
   fInfoChanged:=false;
-  AddUpload(fInfoBuffer,0,fInfo,SizeOf(TInfo));
  end;
 
  // The pages to read back, each once, sorted (shell sort), and a readback buffer large enough for them
@@ -23353,11 +24248,84 @@ end;
 // Records the copies of what Prepare staged, then the initialization of the new pages, each with the barrier the
 // next step needs
 procedure TpvScene3DPlanet.TVolumeUpdate.RecordUploadAndInitialization(const aCommandBuffer:TpvVulkanCommandBuffer);
-var Index:TpvSizeInt;
+var Index,RunStart,CopyIndex,Other:TpvSizeInt;
+    RunLow,RunHigh:TVkDeviceSize;
+    Overlap:Boolean;
+    RunBarrier:TVkMemoryBarrier;
     MemoryBarrier:TVkMemoryBarrier;
     PushConstants:TInitializationPushConstants;
     Upload:PUpload;
+    MaximumGroups,PieceStart,PieceCount:TpvInt64;
+    SnapshotCopy:TVkBufferCopy;
+    RestoreSource:TpvVulkanBuffer;
+    RestoreGeneration:TpvUInt64;
 begin
+
+ // Before the uploads: the snapshots of the press back from their copy (after a smoothing that failed once it ran,
+ // asked for until a batch with it ran), and the map of the snapshots cleared for a new press (the uploads below fill
+ // it for the pages of the batch, so it has to be empty before them)
+ // (from the copy kept for it where the copy was replaced by a larger one since, see PrepareBatch)
+ if assigned(fSnapshotRestoreBuffer) then begin
+  RestoreSource:=fSnapshotRestoreBuffer;
+  RestoreGeneration:=fSnapshotRestoreGeneration;
+ end else begin
+  RestoreSource:=fSnapshotBackupBuffer;
+  RestoreGeneration:=fSnapshotBackupGeneration;
+ end;
+ fRecordedRestoreGeneration:=0;
+//if (fRestoreSnapshots and assigned(fSnapshotBackupBuffer) and assigned(fSnapshotBuffer)) or
+//   (fClearSnapshotMap and assigned(fSnapshotMapBuffer)) then begin
+ if (fRestoreSnapshots and assigned(RestoreSource) and assigned(fSnapshotBuffer)) or
+    (fClearSnapshotMap and assigned(fSnapshotMapBuffer)) then begin
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+//if fRestoreSnapshots and assigned(fSnapshotBackupBuffer) and assigned(fSnapshotBuffer) then begin
+  if fRestoreSnapshots and assigned(RestoreSource) and assigned(fSnapshotBuffer) then begin
+   SnapshotCopy.srcOffset:=0;
+   SnapshotCopy.dstOffset:=0;
+{  if fSnapshotBackupBuffer.Size<fSnapshotBuffer.Size then begin
+    SnapshotCopy.size:=fSnapshotBackupBuffer.Size;
+   end else begin
+    SnapshotCopy.size:=fSnapshotBuffer.Size;
+   end;
+   aCommandBuffer.CmdCopyBuffer(fSnapshotBackupBuffer.Handle,fSnapshotBuffer.Handle,1,@SnapshotCopy);}
+   if RestoreSource.Size<fSnapshotBuffer.Size then begin
+    SnapshotCopy.size:=RestoreSource.Size;
+   end else begin
+    SnapshotCopy.size:=fSnapshotBuffer.Size;
+   end;
+   aCommandBuffer.CmdCopyBuffer(RestoreSource.Handle,fSnapshotBuffer.Handle,1,@SnapshotCopy);
+   fRecordedRestoreGeneration:=RestoreGeneration;
+   fRestoreSnapshotsRecorded:=true;
+   // The snapshots put back make an old buffer from before a growth obsolete: freed once this batch ran (also where
+   // the batch records nothing after this, see RecordBatch), so that no later batch copies its outdated content
+   if assigned(fOldSnapshotBuffer) then begin
+    fSnapshotCopyRecorded:=true;
+   end;
+  end;
+  if fClearSnapshotMap and assigned(fSnapshotMapBuffer) then begin
+   aCommandBuffer.CmdFillBuffer(fSnapshotMapBuffer.Handle,0,VK_WHOLE_SIZE,TpvUInt32($ffffffff));
+   fClearSnapshotMap:=false;
+   fClearSnapshotMapRecorded:=true;
+  end;
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ end;
+
  if fCountUploads>0 then begin
   fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeUpload',[0.5,0.25,0.0,1.0]);
   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
@@ -23372,9 +24340,54 @@ begin
                                     1,@MemoryBarrier,
                                     0,nil,
                                     0,nil);
+  // The copies into a buffer in runs whose targets do not overlap (the regions of one copy command have no order), a
+  // later run after the earlier ones (as a whole directory zeroed and then an entry of it written)
   for Index:=0 to fCountUploads-1 do begin
    Upload:=@fUploads[Index];
-   aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies,@Upload^.Copies[0]);
+// aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies,@Upload^.Copies[0]);
+   RunStart:=0;
+   if Upload^.CountCopies>0 then begin
+    RunLow:=Upload^.Copies[0].dstOffset;
+    RunHigh:=Upload^.Copies[0].dstOffset+Upload^.Copies[0].size;
+   end else begin
+    RunLow:=0;
+    RunHigh:=0;
+   end;
+   for CopyIndex:=1 to Upload^.CountCopies-1 do begin
+    Overlap:=false;
+    // Only where it reaches into the span of the run so far, the copies of the run one by one
+    if (RunLow<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size)) and
+       (Upload^.Copies[CopyIndex].dstOffset<RunHigh) then begin
+     for Other:=RunStart to CopyIndex-1 do begin
+      if (Upload^.Copies[Other].dstOffset<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size)) and
+         (Upload^.Copies[CopyIndex].dstOffset<(Upload^.Copies[Other].dstOffset+Upload^.Copies[Other].size)) then begin
+       Overlap:=true;
+       break;
+      end;
+     end;
+    end;
+    if Overlap then begin
+     aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,CopyIndex-RunStart,@Upload^.Copies[RunStart]);
+     RunBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+     aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                       TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                       0,1,@RunBarrier,0,nil,0,nil);
+     RunStart:=CopyIndex;
+     RunLow:=Upload^.Copies[CopyIndex].dstOffset;
+     RunHigh:=Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size;
+    end else begin
+     if RunLow>Upload^.Copies[CopyIndex].dstOffset then begin
+      RunLow:=Upload^.Copies[CopyIndex].dstOffset;
+     end;
+     if RunHigh<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size) then begin
+      RunHigh:=Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size;
+     end;
+    end;
+   end;
+   if RunStart<Upload^.CountCopies then begin
+    aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies-RunStart,@Upload^.Copies[RunStart]);
+   end;
   end;
   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
@@ -23390,18 +24403,27 @@ begin
 
  if fCountInitializations>0 then begin
   fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeInitialization',[0.5,0.25,0.0,1.0]);
-  PushConstants.Info:=fInfoBuffer.DeviceAddress;
-  PushConstants.Initializations:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fInitializationsOffset);
-  PushConstants.Count:=fCountInitializations;
-  PushConstants.Unused0:=0;
-  PushConstants.Unused1:=0;
-  PushConstants.Unused2:=0;
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fInitializationPipeline.Handle);
   aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fInitializationPipelineLayout.Handle,
                                        0,1,@fInitializationDescriptorSet.Handle,0,nil);
-  aCommandBuffer.CmdPushConstants(fInitializationPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
-                                  0,SizeOf(TInitializationPushConstants),@PushConstants);
-  aCommandBuffer.CmdDispatch(fCountInitializations,1,1);
+  // A work group per page, in pieces of at most the work groups a dispatch may have, each from its own start in the
+  // list; the pages are independent of each other
+  MaximumGroups:=MaximumDispatchGroups;
+  PieceStart:=0;
+  while PieceStart<fCountInitializations do begin
+   PieceCount:=Min(TpvInt64(fCountInitializations)-PieceStart,MaximumGroups);
+   PushConstants.Info:=fInfoBuffer.DeviceAddress;
+   PushConstants.Initializations:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fInitializationsOffset)+
+                                  (TVkDeviceAddress(PieceStart)*SizeOf(TInitializationItem));
+   PushConstants.Count:=TpvUInt32(PieceCount);
+   PushConstants.Unused0:=0;
+   PushConstants.Unused1:=0;
+   PushConstants.Unused2:=0;
+   aCommandBuffer.CmdPushConstants(fInitializationPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TInitializationPushConstants),@PushConstants);
+   aCommandBuffer.CmdDispatch(PieceCount,1,1);
+   inc(PieceStart,PieceCount);
+  end;
   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
                                          TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
@@ -23601,6 +24623,51 @@ end;
 // not yet recorded (a batch without strokes records none) stays asked for, until a batch with strokes records it.
 procedure TpvScene3DPlanet.TVolumeUpdate.BeginBatch;
 begin
+ // A batch before that never completed (operations or an undo still waiting for it) is given up, so that no later
+ // batch confirms it; so is one prepared that never ran (what its preparation took is noted again)
+//if (fCountBatchOperations>0) or fUndoJournalPending then begin
+ if (fCountBatchOperations>0) or fUndoJournalPending or (fBatchPrepared and not fBatchRan) then begin
+//AbortBatch(false);
+  AbortBatch(TVolumeBatchExecution.NotRun);
+ end;
+ // The second failure the self test injects, once the first went into a batch
+ if (fFaultInjection=TVolumeFaultInjection.None) and (fFaultInjectionNext<>TVolumeFaultInjection.None) then begin
+  fFaultInjection:=fFaultInjectionNext;
+  fFaultInjectionNext:=TVolumeFaultInjection.None;
+ end;
+ inc(fBatchNumber);
+ fBatchFailed:=false;
+ fBatchRan:=false;
+ fBatchPrepared:=false;
+ // The state of the GPU side the recording changes, as it is before the batch
+ fBatchStart.ClearCount:=fClearCount;
+ fBatchStart.UploadAllTables:=fUploadAllTables;
+ fBatchStart.CountClearedSquareTableBlocks:=fCountClearedSquareTableBlocks;
+ fBatchStart.CutMaskCleared:=fCutMaskCleared;
+ fBatchStart.CountClearedBlockTableBuffers:=fCountClearedBlockTableBuffers;
+ fBatchStart.MeshletControlCleared:=fMeshletControlCleared;
+ fBatchStart.CountSnapshots:=fCountSnapshots;
+ fBatchStart.ClearSnapshotMap:=fClearSnapshotMap;
+ fBatchStart.RestoreFlattenTable:=fRestoreFlattenTable;
+ fCountBatchUploadedTiles:=0;
+ fCountBatchSnapshotClears:=0;
+ fCountBatchSnapshotSlots:=0;
+ fBatchSnapshotRestart:=false;
+ fBatchSnapshotIndices:=nil;
+ fBatchMaxSnapshotIndex:=-1;
+ fSnapshotsBackedUp:=false;
+ fRestoreSnapshotsRecorded:=false;
+ fBatchStart.SmoothPressEnded:=fSmoothPressEnded;
+ fSnapshotCopyRecorded:=false;
+ fMeshletPoolCopyRecorded:=false;
+ fRestoreFlattenTableRecorded:=false;
+ fCountBatchDirtyKeys:=0;
+ fBatchDirtyTiles:=nil;
+ fBatchInitializations:=nil;
+ fClearSnapshotMapRecorded:=false;
+ fClearFlattenTableRecorded:=false;
+ fFlattenTableBackedUp:=false;
+ fBatchSmooth:=false;
  fCountStagingBytes:=0;
  fCountUploads:=0;
  fCountBatchStrokes:=0;
@@ -23627,15 +24694,36 @@ begin
   CreateStrokePasses;
  end;
 
+ // A smoothing in the batch (whose press ends where the batch fails, see AbortBatch)
+ if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth then begin
+  fBatchSmooth:=true;
+ end;
+
  // A new press of a smoothing forgets the snapshots of the last one
  Restart:=(aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) and
           ((aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagRestart)<>0);
  if Restart then begin
+  // The snapshot indices of the press before, as they were before the batch (the first restart in it), kept to put
+  // back where it never runs
+  if not fBatchSnapshotRestart then begin
+// fBatchSnapshotRestart:=true;
+// fBatchSnapshotIndices:=Copy(fSnapshotIndices,0,length(fSnapshotIndices));
+   // The copy first, then the mark (where the copy fails, nothing is marked)
+   fBatchSnapshotIndices:=Copy(fSnapshotIndices,0,length(fSnapshotIndices));
+   fBatchSnapshotRestart:=true;
+   for Index:=0 to fCountBatchSnapshotSlots-1 do begin
+    if TpvSizeInt(fBatchSnapshotSlots[Index])<length(fBatchSnapshotIndices) then begin
+     fBatchSnapshotIndices[fBatchSnapshotSlots[Index]]:=-1;
+    end;
+   end;
+  end;
+  fCountBatchSnapshotSlots:=0;
   for Index:=0 to length(fSnapshotIndices)-1 do begin
    fSnapshotIndices[Index]:=-1;
   end;
   fCountSnapshots:=0;
   fClearSnapshotMap:=true;
+  fSmoothPressEnded:=false;
  end;
 
  // The record
@@ -23696,11 +24784,29 @@ begin
     end;
    end;
    if fSnapshotIndices[Item.Slot]<0 then begin
+    // The room for its note in the batch and for its clear where the batch is given up after it ran first, so that
+    // nothing is changed where that fails
+    if length(fBatchSnapshotSlots)<=fCountBatchSnapshotSlots then begin
+     SetLength(fBatchSnapshotSlots,(fCountBatchSnapshotSlots*2)+16);
+    end;
+    if length(fPendingSnapshotClears)<(fCountPendingSnapshotClears+fCountBatchSnapshotSlots+1) then begin
+     SetLength(fPendingSnapshotClears,((fCountPendingSnapshotClears+fCountBatchSnapshotSlots+1)*2)+16);
+    end;
     fSnapshotIndices[Item.Slot]:=fCountSnapshots;
     inc(fCountSnapshots);
     Item.Flags:=Item.Flags or 2;
+    // Noted for the batch, to be given up again where it never runs
+{   if length(fBatchSnapshotSlots)<=fCountBatchSnapshotSlots then begin
+     SetLength(fBatchSnapshotSlots,(fCountBatchSnapshotSlots*2)+16);
+    end;}
+    fBatchSnapshotSlots[fCountBatchSnapshotSlots]:=Item.Slot;
+    inc(fCountBatchSnapshotSlots);
    end;
    Item.SnapshotIndex:=fSnapshotIndices[Item.Slot];
+   // The highest snapshot any list of the batch refers to, checked against the snapshot buffer (see PrepareBatch)
+   if fBatchMaxSnapshotIndex<TpvInt64(Item.SnapshotIndex) then begin
+    fBatchMaxSnapshotIndex:=Item.SnapshotIndex;
+   end;
   end;
   if Index=0 then begin
    BatchStroke^.PageListOffset:=Stage(Item,SizeOf(TPageListItem));
@@ -23734,6 +24840,958 @@ begin
  end;
 end;
 
+// Adds the undo of a journal to the batch: one item per sample the undo changes, from the value the CPU side holds now
+// (synchronized with the GPU by the readback of the batches before) to what taking the entries of that sample back
+// makes of it, by the rule of UndoJournal (see TpvScene3DPlanetVolumeData.CollectUndoSamples); the GPU writes the
+// result where the sample still holds that value. The pages of all of these samples are made first, all or none: where
+// they cannot be had nothing is added, the journal stays and Deferred is returned with the pages lacking and those it
+// needs in all (aNeededPages, every distinct page, to tell whether it could ever fit). A journal that takes nothing
+// back is done at once (Done); no journal of the id is refused (Rejected). Otherwise Pending is returned with the undo
+// pending in this batch: the journal is dropped only once this very batch has completed and every sample came back as
+// expected (FinishBatch, see UndoOutcome).
+function TpvScene3DPlanet.TVolumeUpdate.AddUndo(const aJournalID:TpvUInt64;out aMissingPages,aNeededPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+var Samples:TpvScene3DPlanetVolumeData.TUndoSamples;
+    Keys:TpvScene3DPlanetVolumeData.TPageKeys;
+    Count,CountKeys,Index:TpvSizeInt;
+    UndoSample:TpvScene3DPlanetVolumeData.PUndoSample;
+    PageX,PageY,PageZ:TpvInt32;
+    Item:TUndoItem;
+begin
+ aMissingPages:=0;
+ aNeededPages:=0;
+ if not fData.HasJournal(aJournalID) then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+  exit;
+ end;
+ result:=TpvScene3DPlanetVolumeOperationState.Done;
+ if not assigned(fStrokePipelineLayout) then begin
+  CreateStrokePasses;
+ end;
+
+ // What the undo changes, nothing where it changes nothing any more
+ Count:=fData.CollectUndoSamples(aJournalID,Samples);
+ if Count=0 then begin
+  fData.ForgetJournal(aJournalID);
+  exit;
+ end;
+
+ // The pages first, all or none, each once (the samples come by page)
+ Keys:=nil;
+ SetLength(Keys,Count);
+ CountKeys:=0;
+ for Index:=0 to Count-1 do begin
+  if (Index=0) or (Samples[Index].Key<>Samples[Index-1].Key) then begin
+   Keys[CountKeys]:=Samples[Index].Key;
+   inc(CountKeys);
+  end;
+ end;
+ aNeededPages:=CountKeys;
+ if not fData.ReservePages(Keys,CountKeys,true) then begin
+  aMissingPages:=fData.CountMissingPages(Keys,CountKeys);
+  result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+  exit;
+ end;
+ result:=TpvScene3DPlanetVolumeOperationState.Pending;
+
+ // The pages the batch changes, each once
+ for Index:=0 to CountKeys-1 do begin
+  if length(fTouchedKeys)<=fCountTouchedKeys then begin
+   SetLength(fTouchedKeys,(fCountTouchedKeys*2)+16);
+  end;
+  fTouchedKeys[fCountTouchedKeys]:=Keys[Index];
+  inc(fCountTouchedKeys);
+ end;
+
+ // The entries for the GPU
+ for Index:=0 to Count-1 do begin
+  UndoSample:=@Samples[Index];
+  fData.KeyToPage(UndoSample^.Key,PageX,PageY,PageZ);
+  Item.Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-
+             TpvScene3DPlanetVolumeData.EntryFirstPage;
+  Item.SampleIndex:=UndoSample^.SampleIndex;
+  Item.BeforeCarveFill:=TpvUInt32(TpvUInt16(UndoSample^.Restored.Carve)) or
+                        (TpvUInt32(TpvUInt16(UndoSample^.Restored.Fill)) shl 16);
+  Item.BeforeDelta:=TpvUInt32(TpvUInt16(UndoSample^.Restored.Delta));
+  Item.AfterCarveFill:=TpvUInt32(TpvUInt16(UndoSample^.Current.Carve)) or
+                       (TpvUInt32(TpvUInt16(UndoSample^.Current.Fill)) shl 16);
+  Item.AfterDelta:=TpvUInt32(TpvUInt16(UndoSample^.Current.Delta));
+  Item.Unused0:=0;
+  Item.Unused1:=0;
+  if length(fUndoItems)<=fCountUndoItems then begin
+   SetLength(fUndoItems,(fCountUndoItems*2)+16);
+  end;
+  fUndoItems[fCountUndoItems]:=Item;
+  inc(fCountUndoItems);
+ end;
+
+ // Pending in this batch, with what it is to bring about, until FinishBatch has checked it
+ fUndoJournalPending:=true;
+ fUndoJournalID:=aJournalID;
+ fUndoBatch:=fBatchNumber;
+ fUndoSamples:=Samples;
+ fCountUndoSamples:=Count;
+ fUndoOutcome:=TpvScene3DPlanetVolumeOperationState.Failed;
+end;
+
+// Gives a pending undo up without confirming it, as its batch did not complete or did not bring it about: the journal
+// stays (so that the undo can be queued again, then from what the samples hold by then); AbortBatch brings both sides
+// back to the state before the batch
+procedure TpvScene3DPlanet.TVolumeUpdate.AbortUndo;
+begin
+ if not fUndoJournalPending then begin
+  exit;
+ end;
+ fUndoJournalPending:=false;
+ fUndoOutcome:=TpvScene3DPlanetVolumeOperationState.Failed;
+ fUndoSamples:=nil;
+ fCountUndoSamples:=0;
+end;
+
+// Notes a queued operation the batch carries out, whose result CompleteBatchOperations tells
+procedure TpvScene3DPlanet.TVolumeUpdate.AddBatchOperation(const aOperation:TpvScene3DPlanetVolumeOperation);
+begin
+ if length(fBatchOperations)<=fCountBatchOperations then begin
+  SetLength(fBatchOperations,(fCountBatchOperations*2)+16);
+ end;
+ // From here on the batch tells its result, the queue no longer (see TpvScene3DPlanetVolumeOperationQueue.HandOver);
+ // noted there first, as that may fail for want of memory, before the batch counts it
+ fPlanet.fVolumeQueue.HandOver(aOperation.Serial);
+ fBatchOperations[fCountBatchOperations].Serial:=aOperation.Serial;
+ fBatchOperations[fCountBatchOperations].Kind:=aOperation.Kind;
+ fBatchOperations[fCountBatchOperations].JournalID:=aOperation.JournalID;
+ inc(fCountBatchOperations);
+//fPlanet.fVolumeQueue.HandOver(aOperation.Serial);
+end;
+
+// Ends a batch that was prepared and has nothing for the GPU to run (a stroke whose plan holds no page and no column,
+// and nothing else changed): its operations are done, nothing of it is given up (the clears asked for stay asked for,
+// the gestures stay as the strokes left them)
+procedure TpvScene3DPlanet.TVolumeUpdate.FinishEmptyBatch;
+begin
+ fBatchRan:=true;
+ fCountBatchStrokes:=0;
+ fCountUndoItems:=0;
+ fCountTouchedKeys:=0;
+ fCountJournalPages:=0;
+ fCountNormalsPages:=0;
+ fCountReadbackKeys:=0;
+ CompleteBatchOperations(TpvScene3DPlanetVolumeOperationState.Done);
+end;
+
+// Ends the gestures of the GPU side for good (a new world): the snapshots of the smoothing press are forgotten (no
+// slot keeps one into the new world) and a smoothing has to begin a new press, the table of the flattenings is cleared
+procedure TpvScene3DPlanet.TVolumeUpdate.EndGestures;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to length(fSnapshotIndices)-1 do begin
+  fSnapshotIndices[Index]:=-1;
+ end;
+ fCountSnapshots:=0;
+ fClearSnapshotMap:=true;
+ fCountPendingSnapshotClears:=0;
+ fSmoothPressEnded:=true;
+ fRestoreSnapshots:=false;
+ fClearFlattenTable:=true;
+ fRestoreFlattenTable:=false;
+end;
+
+// For the self test, the volume lock held and no batch in flight: what the GPU side has to know about blocks, tables
+// and buffers read back and checked against what this side expects (the directory entry of every tile, of its square
+// table and of its block table, the address of every block of the pools, the info), and with no change pending on the
+// CPU side the table of every tile against its entries there and the fields of every stored page against their copy
+// there; false with the first differences in aMessage
+function TpvScene3DPlanet.TVolumeUpdate.CheckStructure(out aMessage:string):Boolean;
+const CountBuffers=8;
+type THostBuffers=array[0..CountBuffers-1] of TpvVulkanBuffer;
+     TSizes=array[0..CountBuffers-1] of TVkDeviceSize;
+     TWords=array[0..CountBuffers-1] of TVolumeWords;
+var HostBuffers:THostBuffers;
+    Sizes:TSizes;
+    Words:TWords;
+    Sources:array[0..5] of TpvVulkanBuffer;
+    Index,TileIndex,EntryIndex,CountTiles,CountSlots,SampleIndex,Errors:TpvSizeInt;
+    Slots,Tiles:TVolumeWords;
+    Table:TpvScene3DPlanetVolumeData.PTileTable;
+    Entry:TpvUInt32;
+    Expected,Found:TVkDeviceAddress;
+    BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+    CheckData:Boolean;
+    GPUPage,CPUPage:TpvScene3DPlanetVolumeData.PPage;
+
+ procedure Note(const aWhat:string);
+ begin
+  if Errors<6 then begin
+   aMessage:=aMessage+' ['+aWhat+']';
+  end;
+  inc(Errors);
+ end;
+
+ // The address of an entry of a directory or an address table read back
+ function AddressAt(const aWords:TVolumeWords;const aIndex:TpvSizeInt):TVkDeviceAddress;
+ begin
+  result:=TVkDeviceAddress(aWords[aIndex*2]) or (TVkDeviceAddress(aWords[(aIndex*2)+1]) shl 32);
+ end;
+
+begin
+ aMessage:='';
+ Errors:=0;
+ result:=false;
+ CheckData:=(fData.CountDirtyKeys=0) and (fData.CountDirtyTiles=0) and (fData.CountGPUInitializations=0);
+
+ // The tiles with a table on this side and their stored pages
+ Slots:=nil;
+ Tiles:=nil;
+ CountSlots:=0;
+ CountTiles:=0;
+ if CheckData then begin
+  for TileIndex:=0 to (fData.TileMapResolution*fData.TileMapResolution)-1 do begin
+   Table:=fData.GetTileTableByIndex(TileIndex);
+   if not assigned(Table) then begin
+    continue;
+   end;
+   if length(Tiles)<=CountTiles then begin
+    SetLength(Tiles,(CountTiles*2)+16);
+   end;
+   Tiles[CountTiles]:=TileIndex;
+   inc(CountTiles);
+   for EntryIndex:=0 to fData.EntriesPerTile-1 do begin
+    Entry:=Table^.Entries[EntryIndex] and TpvScene3DPlanetVolumeData.EntryPageMask;
+    if Entry>=TpvScene3DPlanetVolumeData.EntryFirstPage then begin
+     if length(Slots)<=CountSlots then begin
+      SetLength(Slots,(CountSlots*2)+256);
+     end;
+     Slots[CountSlots]:=Entry-TpvScene3DPlanetVolumeData.EntryFirstPage;
+     inc(CountSlots);
+    end;
+   end;
+  end;
+ end;
+ SetLength(Slots,CountSlots);
+ SetLength(Tiles,CountTiles);
+
+ Sources[0]:=fDirectoryBuffer;
+ Sources[1]:=fSquareDirectoryBuffer;
+ Sources[2]:=fBlockDirectoryBuffer;
+ Sources[3]:=fPageBlockAddressBuffer;
+ Sources[4]:=fColorPageBlockAddressBuffer;
+ Sources[5]:=fInfoBuffer;
+ Sizes[0]:=TVkDeviceSize(length(fTileTableSlots))*SizeOf(TVkDeviceAddress);
+ Sizes[1]:=TVkDeviceSize(length(fTileSquareSlots))*SizeOf(TVkDeviceAddress);
+ Sizes[2]:=TVkDeviceSize(length(fTileBlockSlots))*SizeOf(TVkDeviceAddress);
+ Sizes[3]:=TVkDeviceSize(length(fPageBlocks))*SizeOf(TVkDeviceAddress);
+ Sizes[4]:=TVkDeviceSize(length(fColorPageBlocks))*SizeOf(TVkDeviceAddress);
+ Sizes[5]:=SizeOf(TInfo);
+ Sizes[6]:=TVkDeviceSize(CountSlots)*SizeOf(TpvScene3DPlanetVolumeData.TPage);
+ Sizes[7]:=TVkDeviceSize(CountTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+ for Index:=0 to CountBuffers-1 do begin
+  HostBuffers[Index]:=nil;
+  Words[Index]:=nil;
+ end;
+ try
+  for Index:=0 to CountBuffers-1 do begin
+   HostBuffers[Index]:=fPlanet.CreateVolumeReadbackBuffer(Max(Sizes[Index],16),'TpvScene3DPlanet.TVolumeUpdate.CheckStructure.HostBuffer'+IntToStr(Index));
+  end;
+  fPlanet.BeginUpdate;
+  try
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+   fPlanet.fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                                         TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                         TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                         0,1,@MemoryBarrier,0,nil,0,nil);
+   for Index:=0 to 5 do begin
+    if assigned(Sources[Index]) and (Sizes[Index]>0) then begin
+     BufferCopy.srcOffset:=0;
+     BufferCopy.dstOffset:=0;
+     BufferCopy.size:=Min(Sizes[Index],Sources[Index].Size);
+     fPlanet.fVulkanUpdateCommandBuffer.CmdCopyBuffer(Sources[Index].Handle,HostBuffers[Index].Handle,1,@BufferCopy);
+    end;
+   end;
+   if CheckData then begin
+    DownloadPages(fPlanet.fVulkanUpdateCommandBuffer,Slots,Tiles,HostBuffers[6],HostBuffers[7]);
+   end;
+  finally
+   fPlanet.EndUpdate;
+  end;
+  for Index:=0 to CountBuffers-1 do begin
+   if not fPlanet.ReadVolumeReadbackBuffer(HostBuffers[Index],Max(Sizes[Index],16),Words[Index]) then begin
+    aMessage:='not read back';
+    exit;
+   end;
+  end;
+ finally
+  for Index:=0 to CountBuffers-1 do begin
+   FreeAndNil(HostBuffers[Index]);
+  end;
+ end;
+
+ // The directories: the table of every tile that has a slot, nothing for one without
+ for TileIndex:=0 to length(fTileTableSlots)-1 do begin
+  if fTileTableSlots[TileIndex]>=0 then begin
+   Expected:=TableAddress(fTileTableSlots[TileIndex]);
+  end else begin
+   Expected:=0;
+  end;
+  if assigned(Sources[0]) then begin
+   Found:=AddressAt(Words[0],TileIndex);
+   if Found<>Expected then begin
+    Note('directory of tile '+IntToStr(TileIndex)+': '+IntToHex(Found,16)+' instead of '+IntToHex(Expected,16));
+   end;
+  end;
+ end;
+ if assigned(Sources[1]) then begin
+  for TileIndex:=0 to length(fTileSquareSlots)-1 do begin
+   if fTileSquareSlots[TileIndex]>=0 then begin
+    Expected:=SquareTableAddress(fTileSquareSlots[TileIndex]);
+   end else begin
+    Expected:=0;
+   end;
+   Found:=AddressAt(Words[1],TileIndex);
+   if Found<>Expected then begin
+    Note('square directory of tile '+IntToStr(TileIndex)+': '+IntToHex(Found,16)+' instead of '+IntToHex(Expected,16));
+   end;
+  end;
+ end;
+ if assigned(Sources[2]) then begin
+  for TileIndex:=0 to length(fTileBlockSlots)-1 do begin
+   if fTileBlockSlots[TileIndex]>=0 then begin
+    Expected:=BlockTableAddress(fTileBlockSlots[TileIndex]);
+   end else begin
+    Expected:=0;
+   end;
+   Found:=AddressAt(Words[2],TileIndex);
+   if Found<>Expected then begin
+    Note('block directory of tile '+IntToStr(TileIndex)+': '+IntToHex(Found,16)+' instead of '+IntToHex(Expected,16));
+   end;
+  end;
+ end;
+
+ // The addresses of the blocks of the pools
+ for Index:=0 to length(fPageBlocks)-1 do begin
+  Found:=AddressAt(Words[3],Index);
+  if Found<>fPageBlocks[Index].DeviceAddress then begin
+   Note('address of page block '+IntToStr(Index)+': '+IntToHex(Found,16)+' instead of '+IntToHex(fPageBlocks[Index].DeviceAddress,16));
+  end;
+ end;
+ for Index:=0 to length(fColorPageBlocks)-1 do begin
+  Found:=AddressAt(Words[4],Index);
+  if Found<>fColorPageBlocks[Index].DeviceAddress then begin
+   Note('address of color page block '+IntToStr(Index)+': '+IntToHex(Found,16)+' instead of '+IntToHex(fColorPageBlocks[Index].DeviceAddress,16));
+  end;
+ end;
+
+ // The info
+ if not CompareMem(@Words[5][0],@fInfo,SizeOf(TInfo)) then begin
+  Note('info');
+ end;
+
+ // Every snapshot index of the smoothing press within the snapshot buffer and below the count of snapshots
+ for Index:=0 to length(fSnapshotIndices)-1 do begin
+  if fSnapshotIndices[Index]>=0 then begin
+   if (fSnapshotIndices[Index]>=fCountSnapshots) or
+      (not assigned(fSnapshotBuffer)) or
+      (fSnapshotBuffer.Size<(TVkDeviceSize(fSnapshotIndices[Index]+1)*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat))) then begin
+    Note('snapshot index '+IntToStr(fSnapshotIndices[Index])+' of page slot '+IntToStr(Index)+' beyond '+IntToStr(fCountSnapshots)+' snapshots or the snapshot buffer');
+    break;
+   end;
+  end;
+ end;
+
+ // The tables and the fields of the stored pages
+ if CheckData then begin
+  for Index:=0 to CountTiles-1 do begin
+   Table:=fData.GetTileTableByIndex(Tiles[Index]);
+   for EntryIndex:=0 to fData.EntriesPerTile-1 do begin
+    if Words[7][(Index*fData.EntriesPerTile)+EntryIndex]<>(Table^.Entries[EntryIndex] and not TpvScene3DPlanetVolumeData.EntryFlagsMask) then begin
+     Note('table of tile '+IntToStr(Tiles[Index])+' at entry '+IntToStr(EntryIndex));
+     break;
+    end;
+   end;
+  end;
+  for Index:=0 to CountSlots-1 do begin
+   GPUPage:=Pointer(TpvPtrUInt(TpvPtrUInt(@Words[6][0])+(TpvPtrUInt(Index)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+   CPUPage:=fData.GetSlotPage(Slots[Index]);
+   for SampleIndex:=0 to TpvScene3DPlanetVolumeData.PageSamples-1 do begin
+    if (GPUPage^.Carve[SampleIndex]<>CPUPage^.Carve[SampleIndex]) or
+       (GPUPage^.Fill[SampleIndex]<>CPUPage^.Fill[SampleIndex]) or
+       (GPUPage^.Delta[SampleIndex]<>CPUPage^.Delta[SampleIndex]) then begin
+     Note('page in slot '+IntToStr(Slots[Index])+' at sample '+IntToStr(SampleIndex));
+     break;
+    end;
+   end;
+  end;
+ end else begin
+  aMessage:=aMessage+' (tables and pages not checked: changes of the CPU side pending)';
+ end;
+
+ if Errors>0 then begin
+  aMessage:=IntToStr(Errors)+' differences:'+aMessage;
+ end else begin
+  aMessage:=IntToStr(length(fTileTableSlots))+' directory entries each, '+IntToStr(length(fPageBlocks))+'+'+
+            IntToStr(length(fColorPageBlocks))+' block addresses (capacity '+IntToStr(fCapacityBlockAddresses)+'), '+
+            IntToStr(CountTiles)+' tables, '+IntToStr(CountSlots)+' pages'+aMessage;
+  result:=true;
+ end;
+end;
+
+// Tells the queue what became of the operations of the batch, each by its number, and forgets them
+procedure TpvScene3DPlanet.TVolumeUpdate.CompleteBatchOperations(const aState:TpvScene3DPlanetVolumeOperationState);
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to fCountBatchOperations-1 do begin
+  fPlanet.fVolumeQueue.Complete(fBatchOperations[Index].Serial,fBatchOperations[Index].Kind,fBatchOperations[Index].JournalID,aState);
+ end;
+ fCountBatchOperations:=0;
+end;
+
+// The work groups one dispatch may have along x: the device limit, or the lower one the self test sets
+function TpvScene3DPlanet.TVolumeUpdate.MaximumDispatchGroups:TpvInt64;
+begin
+ result:=Max(1,TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]));
+ if fDispatchGroupLimit>0 then begin
+  result:=Min(result,fDispatchGroupLimit);
+ end;
+end;
+
+{
+// Whether what the batch read back is complete and as expected, checked in the buffer itself before anything is taken
+// over: every page the batch changed was read back and is stored on the CPU side; an undo of this very batch brought
+// every one of its samples to the value it was to bring about. A failure injected by the self test counts as a mismatch.
+function TpvScene3DPlanet.TVolumeUpdate.ValidateBatch:Boolean;
+var MappedPointer:Pointer;
+    Index,ReadbackIndex:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Page:TpvScene3DPlanetVolumeData.PPage;
+    UndoSample:TpvScene3DPlanetVolumeData.PUndoSample;
+
+ // The place of a key among the sorted keys read back, -1 where it was not read back
+ function FindReadback(const aKey:TpvUInt32):TpvSizeInt;
+ var Lower,Upper,Middle:TpvSizeInt;
+ begin
+  result:=-1;
+  Lower:=0;
+  Upper:=fCountReadbackKeys-1;
+  while Lower<=Upper do begin
+   Middle:=(Lower+Upper) shr 1;
+   if fReadbackKeys[Middle]<aKey then begin
+    Lower:=Middle+1;
+   end else if fReadbackKeys[Middle]>aKey then begin
+    Upper:=Middle-1;
+   end else begin
+    result:=Middle;
+    exit;
+   end;
+  end;
+ end;
+
+begin
+ result:=false;
+ if (fFaultInjection=TVolumeFaultInjection.AtReadback) and (fCountBatchOperations>0) then begin
+  fFaultInjection:=TVolumeFaultInjection.None;
+  exit;
+ end;
+
+ // Every page the batch changed read back and stored on this side (to take it over)
+ for Index:=0 to fCountTouchedKeys-1 do begin
+  if FindReadback(fTouchedKeys[Index])<0 then begin
+   exit;
+  end;
+ end;
+ for Index:=0 to fCountReadbackKeys-1 do begin
+  fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
+  if not assigned(fData.FindPage(PageX,PageY,PageZ)) then begin
+   exit;
+  end;
+ end;
+
+ // The samples of an undo of this batch as they were to become, in the buffer read back
+ if fUndoJournalPending and (fUndoBatch=fBatchNumber) and (fCountUndoSamples>0) then begin
+  if not assigned(fReadbackBuffer) then begin
+   exit;
+  end;
+  MappedPointer:=fReadbackBuffer.Memory.MapMemory;
+  if not assigned(MappedPointer) then begin
+   exit;
+  end;
+  try
+   fReadbackBuffer.Invalidate(MappedPointer,0,TVkDeviceSize(fCountReadbackKeys)*SizeOf(TpvScene3DPlanetVolumeData.TPage));
+   for Index:=0 to fCountUndoSamples-1 do begin
+    UndoSample:=@fUndoSamples[Index];
+    ReadbackIndex:=FindReadback(UndoSample^.Key);
+    if ReadbackIndex<0 then begin
+     exit;
+    end;
+    Page:=Pointer(TpvPtrUInt(TpvPtrUInt(MappedPointer)+(TpvPtrUInt(ReadbackIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+    if (Page^.Carve[UndoSample^.SampleIndex]<>UndoSample^.Restored.Carve) or
+       (Page^.Fill[UndoSample^.SampleIndex]<>UndoSample^.Restored.Fill) or
+       (Page^.Delta[UndoSample^.SampleIndex]<>UndoSample^.Restored.Delta) then begin
+     exit;
+    end;
+   end;
+  finally
+   fReadbackBuffer.Memory.UnmapMemory;
+  end;
+ end;
+
+ result:=true;
+end;
+}
+
+// Whether what the batch read back is complete and as expected, checked in the mapped buffers themselves before
+// anything is taken over: the batch the pending undo belongs to is this one; every buffer the batch reads back into is
+// there and mapped; every page the batch changed was read back and is stored on the CPU side; an undo of this very
+// batch brought every one of its samples to the value it was to bring about. A failure injected by the self test
+// counts as a mismatch (CorruptUndoSamples changes two samples of the undo in the buffer first).
+function TpvScene3DPlanet.TVolumeUpdate.ValidateBatch(const aReadbackPointer,aJournalPointer:Pointer):Boolean;
+var Index,ReadbackIndex,Corrupted:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Page:TpvScene3DPlanetVolumeData.PPage;
+    UndoSample:TpvScene3DPlanetVolumeData.PUndoSample;
+
+ // The place of a key among the sorted keys read back, -1 where it was not read back
+ function FindReadback(const aKey:TpvUInt32):TpvSizeInt;
+ var Lower,Upper,Middle:TpvSizeInt;
+ begin
+  result:=-1;
+  Lower:=0;
+  Upper:=fCountReadbackKeys-1;
+  while Lower<=Upper do begin
+   Middle:=(Lower+Upper) shr 1;
+   if fReadbackKeys[Middle]<aKey then begin
+    Lower:=Middle+1;
+   end else if fReadbackKeys[Middle]>aKey then begin
+    Upper:=Middle-1;
+   end else begin
+    result:=Middle;
+    exit;
+   end;
+  end;
+ end;
+
+begin
+ result:=false;
+ if (fFaultInjection=TVolumeFaultInjection.AtReadback) and (fCountBatchOperations>0) then begin
+  fFaultInjection:=TVolumeFaultInjection.None;
+  exit;
+ end;
+
+ // A pending undo of another batch: this one cannot confirm it
+ if fUndoJournalPending and (fUndoBatch<>fBatchNumber) then begin
+  exit;
+ end;
+
+ // The buffers the batch reads back into, there and mapped
+ if (fCountReadbackKeys>0) and not assigned(aReadbackPointer) then begin
+  exit;
+ end;
+ if (fCountJournalPages>0) and not assigned(aJournalPointer) then begin
+  exit;
+ end;
+
+ // Every page the batch changed read back and stored on this side (to take it over)
+ for Index:=0 to fCountTouchedKeys-1 do begin
+  if FindReadback(fTouchedKeys[Index])<0 then begin
+   exit;
+  end;
+ end;
+ for Index:=0 to fCountReadbackKeys-1 do begin
+  fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
+  if not assigned(fData.FindPage(PageX,PageY,PageZ)) then begin
+   exit;
+  end;
+ end;
+
+ // The samples of an undo of this batch as they were to become, in the buffer read back
+ if fUndoJournalPending and (fCountUndoSamples>0) then begin
+
+  // Two samples changed by the self test, as if the GPU had brought them about otherwise
+  if (fFaultInjection=TVolumeFaultInjection.CorruptUndoSamples) and (fCountBatchOperations>0) then begin
+   fFaultInjection:=TVolumeFaultInjection.None;
+   Corrupted:=0;
+   Index:=0;
+   while (Index<fCountUndoSamples) and (Corrupted<2) do begin
+    UndoSample:=@fUndoSamples[Index];
+    ReadbackIndex:=FindReadback(UndoSample^.Key);
+    if ReadbackIndex>=0 then begin
+     Page:=Pointer(TpvPtrUInt(TpvPtrUInt(aReadbackPointer)+(TpvPtrUInt(ReadbackIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+     Page^.Delta[UndoSample^.SampleIndex]:=UndoSample^.Restored.Delta xor 1;
+     inc(Corrupted);
+    end;
+    inc(Index,Max(1,fCountUndoSamples div 2));
+   end;
+  end;
+
+  for Index:=0 to fCountUndoSamples-1 do begin
+   UndoSample:=@fUndoSamples[Index];
+   ReadbackIndex:=FindReadback(UndoSample^.Key);
+   if ReadbackIndex<0 then begin
+    exit;
+   end;
+   Page:=Pointer(TpvPtrUInt(TpvPtrUInt(aReadbackPointer)+(TpvPtrUInt(ReadbackIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+   if (Page^.Carve[UndoSample^.SampleIndex]<>UndoSample^.Restored.Carve) or
+      (Page^.Fill[UndoSample^.SampleIndex]<>UndoSample^.Restored.Fill) or
+      (Page^.Delta[UndoSample^.SampleIndex]<>UndoSample^.Restored.Delta) then begin
+    exit;
+   end;
+  end;
+ end;
+
+ result:=true;
+end;
+
+{
+// Gives the batch up and brings the CPU side and the GPU side back to the state before it, as far as the batch changed
+// them: aSubmitted where the GPU ran it (its readback did not come back as expected), else it never ran (it failed
+// before it was submitted). Nothing the batch read back is taken over; every page it read back is uploaded again from
+// the CPU side (as the GPU may have changed it, and its neighbors' normals with it); the pages made for the batch are
+// given up again (their entries back to what they were, the GPU told so, their snapshots of a smoothing forgotten);
+// where it never ran, what Prepare took for it is noted again for the next batch, and the clears it recorded are asked
+// for again; where it ran, the flattening table is put back from its copy by the next batch. A smoothing press of the
+// batch ends. An undo of it stays undone (its journal kept), and every operation of the batch is told as failed.
+procedure TpvScene3DPlanet.TVolumeUpdate.AbortBatch(const aSubmitted:Boolean);
+var Index,MadeIndex:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Initialization_:TpvScene3DPlanetVolumeData.PGPUInitialization;
+    Pending:TpvScene3DPlanetVolumeData.TGPUInitializations;
+    Slot:TpvUInt32;
+    Made:Boolean;
+
+ // Gives a page made for the batch up again, with its snapshot of a smoothing
+ procedure GiveUp(const aInitialization:TpvScene3DPlanetVolumeData.PGPUInitialization);
+ begin
+  fData.KeyToPage(aInitialization^.Key,PageX,PageY,PageZ);
+  if (fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)=
+     (aInitialization^.Slot+TpvScene3DPlanetVolumeData.EntryFirstPage) then begin
+   Slot:=aInitialization^.Slot;
+   if (TpvSizeInt(Slot)<length(fSnapshotIndices)) and (fSnapshotIndices[Slot]>=0) then begin
+    fSnapshotIndices[Slot]:=-1;
+   end;
+   fData.SetUniform(PageX,PageY,PageZ,aInitialization^.Previous);
+  end;
+ end;
+
+begin
+ fBatchFailed:=true;
+
+ // The pages the GPU may have changed, as the CPU side holds them (the pages made for the batch are given up below),
+ // and what Prepare took, noted again (both harmless where the GPU did not change them or took them already)
+ for Index:=0 to fCountReadbackKeys-1 do begin
+  Made:=false;
+  for MadeIndex:=0 to length(fBatchInitializations)-1 do begin
+   if fBatchInitializations[MadeIndex].Key=fReadbackKeys[Index] then begin
+    Made:=true;
+    break;
+   end;
+  end;
+  if not Made then begin
+   fData.MarkPageForGPU(fReadbackKeys[Index]);
+  end;
+ end;
+ for Index:=0 to fCountBatchDirtyKeys-1 do begin
+  fData.MarkPageForGPU(fBatchDirtyKeys[Index]);
+ end;
+ for Index:=0 to length(fBatchDirtyTiles)-1 do begin
+  fData.MarkTileForGPU(fBatchDirtyTiles[Index]);
+ end;
+ if aSubmitted then begin
+  // The flattening table back from its copy, by the next batch
+  if fFlattenTableBackedUp then begin
+   fRestoreFlattenTable:=true;
+  end;
+ end else begin
+  // The clears it recorded, asked for again
+  if fClearSnapshotMapRecorded then begin
+   fClearSnapshotMap:=true;
+  end;
+  if fClearFlattenTableRecorded then begin
+   fClearFlattenTable:=true;
+  end;
+ end;
+ fCountReadbackKeys:=0;
+ fCountBatchDirtyKeys:=0;
+ fBatchDirtyTiles:=nil;
+ fClearSnapshotMapRecorded:=false;
+ fClearFlattenTableRecorded:=false;
+ fFlattenTableBackedUp:=false;
+
+ // The pages made for the batch given up: those Prepare took, and those made since that no Prepare took yet
+ for Index:=0 to length(fBatchInitializations)-1 do begin
+  Initialization_:=@fBatchInitializations[Index];
+  GiveUp(Initialization_);
+ end;
+ fBatchInitializations:=nil;
+ fData.TakeGPUInitializations(Pending);
+ for Index:=0 to length(Pending)-1 do begin
+  Initialization_:=@Pending[Index];
+  GiveUp(Initialization_);
+ end;
+
+ // A smoothing press of the batch ends: its snapshots are not those of a press that went on
+ if fBatchSmooth then begin
+  for Index:=0 to length(fSnapshotIndices)-1 do begin
+   fSnapshotIndices[Index]:=-1;
+  end;
+  fCountSnapshots:=0;
+  fClearSnapshotMap:=true;
+  fBatchSmooth:=false;
+ end;
+
+ // The undo and the operations, failed
+ AbortUndo;
+ CompleteBatchOperations(TpvScene3DPlanetVolumeOperationState.Failed);
+
+ // Nothing of it left to record
+ if fSnapshotSlot>=0 then begin
+  fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
+  fSnapshotSlot:=-1;
+ end;
+ fCountBatchStrokes:=0;
+ fCountUndoItems:=0;
+ fCountTouchedKeys:=0;
+ fCountJournalPages:=0;
+ fCountNormalsPages:=0;
+end;
+}
+
+// Gives the batch up and brings the CPU side and the GPU side back to the state before it, as far as the batch changed
+// them, by aExecution: whether the GPU ran it (its readback did not come back as expected, or taking it over failed),
+// never ran it (it failed before it was submitted), or may have run it (its submission or the wait for it failed; the
+// caller waited for the device to be idle). Nothing the batch read back is taken over; every page it read back is
+// uploaded again from the CPU side (as the GPU may have changed it, and its neighbors' normals with it); the pages
+// made for the batch are given up again (their entries back to what they were, the GPU told so, their snapshots of a
+// smoothing forgotten).
+// Where it never ran, everything its preparation and recording took is noted again for the next batch: the pages and
+// tables, the whole tables it uploaded, the clears it recorded, the snapshots of the press it forgot, the state of the
+// GPU side its recording changed (cleared blocks, the copies into new buffers, a restore of the flattening table, a
+// zeroed directory); the snapshots of the smoothing press it took are given up (the press goes on as before it). What
+// the GPU has to know about blocks, tables and buffers is staged again anyway until a batch with it ran (see
+// AddLastingUpload).
+// Where it ran, the flattening table is put back from its copy by the next batch; a smoothing of it that began a new
+// press ends that press (the snapshots of the press before are gone), one that went on keeps its press (the snapshots
+// it took hold the samples as they were before it, as those of the retry would). Where it may have run, both gestures
+// end (the caller ends them on the CPU side as well).
+// An undo of it stays undone (its journal kept), and every operation of the batch is told as failed.
+procedure TpvScene3DPlanet.TVolumeUpdate.AbortBatch(const aExecution:TVolumeBatchExecution);
+var Index,MadeIndex:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Initialization_:TpvScene3DPlanetVolumeData.PGPUInitialization;
+    Pending:TpvScene3DPlanetVolumeData.TGPUInitializations;
+    Slot:TpvUInt32;
+    Made:Boolean;
+
+ // Gives a page made for the batch up again, with its snapshot of a smoothing
+ procedure GiveUp(const aInitialization:TpvScene3DPlanetVolumeData.PGPUInitialization);
+ begin
+  fData.KeyToPage(aInitialization^.Key,PageX,PageY,PageZ);
+  if (fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)=
+     (aInitialization^.Slot+TpvScene3DPlanetVolumeData.EntryFirstPage) then begin
+   Slot:=aInitialization^.Slot;
+   if (TpvSizeInt(Slot)<length(fSnapshotIndices)) and (fSnapshotIndices[Slot]>=0) then begin
+    fSnapshotIndices[Slot]:=-1;
+   end;
+   fData.SetUniform(PageX,PageY,PageZ,aInitialization^.Previous);
+  end;
+ end;
+
+ // The press of the smoothing ended: its snapshots forgotten, a smoothing has to begin a new one
+ procedure EndSmoothPress;
+ var SnapshotIndex:TpvSizeInt;
+ begin
+  for SnapshotIndex:=0 to length(fSnapshotIndices)-1 do begin
+   fSnapshotIndices[SnapshotIndex]:=-1;
+  end;
+  fCountSnapshots:=0;
+  fClearSnapshotMap:=true;
+  fCountPendingSnapshotClears:=0;
+  fSmoothPressEnded:=true;
+  fRestoreSnapshots:=false;
+ end;
+
+begin
+ fBatchFailed:=true;
+ inc(fCountGivenUpBatches);
+ inc(fPlanet.fVolumeGivenUpBatches);
+
+ // The timer queries the recording began are not read (where the batch never ran, they were never even reset on the
+ // GPU, and waiting for their results would wait for ever)
+ fSquareTimerQueryStarted:=false;
+ fStrokeTimerQueryStarted:=false;
+
+ // The pages the GPU may have changed, as the CPU side holds them (the pages made for the batch are given up below),
+ // and what Prepare took, noted again (both harmless where the GPU did not change them or took them already)
+ for Index:=0 to fCountReadbackKeys-1 do begin
+  Made:=false;
+  for MadeIndex:=0 to length(fBatchInitializations)-1 do begin
+   if fBatchInitializations[MadeIndex].Key=fReadbackKeys[Index] then begin
+    Made:=true;
+    break;
+   end;
+  end;
+  if not Made then begin
+   fData.MarkPageForGPU(fReadbackKeys[Index]);
+  end;
+ end;
+ for Index:=0 to fCountBatchDirtyKeys-1 do begin
+  fData.MarkPageForGPU(fBatchDirtyKeys[Index]);
+ end;
+ for Index:=0 to length(fBatchDirtyTiles)-1 do begin
+  fData.MarkTileForGPU(fBatchDirtyTiles[Index]);
+ end;
+
+ case aExecution of
+
+  TVolumeBatchExecution.NotRun:begin
+
+   // The clears it recorded, asked for again
+   if fClearSnapshotMapRecorded then begin
+    fClearSnapshotMap:=true;
+   end;
+   if fClearFlattenTableRecorded then begin
+    fClearFlattenTable:=true;
+   end;
+
+   // The whole tables it uploaded, again
+   for Index:=0 to fCountBatchUploadedTiles-1 do begin
+    fData.MarkTileForGPU(fBatchUploadedTiles[Index]);
+   end;
+
+   // The state of the GPU side its preparation and recording changed, as before it (a cleared volume or the tables at
+   // first prepared again, the blocks cleared before their first use cleared again, the copies into new buffers and
+   // the restore of the flattening table recorded again)
+   fClearCount:=fBatchStart.ClearCount;
+   fUploadAllTables:=fBatchStart.UploadAllTables;
+   fCountClearedSquareTableBlocks:=Min(fCountClearedSquareTableBlocks,fBatchStart.CountClearedSquareTableBlocks);
+   fCutMaskCleared:=fCutMaskCleared and fBatchStart.CutMaskCleared;
+   fCountClearedBlockTableBuffers:=Min(fCountClearedBlockTableBuffers,fBatchStart.CountClearedBlockTableBuffers);
+   fMeshletControlCleared:=fMeshletControlCleared and fBatchStart.MeshletControlCleared;
+   fRestoreFlattenTable:=fRestoreFlattenTable or fBatchStart.RestoreFlattenTable;
+   fRestoreFlattenTableRecorded:=false;
+   fSnapshotCopyRecorded:=false;
+   fMeshletPoolCopyRecorded:=false;
+   // The counts of the pool it was to copy back not taken over; the blocks it was to mesh (those it recorded and
+   // those it took and did not record yet) pending again, for a later batch of the meshing (which publishes them)
+   fMeshletStatusCopied:=false;
+   PutBackMeshBlocks;
+
+   // The snapshots of the press it forgot, forgotten by the next batch
+   if length(fPendingSnapshotClears)<(fCountPendingSnapshotClears+fCountBatchSnapshotClears) then begin
+    SetLength(fPendingSnapshotClears,((fCountPendingSnapshotClears+fCountBatchSnapshotClears)*2)+16);
+   end;
+   for Index:=0 to fCountBatchSnapshotClears-1 do begin
+    fPendingSnapshotClears[fCountPendingSnapshotClears]:=fBatchSnapshotClears[Index];
+    inc(fCountPendingSnapshotClears);
+   end;
+
+   // The snapshots of the smoothing press it took, given up (and the press it ended, back)
+   if fBatchSnapshotRestart then begin
+    fSnapshotIndices:=fBatchSnapshotIndices;
+    fBatchSnapshotIndices:=nil;
+    fClearSnapshotMap:=fBatchStart.ClearSnapshotMap;
+   end else begin
+    for Index:=0 to fCountBatchSnapshotSlots-1 do begin
+     if TpvSizeInt(fBatchSnapshotSlots[Index])<length(fSnapshotIndices) then begin
+      fSnapshotIndices[fBatchSnapshotSlots[Index]]:=-1;
+     end;
+    end;
+   end;
+   fCountSnapshots:=fBatchStart.CountSnapshots;
+   // Whether a smoothing has to begin a new press, as before it (a new press of it that never ran does not open a
+   // gesture that had ended)
+   fSmoothPressEnded:=fBatchStart.SmoothPressEnded;
+   fRestoreSnapshotsRecorded:=false;
+
+  end;
+
+  TVolumeBatchExecution.Ran:begin
+   // The flattening table back from its copy, by the next batch
+   if fFlattenTableBackedUp then begin
+    fRestoreFlattenTable:=true;
+   end;
+   if fBatchSnapshotRestart then begin
+    // A press of a smoothing the batch began is gone with the press before it
+    EndSmoothPress;
+   end else if fSnapshotsBackedUp then begin
+    // A press it went on with: the snapshots back from their copy by the next batch (the targets it worked out and
+    // the snapshots it took are not those of the press), the snapshots it took given up and forgotten in the map
+    fRestoreSnapshots:=true;
+    if length(fPendingSnapshotClears)<(fCountPendingSnapshotClears+fCountBatchSnapshotSlots) then begin
+     SetLength(fPendingSnapshotClears,((fCountPendingSnapshotClears+fCountBatchSnapshotSlots)*2)+16);
+    end;
+    for Index:=0 to fCountBatchSnapshotSlots-1 do begin
+     if TpvSizeInt(fBatchSnapshotSlots[Index])<length(fSnapshotIndices) then begin
+      fSnapshotIndices[fBatchSnapshotSlots[Index]]:=-1;
+     end;
+     fPendingSnapshotClears[fCountPendingSnapshotClears]:=fBatchSnapshotSlots[Index];
+     inc(fCountPendingSnapshotClears);
+    end;
+    fCountSnapshots:=fBatchStart.CountSnapshots;
+   end;
+  end;
+
+  TVolumeBatchExecution.Uncertain:begin
+   // Both gestures end (whether the flattening table and the snapshots hold what the batch wrote is not known), and
+   // the GPU side is made anew from this side before it is used again (whether the clears and copies the recording
+   // holds ran is not known either, see TpvScene3DPlanet.ProcessVolumeModifications)
+   fClearFlattenTable:=true;
+   fRestoreFlattenTable:=false;
+   EndSmoothPress;
+   fPlanet.fVolumeUpdateRebuild:=true;
+   // The blocks it recorded need nothing more (the new GPU side meshes everything)
+   fCountRecordedMeshBlockKeys:=0;
+  end;
+
+  else begin
+  end;
+
+ end;
+
+ fCountReadbackKeys:=0;
+ fCountBatchDirtyKeys:=0;
+ fBatchDirtyTiles:=nil;
+ fCountBatchUploadedTiles:=0;
+ fCountBatchSnapshotClears:=0;
+ fCountBatchSnapshotSlots:=0;
+ fBatchSnapshotRestart:=false;
+ fBatchSnapshotIndices:=nil;
+ fClearSnapshotMapRecorded:=false;
+ fClearFlattenTableRecorded:=false;
+ fFlattenTableBackedUp:=false;
+ fSnapshotsBackedUp:=false;
+ fBatchMaxSnapshotIndex:=-1;
+ fBatchSmooth:=false;
+
+ // The pages made for the batch given up: those Prepare took, and those made since that no Prepare took yet
+ for Index:=0 to length(fBatchInitializations)-1 do begin
+  Initialization_:=@fBatchInitializations[Index];
+  GiveUp(Initialization_);
+ end;
+ fBatchInitializations:=nil;
+ fData.TakeGPUInitializations(Pending);
+ for Index:=0 to length(Pending)-1 do begin
+  Initialization_:=@Pending[Index];
+  GiveUp(Initialization_);
+ end;
+
+ // The undo and the operations, failed
+ AbortUndo;
+ CompleteBatchOperations(TpvScene3DPlanetVolumeOperationState.Failed);
+
+ // Nothing of it left to record
+ if fSnapshotSlot>=0 then begin
+  fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
+  fSnapshotSlot:=-1;
+ end;
+ fCountBatchStrokes:=0;
+ fCountUndoItems:=0;
+ fCountTouchedKeys:=0;
+ fCountJournalPages:=0;
+ fCountNormalsPages:=0;
+ fBatchPrepared:=false;
+end;
+
+{
 // Adds the undo of a journal to the batch: its entries merged per sample (the first before and the last after, as
 // the journal was written in order), a page made for every sample, the journal gone afterwards
 procedure TpvScene3DPlanet.TVolumeUpdate.AddUndo(const aJournalID:TpvUInt64);
@@ -23810,6 +25868,7 @@ begin
 
  fData.ForgetJournal(aJournalID);
 end;
+}
 
 // The batch clears the table of the flattenings first, as a new flattening stroke begins
 procedure TpvScene3DPlanet.TVolumeUpdate.AddClearFlattenTable;
@@ -23835,6 +25894,8 @@ var Index,Other,Gap,CountNormalsKeys,MaximumPhasePages,MaximumWallCells,CountKey
     Item:TPageListItem;
     MapValue:TpvUInt32;
     NeedSnapshots,NeedFlattenTable:Boolean;
+    NewSnapshotBuffer:TpvVulkanBuffer;
+    NewSnapshotSize:TVkDeviceSize;
     BatchStroke:PBatchStroke;
 begin
 
@@ -23958,12 +26019,76 @@ begin
                                           'TpvScene3DPlanet.TVolumeUpdate.fSnapshotMapBuffer');
    fClearSnapshotMap:=true;
   end;
+//if (not assigned(fSnapshotBuffer)) or
+//   (fSnapshotBuffer.Size<(TVkDeviceSize(Max(fCountSnapshots,1))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat))) then begin
+  // (or grown twice as large where the self test forces it for a smoothing that goes on with a press while the
+  // snapshots are still to be put back)
   if (not assigned(fSnapshotBuffer)) or
-     (fSnapshotBuffer.Size<(TVkDeviceSize(Max(fCountSnapshots,1))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat))) then begin
-   FreeAndNil(fOldSnapshotBuffer);
-   fOldSnapshotBuffer:=fSnapshotBuffer;
-   fSnapshotBuffer:=CreateDeviceBuffer(Max(TpvInt64(Max(fCountSnapshots,1))*2,TpvInt64(256))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat),
-                                       'TpvScene3DPlanet.TVolumeUpdate.fSnapshotBuffer');
+     (fSnapshotBuffer.Size<(TVkDeviceSize(Max(fCountSnapshots,1))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat))) or
+     (fForceSnapshotGrowth and fBatchSmooth and fRestoreSnapshots and not fBatchSnapshotRestart) then begin
+// FreeAndNil(fOldSnapshotBuffer);
+// fOldSnapshotBuffer:=fSnapshotBuffer;
+   // The new one made first (where that fails, everything stays as it was); an old buffer whose copy into the current
+   // one no batch ran yet stays the one copied from (the current one never held anything a batch ran with)
+// NewSnapshotBuffer:=CreateDeviceBuffer(Max(TpvInt64(Max(fCountSnapshots,1))*2,TpvInt64(256))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat),
+//                                       'TpvScene3DPlanet.TVolumeUpdate.fSnapshotBuffer');
+   if assigned(fSnapshotBuffer) then begin
+    NewSnapshotSize:=Max(TVkDeviceSize(Max(TpvInt64(Max(fCountSnapshots,1))*2,TpvInt64(256))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat)),
+                         fSnapshotBuffer.Size*2);
+   end else begin
+    NewSnapshotSize:=TVkDeviceSize(Max(TpvInt64(Max(fCountSnapshots,1))*2,TpvInt64(256))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat));
+   end;
+   NewSnapshotBuffer:=CreateDeviceBuffer(NewSnapshotSize,'TpvScene3DPlanet.TVolumeUpdate.fSnapshotBuffer');
+   fForceSnapshotGrowth:=false;
+   inc(fCountSnapshotGrowths);
+   if assigned(fOldSnapshotBuffer) then begin
+    FreeAndNil(fSnapshotBuffer);
+   end else begin
+    fOldSnapshotBuffer:=fSnapshotBuffer;
+   end;
+// fSnapshotBuffer:=CreateDeviceBuffer(Max(TpvInt64(Max(fCountSnapshots,1))*2,TpvInt64(256))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat),
+//                                     'TpvScene3DPlanet.TVolumeUpdate.fSnapshotBuffer');
+   fSnapshotBuffer:=NewSnapshotBuffer;
+  end;
+ end;
+
+ // The copy of the snapshots no longer to be put back from, forgotten (the gesture ended meanwhile)
+ if not fRestoreSnapshots then begin
+  FreeAndNil(fSnapshotRestoreBuffer);
+  fSnapshotRestoreGeneration:=0;
+ end;
+
+ // The copy of the snapshots a smoothing that goes on with a press makes (see RecordBatch), large enough before
+ // anything is recorded: a larger one made first; the one it replaces kept as the copy to put them back from where
+ // that is still to be done (until a batch that did it ran), freed otherwise (no batch runs with it any more)
+ if fBatchSmooth and not fBatchSnapshotRestart and assigned(fSnapshotBuffer) and
+    ((not assigned(fSnapshotBackupBuffer)) or (fSnapshotBackupBuffer.Size<fSnapshotBuffer.Size) or
+     (fForceSnapshotCopyGrowth and (fRestoreSnapshots or not fForceSnapshotCopyGrowthWhileRestoring))) then begin
+  // A failure the self test injects before the new copy is made (nothing changed)
+  if (fFaultInjection=TVolumeFaultInjection.SnapshotCopyCreation) and (fCountBatchOperations>0) then begin
+   fFaultInjection:=TVolumeFaultInjection.None;
+   raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected while a copy of the snapshots is made');
+  end;
+  fForceSnapshotCopyGrowth:=false;
+  NewSnapshotBuffer:=CreateDeviceBuffer(fSnapshotBuffer.Size,'TpvScene3DPlanet.TVolumeUpdate.fSnapshotBackupBuffer');
+  if fRestoreSnapshots and assigned(fSnapshotBackupBuffer) and not assigned(fSnapshotRestoreBuffer) then begin
+   fSnapshotRestoreBuffer:=fSnapshotBackupBuffer;
+   fSnapshotRestoreGeneration:=fSnapshotBackupGeneration;
+   fSnapshotBackupBuffer:=nil;
+  end else begin
+   FreeAndNil(fSnapshotBackupBuffer);
+  end;
+  fSnapshotBackupBuffer:=NewSnapshotBuffer;
+  inc(fSnapshotCopyGenerations);
+  fSnapshotBackupGeneration:=fSnapshotCopyGenerations;
+ end;
+
+ // Every snapshot a page list of the batch refers to lies within the snapshot buffer (a smoothing that numbered its
+ // snapshots beyond it would write past it on the GPU); a broken invariant where not
+ if fBatchMaxSnapshotIndex>=0 then begin
+  if (not assigned(fSnapshotBuffer)) or
+     (fSnapshotBuffer.Size<(TVkDeviceSize(fBatchMaxSnapshotIndex+1)*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat))) then begin
+   raise EpvScene3DPlanet.Create('Planet volume snapshot '+IntToStr(fBatchMaxSnapshotIndex)+' beyond the snapshot buffer');
   end;
  end;
  if NeedFlattenTable and not assigned(fFlattenTableBuffer) then begin
@@ -23988,6 +26113,14 @@ begin
    AddUpload(fSnapshotMapBuffer,TVkDeviceSize(fPendingSnapshotClears[Index])*SizeOf(TpvUInt32),
              MapValue,SizeOf(TpvUInt32));
   end;
+ end;
+ // Noted for the batch, forgotten again by the next one where it never runs
+ if length(fBatchSnapshotClears)<(fCountBatchSnapshotClears+fCountPendingSnapshotClears) then begin
+  SetLength(fBatchSnapshotClears,((fCountBatchSnapshotClears+fCountPendingSnapshotClears)*2)+16);
+ end;
+ for Index:=0 to fCountPendingSnapshotClears-1 do begin
+  fBatchSnapshotClears[fCountBatchSnapshotClears]:=fPendingSnapshotClears[Index];
+  inc(fCountBatchSnapshotClears);
  end;
  fCountPendingSnapshotClears:=0;
 
@@ -24024,6 +26157,7 @@ var Index,PageIndex,JournalPage:TpvSizeInt;
     PageX,PageY,PageZ:TpvInt32;
     Slot:TpvUInt32;
     Phase:TpvUInt32;
+    MaximumGroups,PieceStart,PieceCount:TpvInt64;
 
  // A barrier between two steps, compute, transfer and host stages only
  procedure Barrier(const aSourceStages,aDestinationStages:TVkPipelineStageFlags;const aSourceAccess,aDestinationAccess:TVkAccessFlags);
@@ -24042,23 +26176,60 @@ var Index,PageIndex,JournalPage:TpvSizeInt;
           TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
  end;
 
- // The pages pass of the current stroke in one phase
+ // The pages pass of the current stroke in one phase, a work group per page, in pieces of at most the work groups a
+ // dispatch may have: each piece from its own start in the page list and in the scratch values (which the shader
+ // indexes by the place in the list), all pieces of a phase before the next phase (the caller's barrier)
  procedure DispatchPages(const aPhase:TpvUInt32);
+ var Pieces:TPagesPushConstants;
+     Start,Count:TpvInt64;
  begin
-  PagesPushConstants.Phase:=aPhase;
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Pages].Handle);
-  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
-                                  0,SizeOf(TPagesPushConstants),@PagesPushConstants);
-  aCommandBuffer.CmdDispatch(BatchStroke^.CountPages,1,1);
+  Start:=0;
+  while Start<BatchStroke^.CountPages do begin
+   Count:=Min(TpvInt64(BatchStroke^.CountPages)-Start,MaximumGroups);
+   Pieces:=PagesPushConstants;
+   Pieces.Phase:=aPhase;
+   Pieces.PageList:=PagesPushConstants.PageList+(TVkDeviceAddress(Start)*SizeOf(TPageListItem));
+   if Pieces.Scratch<>0 then begin
+    Pieces.Scratch:=PagesPushConstants.Scratch+(TVkDeviceAddress(Start)*TpvScene3DPlanetVolumeData.PageSamples*SizeOf(TpvFloat));
+   end;
+   Pieces.CountPages:=TpvUInt32(Count);
+   aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TPagesPushConstants),@Pieces);
+   aCommandBuffer.CmdDispatch(Count,1,1);
+   inc(Start,Count);
+  end;
+ end;
+
+ // A failure the self test injects once the batch is recorded, before it is submitted (a batch with queued operations,
+ // or with FirstBatch any batch): nothing recorded of it may run
+ procedure InjectBeforeSubmit;
+ begin
+  if ((fFaultInjection=TVolumeFaultInjection.BeforeSubmit) and (fCountBatchOperations>0)) or
+     (fFaultInjection=TVolumeFaultInjection.FirstBatch) then begin
+   fFaultInjection:=TVolumeFaultInjection.None;
+   raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected before the batch is submitted');
+  end;
  end;
 
 begin
+
+ // The work groups one dispatch may have along x (see MaximumDispatchGroups); longer lists go in pieces, each from its
+ // own start
+ MaximumGroups:=MaximumDispatchGroups;
+
+{// A failure the self test injects before a batch with queued operations is submitted: nothing recorded of it may run
+ if (fFaultInjection=TVolumeFaultInjection.BeforeSubmit) and (fCountBatchOperations>0) then begin
+  fFaultInjection:=TVolumeFaultInjection.None;
+  raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected before the batch is submitted');
+ end;}
 
  RecordUploadAndInitialization(aCommandBuffer);
  if (fCountBatchStrokes=0) and (fCountUndoItems=0) and (fCountNormalsPages=0) then begin
   RecordSquares(aCommandBuffer);
   RecordCells(aCommandBuffer);
   RecordReadback(aCommandBuffer);
+  InjectBeforeSubmit;
   exit;
  end;
 
@@ -24072,20 +26243,101 @@ begin
          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
          TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
- if assigned(fOldSnapshotBuffer) and assigned(fSnapshotBuffer) and not fClearSnapshotMap then begin
+//if assigned(fOldSnapshotBuffer) and assigned(fSnapshotBuffer) and not fClearSnapshotMap then begin
+ // (not where the map was cleared for a new press, nor where the snapshots were put back from their copy instead,
+ // both recorded before the uploads, see RecordUploadAndInitialization)
+ if assigned(fOldSnapshotBuffer) and assigned(fSnapshotBuffer) and not (fClearSnapshotMap or fClearSnapshotMapRecorded or fRestoreSnapshotsRecorded) then begin
   BufferCopy.srcOffset:=0;
   BufferCopy.dstOffset:=0;
   BufferCopy.size:=fOldSnapshotBuffer.Size;
   aCommandBuffer.CmdCopyBuffer(fOldSnapshotBuffer.Handle,fSnapshotBuffer.Handle,1,@BufferCopy);
  end;
- if fClearSnapshotMap and assigned(fSnapshotMapBuffer) then begin
+ // The old buffer is no longer needed once the batch ran (copied, or a new press needs nothing of it)
+ if assigned(fOldSnapshotBuffer) then begin
+  fSnapshotCopyRecorded:=true;
+ end;
+ // The flattening table as it was before a batch that failed after it ran, first (asked for until a batch with it ran)
+ if fRestoreFlattenTable and assigned(fFlattenTableBuffer) and assigned(fFlattenTableBackupBuffer) then begin
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=fFlattenTableBuffer.Size;
+  aCommandBuffer.CmdCopyBuffer(fFlattenTableBackupBuffer.Handle,fFlattenTableBuffer.Handle,1,@BufferCopy);
+  Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+          TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+          TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ end;
+//fRestoreFlattenTable:=false;
+ if fRestoreFlattenTable then begin
+  fRestoreFlattenTableRecorded:=true;
+ end;
+{if fClearSnapshotMap and assigned(fSnapshotMapBuffer) then begin
   aCommandBuffer.CmdFillBuffer(fSnapshotMapBuffer.Handle,0,VK_WHOLE_SIZE,TpvUInt32($ffffffff));
   fClearSnapshotMap:=false;
- end;
+  fClearSnapshotMapRecorded:=true;
+ end;}
  if fClearFlattenTable and assigned(fFlattenTableBuffer) then begin
   aCommandBuffer.CmdFillBuffer(fFlattenTableBuffer.Handle,0,VK_WHOLE_SIZE,0);
   fClearFlattenTable:=false;
+  fClearFlattenTableRecorded:=true;
  end;
+
+ // The flattening table copied before the strokes of a batch with flattenings, so that a batch that fails after it ran
+ // can put it back (after the clear, which a batch only records where it was asked for before)
+ fFlattenTableBackedUp:=false;
+ if assigned(fFlattenTableBuffer) then begin
+  for Index:=0 to fCountBatchStrokes-1 do begin
+   if fBatchStrokes[Index].Kind=TpvScene3DPlanetVolumeStrokeKind.Flatten then begin
+    if (not assigned(fFlattenTableBackupBuffer)) or (fFlattenTableBackupBuffer.Size<fFlattenTableBuffer.Size) then begin
+     FreeAndNil(fFlattenTableBackupBuffer);
+     fFlattenTableBackupBuffer:=CreateDeviceBuffer(fFlattenTableBuffer.Size,'TpvScene3DPlanet.TVolumeUpdate.fFlattenTableBackupBuffer');
+    end;
+    Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+            TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+            TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+            TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+    BufferCopy.srcOffset:=0;
+    BufferCopy.dstOffset:=0;
+    BufferCopy.size:=fFlattenTableBuffer.Size;
+    aCommandBuffer.CmdCopyBuffer(fFlattenTableBuffer.Handle,fFlattenTableBackupBuffer.Handle,1,@BufferCopy);
+    fFlattenTableBackedUp:=true;
+    break;
+   end;
+  end;
+ end;
+
+ // The snapshots of the press copied before a smoothing that goes on with it, so that a batch that fails after it ran
+ // can put them back (the targets the smoothing works out are kept in them for the whole press)
+ fSnapshotsBackedUp:=false;
+ if fBatchSmooth and not fBatchSnapshotRestart and assigned(fSnapshotBuffer) then begin
+{ if (not assigned(fSnapshotBackupBuffer)) or (fSnapshotBackupBuffer.Size<fSnapshotBuffer.Size) then begin
+   FreeAndNil(fSnapshotBackupBuffer);
+   fSnapshotBackupBuffer:=CreateDeviceBuffer(fSnapshotBuffer.Size,'TpvScene3DPlanet.TVolumeUpdate.fSnapshotBackupBuffer');
+  end;}
+  // Made large enough before the recording (see PrepareBatch): a buffer the recording may refer to already is never
+  // freed or replaced while it records
+  if (not assigned(fSnapshotBackupBuffer)) or (fSnapshotBackupBuffer.Size<fSnapshotBuffer.Size) then begin
+   raise EpvScene3DPlanet.Create('Planet volume snapshot copy not made before the recording');
+  end;
+  Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+          TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+          TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=fSnapshotBuffer.Size;
+  aCommandBuffer.CmdCopyBuffer(fSnapshotBuffer.Handle,fSnapshotBackupBuffer.Handle,1,@BufferCopy);
+  fSnapshotsBackedUp:=true;
+ end;
+
+ // The copy the recording put the snapshots back from still lives (a freed one would make the recording invalid before
+ // it is submitted); a broken invariant where not
+ if (fRecordedRestoreGeneration<>0) and
+    (fRecordedRestoreGeneration<>fSnapshotBackupGeneration) and
+    (fRecordedRestoreGeneration<>fSnapshotRestoreGeneration) then begin
+  raise EpvScene3DPlanet.Create('Planet volume snapshot copy freed while the recording refers to it');
+ end;
+
  Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
          TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
          TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
@@ -24177,10 +26429,18 @@ begin
      WallCellsPushConstants.WallCells:=fWallCellsBuffer.DeviceAddress;
      WallCellsPushConstants.StrokeIndex:=0;
      WallCellsPushConstants.CellCount:=BatchStroke^.WallCells;
+     WallCellsPushConstants.Unused0:=0;
      aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.WallCells].Handle);
-     aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
-                                     0,SizeOf(TWallCellsPushConstants),@WallCellsPushConstants);
-     aCommandBuffer.CmdDispatch((sqr((BatchStroke^.WallCells*2)+1)+63) shr 6,1,1);
+     // In pieces of at most the work groups a dispatch may have (64 cells each), each from its own first cell
+     PieceStart:=0;
+     while PieceStart<sqr((TpvInt64(BatchStroke^.WallCells)*2)+1) do begin
+      PieceCount:=Min(sqr((TpvInt64(BatchStroke^.WallCells)*2)+1)-PieceStart,MaximumGroups*64);
+      WallCellsPushConstants.CellBase:=TpvUInt32(PieceStart);
+      aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                      0,SizeOf(TWallCellsPushConstants),@WallCellsPushConstants);
+      aCommandBuffer.CmdDispatch((PieceCount+63) shr 6,1,1);
+      inc(PieceStart,PieceCount);
+     end;
      ComputeBarrier;
      DispatchPages(0);
     end;
@@ -24214,31 +26474,45 @@ begin
       ColumnsPushConstants.FlattenTable:=0;
      end;
      ColumnsPushConstants.StrokeIndex:=0;
-     ColumnsPushConstants.CountColumns:=BatchStroke^.CountColumns;
      ColumnsPushConstants.FlattenTableMask:=FlattenTableSlots-1;
      ColumnsPushConstants.Unused0:=0;
      aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Columns].Handle);
-     aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
-                                     0,SizeOf(TColumnsPushConstants),@ColumnsPushConstants);
-     aCommandBuffer.CmdDispatch((BatchStroke^.CountColumns+63) shr 6,1,1);
+     // In pieces of at most the work groups a dispatch may have (64 columns each), each from its own start in the
+     // list; the columns are independent of each other
+     PieceStart:=0;
+     while PieceStart<BatchStroke^.CountColumns do begin
+      PieceCount:=Min(TpvInt64(BatchStroke^.CountColumns)-PieceStart,MaximumGroups*64);
+      ColumnsPushConstants.ColumnList:=StagingAddress+TVkDeviceAddress(BatchStroke^.ColumnListOffset)+
+                                       (TVkDeviceAddress(PieceStart)*SizeOf(TColumnListItem));
+      ColumnsPushConstants.CountColumns:=TpvUInt32(PieceCount);
+      aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                      0,SizeOf(TColumnsPushConstants),@ColumnsPushConstants);
+      aCommandBuffer.CmdDispatch((PieceCount+63) shr 6,1,1);
+      inc(PieceStart,PieceCount);
+     end;
     end;
    end;
   end;
   ComputeBarrier;
  end;
 
- // The undo entries
+ // The undo entries (64 to a work group, independent of each other, so the pieces need no barrier between them)
  if fCountUndoItems>0 then begin
-  ListPushConstants.Info:=fInfoBuffer.DeviceAddress;
-  ListPushConstants.List:=StagingAddress+TVkDeviceAddress(fUndoOffset);
-  ListPushConstants.Count:=fCountUndoItems;
-  ListPushConstants.Unused0:=0;
-  ListPushConstants.Unused1:=0;
-  ListPushConstants.Unused2:=0;
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Undo].Handle);
-  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
-                                  0,SizeOf(TListPushConstants),@ListPushConstants);
-  aCommandBuffer.CmdDispatch((fCountUndoItems+63) shr 6,1,1);
+  PieceStart:=0;
+  while PieceStart<fCountUndoItems do begin
+   PieceCount:=Min(TpvInt64(fCountUndoItems-PieceStart),MaximumGroups*64);
+   ListPushConstants.Info:=fInfoBuffer.DeviceAddress;
+   ListPushConstants.List:=StagingAddress+TVkDeviceAddress(fUndoOffset)+(TVkDeviceAddress(PieceStart)*SizeOf(TUndoItem));
+   ListPushConstants.Count:=TpvUInt32(PieceCount);
+   ListPushConstants.Unused0:=0;
+   ListPushConstants.Unused1:=0;
+   ListPushConstants.Unused2:=0;
+   aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TListPushConstants),@ListPushConstants);
+   aCommandBuffer.CmdDispatch((PieceCount+63) shr 6,1,1);
+   inc(PieceStart,PieceCount);
+  end;
   ComputeBarrier;
  end;
 
@@ -24247,18 +26521,24 @@ begin
   fStrokeTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeNormals');
  end;
 
- // The normals of the changed pages and their neighbors
+ // The normals of the changed pages and their neighbors (a work group to a page, each page writing its own normals
+ // only, so the pieces need no barrier between them)
  if fCountNormalsPages>0 then begin
-  ListPushConstants.Info:=fInfoBuffer.DeviceAddress;
-  ListPushConstants.List:=StagingAddress+TVkDeviceAddress(fNormalsListOffset);
-  ListPushConstants.Count:=fCountNormalsPages;
-  ListPushConstants.Unused0:=0;
-  ListPushConstants.Unused1:=0;
-  ListPushConstants.Unused2:=0;
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Normals].Handle);
-  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
-                                  0,SizeOf(TListPushConstants),@ListPushConstants);
-  aCommandBuffer.CmdDispatch(fCountNormalsPages,1,1);
+  PieceStart:=0;
+  while PieceStart<fCountNormalsPages do begin
+   PieceCount:=Min(TpvInt64(fCountNormalsPages-PieceStart),MaximumGroups);
+   ListPushConstants.Info:=fInfoBuffer.DeviceAddress;
+   ListPushConstants.List:=StagingAddress+TVkDeviceAddress(fNormalsListOffset)+(TVkDeviceAddress(PieceStart)*SizeOf(TPageListItem));
+   ListPushConstants.Count:=TpvUInt32(PieceCount);
+   ListPushConstants.Unused0:=0;
+   ListPushConstants.Unused1:=0;
+   ListPushConstants.Unused2:=0;
+   aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TListPushConstants),@ListPushConstants);
+   aCommandBuffer.CmdDispatch(PieceCount,1,1);
+   inc(PieceStart,PieceCount);
+  end;
   ComputeBarrier;
  end;
 
@@ -24273,6 +26553,7 @@ begin
  RecordCells(aCommandBuffer);
 
  RecordReadback(aCommandBuffer);
+ InjectBeforeSubmit;
 end;
 
 // After the update command buffer has completed: the journals of the journaled strokes from their pages before and
@@ -24333,7 +26614,90 @@ begin
   end;
  end;
 
+ // The batch ran: what it staged of blocks, tables and buffers and the copies it recorded are done
+ ConfirmBatchRan;
+
  // The counts of the pool of meshlets the batch copied back; the old pool it copied from goes to the render data
+ // (frames may still draw it until a snapshot of the new one is safe), the rest of the old one is freed (only once a
+ // batch with the copy ran)
+ ReadMeshletStatus;
+ if fMeshletPoolCopyRecorded then begin
+  fMeshletPoolCopyRecorded:=false;
+  if assigned(fOldMeshletPoolBuffer) then begin
+   fPlanet.fVolumeRender.RetireBuffer(fOldMeshletPoolBuffer,fOldMeshletPoolFreeNumber);
+   fOldMeshletPoolBuffer:=nil;
+  end;
+  FreeAndNil(fOldMeshletControlBuffer);
+  FreeAndNil(fOldMeshletLiveBuffer);
+  FreeAndNil(fOldMeshletRetiredBuffer);
+  fOldMeshletCapacity:=0;
+ end;
+
+ // The buffers read back into, mapped once for the check and the take-over (a mapping that fails counts as a mismatch)
+ ReadbackPointer:=nil;
+ JournalPointer:=nil;
+ try
+  if (fCountReadbackKeys>0) and assigned(fReadbackBuffer) then begin
+   ReadbackPointer:=fReadbackBuffer.Memory.MapMemory;
+   if assigned(ReadbackPointer) then begin
+    fReadbackBuffer.Invalidate(ReadbackPointer,0,TVkDeviceSize(fCountReadbackKeys)*SizeOf(TpvScene3DPlanetVolumeData.TPage));
+   end;
+  end;
+  if (fCountJournalPages>0) and assigned(fJournalBuffer) then begin
+   JournalPointer:=fJournalBuffer.Memory.MapMemory;
+   if assigned(JournalPointer) then begin
+    fJournalBuffer.Invalidate(JournalPointer,0,TVkDeviceSize(fCountJournalPages)*SizeOf(TpvScene3DPlanetVolumeData.TPage));
+   end;
+  end;
+
+  // What the batch read back checked before anything of it is taken over or published: where it is incomplete or not
+  // as expected, the batch is given up and both sides brought back to the state before it (see AbortBatch)
+  if not ValidateBatch(ReadbackPointer,JournalPointer) then begin
+   pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.FinishBatch','Volume batch read back incomplete or not as expected; given up, the state before it restored');
+   AbortBatch(TVolumeBatchExecution.Ran);
+   exit;
+  end;
+
+  // Taken over as a whole or not at all (where it raises, nothing of it stays, and the caller gives the batch up)
+  TakeOverBatch(ReadbackPointer,JournalPointer);
+
+ finally
+  if assigned(JournalPointer) then begin
+   fJournalBuffer.Memory.UnmapMemory;
+  end;
+  if assigned(ReadbackPointer) then begin
+   fReadbackBuffer.Memory.UnmapMemory;
+  end;
+ end;
+
+ // Published only now: the snapshot of the batch ready, or dropped where the batch ran out of meshlets (its blocks then
+ // kept their previous meshes and are meshed again with a larger pool; a block whose cell table overflowed keeps its
+ // previous mesh for good, which meshing it again would not change)
+ if fSnapshotSlot>=0 then begin
+  if (fLastBatchOverflow and MeshletOverflowPool)<>0 then begin
+   fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
+  end else begin
+   fPlanet.fVolumeRender.SetSnapshotReady(fSnapshotSlot);
+  end;
+  fSnapshotSlot:=-1;
+ end;
+ fCountBatchStrokes:=0;
+ fCountUndoItems:=0;
+ fCountTouchedKeys:=0;
+ fCountJournalPages:=0;
+ fBatchPrepared:=false;
+ // The journal this batch took back (ValidateBatch found every sample as it was to become in what was read back, before
+ // it was taken over), and the operations of the batch done
+ if fUndoJournalPending then begin
+  fUndoJournalPending:=false;
+  fUndoOutcome:=TpvScene3DPlanetVolumeOperationState.Done;
+  fData.ForgetJournal(fUndoJournalID);
+  fUndoSamples:=nil;
+  fCountUndoSamples:=0;
+ end;
+ CompleteBatchOperations(TpvScene3DPlanetVolumeOperationState.Done);
+
+(*// The counts of the pool of meshlets the batch copied back; the old pool it copied from goes to the render data
  // (frames may still draw it until a snapshot of the new one is safe), the rest of the old one is freed
  ReadMeshletStatus;
  if assigned(fOldMeshletPoolBuffer) then begin
@@ -24344,6 +26708,16 @@ begin
  FreeAndNil(fOldMeshletLiveBuffer);
  FreeAndNil(fOldMeshletRetiredBuffer);
  fOldMeshletCapacity:=0;
+
+ // What the batch read back checked before anything of it is taken over or published: where it is incomplete or not as
+ // expected, the batch is given up and both sides brought back to the state before it (see AbortBatch)
+ if not ValidateBatch then begin
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.FinishBatch','Volume batch read back incomplete or not as expected; given up, the state before it restored');
+  AbortBatch(true);
+  FinishReadback;
+  FreeAndNil(fOldSnapshotBuffer);
+  exit;
+ end;
 
  // The snapshot of the batch ready to be published, or dropped where the batch ran out of meshlets (its blocks then
  // kept their previous meshes and are meshed again with a larger pool; a block whose cell table overflowed keeps its
@@ -24388,7 +26762,8 @@ begin
       end;
      end;
      if ReadbackIndex<0 then begin
-      continue;
+      // ValidateBatch found every page of the batch read back before; a missing one here is a broken invariant
+      raise EpvScene3DPlanet.Create('Planet volume page of a journaled stroke not read back');
      end;
      Before:=Pointer(TpvPtrUInt(TpvPtrUInt(JournalPointer)+
                                 (TpvPtrUInt(JournalPage+PageIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
@@ -24421,6 +26796,131 @@ begin
  fCountUndoItems:=0;
  fCountTouchedKeys:=0;
  fCountJournalPages:=0;
+ // The journal this batch took back (ValidateBatch found every sample as it was to become in what was read back, before
+ // it was taken over), and the operations of the batch done
+ if fUndoJournalPending and (fUndoBatch=fBatchNumber) then begin
+  fUndoJournalPending:=false;
+  fUndoOutcome:=TpvScene3DPlanetVolumeOperationState.Done;
+  fData.ForgetJournal(fUndoJournalID);
+  fUndoSamples:=nil;
+  fCountUndoSamples:=0;
+ end;
+ CompleteBatchOperations(TpvScene3DPlanetVolumeOperationState.Done);*)
+end;
+
+// Takes what the batch read back over, as a whole or not at all, within a transaction of the CPU side: the journal
+// entries of its journaled strokes (from the pages before and after), the pages read back (each as it was noted, so
+// that a rollback puts it back), the room for giving up pages afterwards made; where anything raises (or the self test
+// injects a failure), the transaction is rolled back and the exception goes on, with nothing taken over. Afterwards,
+// without anything that could fail for want of memory, the pages that say nothing a uniform entry would not are given
+// up (and their snapshots of the press forgotten).
+procedure TpvScene3DPlanet.TVolumeUpdate.TakeOverBatch(const aReadbackPointer,aJournalPointer:Pointer);
+var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
+    BatchStroke:PBatchStroke;
+    Before,After,Page:TpvScene3DPlanetVolumeData.PPage;
+    SampleIndex:TpvInt32;
+    BeforeSample,AfterSample:TpvScene3DPlanetVolumeData.TSample;
+    PageX,PageY,PageZ:TpvInt32;
+    Slot:TpvUInt32;
+    Injected:Boolean;
+begin
+ Injected:=fCountBatchOperations>0;
+ fData.BeginTransaction;
+ try
+
+  // The journals of the journaled strokes
+  if (fCountJournalPages>0) and assigned(aJournalPointer) and assigned(aReadbackPointer) then begin
+   JournalPage:=0;
+   for Index:=0 to fCountBatchStrokes-1 do begin
+    BatchStroke:=@fBatchStrokes[Index];
+    if (BatchStroke^.JournalID=0) or (BatchStroke^.CountPages=0) then begin
+     continue;
+    end;
+    for PageIndex:=0 to BatchStroke^.CountPages-1 do begin
+     // The page after the batch, by its key among the sorted keys read back
+     ReadbackIndex:=-1;
+     Lower:=0;
+     Upper:=fCountReadbackKeys-1;
+     while Lower<=Upper do begin
+      Middle:=(Lower+Upper) shr 1;
+      if fReadbackKeys[Middle]<BatchStroke^.Keys[PageIndex] then begin
+       Lower:=Middle+1;
+      end else if fReadbackKeys[Middle]>BatchStroke^.Keys[PageIndex] then begin
+       Upper:=Middle-1;
+      end else begin
+       ReadbackIndex:=Middle;
+       break;
+      end;
+     end;
+     if ReadbackIndex<0 then begin
+      // ValidateBatch found every page of the batch read back before; a missing one here is a broken invariant
+      raise EpvScene3DPlanet.Create('Planet volume page of a journaled stroke not read back');
+     end;
+     Before:=Pointer(TpvPtrUInt(TpvPtrUInt(aJournalPointer)+
+                                (TpvPtrUInt(JournalPage+PageIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+     After:=Pointer(TpvPtrUInt(TpvPtrUInt(aReadbackPointer)+
+                               (TpvPtrUInt(ReadbackIndex)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+     for SampleIndex:=0 to TpvScene3DPlanetVolumeData.PageSamples-1 do begin
+      if (Before^.Carve[SampleIndex]<>After^.Carve[SampleIndex]) or
+         (Before^.Fill[SampleIndex]<>After^.Fill[SampleIndex]) or
+         (Before^.Delta[SampleIndex]<>After^.Delta[SampleIndex]) then begin
+       BeforeSample.Carve:=Before^.Carve[SampleIndex];
+       BeforeSample.Fill:=Before^.Fill[SampleIndex];
+       BeforeSample.Delta:=Before^.Delta[SampleIndex];
+       AfterSample.Carve:=After^.Carve[SampleIndex];
+       AfterSample.Fill:=After^.Fill[SampleIndex];
+       AfterSample.Delta:=After^.Delta[SampleIndex];
+       fData.AddJournalEntry(BatchStroke^.JournalID,BatchStroke^.Keys[PageIndex],SampleIndex,BeforeSample,AfterSample);
+       // A failure the self test injects after the first entry
+       if Injected and (fFaultInjection=TVolumeFaultInjection.AfterFirstJournalEntry) then begin
+        fFaultInjection:=TVolumeFaultInjection.None;
+        raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected after the first journal entry taken over');
+       end;
+      end;
+     end;
+    end;
+    inc(JournalPage,BatchStroke^.CountPages);
+   end;
+  end;
+
+  // The pages read back (ValidateBatch found each stored on this side)
+  for Index:=0 to fCountReadbackKeys-1 do begin
+   fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
+   Page:=Pointer(TpvPtrUInt(TpvPtrUInt(aReadbackPointer)+(TpvPtrUInt(Index)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+   if not fData.ReplacePageData(PageX,PageY,PageZ,Page^) then begin
+    raise EpvScene3DPlanet.Create('Planet volume page read back not stored');
+   end;
+   // A failure the self test injects after the first page
+   if Injected and (fFaultInjection=TVolumeFaultInjection.AfterFirstPage) then begin
+    fFaultInjection:=TVolumeFaultInjection.None;
+    raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected after the first page taken over');
+   end;
+  end;
+
+  // The room for giving pages up afterwards, and for forgetting their snapshots
+  fData.ReserveCompaction(fCountReadbackKeys);
+  if length(fPendingSnapshotClears)<(fCountPendingSnapshotClears+fCountReadbackKeys) then begin
+   SetLength(fPendingSnapshotClears,((fCountPendingSnapshotClears+fCountReadbackKeys)*2)+16);
+  end;
+
+  fData.CommitTransaction;
+ except
+  fData.RollbackTransaction;
+  raise;
+ end;
+
+ // The pages that say nothing a uniform entry would not, given up; a page given up loses its snapshot of the press, as
+ // its slot is handed out again later
+ for Index:=0 to fCountReadbackKeys-1 do begin
+  fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
+  Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-TpvScene3DPlanetVolumeData.EntryFirstPage;
+  if fData.CompactPage(PageX,PageY,PageZ) and (TpvSizeInt(Slot)<length(fSnapshotIndices)) and (fSnapshotIndices[Slot]>=0) then begin
+   fSnapshotIndices[Slot]:=-1;
+   fPendingSnapshotClears[fCountPendingSnapshotClears]:=Slot;
+   inc(fCountPendingSnapshotClears);
+  end;
+ end;
+ fCountReadbackKeys:=0;
 end;
 
 // Whether Prepare left anything to record
@@ -50018,12 +52518,13 @@ begin
  fVolumeMeshCommandPoolInFrame:=false;
  fVolumeGPUTimingEnabled:=false;
  fVolumeStrokes:=nil;
- fVolumeOperationLock:=TPasMPCriticalSection.Create;
+{fVolumeOperationLock:=TPasMPCriticalSection.Create;
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fVolumeOperations[InFlightFrameIndex]:=nil;
   fCountVolumeOperations[InFlightFrameIndex]:=0;
  end;
- fVolumeProcessOperations:=nil;
+ fVolumeProcessOperations:=nil;}
+ fVolumeQueue:=TpvScene3DPlanetVolumeOperationQueue.Create(MaxInFlightFrames);
 
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fMaskMapModificationItems[InFlightFrameIndex]:=nil;
@@ -51322,7 +53823,11 @@ begin
  fPendingVolumeHeights:=nil;
  FreeAndNil(fVolume);
  FreeAndNil(fVolumeLock);
- FreeAndNil(fVolumeOperationLock);
+//FreeAndNil(fVolumeOperationLock);
+ FreeAndNil(fVolumeQueue);
+ FreeAndNil(fVolumeBatchGesture.FlattenTable);
+ FreeAndNil(fVolumeBatchGesture.SmoothTable);
+ fVolumeBatchGestureTaken:=false;
 
  FreeAndNil(fMaskMapLock);
 
@@ -52249,6 +54754,23 @@ begin
  end;
 end;
 
+// Begins an update only where none is open (so that the matching EndUpdate submits and waits for exactly what is
+// recorded after it, and AbortUpdate discards it); false, with nothing begun, within an open one
+function TpvScene3DPlanet.BeginOutermostUpdate:Boolean;
+begin
+ TPasMPMultipleReaderSingleWriterSpinLock.AcquireWrite(fCommandBufferLock);
+ try
+  result:=fCommandBufferLevel=0;
+  if result then begin
+   fVulkanUpdateCommandBuffer.Reset(TVkCommandBufferResetFlags(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
+   fVulkanUpdateCommandBuffer.BeginRecording;
+   inc(fCommandBufferLevel);
+  end;
+ finally
+  TPasMPMultipleReaderSingleWriterSpinLock.ReleaseWrite(fCommandBufferLock);
+ end;
+end;
+
 procedure TpvScene3DPlanet.SubmitOnUpdateQueue(const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aWaitOnHost:Boolean);
 var SubmitInfo:TVkSubmitInfo;
     TimelineSubmitInfo:TVkTimelineSemaphoreSubmitInfo;
@@ -52391,6 +54913,27 @@ begin
    dec(fCommandBufferLevel);
    if fCommandBufferLevel=0 then begin
     SubmitUpdateCommandBuffer;
+   end;
+  end;
+ finally
+  TPasMPMultipleReaderSingleWriterSpinLock.ReleaseWrite(fCommandBufferLock);
+ end;
+end;
+
+// Ends a BeginUpdate without submitting what was recorded since, where it is the outermost one: the command buffer is
+// ended and reset, so that nothing of a recording that failed halfway runs. True where it was discarded; false within
+// an outer BeginUpdate, whose recording goes on (and holds what was recorded).
+function TpvScene3DPlanet.AbortUpdate:Boolean;
+begin
+ result:=false;
+ TPasMPMultipleReaderSingleWriterSpinLock.AcquireWrite(fCommandBufferLock);
+ try
+  if fCommandBufferLevel>0 then begin
+   dec(fCommandBufferLevel);
+   if fCommandBufferLevel=0 then begin
+    fVulkanUpdateCommandBuffer.EndRecording;
+    fVulkanUpdateCommandBuffer.Reset(TVkCommandBufferResetFlags(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
+    result:=true;
    end;
   end;
  finally
@@ -54995,6 +57538,7 @@ begin
  end;
 end;
 
+{
 // Appends an empty operation to the queue of the in-flight frame, called with the operation lock held
 function TpvScene3DPlanet.AddVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TVolumeOperationKind):PVolumeOperation;
 var Index:TpvSizeInt;
@@ -55010,9 +57554,11 @@ begin
  fCountVolumeOperations[aInFlightFrameIndex]:=Index+1;
 end;
 
-// Queues a stroke on the volume for the in-flight frame, creating the volume on its first use
+// Queues a stroke on the volume for the in-flight frame, creating the volume on its first use; a stroke with a journal
+// of a kind that takes none is refused here as the CPU refuses it (TpvScene3DPlanetVolumeStrokes.CheckJournal)
 procedure TpvScene3DPlanet.EnqueueVolumeStroke(const aInFlightFrameIndex:TpvSizeInt;const aStroke:TpvScene3DPlanetVolumeStroke);
 begin
+ TpvScene3DPlanetVolumeStrokes.CheckJournal(aStroke);
  GetVolume;
  fVolumeOperationLock.Acquire;
  try
@@ -55047,6 +57593,371 @@ begin
   AddVolumeOperation(aInFlightFrameIndex,TVolumeOperationKind.ForgetFlatten);
  finally
   fVolumeOperationLock.Release;
+ end;
+end;
+}
+
+// Queues an operation on the volume for the in-flight frame; the number its result is told under
+function TpvScene3DPlanet.EnqueueVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TpvScene3DPlanetVolumeOperationKind;
+                                                 const aStroke:TpvScene3DPlanetVolumeStroke;const aJournalID:TpvUInt64):TpvUInt64;
+var Operation:TpvScene3DPlanetVolumeOperation;
+begin
+ FillChar(Operation,SizeOf(TpvScene3DPlanetVolumeOperation),#0);
+ Operation.Kind:=aKind;
+ Operation.Stroke:=aStroke;
+ Operation.JournalID:=aJournalID;
+ result:=fVolumeQueue.Enqueue(aInFlightFrameIndex,Operation);
+end;
+
+// Queues a stroke on the volume for the in-flight frame, creating the volume on its first use; a stroke with a journal
+// of a kind that takes none is refused here as the CPU refuses it (TpvScene3DPlanetVolumeStrokes.CheckJournal)
+function TpvScene3DPlanet.EnqueueVolumeStroke(const aInFlightFrameIndex:TpvSizeInt;const aStroke:TpvScene3DPlanetVolumeStroke):TpvUInt64;
+begin
+ TpvScene3DPlanetVolumeStrokes.CheckJournal(aStroke);
+ GetVolume;
+ result:=EnqueueVolumeOperation(aInFlightFrameIndex,TpvScene3DPlanetVolumeOperationKind.Stroke,aStroke,aStroke.JournalID);
+end;
+
+// Queues the undo of the strokes of a journal for the in-flight frame; zero, with nothing queued, for a planet without
+// volume, which has no journal
+function TpvScene3DPlanet.EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64):TpvUInt64;
+var Stroke:TpvScene3DPlanetVolumeStroke;
+begin
+ if not assigned(fVolume) then begin
+  result:=0;
+  exit;
+ end;
+ FillChar(Stroke,SizeOf(TpvScene3DPlanetVolumeStroke),#0);
+ result:=EnqueueVolumeOperation(aInFlightFrameIndex,TpvScene3DPlanetVolumeOperationKind.Undo,Stroke,aJournalID);
+end;
+
+// Queues forgetting the floor levels of the columns of the last flatten stroke for the in-flight frame; zero, with
+// nothing queued, for a planet without volume
+function TpvScene3DPlanet.EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt):TpvUInt64;
+var Stroke:TpvScene3DPlanetVolumeStroke;
+begin
+ if not assigned(fVolume) then begin
+  result:=0;
+  exit;
+ end;
+ FillChar(Stroke,SizeOf(TpvScene3DPlanetVolumeStroke),#0);
+ result:=EnqueueVolumeOperation(aInFlightFrameIndex,TpvScene3DPlanetVolumeOperationKind.ForgetFlatten,Stroke,0);
+end;
+
+// What became of the queued volume operations since the last call
+function TpvScene3DPlanet.TakeVolumeOperationResults(out aResults:TpvScene3DPlanetVolumeOperationResults):TpvSizeInt;
+begin
+ result:=fVolumeQueue.TakeResults(aResults);
+end;
+
+// The number of volume operations waiting for pages
+function TpvScene3DPlanet.CountDeferredVolumeOperations:TpvSizeInt;
+begin
+ result:=fVolumeQueue.CountDeferred;
+end;
+
+// Refuses the volume operation waiting for pages at the front for good, without changing anything; the number refused
+function TpvScene3DPlanet.RejectWaitingVolumeOperation:TpvSizeInt;
+begin
+ result:=fVolumeQueue.RejectHead;
+end;
+
+// A failure injected into the next batch of the volume, for the self test (nothing where the GPU side is not made yet)
+procedure TpvScene3DPlanet.SetVolumeFaultInjection(const aFaultInjection:TVolumeFaultInjection);
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.FaultInjection:=aFaultInjection;
+   fVolumeFaultInjection:=TVolumeFaultInjection.None;
+  end else begin
+   fVolumeFaultInjection:=aFaultInjection;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// A first failure and a second one into the batch after it (for the self test; only with a GPU side)
+procedure TpvScene3DPlanet.SetVolumeFaultInjections(const aFirst,aSecond:TVolumeFaultInjection);
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.FaultInjection:=aFirst;
+   fVolumeUpdate.FaultInjectionNext:=aSecond;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The snapshot buffer of the press grows with the next smoothing (for the self test)
+procedure TpvScene3DPlanet.ForceVolumeSnapshotGrowth;
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.fForceSnapshotGrowth:=true;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// How many occasions a failure lets pass before it is injected (for the self test; BlockTableCreation)
+procedure TpvScene3DPlanet.SetVolumeFaultInjectionSkip(const aSkip:TpvSizeInt);
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.fFaultInjectionSkip:=aSkip;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// A capacity of the pool of meshlets asked for once a batch of the meshing is given up before it was submitted (for
+// the self test: a size change between a first pool that never ran and the next batch)
+procedure TpvScene3DPlanet.RequestVolumeMeshletCapacityAfterGivenUp(const aCapacity:TpvUInt32);
+begin
+ fVolumeLock.Acquire;
+ try
+  fVolumeMeshletCapacityAfterGivenUp:=aCapacity;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The batches of the meshing given up so far (for the self test)
+function TpvScene3DPlanet.CountVolumeMeshBatchesGivenUp:TpvInt64;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=fVolumeMeshBatchesGivenUp;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The number of the render data of the volume published last (for the self test)
+function TpvScene3DPlanet.VolumePublishedNumber:TpvUInt64;
+begin
+ if assigned(fVolumeRender) then begin
+  result:=fVolumeRender.PublishedNumberLocked;
+ end else begin
+  result:=0;
+ end;
+end;
+
+// How often the snapshot buffer of the press grew so far (for the self test)
+function TpvScene3DPlanet.CountVolumeSnapshotGrowths:TpvInt64;
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   result:=fVolumeUpdate.fCountSnapshotGrowths;
+  end else begin
+   result:=0;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// A lower limit of work groups per dispatch of the volume than the device has, zero for the device limit, for the self
+// test; kept for a GPU side made later as well
+procedure TpvScene3DPlanet.SetVolumeDispatchGroupLimit(const aLimit:TpvInt64);
+begin
+ fVolumeLock.Acquire;
+ try
+  fVolumeDispatchGroupLimit:=aLimit;
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.DispatchGroupLimit:=aLimit;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The batches of the volume given up so far by the GPU sides of the planet (for the self test)
+function TpvScene3DPlanet.CountVolumeGivenUpBatches:TpvInt64;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=fVolumeGivenUpBatches;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// Whether a smoothing has to begin a new press on the GPU side (for the self test)
+function TpvScene3DPlanet.VolumeSmoothPressEnded:Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate) and fVolumeUpdate.SmoothPressEnded;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The address tables of the blocks grow with the next batch (for the self test)
+procedure TpvScene3DPlanet.ForceVolumeAddressGrowth;
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.fForceAddressGrowth:=true;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// A new copy of the snapshots of the press with the next smoothing that goes on with a press, with aWhileRestoring
+// only one while they are still to be put back (for the self test)
+procedure TpvScene3DPlanet.ForceVolumeSnapshotCopyGrowth(const aWhileRestoring:Boolean);
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.fForceSnapshotCopyGrowth:=true;
+   fVolumeUpdate.fForceSnapshotCopyGrowthWhileRestoring:=aWhileRestoring;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The volume replaced by aStream as loading a world replaces it (for the self test): the operations queued so far
+// refused, the gestures ended, the volume loaded (saved data of another grid waits for its conversion)
+procedure TpvScene3DPlanet.ReplaceVolume(const aStream:TStream);
+begin
+ GetVolume;
+ fVolumeLock.Acquire;
+ try
+  EndVolumeGeneration;
+  FreeAndNil(fPendingVolumeData);
+  aStream.Seek(0,soBeginning);
+  if fVolume.StreamNeedsConversion(aStream) then begin
+   fVolume.Clear;
+   fPendingVolumeData:=TMemoryStream.Create;
+   fPendingVolumeData.CopyFrom(aStream,aStream.Size);
+  end else begin
+   fVolume.LoadFromStream(aStream);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// How often the GPU side of the volume was made anew after a batch whose execution is not known (for the self test)
+function TpvScene3DPlanet.CountVolumeRebuilds:TpvInt64;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=fVolumeRebuilds;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The operations and gestures of the volume end as at a new world (for the self test, see EndVolumeGeneration)
+procedure TpvScene3DPlanet.EndVolumeGestures;
+begin
+ fVolumeLock.Acquire;
+ try
+  EndVolumeGeneration;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// What the GPU side of the volume has to know about blocks, tables and buffers checked (for the self test, see
+// TVolumeUpdate.CheckStructure)
+function TpvScene3DPlanet.CheckVolumeStructure(out aMessage:string):Boolean;
+begin
+ aMessage:='';
+ result:=true;
+ if not assigned(fVulkanDevice) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   WaitVolumeMeshBatch;
+   result:=fVolumeUpdate.CheckStructure(aMessage);
+  end else begin
+   aMessage:='no GPU side';
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The shader modules of the volume as loaded against those built into the binary (for the self test)
+class function TpvScene3DPlanet.CheckVolumeShaderModules(out aMessage:string):Boolean;
+var BuiltIn:TpvVirtualFileSystem;
+    Names:array of TpvUTF8String;
+    Index:TpvSizeInt;
+    StrokePipeline:TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline;
+    LoadedHash,BuiltInHash:TpvUInt64;
+    Differing:string;
+
+ // The hash of a module of a shader file system
+ function HashOf(const aFileSystem:TpvVirtualFileSystem;const aName:TpvUTF8String):TpvUInt64;
+ var Stream:TStream;
+ begin
+  Stream:=aFileSystem.GetFile(aName);
+  try
+   result:=TpvHashXXHash64.ProcessStream(Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+ end;
+
+ procedure AddName(const aName:TpvUTF8String);
+ begin
+  SetLength(Names,length(Names)+1);
+  Names[length(Names)-1]:=aName;
+ end;
+
+begin
+ aMessage:='';
+ Differing:='';
+ Names:=nil;
+ for StrokePipeline:=Low(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) to High(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) do begin
+  AddName(VolumeStrokeShaderNames[StrokePipeline]);
+ end;
+ AddName('planet_volume_init_comp.spv');
+ AddName(VolumeSquareShaderName);
+ AddName(VolumeReleaseShaderName);
+ AddName(VolumeBorderShaderName);
+ AddName(VolumeCutListsShaderName);
+ for Index:=0 to TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1 do begin
+  AddName(VolumeCellShaderNames[Index]);
+ end;
+ BuiltIn:=pvCreateBuiltInScene3DShaderVirtualFileSystem;
+ try
+  for Index:=0 to length(Names)-1 do begin
+   LoadedHash:=HashOf(pvScene3DShaderVirtualFileSystem,Names[Index]);
+   BuiltInHash:=HashOf(BuiltIn,Names[Index]);
+   aMessage:=aMessage+' '+Names[Index]+'='+IntToHex(LoadedHash,16);
+   if LoadedHash<>BuiltInHash then begin
+    aMessage:=aMessage+'(built in '+IntToHex(BuiltInHash,16)+')';
+    Differing:=Differing+' '+Names[Index];
+   end;
+  end;
+ finally
+  FreeAndNil(BuiltIn);
+ end;
+ // Where the package was read from
+ aMessage:=' package '+pvScene3DShaderPackageSource+';'+aMessage;
+ result:=length(Differing)=0;
+ if not result then begin
+  aMessage:='differing from the built-in package:'+Differing+';'+aMessage;
  end;
 end;
 
@@ -55164,7 +58075,7 @@ var HostBuffer:TpvVulkanBuffer;
 begin
  aCellBlocks:=nil;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) or
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or (length(aBlockKeys)=0) or
     (length(aBlockKeys)>TVolumeUpdate.MaximumCellChunkBlocks) then begin
   exit;
  end;
@@ -55197,16 +58108,25 @@ begin
    end;
    fVolumeUpdate.PrepareBatch;
    fVolumeUpdate.KeepCellSolutions:=true;
-   BeginUpdate;
    try
-    fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
-    fVolumeUpdate.DownloadCellBlocks(fVulkanUpdateCommandBuffer,HostBuffer,length(aBlockKeys));
+    BeginUpdate;
+    try
+     fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+     fVolumeUpdate.DownloadCellBlocks(fVulkanUpdateCommandBuffer,HostBuffer,length(aBlockKeys));
+    finally
+     EndUpdate;
+     fVolumeUpdate.KeepCellSolutions:=false;
+    end;
+    fVolumeUpdate.FinishBatch;
+    fVolumeUpdate.BeginBatch;
    finally
-    EndUpdate;
-    fVolumeUpdate.KeepCellSolutions:=false;
+    // The batch gave the blocks new meshlets without a snapshot, so the published render data still reads their old
+    // ones: meshed once more in the frames, which publishes them (see ProcessVolumeMeshing); also where finishing the
+    // batch raised
+    for Index:=0 to length(aBlockKeys)-1 do begin
+     fVolumeUpdate.AddPendingMeshBlock(aBlockKeys[Index]);
+    end;
    end;
-   fVolumeUpdate.FinishBatch;
-   fVolumeUpdate.BeginBatch;
    SetLength(aCellBlocks,Size div SizeOf(TpvUInt32));
    MappedPointer:=HostBuffer.Memory.MapMemory;
    if assigned(MappedPointer) then begin
@@ -55234,7 +58154,7 @@ begin
  aPrepareTime:=0.0;
  aWaitTime:=0.0;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) then begin
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or (length(aBlockKeys)=0) then begin
   exit;
  end;
  fVolumeLock.Acquire;
@@ -55246,17 +58166,26 @@ begin
    fVolumeUpdate.AddMeshBlock(aBlockKeys[Index]);
   end;
   fVolumeUpdate.PrepareBatch;
-  BeginUpdate;
   try
-   fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+   BeginUpdate;
+   try
+    fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+   finally
+    RecordedTime:=pvApplication.HighResolutionTimer.GetTime;
+    EndUpdate;
+   end;
+   aWaitTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-RecordedTime);
+   aPrepareTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(RecordedTime-StartTime);
+   fVolumeUpdate.FinishBatch;
+   fVolumeUpdate.BeginBatch;
   finally
-   RecordedTime:=pvApplication.HighResolutionTimer.GetTime;
-   EndUpdate;
+   // The batch gave the blocks new meshlets without a snapshot, so the published render data still reads their old
+   // ones: meshed once more in the frames, which publishes them (see ProcessVolumeMeshing); also where finishing the
+   // batch raised
+   for Index:=0 to length(aBlockKeys)-1 do begin
+    fVolumeUpdate.AddPendingMeshBlock(aBlockKeys[Index]);
+   end;
   end;
-  aWaitTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-RecordedTime);
-  aPrepareTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(RecordedTime-StartTime);
-  fVolumeUpdate.FinishBatch;
-  fVolumeUpdate.BeginBatch;
   result:=true;
  finally
   fVolumeLock.Release;
@@ -55276,7 +58205,7 @@ begin
  aPool:=nil;
  aControl:=nil;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (fVolumeUpdate.MeshletCapacity=0) then begin
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or (fVolumeUpdate.MeshletCapacity=0) then begin
   exit;
  end;
  fVolumeLock.Acquire;
@@ -55687,7 +58616,7 @@ begin
  aUpdateTables:=nil;
  aMirrorTables:=nil;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (not assigned(fVolumeRender)) then begin
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or (not assigned(fVolumeRender)) then begin
   exit;
  end;
  fVolumeLock.Acquire;
@@ -55856,7 +58785,7 @@ begin
  aLive:=nil;
  aRetired:=nil;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (fVolumeUpdate.MeshletCapacity=0) then begin
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or (fVolumeUpdate.MeshletCapacity=0) then begin
   exit;
  end;
  fVolumeLock.Acquire;
@@ -56093,7 +59022,7 @@ begin
  aTileCutCounts:=nil;
  aSquaresPerTile:=0;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) then begin
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild then begin
   exit;
  end;
  fVolumeLock.Acquire;
@@ -56173,7 +59102,8 @@ begin
 end;
 
 // Finishes the batch of the meshing submitted last, waiting for it where it is not done yet (it was submitted a frame
-// before, so that it nearly always is); bounded, so that a lost device cannot hang the update for ever
+// before, so that it nearly always is); the waits for its fence are bounded to ten seconds, after which the device is
+// waited for until it is idle, without bound (where that fails, as when the device was lost, the failure goes on)
 procedure TpvScene3DPlanet.WaitVolumeMeshBatch;
 const WaitSteps=100;
       WaitStepNanoseconds=100000000;
@@ -56191,7 +59121,14 @@ begin
   end;
  end;
  if not Signalled then begin
-  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing did not finish within ten seconds');
+//pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing did not finish within ten seconds');
+  // Not taken as done before it is: the device waited for until it is idle, with every queue locked (the ten seconds
+  // bound only the waits for the fence above; this wait has no bound and blocks as long as the device works; where it
+  // fails, as when the device was lost, that failure goes on to the handling of the device, with the batch still in
+  // flight)
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing did not finish within ten seconds; waiting until the device is idle');
+//fVulkanDevice.WaitIdle;
+  fVulkanDevice.ThreadSafeWaitIdle;
  end;
  fVolumeMeshFence.Reset;
  fVolumeMeshInFlight:=false;
@@ -56209,10 +59146,11 @@ end;
 // render data, which the first frame after it publishes; one that would and finds no snapshot slot free waits for the
 // next frame.
 procedure TpvScene3DPlanet.ProcessVolumeMeshing;
-var CountPending:TpvSizeInt;
-    Complete:Boolean;
+var CountPending,CountPutBack:TpvSizeInt;
+    Complete,Submitted:Boolean;
 begin
- if (not assigned(fVolumeUpdate)) or (fVolumeUpdate.CountPendingMeshBlocks=0) then begin
+ // (nothing with a GPU side whose state is not known, see ProcessVolumeModifications)
+ if (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or (fVolumeUpdate.CountPendingMeshBlocks=0) then begin
   exit;
  end;
  WaitVolumeMeshBatch;
@@ -56222,61 +59160,127 @@ begin
  if Complete and not fVolumeRender.SnapshotSlotAvailable then begin
   exit;
  end;
- if fVolumeUpdate.TakePendingMeshBlocks(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks)=0 then begin
+{if fVolumeUpdate.TakePendingMeshBlocks(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks)=0 then begin
   exit;
- end;
+ end;}
  fVolumeUpdate.MeshChunkBlocks:=TVolumeUpdate.MeshBlocksPerChunk;
+ Submitted:=false;
  try
-  fVolumeUpdate.PrepareBatch;
-  if not fVolumeUpdate.HasWork then begin
-   fVolumeUpdate.BeginBatch;
-   exit;
-  end;
-  if Complete then begin
-   fVolumeUpdate.TakeSnapshot;
-  end;
-  // The command pool of the queue the batch goes to (made anew where the way of the meshing changed)
-  if assigned(fVolumeMeshCommandBuffer) and (fVolumeMeshCommandPoolInFrame<>fVolumeMeshingInFrame) then begin
-   FreeAndNil(fVolumeMeshCommandBuffer);
-   FreeAndNil(fVolumeMeshCommandPool);
-  end;
-  if not assigned(fVolumeMeshCommandBuffer) then begin
+  try
+   // The blocks taken within the guarded part, so that a failure there (a block table that cannot be made) is given
+   // up as the rest (TakePendingMeshBlocks leaves all of them pending then)
+   if fVolumeUpdate.TakePendingMeshBlocks(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks)=0 then begin
+    exit;
+   end;
+   fVolumeUpdate.PrepareBatch;
+   if not fVolumeUpdate.HasWork then begin
+    fVolumeUpdate.FinishEmptyBatch;
+    fVolumeUpdate.BeginBatch;
+    exit;
+   end;
+   if Complete then begin
+    fVolumeUpdate.TakeSnapshot;
+   end;
+   // The command pool of the queue the batch goes to (made anew where the way of the meshing changed)
+   if assigned(fVolumeMeshCommandBuffer) and (fVolumeMeshCommandPoolInFrame<>fVolumeMeshingInFrame) then begin
+    FreeAndNil(fVolumeMeshCommandBuffer);
+    FreeAndNil(fVolumeMeshCommandPool);
+   end;
+   if not assigned(fVolumeMeshCommandBuffer) then begin
+    if fVolumeMeshingInFrame then begin
+     fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                                         fVulkanDevice.UniversalQueueFamilyIndex,
+                                                         TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+    end else begin
+     fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                                         fVulkanDevice.UpdateQueueFamilyIndex,
+                                                         TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+    end;
+    fVolumeMeshCommandPoolInFrame:=fVolumeMeshingInFrame;
+    fVolumeMeshCommandBuffer:=TpvVulkanCommandBuffer.Create(fVolumeMeshCommandPool);
+   end;
+   if not assigned(fVolumeMeshFence) then begin
+    fVolumeMeshFence:=TpvVulkanFence.Create(fVulkanDevice);
+    fVulkanDevice.DebugUtils.SetObjectName(fVolumeMeshFence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.fVolumeMeshFence');
+   end;
+   fVolumeMeshCommandBuffer.Reset(TVkCommandBufferResetFlags(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
+   fVolumeMeshCommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+   fVolumeUpdate.RecordBatch(fVolumeMeshCommandBuffer);
+   fVolumeMeshCommandBuffer.EndRecording;
+   // A failure the self test injects here, once the batch is recorded and before it is submitted
+   if fVolumeUpdate.FaultInjection=TVolumeFaultInjection.MeshBatchBeforeSubmit then begin
+    fVolumeUpdate.FaultInjection:=TVolumeFaultInjection.None;
+    raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected before a batch of the meshing is submitted');
+   end;
+   Submitted:=true;
    if fVolumeMeshingInFrame then begin
-    fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
-                                                        fVulkanDevice.UniversalQueueFamilyIndex,
-                                                        TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+    fVolumeMeshCommandBuffer.Execute(fVulkanDevice.UniversalQueue,
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                     nil,
+                                     nil,
+                                     fVolumeMeshFence,
+                                     false);
    end else begin
-    fVolumeMeshCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
-                                                        fVulkanDevice.UpdateQueueFamilyIndex,
-                                                        TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+    TPasMPMultipleReaderSingleWriterSpinLock.AcquireWrite(fCommandBufferLock);
+    try
+     SubmitOnUpdateQueue(fVolumeMeshCommandBuffer,fVolumeMeshFence,false);
+    finally
+     TPasMPMultipleReaderSingleWriterSpinLock.ReleaseWrite(fCommandBufferLock);
+    end;
    end;
-   fVolumeMeshCommandPoolInFrame:=fVolumeMeshingInFrame;
-   fVolumeMeshCommandBuffer:=TpvVulkanCommandBuffer.Create(fVolumeMeshCommandPool);
-  end;
-  if not assigned(fVolumeMeshFence) then begin
-   fVolumeMeshFence:=TpvVulkanFence.Create(fVulkanDevice);
-   fVulkanDevice.DebugUtils.SetObjectName(fVolumeMeshFence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.fVolumeMeshFence');
-  end;
-  fVolumeMeshCommandBuffer.Reset(TVkCommandBufferResetFlags(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
-  fVolumeMeshCommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
-  fVolumeUpdate.RecordBatch(fVolumeMeshCommandBuffer);
-  fVolumeMeshCommandBuffer.EndRecording;
-  if fVolumeMeshingInFrame then begin
-   fVolumeMeshCommandBuffer.Execute(fVulkanDevice.UniversalQueue,
-                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
-                                    nil,
-                                    nil,
-                                    fVolumeMeshFence,
-                                    false);
-  end else begin
-   TPasMPMultipleReaderSingleWriterSpinLock.AcquireWrite(fCommandBufferLock);
-   try
-    SubmitOnUpdateQueue(fVolumeMeshCommandBuffer,fVolumeMeshFence,false);
-   finally
-    TPasMPMultipleReaderSingleWriterSpinLock.ReleaseWrite(fCommandBufferLock);
+   // A failure the self test injects here, once the batch was submitted (whether it ran counts as not known)
+   if fVolumeUpdate.FaultInjection=TVolumeFaultInjection.MeshBatchAfterSubmit then begin
+    fVolumeUpdate.FaultInjection:=TVolumeFaultInjection.None;
+    raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected once a batch of the meshing was submitted');
+   end;
+   fVolumeMeshInFlight:=true;
+  except
+   on e:Exception do begin
+    inc(fVolumeMeshBatchesGivenUp);
+{   if Submitted then begin
+     // Whether it ran is not known: the GPU side is made anew from this side (see ProcessVolumeModifications)
+     fVolumeUpdateRebuild:=true;
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.ProcessVolumeMeshing','Batch of the meshing given up, whether it ran is not known; the GPU side is made anew from this side: '+e.Message);
+    end else begin
+     // It never ran: its blocks pending again (meshed by a later batch of the meshing, which publishes them), its
+     // snapshot slot given back and what its preparation took noted again
+     fVolumeUpdate.PutBackMeshBlocks;
+     fVolumeUpdate.AbortBatch(TVolumeBatchExecution.NotRun);
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.ProcessVolumeMeshing','Batch of the meshing given up before it was submitted, its blocks pending again: '+e.Message);
+    end;}
+    if Submitted then begin
+     // Whether it ran is not known: the device waited for (every queue locked; where it cannot be, that failure goes
+     // on to the handling of the device), the batch given up as not known (not as never run, which BeginBatch would
+     // take it for), its fence made anew (it may be signalled), and the GPU side made anew from this side (see
+     // ProcessVolumeModifications)
+     fVulkanDevice.ThreadSafeWaitIdle;
+     fVolumeUpdate.AbortBatch(TVolumeBatchExecution.Uncertain);
+     FreeAndNil(fVolumeMeshFence);
+     fVolumeMeshInFlight:=false;
+     fVolumeUpdateRebuild:=true;
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.ProcessVolumeMeshing','Batch of the meshing given up, whether it ran is not known; the GPU side is made anew from this side: '+e.Message);
+    end else begin
+     // It never ran: its blocks pending again (those taken and those recorded; meshed by a later batch of the
+     // meshing, which publishes them), its snapshot slot given back and what its preparation took noted again
+     CountPutBack:=fVolumeUpdate.PutBackMeshBlocks;
+     fVolumeUpdate.AbortBatch(TVolumeBatchExecution.NotRun);
+     // A size the self test asks for between this and the next batch
+     if fVolumeMeshletCapacityAfterGivenUp>0 then begin
+      fVolumeUpdate.RequestedMeshletCapacity:=fVolumeMeshletCapacityAfterGivenUp;
+      fVolumeMeshletCapacityAfterGivenUp:=0;
+     end;
+//   pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.ProcessVolumeMeshing','Batch of the meshing given up before it was submitted, '+IntToStr(CountPutBack)+' blocks pending again: '+e.Message);
+     // (both the blocks it put back and those still waiting, which it never took, or took back where taking them failed)
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.ProcessVolumeMeshing','Batch of the meshing given up before it was submitted, '+
+                                 IntToStr(CountPutBack)+' blocks put back, '+IntToStr(fVolumeUpdate.CountPendingMeshBlocks-CountPutBack)+
+                                 ' still waiting: '+e.Message);
+    end;
+    fVolumeUpdate.BeginBatch;
+    if not (e is EpvScene3DPlanetVolumeFault) then begin
+     raise;
+    end;
    end;
   end;
-  fVolumeMeshInFlight:=true;
  finally
   fVolumeUpdate.MeshChunkBlocks:=0;
  end;
@@ -56362,12 +59366,302 @@ begin
  end;
 end;
 
-// Works off the volume operations queued for the in-flight frame on the GPU, in batches, and takes the results over
-procedure TpvScene3DPlanet.ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
-var CountOperations,Index:TpvSizeInt;
-    Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
-    Operation:PVolumeOperation;
+// Records, submits and waits for the batch of the volume so far, takes its readback over and begins the next one. The
+// operations of the batch are told done once it completed and its readback came back as expected (FinishBatch); where
+// the batch fails (its recording raises, nothing of it is submitted; or its submission or readback fails) it is given
+// up, both sides are brought back to the state before it (TVolumeUpdate.AbortBatch, and the gestures of the strokes
+// here), its operations are told failed, and an injected failure of the self test goes no further than this; any other
+// exception goes on after that.
+{procedure TpvScene3DPlanet.FlushVolumeBatch;
+var Submitted,Failed:Boolean;
+begin
+ Submitted:=false;
+ Failed:=false;
+ try
+  fVolumeUpdate.PrepareBatch;
+  if fVolumeUpdate.HasWork then begin
+   BeginUpdate;
+   try
+    fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+   except
+    AbortUpdate;
+    raise;
+   end;
+   Submitted:=true;
+   EndUpdate;
+   fVolumeUpdate.FinishBatch;
+   Failed:=fVolumeUpdate.BatchFailed;
+  end;
+ except
+  on e:Exception do begin
+   fVolumeUpdate.AbortBatch(Submitted);
+   RestoreVolumeBatchGesture;
+   fVolumeUpdate.BeginBatch;
+   pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.FlushVolumeBatch','Volume batch given up, the state before it restored: '+e.Message);
+   if not (e is EpvScene3DPlanetVolumeFault) then begin
+    raise;
+   end;
+   exit;
+  end;
+ end;
+ if Failed then begin
+  RestoreVolumeBatchGesture;
+ end else begin
+  DropVolumeBatchGesture;
+ end;
+ fVolumeUpdate.BeginBatch;
+end;}
 
+// The batch is recorded only as the outermost update (an update already open would take it into its own recording,
+// submitted later). A batch with nothing for the GPU (a stroke whose plan holds no page and no column) ends at once
+// with its operations done. Whether the batch ran is followed exactly: not where it failed before it was submitted;
+// not known where its submission or the wait for it failed (the device is waited for until idle, then both gestures
+// end, as what the batch wrote into their tables is not known); yes once the wait for it returned.
+procedure TpvScene3DPlanet.FlushVolumeBatch;
+var Execution:TpvScene3DPlanet.TVolumeBatchExecution;
+    Failed:Boolean;
+begin
+ Execution:=TVolumeBatchExecution.NotRun;
+ Failed:=false;
+ try
+  fVolumeUpdate.PrepareBatch;
+  if fVolumeUpdate.HasWork then begin
+   if not BeginOutermostUpdate then begin
+    raise EpvScene3DPlanet.Create('Planet volume batch flushed within an open update');
+   end;
+   try
+    fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+   except
+    AbortUpdate;
+    raise;
+   end;
+   // Submitted and waited for; where that raises, whether the batch ran is not known until the device is idle
+   Execution:=TVolumeBatchExecution.Uncertain;
+   try
+    EndUpdate;
+    // A failure the self test injects here, as if whether the batch ran were not known
+    if (fVolumeUpdate.FaultInjection=TVolumeFaultInjection.AfterSubmit) and (fVolumeUpdate.CountBatchOperations>0) then begin
+     fVolumeUpdate.FaultInjection:=TVolumeFaultInjection.None;
+     raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected once the batch was submitted');
+    end;
+   except
+{   try
+     fVulkanDevice.WaitIdle;
+    except
+    end;}
+    // Where the device cannot even be waited for (lost), that failure goes on to the handling of the device instead
+    // (with every queue locked, as other threads submit to them)
+//  fVulkanDevice.WaitIdle;
+    fVulkanDevice.ThreadSafeWaitIdle;
+    raise;
+   end;
+   Execution:=TVolumeBatchExecution.Ran;
+   fVolumeUpdate.FinishBatch;
+   Failed:=fVolumeUpdate.BatchFailed;
+  end else begin
+   // Nothing for the GPU: the operations of the batch are done as they are
+   fVolumeUpdate.FinishEmptyBatch;
+  end;
+ except
+  on e:Exception do begin
+   fVolumeUpdate.AbortBatch(Execution);
+   RestoreVolumeBatchGesture;
+   if Execution=TVolumeBatchExecution.Uncertain then begin
+    // The flattening ends on this side as well, as its table on the GPU is cleared
+    fVolumeStrokes.ForgetFlattenColumns;
+   end;
+   fVolumeUpdate.BeginBatch;
+// pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.FlushVolumeBatch','Volume batch given up, the state before it restored: '+e.Message);
+   if Execution=TVolumeBatchExecution.Uncertain then begin
+    pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.FlushVolumeBatch','Volume batch given up, whether it ran is not known; the GPU side is made anew from this side: '+e.Message);
+   end else begin
+    pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.FlushVolumeBatch','Volume batch given up, the state before it restored: '+e.Message);
+   end;
+   if not (e is EpvScene3DPlanetVolumeFault) then begin
+    raise;
+   end;
+   exit;
+  end;
+ end;
+ if Failed then begin
+  RestoreVolumeBatchGesture;
+ end else begin
+  DropVolumeBatchGesture;
+ end;
+ fVolumeUpdate.BeginBatch;
+end;
+
+// Ends the operations of the volume of the world being replaced (by a load), the volume lock held: every operation
+// queued so far is refused for good (told so, for whoever queued it), a batch built and not run yet is given up, and the
+// gestures of the strokes end, on both sides; operations queued afterwards are meant for the new world (and wait for
+// a pending conversion of its volume, see ProcessVolumeModifications)
+procedure TpvScene3DPlanet.EndVolumeGeneration;
+begin
+ fVolumeQueue.RejectAll;
+ if assigned(fVolumeUpdate) then begin
+  if fVolumeUpdate.CountBatchOperations>0 then begin
+// fVolumeUpdate.AbortBatch(false);
+   fVolumeUpdate.AbortBatch(TVolumeBatchExecution.NotRun);
+   fVolumeUpdate.BeginBatch;
+  end;
+//fVolumeUpdate.AddClearFlattenTable;
+  // Both gestures end on the GPU side (the snapshots of the smoothing press with them, so that no page slot keeps one
+  // into the new world, and a smoothing has to begin a new press)
+  fVolumeUpdate.EndGestures;
+ end;
+ DropVolumeBatchGesture;
+ if assigned(fVolumeStrokes) then begin
+  fVolumeStrokes.ForgetFlattenColumns;
+ end;
+end;
+
+// The gestures of the strokes (the columns of the flattenings) as they are before the first stroke of a batch, so that
+// a batch that fails can put them back
+procedure TpvScene3DPlanet.TakeVolumeBatchGesture;
+begin
+ if not fVolumeBatchGestureTaken then begin
+  fVolumeStrokes.SaveGestureState(fVolumeBatchGesture,false);
+  fVolumeBatchGestureTaken:=true;
+ end;
+end;
+
+// Puts the gestures back as they were before the batch (after it failed)
+procedure TpvScene3DPlanet.RestoreVolumeBatchGesture;
+begin
+ if fVolumeBatchGestureTaken then begin
+  fVolumeBatchGestureTaken:=false;
+  fVolumeStrokes.RestoreGestureState(fVolumeBatchGesture);
+ end;
+end;
+
+// Forgets what TakeVolumeBatchGesture took (the batch went through)
+procedure TpvScene3DPlanet.DropVolumeBatchGesture;
+begin
+ if fVolumeBatchGestureTaken then begin
+  fVolumeBatchGestureTaken:=false;
+  fVolumeStrokes.FreeGestureState(fVolumeBatchGesture);
+ end;
+end;
+
+// What becomes of an operation whose pages could not be had (see TpvScene3DPlanetVolumeOperationQueue.PagesState): it
+// waits where all aNeededPages pages it needs could be held at once, else it is refused for good
+function TpvScene3DPlanet.VolumePagesState(const aMissingPages,aNeededPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+begin
+ result:=TpvScene3DPlanetVolumeOperationQueue.PagesState(aMissingPages,aNeededPages,fVolume.MaximumPages);
+end;
+
+// Carries out one operation on the volume in the batches of the GPU side, the volume lock held (see
+// ProcessVolumeModifications): a batch is submitted before a stroke whose pages depend on the data (so that its plan
+// sees what the strokes before it did), before an undo, and after a journaled stroke (so that its journal holds only
+// its own changes). A stroke whose pages cannot all be had and an undo whose pages cannot all be had change nothing and
+// wait or are refused (see VolumePagesState). A stroke or an undo that runs is Pending: it is told done or failed by
+// its batch (FlushVolumeBatch), under its own number.
+function TpvScene3DPlanet.ExecuteVolumeOperation(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+var Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
+    NeededPages:TpvSizeInt;
+begin
+ aMissingPages:=0;
+ result:=TpvScene3DPlanetVolumeOperationState.Done;
+ // After a batch whose execution is not known everything waits until the GPU side is made anew (next frame)
+ if fVolumeUpdateRebuild then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+  exit;
+ end;
+ case aOperation.Kind of
+  TpvScene3DPlanetVolumeOperationKind.Stroke:begin
+   // A smoothing that goes on with a press that ended (a batch that may have run failed, or a new world) is refused,
+   // until one begins a new press
+   if (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) and
+      ((aOperation.Stroke.Flags and TpvScene3DPlanetVolumeStroke.FlagRestart)=0) and
+      fVolumeUpdate.SmoothPressEnded then begin
+    result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+    exit;
+   end;
+   if (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Flatten) and
+      (fVolumeUpdate.CountBatchStrokes>0) then begin
+    FlushVolumeBatch;
+   end;
+   // A smoothing in a batch of its own: the snapshots of a press are numbered within the batch, and a new press in the
+   // same batch as strokes before it would number them anew while the lists of those still refer to the old numbers
+   if (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) and
+      (fVolumeUpdate.CountBatchStrokes>0) then begin
+    FlushVolumeBatch;
+   end;
+   // A batch flushed before it whose execution is not known: it waits (nothing of it planned or handed over)
+   if fVolumeUpdateRebuild then begin
+    result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+    exit;
+   end;
+   TakeVolumeBatchGesture;
+   fVolumeStrokes.Plan(aOperation.Stroke,Plan);
+   if not Plan.Complete then begin
+    aMissingPages:=Plan.MissingPages;
+    result:=VolumePagesState(Plan.MissingPages,Plan.CountPages);
+    exit;
+   end;
+// fVolumeUpdate.AddStroke(aOperation.Stroke,Plan);
+// fVolumeUpdate.AddBatchOperation(aOperation);
+   // Handed over to the batch first, so that a stroke in the batch always has its operation there (to be told failed
+   // where the batch is given up)
+   fVolumeUpdate.AddBatchOperation(aOperation);
+   fVolumeUpdate.AddStroke(aOperation.Stroke,Plan);
+   result:=TpvScene3DPlanetVolumeOperationState.Pending;
+// if aOperation.Stroke.JournalID<>0 then begin
+   if (aOperation.Stroke.JournalID<>0) or (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) then begin
+    FlushVolumeBatch;
+   end;
+  end;
+  TpvScene3DPlanetVolumeOperationKind.Undo:begin
+   if fVolumeUpdate.CountBatchStrokes>0 then begin
+    FlushVolumeBatch;
+   end;
+   // A batch flushed before it whose execution is not known: it waits
+   if fVolumeUpdateRebuild then begin
+    result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+    exit;
+   end;
+   result:=fVolumeUpdate.AddUndo(aOperation.JournalID,aMissingPages,NeededPages);
+   if result=TpvScene3DPlanetVolumeOperationState.Deferred then begin
+    // Its pages cannot be had: nothing was added, the journal stays
+    result:=VolumePagesState(aMissingPages,NeededPages);
+    exit;
+   end;
+   if result=TpvScene3DPlanetVolumeOperationState.Pending then begin
+    // Each undo in a batch of its own: the undos of one batch would go in one dispatch, in which two of them at the
+    // same sample have no order, and a stroke after it is to see what it took back; told done once its result is
+    // confirmed, failed (its journal kept) where not
+    fVolumeUpdate.AddBatchOperation(aOperation);
+    FlushVolumeBatch;
+   end;
+  end;
+  TpvScene3DPlanetVolumeOperationKind.ForgetFlatten:begin
+   // The strokes before it first, so that a flattening of them fills the table before it is cleared, not after
+   if fVolumeUpdate.CountBatchStrokes>0 then begin
+    FlushVolumeBatch;
+   end;
+   // A batch flushed before it whose execution is not known: it waits
+   if fVolumeUpdateRebuild then begin
+    result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+    exit;
+   end;
+   fVolumeStrokes.ForgetFlattenColumns;
+   fVolumeUpdate.AddClearFlattenTable;
+  end;
+  else begin
+   result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+  end;
+ end;
+end;
+
+// Works off the volume operations queued for the in-flight frame on the GPU, in batches, and takes the results over;
+// operations waiting for pages come first, in their order (see TpvScene3DPlanetVolumeOperationQueue)
+procedure TpvScene3DPlanet.ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
+//var CountOperations,Index:TpvSizeInt;
+//    Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
+//    Operation:PVolumeOperation;
+var Frame:TpvSizeInt;
+    Rebuilt:Boolean;
+{
  // Records, submits and waits for the batch so far, takes its readback over and begins the next one
  procedure FlushBatch;
  begin
@@ -56383,7 +59677,7 @@ var CountOperations,Index:TpvSizeInt;
   end;
   fVolumeUpdate.BeginBatch;
  end;
-
+}
 begin
  if not assigned(fVolume) then begin
   exit;
@@ -56398,8 +59692,9 @@ begin
   end;
  end;
 
- // The operations of this in-flight frame, taken over so that the queue can fill again meanwhile; none outside of the
- // in-flight frames (as at the check after loading), where only what the CPU side changed by itself is taken over
+ // The operations of this in-flight frame and those waiting; none outside of the in-flight frames (as at the check
+ // after loading), where only what the CPU side changed by itself is taken over
+ {
  CountOperations:=0;
  if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
   fVolumeOperationLock.Acquire;
@@ -56416,6 +59711,12 @@ begin
    fVolumeOperationLock.Release;
   end;
  end;
+ }
+ if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+  Frame:=aInFlightFrameIndex;
+ end else begin
+  Frame:=-1;
+ end;
 
  fVolumeLock.Acquire;
  try
@@ -56423,26 +59724,92 @@ begin
   // The slots freed frames ago may be handed out again
   fVolume.AdvanceFrame;
 
+  // A GPU side after a batch whose execution is not known is made anew from this side (all of its tables and pages
+  // uploaded again, every block meshed again), once nothing of it runs any more
+  Rebuilt:=false;
+{ if fVolumeUpdateRebuild and assigned(fVolumeUpdate) then begin
+   WaitVolumeMeshBatch;
+   try
+    fVulkanDevice.WaitIdle;
+   except
+   end;
+   FreeAndNil(fVolumeUpdate);
+   // Its page slots hold nothing: every page this side holds uploaded again with its data (the tables follow at the
+   // first batch of the new GPU side)
+   fVolume.MarkAllPagesForGPU;
+   inc(fVolumeRebuilds);
+   Rebuilt:=true;
+  end;
+  fVolumeUpdateRebuild:=false;}
+  // (the request stays until the new GPU side is made, so that a failure on the way is resumed by the next call; a
+  // device that cannot be waited for goes on to the handling of the device)
+  if fVolumeUpdateRebuild then begin
+   if assigned(fVolumeUpdate) then begin
+    WaitVolumeMeshBatch;
+//  fVulkanDevice.WaitIdle;
+    fVulkanDevice.ThreadSafeWaitIdle;
+    // A failure the self test armed for a later batch stays armed for the new GPU side
+    if fVolumeUpdate.FaultInjection<>TVolumeFaultInjection.None then begin
+     fVolumeFaultInjection:=fVolumeUpdate.FaultInjection;
+    end else if fVolumeUpdate.FaultInjectionNext<>TVolumeFaultInjection.None then begin
+     fVolumeFaultInjection:=fVolumeUpdate.FaultInjectionNext;
+    end;
+    FreeAndNil(fVolumeUpdate);
+   end;
+   // The fence of the batches of the meshing made anew (one whose batch counted as not known may be signalled), and
+   // the flattening ended on this side as well (the new GPU side begins with an empty table)
+   FreeAndNil(fVolumeMeshFence);
+   fVolumeMeshInFlight:=false;
+   fVolumeStrokes.ForgetFlattenColumns;
+   // Its page slots hold nothing: every page this side holds uploaded again with its data (the tables follow at the
+   // first batch of the new GPU side; marking a page twice notes it once)
+   fVolume.MarkAllPagesForGPU;
+   Rebuilt:=true;
+  end;
+
   // The GPU side only once there is something for it
   if not assigned(fVolumeUpdate) then begin
-   if (CountOperations=0) and (fVolume.CountDirtyKeys=0) and
+// if not ((Frame>=0) and fVolumeQueue.HasWork(Frame)) and (fVolume.CountDirtyKeys=0) and
+//    (fVolume.CountDirtyTiles=0) and (fVolume.CountGPUInitializations=0) then begin
+   if not (Rebuilt or ((Frame>=0) and fVolumeQueue.HasWork(Frame))) and (fVolume.CountDirtyKeys=0) and
       (fVolume.CountDirtyTiles=0) and (fVolume.CountGPUInitializations=0) then begin
     exit;
    end;
    fVolumeUpdate:=TVolumeUpdate.Create(self,fVolume);
+   // The request to make it anew fulfilled
+   if Rebuilt then begin
+    fVolumeUpdateRebuild:=false;
+    inc(fVolumeRebuilds);
+   end;
    fVolumeUpdate.GPUTimingEnabled:=fVolumeGPUTimingEnabled;
    if fVolumeMeshParametersSet then begin
     fVolumeUpdate.SetMeshParameters(fVolumeMeshParameters);
    end;
+   // What the self test asked for before there was a GPU side
+   fVolumeUpdate.DispatchGroupLimit:=fVolumeDispatchGroupLimit;
+   fVolumeUpdate.FaultInjection:=fVolumeFaultInjection;
+   fVolumeFaultInjection:=TVolumeFaultInjection.None;
   end;
 
   // The batch of the meshing of the last frame finished first (it shares the staging bytes with the batches below)
   WaitVolumeMeshBatch;
 
-  // The operations in order, in batches; a batch is submitted before a stroke whose pages depend on the data (so that
-  // its plan sees what the strokes before it did), before an undo, and after a journaled stroke (so that its journal
-  // holds only its own changes)
+  // The operations in order, in batches (see ExecuteVolumeOperation)
   fVolumeUpdate.BeginBatch;
+  if Frame>=0 then begin
+   try
+    fVolumeQueue.Process(Frame,ExecuteVolumeOperation);
+   except
+    // The operation that raised is told failed by the queue, those after it stay queued; the batch built so far is
+    // given up (it never ran), its operations told failed, both sides as before it
+//  fVolumeUpdate.AbortBatch(false);
+    fVolumeUpdate.AbortBatch(TVolumeBatchExecution.NotRun);
+    RestoreVolumeBatchGesture;
+    fVolumeUpdate.BeginBatch;
+    raise;
+   end;
+  end;
+  {
   for Index:=0 to CountOperations-1 do begin
    Operation:=@fVolumeProcessOperations[Index];
    case Operation^.Kind of
@@ -56461,7 +59828,10 @@ begin
      if fVolumeUpdate.CountBatchStrokes>0 then begin
       FlushBatch;
      end;
-     fVolumeUpdate.AddUndo(Operation^.JournalID);
+     // Where its pages cannot be had nothing is taken back and the journal stays, so that the undo can be queued again
+     if not fVolumeUpdate.AddUndo(Operation^.JournalID) then begin
+      pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.ProcessVolumeModifications','Volume undo of journal '+IntToStr(Operation^.JournalID)+' postponed: no pages left for it; the journal is kept');
+     end;
      // Each undo in a batch of its own: the undos of one batch go in one dispatch, in which two of them at the same
      // sample have no order, and a stroke after it is to see what it took back
      FlushBatch;
@@ -56476,9 +59846,18 @@ begin
     end;
    end;
   end;
+  }
 
-  // The rest, and the uploads, initializations and readback of what the CPU side changed by itself
-  FlushBatch;
+  // The rest, and the uploads, initializations and readback of what the CPU side changed by itself (not where a batch
+  // whose execution is not known waits for the GPU side to be made anew, neither before nor after it)
+//FlushVolumeBatch;
+  if fVolumeUpdateRebuild then begin
+   exit;
+  end;
+  FlushVolumeBatch;
+  if fVolumeUpdateRebuild then begin
+   exit;
+  end;
 
   // Without volume left nothing of the GPU side stays; the update command buffer that last used it has completed
   if (not fVolume.HasContent) and (fVolume.CountDirtyKeys=0) and (fVolume.CountGPUInitializations=0) then begin

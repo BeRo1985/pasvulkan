@@ -3,9 +3,9 @@
 #pragma shader_stage(compute)
 
 // Takes a journal back on the GPU (the twin of UndoJournal): one invocation per entry, each field of the sample
-// restored where it still holds what the journal made of it. The CPU has merged the entries of each sample (first
-// before, last after) and made a page for every sample, so the entries are independent; neighboring samples share
-// words, so each field is written into its half atomically.
+// restored where it still holds what the journal made of it. The CPU has worked out one entry per sample (the value it
+// holds now and what taking the journal back makes of it, see CollectUndoSamples) and made a page for every sample, so
+// the entries are independent; neighboring samples share words, so each field is read and written atomically.
 
 #extension GL_ARB_separate_shader_objects : enable
 #extension GL_ARB_shading_language_420pack : enable
@@ -35,14 +35,17 @@ layout(push_constant) uniform PushConstants {
   uint unused2;
 } pushConstants;
 
-// Restores one field where it still holds its after value
+// Restores one field where it still holds its after value. The word is shared with the neighboring sample, which
+// another invocation may change at the same time, so it is read atomically too (a plain load beside the atomic writes
+// of the other half would be a data race); the half is then changed by one atomic xor, which leaves the other half
+// as it is, as this half is known to hold the after value
 void restoreField(const in VolumePage page, const in int field, const in int sampleIndex, const in int afterValue, const in int beforeValue){
   uint wordIndex = uint(field + (sampleIndex >> 1));
   uint shift = uint(sampleIndex & 1) << 4u;
-  int current = ((sampleIndex & 1) == 0) ? volumeLowHalf(page.words[wordIndex]) : volumeHighHalf(page.words[wordIndex]);
+  uint word = atomicOr(page.words[wordIndex], 0u);
+  int current = ((sampleIndex & 1) == 0) ? volumeLowHalf(word) : volumeHighHalf(word);
   if(current == afterValue){
-    atomicAnd(page.words[wordIndex], ~(0xffffu << shift));
-    atomicOr(page.words[wordIndex], (uint(beforeValue) & 0xffffu) << shift);
+    atomicXor(page.words[wordIndex], ((uint(afterValue) ^ uint(beforeValue)) & 0xffffu) << shift);
   }
 }
 

@@ -36,6 +36,8 @@ layout(push_constant) uniform PushConstants {
   uvec2 wallCells;
   uint strokeIndex;
   int cellCount;
+  uint cellBase;
+  uint unused0;
 } pushConstants;
 
 void main(){
@@ -43,7 +45,8 @@ void main(){
   VolumeStroke stroke = VolumeStrokes(pushConstants.strokes).strokes[pushConstants.strokeIndex];
   int cells = pushConstants.cellCount;
   int width = (cells * 2) + 1;
-  uint cellIndex = gl_GlobalInvocationID.x;
+  // The cells come in pieces of at most the work groups a dispatch may have, each from its own first cell
+  uint cellIndex = gl_GlobalInvocationID.x + pushConstants.cellBase;
   if(cellIndex >= uint(width * width)){
     return;
   }
