@@ -9,7 +9,7 @@
 // vertices (one per group of crossed edges, ComputeCellVertices). The triangles are the polygons of the owned edges
 // (AddPolygon) and the rings of the cut squares that are not worked on whose band starts within the block (MeshRing).
 //
-// Fourteen passes, each its own pipeline (CELL_PASS), so that each stays small for the driver, which inlines every
+// Fifteen passes, each its own pipeline (CELL_PASS), so that each stays small for the driver, which inlines every
 // function at every call, and keeps what it works on in the work buffer rather than in private memory (which large
 // shaders spill to scratch memory). Each pass is dispatched with the blocks along x and the chunks of 64 items of a
 // block along y, one item per invocation, so that the work of a block spreads over the whole GPU and a block takes as
@@ -44,6 +44,9 @@
 // 13 (finish): per block its new meshlets in place of its old ones in the block table with the bounds of the block, the
 //   new ones live and the old ones retired (given back by the release pass of a later batch, once no frame can draw
 //   them any more); where anything of the block overflowed, its new meshlets freed and its old ones kept instead.
+// 14 (gradient normals): per vertex its normal as the gradient of the fine field at its position (CellGradientNormals),
+//   dispatched right after the finish pass (8) and before the polygons (9), only where the mesh info asks for it; a
+//   pass of its own, as RADV/ACO miscompiles the finish pass with it.
 //
 // A corner of a triangle is a reference: the index of a vertex of a cell, the slot of a ring vertex in the hash table,
 // the index of a center vertex (of a polygon of more than four corners) or the index of a vertex of the surface of the
@@ -1440,6 +1443,19 @@ void main(){
       }
       if(meshletIndex != MESH_MESHLET_NONE){
         finishMeshlet(meshletIndex, countMeshletVertices, countMeshletTriangles, subBlock);
+      }
+    }
+
+#elif CELL_PASS == 14
+
+    // The normal of a vertex as the gradient of the fine field at its final position (CellGradientNormals), in place
+    // of what the finish pass left, where it does not vanish; dispatched right after the finish pass (whose positions
+    // it reads) and before the polygons (which split by the normals), only where the mesh info asks for it
+    uint countVertices = min(cellBlock.countVertices, CELL_BLOCK_VERTICES);
+    if((cellBlock.overflow == 0u) && (item < countVertices) && ((mesh.flags & MESH_FLAG_CELL_GRADIENT_NORMALS) != 0u)){
+      vec3 normal = meshCellGradientNormal(cellBlock.vertices[item * 2u].xyz);
+      if(dot(normal, normal) > 0.0){
+        cellBlock.vertices[(item * 2u) + 1u] = vec4(normal, 0.0);
       }
     }
 

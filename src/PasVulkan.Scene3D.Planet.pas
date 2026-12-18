@@ -1981,6 +1981,7 @@ type TpvScene3DPlanets=class;
                     MeshFlagCrossingCatmullRom=8;
                     MeshFlagCrossingMonotone=16;
                     MeshFlagFieldOfParts=32;
+                    MeshFlagCellGradientNormals=64; // the normal of a vertex of a cell from the gradient of the field of the fine cell
               // The cell table of a block in the work buffer of the cell pass (CELL_BLOCK_* of planet_volume_cells.comp):
               // the counts, the keys and the data of its slots, the list of its cells with the values of their corners
               // (two vectors each), the crossings of their edges (one vector each) and its vertices (two vectors each);
@@ -2034,9 +2035,10 @@ type TpvScene3DPlanets=class;
                     CellReferenceSurface=3;
                     CellRingLevel=15;
               // The passes of the cell pass (CELL_PASS of planet_volume_cells.comp): clear, gather, rings, list, around,
-              // faces, edges, vertices, finish, polygons, count, order, meshlets, blocks; each dispatched with the blocks
-              // along x and its chunks of 64 items of a block along y
-              const CountCellPasses=14;
+              // faces, edges, vertices, finish, polygons, count, order, meshlets, blocks, gradient normals; each
+              // dispatched with the blocks along x and its chunks of 64 items of a block along y, in the order of
+              // CellPassOrder (the gradient normals right after the finish pass)
+              const CountCellPasses=15;
                     CellPassItemsPerChunk=64;
               // The blocks the meshing in the frames works on per chunk of the cell pass (one after the other in the
               // same work buffer), and the most chunks of one batch
@@ -2086,6 +2088,10 @@ type TpvScene3DPlanets=class;
               type TCellShaderModules=array[0..CountCellPasses-1] of TpvVulkanShaderModule;
                    TCellShaderStages=array[0..CountCellPasses-1] of TpvVulkanPipelineShaderStage;
                    TCellPipelines=array[0..CountCellPasses-1] of TpvVulkanComputePipeline;
+                   TCellPassOrder=array[0..CountCellPasses-1] of TpvInt32;
+              // The order the passes run in: the gradient normals (14) right after the finish pass (8), whose positions
+              // they read, and before the polygons (9), which split by the normals
+              const CellPassOrder:TCellPassOrder=(0,1,2,3,4,5,6,7,8,14,9,10,11,12,13);
               // The measured sections of the meshing passes: the clears, phase 0 and phase 1 of the square pass, and each
               // pass of the cell pass
               const FirstCellTimingSection=3;
@@ -2321,6 +2327,7 @@ type TpvScene3DPlanets=class;
                     FoldSampling:TpvScene3DPlanetVolumeMesher.TFoldSampling;
                     CrossingInterpolation:TpvScene3DPlanetVolumeMesher.TCrossingInterpolation;
                     FieldOfParts:Boolean;
+                    CellGradientNormals:Boolean;
                    end;
                    // The counts of the pool of meshlets as last copied back after a batch: its capacity, the meshlets
                    // ever handed out, the free ones, those of blocks, those retired (still drawn perhaps), what
@@ -7222,7 +7229,8 @@ const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pa
                                                     'planet_volume_cells_count_comp.spv',
                                                     'planet_volume_cells_order_comp.spv',
                                                     'planet_volume_cells_meshlets_comp.spv',
-                                                    'planet_volume_cells_blocks_comp.spv');
+                                                    'planet_volume_cells_blocks_comp.spv',
+                                                    'planet_volume_cells_gradient_normals_comp.spv');
 
 // The shaders read from the shader file system here (in the thread that makes the planet), the pipelines made in the
 // background
@@ -22158,6 +22166,9 @@ begin
  if fMesher.FieldOfParts then begin
   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagFieldOfParts;
  end;
+ if fMesher.CellGradientNormals then begin
+  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCellGradientNormals;
+ end;
  case fMesher.CrossingInterpolation of
   TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.CatmullRom:begin
    fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingCatmullRom;
@@ -22179,6 +22190,7 @@ begin
  fMesher.FoldSampling:=aParameters.FoldSampling;
  fMesher.CrossingInterpolation:=aParameters.CrossingInterpolation;
  fMesher.FieldOfParts:=aParameters.FieldOfParts;
+ fMesher.CellGradientNormals:=aParameters.CellGradientNormals;
  UpdateMeshInfoParameters;
  fMeshInfoChanged:=true;
  QueueAllMeshedBlocks;
@@ -22193,6 +22205,7 @@ begin
  result.FoldSampling:=fMesher.FoldSampling;
  result.CrossingInterpolation:=fMesher.CrossingInterpolation;
  result.FieldOfParts:=fMesher.FieldOfParts;
+ result.CellGradientNormals:=fMesher.CellGradientNormals;
 end;
 
 // A block to mesh (each once only after TakePendingMeshBlocks)
@@ -22598,10 +22611,11 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,                             
                                     CellBlockTriangles,                               // count: the triangles
                                     CellBlockTriangles,                               // order: the triangles
                                     CellBlockSubBlocks,                               // meshlets: the sub-blocks
-                                    1);                                               // blocks: the block
+                                    1,                                                // blocks: the block
+                                    CellBlockVertices);                               // gradient normals: the vertices
 var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
-    Pass,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
+    Pass,OrderIndex,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
     BufferCopy:TVkBufferCopy;
 begin
  if fCountMeshBlockKeys=0 then begin
@@ -22692,7 +22706,8 @@ begin
   PushConstants.BlockList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fMeshBlockListOffset)+
                            (TVkDeviceAddress(FirstBlock)*SizeOf(TpvUInt32));
   PushConstants.CountBlocks:=CountChunkBlocks;
-  for Pass:=0 to CountCellPasses-1 do begin
+  for OrderIndex:=0 to CountCellPasses-1 do begin
+   Pass:=CellPassOrder[OrderIndex];
    if fSquareTimerQueryStarted then begin
     fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeCells'+IntToStr(Pass));
    end;
@@ -24544,7 +24559,7 @@ begin
     if ResultIndex<FirstCellTimingSection then begin
      Section:=ResultIndex;
     end else begin
-     Section:=FirstCellTimingSection+((ResultIndex-FirstCellTimingSection) mod CountCellPasses);
+     Section:=FirstCellTimingSection+CellPassOrder[(ResultIndex-FirstCellTimingSection) mod CountCellPasses];
     end;
     if fSquareTimerQuery.Results[ResultIndex].Valid then begin
      fGPUTimingSections[Section]:=fGPUTimingSections[Section]+fSquareTimerQuery.Results[ResultIndex].Duration;
@@ -57859,6 +57874,7 @@ begin
    result.FoldSampling:=TpvScene3DPlanetVolumeMesher.DefaultFoldSampling;
    result.CrossingInterpolation:=TpvScene3DPlanetVolumeMesher.DefaultCrossingInterpolation;
    result.FieldOfParts:=TpvScene3DPlanetVolumeMesher.DefaultFieldOfParts;
+   result.CellGradientNormals:=TpvScene3DPlanetVolumeMesher.DefaultCellGradientNormals;
   end;
  finally
   fVolumeLock.Release;

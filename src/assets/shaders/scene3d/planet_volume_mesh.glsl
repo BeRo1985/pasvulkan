@@ -20,6 +20,7 @@
 #define MESH_FLAG_CROSSING_CATMULL_ROM 8u   // crossings on Catmull-Rom tangents (a comparison mode), else linear
 #define MESH_FLAG_CROSSING_MONOTONE 16u     // crossings on monotone tangents (a comparison mode), else linear
 #define MESH_FLAG_FIELD_OF_PARTS 32u        // the field between samples composed from their parts mixed (FieldOfParts)
+#define MESH_FLAG_CELL_GRADIENT_NORMALS 64u // the normal of a vertex of a cell from the gradient of the field of its fine cell (CellGradientNormals)
 
 // The square states in the square tables: the band in fine levels, whether the square is worked on (special),
 // whether it is cut, and whether the band and the cut are known

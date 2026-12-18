@@ -435,7 +435,8 @@ vec3 cellMixedGradient(const in float values[CELL_CORNERS], const in vec4 parts[
   vec3 inverse = vec3(1.0) - weight;
   vec4 derivatives = vec4(0.0, 0.0, 0.0, 1.0);
   float d10, d32, d54, d76, d20, d31, d64, d75, d40, d51, d62, d73;
-  if(anyFixed){
+  // Without the field of the parts (or with a fixed corner) the values of the corners trilinear, as cellMixed has them
+  if(((mesh.flags & MESH_FLAG_FIELD_OF_PARTS) == 0u) || anyFixed){
     d10 = values[1] - values[0];
     d32 = values[3] - values[2];
     d54 = values[5] - values[4];
@@ -1360,7 +1361,61 @@ void meshFinishCellVertex(const in MeshCell cell, const in vec3 solution, const 
     // of the cell); the others took theirs in the last round above (NormalAt at the final position)
     normal = cellNormalOfSamples(cell, solution);
   }
+  // The gradient normals (CellGradientNormals) are worked out by a pass of their own after this one (CELL_PASS 14,
+  // meshCellGradientNormal): with them here RADV/ACO (Mesa 26.2.7) miscompiles this large pass (all positions NaN,
+  // fixed by ACO_DEBUG=nosched alone)
+  /*
+  if(forNormal && ((mesh.flags & MESH_FLAG_CELL_GRADIENT_NORMALS) != 0u)){
+    // The gradient of the field of the fine cell at the vertex instead (CellGradientNormals), where it does not vanish
+    MeshFineCell gradientCell;
+    float gradientValue;
+    vec3 gradientNormal;
+    vec3 gradient;
+    meshFineSample(result, false, gradientValue, gradientNormal, gradientCell);
+    if((mesh.flags & MESH_FLAG_FIELD_OF_PARTS) != 0u){
+      // The exact gradient of the field of the parts in the fine cell (FieldPartsGradientInCell)
+      gradient = meshFineGradient(gradientCell, result);
+    }else{
+      // The central differences of the fine field a fiftieth of a level to each side (FieldGradientAt)
+      float delta = volume.levelHeight * 0.02;
+      gradient = vec3(meshFineValue(result + vec3(delta, 0.0, 0.0), gradientCell) - meshFineValue(result - vec3(delta, 0.0, 0.0), gradientCell),
+                      meshFineValue(result + vec3(0.0, delta, 0.0), gradientCell) - meshFineValue(result - vec3(0.0, delta, 0.0), gradientCell),
+                      meshFineValue(result + vec3(0.0, 0.0, delta), gradientCell) - meshFineValue(result - vec3(0.0, 0.0, delta), gradientCell)) *
+                 (0.5 / delta);
+    }
+    if(length(gradient) > 1e-12){
+      normal = normalize(gradient);
+    }
+  }
+  */
 }
+
+#if defined(CELL_PASS) && (CELL_PASS == 14)
+// The normal of a vertex of a cell at its final position as the gradient of the fine field there (CellGradientNormals,
+// the normals of surface nets): its exact gradient in the fine cell it lies in (FieldPartsGradientInCell: of the field
+// of the parts, or of the values of the corners trilinear); a zero vector where it vanishes
+vec3 meshCellGradientNormal(const in vec3 position){
+  MeshFineCell fine;
+  float value;
+  vec3 sampleNormal;
+  meshFineSample(position, false, value, sampleNormal, fine);
+  vec3 gradient = meshFineGradient(fine, position);
+  // The central differences of the fine field (FieldGradientAt) miscompile with the scheduler of RADV/ACO (Mesa
+  // 26.2.7, all normals along the axis z of the planet, fixed by ACO_DEBUG=nosched alone)
+  /*
+  if((mesh.flags & MESH_FLAG_FIELD_OF_PARTS) != 0u){
+    gradient = meshFineGradient(fine, position);
+  }else{
+    float delta = volume.levelHeight * 0.02;
+    gradient = vec3(meshFineValue(position + vec3(delta, 0.0, 0.0), fine) - meshFineValue(position - vec3(delta, 0.0, 0.0), fine),
+                    meshFineValue(position + vec3(0.0, delta, 0.0), fine) - meshFineValue(position - vec3(0.0, delta, 0.0), fine),
+                    meshFineValue(position + vec3(0.0, 0.0, delta), fine) - meshFineValue(position - vec3(0.0, 0.0, delta), fine)) *
+               (0.5 / delta);
+  }
+  */
+  return (length(gradient) > 1e-12) ? normalize(gradient) : vec3(0.0);
+}
+#endif
 
 // Whether the vertex of a cell for an edge comes from the ring of its square (or there is none) instead of from the
 // cell itself (CellVertexForEdge): within the band of a square that is not worked on

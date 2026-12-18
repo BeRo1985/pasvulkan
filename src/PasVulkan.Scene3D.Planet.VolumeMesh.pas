@@ -222,6 +222,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
              DefaultFoldSampling=TFoldSampling.Physical;
              DefaultSurfaceProjection=true;
              DefaultFieldOfParts=true;
+             DefaultCellGradientNormals=false;
 
        // The offset in level heights from a point of the projection onto the fine surface to where the exact gradient
        // of the field of the parts is taken (see ProjectionGradientAt): a hundredth of a level along a fixed slanted
@@ -465,6 +466,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        fFoldSampling:TFoldSampling;
        fSurfaceProjection:Boolean;
        fFieldOfParts:Boolean;
+       fCellGradientNormals:Boolean;
        fSmoothSheetCosine:TpvDouble;
        fMergedPairs:TMergedPairs;
        fCountMergedPairs:TpvInt32;
@@ -593,9 +595,14 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        // and a carve meet (the rim of a pit) the mesh follows their smooth maximum and not chords through it; off for
        // comparisons
        property FieldOfParts:Boolean read fFieldOfParts write fFieldOfParts;
+       // The normal of a vertex of a cell as the gradient of the field of the fine cell at the vertex (the normal of
+       // surface nets, a comparison mode) instead of the stored normals of the fine cell around it
+       property CellGradientNormals:Boolean read fCellGradientNormals write fCellGradientNormals;
        // The smallest cosine between the gradients at the crossings of a vertex on the grid of the fine columns for
        // its sheet to count as smoothly curved and to be moved onto the surface (DefaultSmoothSheetCosine by default)
        property SmoothSheetCosine:TpvDouble read fSmoothSheetCosine write fSmoothSheetCosine;
+       // The parameters of the meshing (the properties above) taken over from another mesher, so that both mesh alike
+       procedure AssignParameters(const aFrom:TpvScene3DPlanetVolumeMesher);
      end;
 
 implementation
@@ -843,6 +850,7 @@ begin
  fFoldSampling:=DefaultFoldSampling;
  fSurfaceProjection:=DefaultSurfaceProjection;
  fFieldOfParts:=DefaultFieldOfParts;
+ fCellGradientNormals:=DefaultCellGradientNormals;
  fSmoothSheetCosine:=DefaultSmoothSheetCosine;
  fSurfacePath:=nil;
 
@@ -1183,6 +1191,17 @@ begin
  aW:=Min(Max(Height-aLevel,0.0),1.0);
 end;
 
+procedure TpvScene3DPlanetVolumeMesher.AssignParameters(const aFrom:TpvScene3DPlanetVolumeMesher);
+begin
+ fSharpFeatures:=aFrom.fSharpFeatures;
+ fCrossingInterpolation:=aFrom.fCrossingInterpolation;
+ fFoldSampling:=aFrom.fFoldSampling;
+ fSurfaceProjection:=aFrom.fSurfaceProjection;
+ fFieldOfParts:=aFrom.fFieldOfParts;
+ fCellGradientNormals:=aFrom.fCellGradientNormals;
+ fSmoothSheetCosine:=aFrom.fSmoothSheetCosine;
+end;
+
 // The fine field at a point: trilinear over the fine cell it lies in
 function TpvScene3DPlanetVolumeMesher.FieldAt(const aPosition:TpvVector3D):TpvDouble;
 var Fine:TpvScene3DPlanetVolumeMesher;
@@ -1268,6 +1287,7 @@ var Fine:TpvScene3DPlanetVolumeMesher;
     U,V,W,Distance,Lambda,Determinant:TpvDouble;
     Level,CornerIndex,ColumnX,ColumnY:TpvInt32;
     Parts:TpvScene3DPlanetVolumeData.TCellParts;
+    Values:TCellValues;
     Directions:TSquareDirections;
     ByCell,Direction,AlongU,AlongV,Blend,AcrossU,AcrossV:TpvVector3D;
 begin
@@ -1276,12 +1296,28 @@ begin
  if not LocateFine(aPosition,Square,U,V,Level,W) then begin
   exit;
  end;
- for CornerIndex:=0 to CellCorners-1 do begin
-  ColumnX:=TpvInt32(Square.Corners[CornerIndex and 3] mod TpvUInt32(Fine.fResolution));
-  ColumnY:=TpvInt32(Square.Corners[CornerIndex and 3] div TpvUInt32(Fine.fResolution));
-  fData.GetParts(ColumnX,ColumnY,Level+(CornerIndex shr 2),Parts[CornerIndex]);
+ if fFieldOfParts then begin
+  for CornerIndex:=0 to CellCorners-1 do begin
+   ColumnX:=TpvInt32(Square.Corners[CornerIndex and 3] mod TpvUInt32(Fine.fResolution));
+   ColumnY:=TpvInt32(Square.Corners[CornerIndex and 3] div TpvUInt32(Fine.fResolution));
+   fData.GetParts(ColumnX,ColumnY,Level+(CornerIndex shr 2),Parts[CornerIndex]);
+  end;
+  ByCell:=fData.MixPartsGradient(Parts,U,V,W);
+ end else begin
+  // Without the field of the parts the values of the corners trilinear (as FieldAt has them), their derivatives by
+  // the coordinates of the fine cell
+  for CornerIndex:=0 to CellCorners-1 do begin
+   ColumnX:=TpvInt32(Square.Corners[CornerIndex and 3] mod TpvUInt32(Fine.fResolution));
+   ColumnY:=TpvInt32(Square.Corners[CornerIndex and 3] div TpvUInt32(Fine.fResolution));
+   Values[CornerIndex]:=fData.GetValue(ColumnX,ColumnY,Level+(CornerIndex shr 2));
+  end;
+  ByCell:=TpvVector3D.Create(((((Values[1]-Values[0])*(1.0-V))+((Values[3]-Values[2])*V))*(1.0-W))+
+                             ((((Values[5]-Values[4])*(1.0-V))+((Values[7]-Values[6])*V))*W),
+                             ((((Values[2]-Values[0])*(1.0-U))+((Values[3]-Values[1])*U))*(1.0-W))+
+                             ((((Values[6]-Values[4])*(1.0-U))+((Values[7]-Values[5])*U))*W),
+                             ((((Values[4]-Values[0])*(1.0-U))+((Values[5]-Values[1])*U))*(1.0-V))+
+                             ((((Values[6]-Values[2])*(1.0-U))+((Values[7]-Values[3])*U))*V));
  end;
- ByCell:=fData.MixPartsGradient(Parts,U,V,W);
  Directions:=Fine.SquareDirections(Square);
  Distance:=aPosition.Length;
  Direction:=aPosition*(1.0/Distance);
@@ -3352,8 +3388,23 @@ begin
   if Projected then begin
    Position:=ProjectOntoFineSurface(aCell,Position);
   end;
-  // The normal at the final position: of a projected vertex the stored normals over the fine cell it lies in
-  if Projected then begin
+  // The normal at the final position: of a projected vertex the stored normals over the fine cell it lies in; with
+  // CellGradientNormals the gradient of the field of the fine cell at the vertex instead (the stored normals where it
+  // vanishes)
+  Normal:=TpvVector3D.Create(0.0,0.0,0.0);
+  if fCellGradientNormals then begin
+   // The exact gradient of the fine field in the fine cell (of the field of the parts, or of the values of the corners
+   // trilinear), as the pass of the gradient normals on the GPU has it
+   Normal:=FieldPartsGradientInCell(Position);
+   { if fFieldOfParts then begin
+    Normal:=FieldPartsGradientInCell(Position);
+   end else begin
+    Normal:=FieldGradientAt(Position);
+   end; }
+  end;
+  if Normal.Length>Double(1e-12) then begin
+   Root:=AddVertex(Key,Position,Normal.Normalize);
+  end else if Projected then begin
    Root:=AddVertex(Key,Position,NormalAt(Position));
   end else begin
    Root:=AddVertex(Key,Position,CellNormal(aCell,Solution.x,Solution.y,Solution.z));
