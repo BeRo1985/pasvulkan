@@ -138,6 +138,8 @@ type EpvRaytracing=class(Exception);
              TypeMesh=0;
              TypeParticle=1;
              TypePlanet=2;
+             TypePlanetCut=3; // the surface of a planet tile cut by its volume: vertices of the planet, indices of its ray tracing index ranges
+             TypePlanetVolume=4; // the volume of a planet tile: vertices of the meshlet pool of the planet, indices of its ray tracing index ranges
       private
 
        // uvec4 start
@@ -668,6 +670,7 @@ type EpvRaytracing=class(Exception);
        fStagingCommandBuffer:TpvVulkanCommandBuffer;
        fStagingFence:TpvVulkanFence;
        fCommandBuffer:TpvVulkanCommandBuffer;
+       fBuildQueueFamilyIndex:TpvInt64;
        fInFlightFrameIndex:TpvSizeInt;
        fMustTopLevelAccelerationStructureUpdate:Boolean;
       private
@@ -752,6 +755,8 @@ type EpvRaytracing=class(Exception);
        property OnUpdate:TOnUpdate read fOnUpdate write fOnUpdate;
       public
        property InFlightFrameIndex:TpvSizeInt read fInFlightFrameIndex;
+       // The queue family of the command buffer the acceleration structures were last built with, -1 before any
+       property BuildQueueFamilyIndex:TpvInt64 read fBuildQueueFamilyIndex;
       public
        property TopLevelAccelerationStructure:TpvRaytracingTopLevelAccelerationStructure read fTopLevelAccelerationStructure;
        property TopLevelAccelerationStructures[const aIndex:TpvSizeInt]:TVkAccelerationStructureKHR read GetTopLevelAccelerationStructure write SetTopLevelAccelerationStructure;
@@ -2856,6 +2861,8 @@ begin
 
  fCountInFlightFrames:=aCountInFlightFrames;
 
+ fBuildQueueFamilyIndex:=-1;
+
  fSafeRelease:=false;
 
  fUseCompacting:=false;
@@ -4801,6 +4808,10 @@ begin
  fStagingFence:=aStagingFence;
 
  fCommandBuffer:=aCommandBuffer;
+
+ if assigned(aCommandBuffer) and assigned(aCommandBuffer.CommandPool) then begin
+  fBuildQueueFamilyIndex:=aCommandBuffer.CommandPool.QueueFamilyIndex;
+ end;
 
  fInFlightFrameIndex:=aInFlightFrameIndex;
 

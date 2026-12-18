@@ -47823,6 +47823,7 @@ procedure TpvScene3D.UpdatePlanetBufRefArray(const aCommandBuffer:TpvVulkanComma
 var PlanetIndex,Count:TpvSizeInt;
     Planet:TpvScene3DPlanet;
     MustReupload:boolean;
+    Address:TVkDeviceAddress;
 begin
 
  begin
@@ -47832,7 +47833,7 @@ begin
 
    MustReupload:=false;
 
-   Count:=0;
+{  Count:=0;
    for PlanetIndex:=0 to TpvScene3DPlanets(fPlanets).Count-1 do begin
     Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
     if Planet.Ready then begin
@@ -47854,6 +47855,28 @@ begin
       MustReupload:=true;
      end;
      inc(Count);
+    end;
+   end;}
+
+   // Indexed by the place of a planet in the list of the planets (its Index, which its hit data of the ray tracing
+   // carry as the object index), a planet not ready yet with no planet data (it has no acceleration structures either)
+   Count:=TpvScene3DPlanets(fPlanets).Count;
+
+   if length(fReferencedPlanetDataBufRefArray[aInFlightFrameIndex])<Count then begin
+    SetLength(fReferencedPlanetDataBufRefArray[aInFlightFrameIndex],Count*2);
+    MustReupload:=true;
+   end;
+
+   for PlanetIndex:=0 to Count-1 do begin
+    Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
+    if assigned(Planet) and Planet.Ready then begin
+     Address:=Planet.PlanetDataVulkanBuffers[aInFlightFrameIndex].DeviceAddress;
+    end else begin
+     Address:=0;
+    end;
+    if fReferencedPlanetDataBufRefArray[aInFlightFrameIndex,PlanetIndex]<>Address then begin
+     fReferencedPlanetDataBufRefArray[aInFlightFrameIndex,PlanetIndex]:=Address;
+     MustReupload:=true;
     end;
    end;
 
@@ -48137,7 +48160,10 @@ var PlanetIndex,CountPlanetTiles,PlanetTileLODLevelIndex:TpvSizeInt;
     Planet:TpvScene3DPlanet;
     PlanetTile:TpvScene3DPlanet.TRaytracingTile;
     PlanetTileLODLevel:TpvScene3DPlanet.TRaytracingTile.TLODLevel;
+    PlanetCavesChanged:Boolean;
 begin
+
+ PlanetCavesChanged:=false;
 
   // Check if there is a new origin transform
  UpdatedOriginTransform:=fRaytracingOriginTransform<>fOriginTransforms[fRaytracing.InFlightFrameIndex];
@@ -48176,6 +48202,15 @@ begin
      end;
      Planet.RaytracingTileQueue.ClearNoFree;
     end;
+    // The cave tiles of the planet as its volume published them this frame (before the levels of detail, which they
+    // take the place of; a changed surface publishes them anew, see TpvScene3DPlanet.TVolumeRender.RequestRaytracingRefresh)
+    // Its index in the hit data as its place in the list of the planets (see UpdatePlanetBufRefArray)
+    if Planet.UpdateRaytracingObjectIndex then begin
+     PlanetCavesChanged:=true;
+    end;
+    if Planet.UpdateRaytracingCaves(fRaytracing.InFlightFrameIndex) then begin
+     PlanetCavesChanged:=true;
+    end;
     for PlanetTile in Planet.RaytracingTiles do begin
      PlanetTile.UpdateLOD(fRaytracing.InFlightFrameIndex);
     end;
@@ -48193,7 +48228,8 @@ begin
  end;
 
  if (fRaytracingCountPlanetTiles<>CountPlanetTiles) or
-    (fRaytracingPlanetListGeneration<>TpvScene3DPlanets(fPlanets).Generation) then begin
+    (fRaytracingPlanetListGeneration<>TpvScene3DPlanets(fPlanets).Generation) or
+    PlanetCavesChanged then begin
   fRaytracingCountPlanetTiles:=CountPlanetTiles;
   fRaytracingPlanetListGeneration:=TpvScene3DPlanets(fPlanets).Generation;
   fRaytracing.MarkBottomLevelAccelerationStructureListAsChanged;

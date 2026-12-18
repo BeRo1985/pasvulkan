@@ -211,6 +211,37 @@ type TpvScene3DPlanets=class;
        type THeightValue=TpvFloat;
             PHeightValue=^THeightValue;
             THeightMap=array of THeightValue;
+            // What the cave tiles of the ray tracing were last found to be against the state they were built for (see
+            // EnableRaytracingCaveCheck): the generation of that state, the cave tiles, and where they did not match it
+            TRaytracingCaveCheck=record
+             Valid:Boolean;
+             Generation:TpvUInt64;
+             CaveTiles:TpvSizeInt;
+             EmptyCaveTiles:TpvSizeInt;
+             Problems:TpvSizeInt;
+             FirstProblem:string;
+            end;
+            // A ray traced for tests against the acceleration structure the renderer uses (see TraceTestRays)
+            TRaytracingTestRay=packed record
+             Origin:TpvVector3;
+             MinimumDistance:TpvFloat;
+             Direction:TpvVector3;
+             MaximumDistance:TpvFloat;
+            end;
+            TRaytracingTestRays=array of TRaytracingTestRay;
+            // Its closest hit: Kind 0 for none (then Distance is -1 and the indices -1), else the distance along the
+            // direction as given, the custom index of the instance, the geometry within it, the primitive and its
+            // barycentrics
+            TRaytracingTestHit=packed record
+             Distance:TpvFloat;
+             Kind:TpvUInt32;
+             InstanceCustomIndex:TpvInt32;
+             GeometryIndex:TpvInt32;
+             PrimitiveIndex:TpvInt32;
+             InstanceIndex:TpvInt32;
+             Barycentrics:TpvVector2;
+            end;
+            TRaytracingTestHits=array of TRaytracingTestHit;
             // Words read back from the GPU side of the volume
             TVolumeWords=array of TpvUInt32;
             // The tiles of the square tables read back, their slot each, -1 for none
@@ -330,8 +361,7 @@ type TpvScene3DPlanets=class;
              TileCutCounts:TVkDeviceAddress; // the cut fine squares of each tile
              CutResolution:TpvUInt32; // fine columns per axis of the cut mask
              CutStep:TpvUInt32; // fine columns per square of the meshing grid and axis
-             CutUnused1:TpvUInt32;
-             CutUnused2:TpvUInt32;
+             RaytracingGenerations:TVkDeviceAddress; // the generation slots of the ray tracing of the caves (per slot its index ranges and its meshlet pool), 0 without ray tracing
              Info:TVkDeviceAddress; // the volume info of the page mirror
              MeshInfo:TVkDeviceAddress; // the mesh info of the frames (for the grid of the fine columns)
              Pool:TVkDeviceAddress; // the meshlets of the pool
@@ -2703,6 +2733,17 @@ type TpvScene3DPlanets=class;
                     CountPageBlocks:TpvSizeInt;
                     Info:TVolumeUpdate.TInfo;
                     MeshInfo:TVolumeUpdate.TMeshInfo;
+                    // For the ray tracing of the caves (only while it is on): the counts the batch made (host visible,
+                    // see planet_volume_raytracing.comp), the places of the meshlets among the triangles of their tiles,
+                    // the counts as taken over after the batch, and whether they were
+                    RaytracingCounts:TpvVulkanBuffer;
+                    RaytracingPlaces:TpvVulkanBuffer;
+                    RaytracingTileCounts:TVolumeWords;
+                    RaytracingReady:Boolean;
+                    // the blocks of the meshing grid the counts were made with (per axis, per tile and axis), which
+                    // the fill passes take to find the same tiles
+                    RaytracingBlocksPerAxis:TpvUInt32;
+                    RaytracingBlocksPerTileAxis:TpvUInt32;
                    end;
                    PSnapshot=^TSnapshot;
                    // What a frame draws of the published render data, taken when the frame is recorded (RecordFrame),
@@ -2793,11 +2834,96 @@ type TpvScene3DPlanets=class;
                     TileMapResolution:TpvUInt32;
                     Unused0:TpvUInt32;
                    end;
+                   // The passes of the index ranges of the cave tiles for the ray tracing (planet_volume_raytracing.comp)
+                   TRaytracingPass=(VolumeCount,SurfaceCount,SurfaceFill,VolumeFill);
+                   TRaytracingShaderModules=array[TRaytracingPass] of TpvVulkanShaderModule;
+                   TRaytracingShaderStages=array[TRaytracingPass] of TpvVulkanPipelineShaderStage;
+                   TRaytracingPipelines=array[TRaytracingPass] of TpvVulkanComputePipeline;
+                   // Their push constants
+                   TRaytracingPushConstants=packed record
+                    CutMask:TVkDeviceAddress;
+                    TileCutCounts:TVkDeviceAddress;
+                    Live:TVkDeviceAddress;
+                    Pool:TVkDeviceAddress;
+                    TileGroups:TVkDeviceAddress;
+                    SurfaceIndices:TVkDeviceAddress;
+                    Counts:TVkDeviceAddress;
+                    MeshletPlaces:TVkDeviceAddress;
+                    Ranges:TVkDeviceAddress;
+                    Indices:TVkDeviceAddress;
+                    Vertices:TVkDeviceAddress;
+                    TileResolution:TpvUInt32;
+                    TileMapResolution:TpvUInt32;
+                    CutResolution:TpvUInt32;
+                    CutStep:TpvUInt32;
+                    Capacity:TpvUInt32;
+                    BlocksPerAxis:TpvUInt32;
+                    BlocksPerTileAxis:TpvUInt32;
+                    TestFlags:TpvUInt32; // RaytracingTestFlag* (for the self test), nought otherwise
+                   end;
+                   // The state of the ray tracing of the caves as the frames publish it (see GetRaytracingState): its
+                   // generation (a new one with each publication that changes it), the index ranges (their buffer),
+                   // the vertices of the volume (the pool and its meshlets), and per tile its counts (the triangles of
+                   // its surface with the flags RaytracingTile*, the triangles of its meshlets) and the first index of
+                   // its range (RaytracingNoRange for none)
+                   TRaytracingState=record
+                    Generation:TpvUInt64;
+                    Counts:TpvVulkanBuffer; // the counts of the snapshot published with it (the header holds the mismatches the fill passes found)
+                    Indices:TpvVulkanBuffer;
+                    // The vertices of the live meshlets in its ranges as published (copied by the fill pass of the
+                    // volume after the border pass, at their places in the pool, the other slots untouched): the
+                    // builds of the acceleration structures and the shaders of the hits read the vertices of the volume
+                    // from it, as the meshing on the queue beside the frames reuses the slots of the pool once the
+                    // frames are done with them, whatever acceleration structures still read them
+                    Vertices:TpvVulkanBuffer;
+                    Pool:TpvVulkanBuffer;
+                    Capacity:TpvUInt32;
+                    TileCounts:TVolumeWords;
+                    TileFirsts:TVolumeWords;
+                   end;
+             public
+              // The flags of the triangles of the surface of a tile in the counts of the ray tracing
+              const RaytracingTileCave=TpvUInt32($80000000); // a cave tile (cut, or holding meshlets)
+                    RaytracingTileCut=TpvUInt32($40000000); // its surface is cut
+                    RaytracingTileCountMask=TpvUInt32($3fffffff);
+                    RaytracingCountsHeaderWords=4; // before the counts of the tiles: x = mismatches the fill passes found
+                    RaytracingNoRange=TpvUInt32($ffffffff);
+                    // The generation slots of the ray tracing of the caves (a power of two, more than the frames a
+                    // generation may be traced in after the next one is published; RAYTRACING_PLANET_CAVE_GENERATIONS in
+                    // globaldescriptorset.glsl)
+                    RaytracingCaveGenerations=8;
+                    // The flags of the self test of the fill passes: the fill of the volume reports one mismatch on
+                    // purpose (RAYTRACING_TEST_FLAG_MISMATCH of planet_volume_raytracing.comp)
+                    RaytracingTestFlagMismatch=TpvUInt32(1);
              private
               fPlanet:TpvScene3DPlanet;
               fVulkanDevice:TpvVulkanDevice;
               fLock:TPasMPCriticalSection;
               fSnapshots:TSnapshots;
+              // The passes of the ray tracing of the caves, made with the first snapshot while the ray tracing is on
+              fRaytracingShaderModules:TRaytracingShaderModules;
+              fRaytracingShaderStages:TRaytracingShaderStages;
+              fRaytracingPipelineLayout:TpvVulkanPipelineLayout;
+              fRaytracingPipelines:TRaytracingPipelines;
+              // The index groups of every tile at the finest and the coarsest step for them (host visible, made once)
+              fRaytracingTileGroups:TpvVulkanBuffer;
+              // Per generation slot (generation and RaytracingCaveGenerations-1) the index ranges and the vertices of
+              // that generation, which the shaders of the hits take through the slot in the hit data of a cave
+              // geometry, so that a hit reads what its acceleration structure was built from whatever a frame has taken
+              // over: the words on the CPU (written with each publication) and a table of them per frame in flight
+              // (host visible, written when the frame is recorded, so never while a frame before still reads it)
+              fRaytracingGenerations:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              fRaytracingGenerationWords:TVolumeWords;
+              // The ray tracing of the caves as published, and the first index of the range of each tile for the fill
+              // passes (host visible, a new one with each publication, the old one to the garbage)
+              fRaytracingState:TRaytracingState;
+              // Whether the surface changed since the ray tracing of the caves was published (see
+              // RequestRaytracingRefresh)
+              fRaytracingRefresh:Boolean;
+              // The flags of the self test for the next fill of the ray tracing of the caves (see
+              // RequestRaytracingTestFlags), taken by it
+              fRaytracingTestFlags:TpvUInt32;
+              fRaytracingRanges:TpvVulkanBuffer;
               // The border pass, made with the first render data
               fBorderShaderModule:TpvVulkanShaderModule;
               fBorderShaderStage:TpvVulkanPipelineShaderStage;
@@ -2875,6 +3001,11 @@ type TpvScene3DPlanets=class;
                                      const aUsage:TVkBufferUsageFlags=0);
               procedure CreateBorderPass;
               procedure CreateCutListsPass;
+              function CreateRaytracingHostBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
+              procedure WriteRaytracingHostWords(const aBuffer:TpvVulkanBuffer;const aWords:TVolumeWords);
+              procedure CreateRaytracingPasses;
+              procedure RaytracingPushConstants(out aPushConstants:TRaytracingPushConstants);
+              procedure RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
               procedure RecordCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCountCutSlots:TpvUInt32);
               procedure RecordMirror(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
               procedure ClearMirror;
@@ -2885,6 +3016,8 @@ type TpvScene3DPlanets=class;
               // Whether a snapshot slot is free for a batch to write (the update side, before it prepares a batch that
               // would take a snapshot)
               function SnapshotSlotAvailable:Boolean;
+              // Whether a snapshot slot may be taken for a new snapshot (with the lock held)
+              function SnapshotSlotUsable(const aSnapshot:PSnapshot):Boolean;
               // A free snapshot slot for a batch, with buffers of at least the given sizes, its number given and the
               // pool and capacity noted; -1 for none
               function AcquireSnapshot(const aCutMaskSize,aTileCutCountsSize,aLiveSize:TVkDeviceSize;const aCutResolution,aCutStep,aCountCutSlots:TpvUInt32;
@@ -2941,6 +3074,23 @@ type TpvScene3DPlanets=class;
               procedure GetRender(const aInFlightFrameIndex:TpvSizeInt;out aInfo,aMeshInfo,aPool,aLive:TVkDeviceAddress;out aCapacity:TpvUInt32);
               // Whether a frame draws the volume
               function FrameDrawsVolume(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+              // The device address of the generation slots of the ray tracing of the caves a frame reads (see
+              // fRaytracingGenerations), 0 before the passes of it were made
+              function RaytracingGenerationsAddress(const aInFlightFrameIndex:TpvSizeInt):TVkDeviceAddress;
+              // The ray tracing of the caves as published last (a copy, under the lock)
+              procedure GetRaytracingState(out aState:TRaytracingState);
+              // The surface changed (a change of the height map): the next frame publishes the ray tracing of the caves
+              // anew from the snapshot it draws (a new generation, its vertices with the border vertices after the
+              // border pass of that frame, which follow the surface), unless it publishes a new snapshot anyway
+              procedure RequestRaytracingRefresh;
+              // The flags of the self test (RaytracingTestFlag*) for the next fill of the ray tracing of the caves only
+              procedure RequestRaytracingTestFlags(const aFlags:TpvUInt32);
+              // Records the count passes of the ray tracing of the caves for a snapshot, into its buffers (the update
+              // side, after the copies of the snapshot); called without the lock held
+              procedure RecordRaytracingCounts(const aCommandBuffer:TpvVulkanCommandBuffer;const aSlot:TpvSizeInt;
+                                               const aBlocksPerAxis,aBlocksPerTileAxis:TpvUInt32);
+              // Takes the counts of the ray tracing of a snapshot over after its batch completed; called without the lock
+              procedure TakeRaytracingCounts(const aSlot:TpvSizeInt);
               function PublishedNumberLocked:TpvUInt64;
               // The snapshots ready to be published (for the self test)
               function CountReadySnapshots:TpvSizeInt;
@@ -4775,10 +4925,20 @@ type TpvScene3DPlanets=class;
               fRaytracingBLASGeometryInfoBufferItemIndex:TpvSizeInt;
               fLODLevels:TLODLevels;
               fActiveLODLevelIndex:TpvSizeInt;
+              // The acceleration structure of the tile while it is a cave tile (its cut surface and the triangles of
+              // its meshlets, see TpvScene3DPlanet.UpdateRaytracingCaves), active then instead of every level of
+              // detail; nil otherwise
+              fCaveBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+              // Whether the tile is a cave tile with nothing left to trace (its surface cut away entirely and no
+              // triangle of the volume in it): then neither a cave acceleration structure nor a level of detail
+              fCaveEmpty:Boolean;
              private
              public
               constructor Create(const aPlanet:TpvScene3DPlanet;const aTileIndex:TpvSizeInt);
               destructor Destroy; override;
+              // The tile as a cave tile with aBLAS, as an empty cave tile (aBLAS nil, aEmpty), or as an ordinary tile
+              // again (aBLAS nil, not aEmpty)
+              procedure SetCaveBLAS(const aInFlightFrameIndex:TpvSizeInt;const aBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;const aEmpty:Boolean=false);
               function CheckAndUpdateGeneration(const aInFlightFrameIndex:TpvSizeInt):Boolean;
               function Update(const aInFlightFrameIndex:TpvSizeInt):Boolean;
               function UpdateTransform(const aInFlightFrameIndex:TpvSizeInt):Boolean;
@@ -6117,6 +6277,10 @@ type TpvScene3DPlanets=class;
        fRaytracingTileNextQueue:TRaytracingTiles;
        fRaytracingTileQueues:TRaytracingTileQueues;
        fRaytracingTileQueueUpdateIndex:TPasMPUInt32;
+       fRaytracingCaveGeneration:TpvUInt64; // the generation of the ray tracing of the caves the cave tiles were built for
+       fRaytracingCaveCheckEnabled:TPasMPBool32; // whether UpdateRaytracingCaves checks its cave tiles after each update (for the self test)
+       fRaytracingObjectIndex:TpvSizeInt; // the index of the planet its hit data of the ray tracing carry (see UpdateRaytracingObjectIndex)
+       fRaytracingCaveCheck:TRaytracingCaveCheck; // its last finding (under fRaytracingLock)
        fHeightMapModificationItems:THeightMapModificationItems;
        fHeightMapFlattenItems:THeightMapFlattenItems;
        fHeightMapFlattenBeforeStateItems:THeightMapFlattenBeforeStateItems;
@@ -6370,6 +6534,45 @@ type TpvScene3DPlanets=class;
        // The height map the volume and the surface are made of (the smoothed one where the planet smooths), normalized
        // between the radii, read back from the GPU and waited for; for checks
        procedure DownloadVolumeHeightMap(out aHeights:THeightMap);
+       // Traces rays in planet space against the top level acceleration structure the renderer uses and returns
+       // the closest hit of each, after waiting for the device to be idle and for the rays; false without ray
+       // tracing or without such a structure. For tests of what the shadows and the lighting of ray tracing see.
+       function TraceTestRays(const aRays:TRaytracingTestRays;out aHits:TRaytracingTestHits):Boolean;
+       // The acceleration structures of the cave tiles from the ray tracing of the caves the frames published (see
+       // TVolumeRender.RecordRaytracingFill), within the update of the ray tracing of the frame: with a new generation
+       // (also one published anew for a changed surface, see TVolumeRender.RequestRaytracingRefresh) every tile of the
+       // old and of the new cave tiles anew (a cave tile a new acceleration structure of its own, never one rebuilt in
+       // place, the others back to their levels of detail), and every frame the vertices of the surface the frame
+       // reads; true where the acceleration structures changed
+       function UpdateRaytracingCaves(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+       // The index of the planet in the hit data of all its acceleration structures (levels of detail and cave tiles)
+       // made the one of its place in the list of the planets again, which changes when a planet before it is freed
+       // (the last one takes its place), within the update of the ray tracing of the frame; true where it changed
+       function UpdateRaytracingObjectIndex:Boolean;
+       // Lets UpdateRaytracingCaves check its cave tiles against the state they were built for after each update
+       // (for the self test): a cave tile exactly where the state has a range, with the geometries and triangles of
+       // its counts and the hit data of its range
+       procedure EnableRaytracingCaveCheck;
+       // The flags of the self test (TVolumeRender.RaytracingTestFlag*) for the next fill of the ray tracing of the
+       // caves only
+       procedure RequestRaytracingCaveTestFlags(const aFlags:TpvUInt32);
+       // The last finding of that check; false before the first
+       function GetRaytracingCaveCheck(out aCheck:TRaytracingCaveCheck):Boolean;
+       // The ray tracing of the caves as published last, read back from the GPU and waited for (for the self test):
+       // its state, its index ranges and the mismatches the fill passes found; false without it
+       function DownloadRaytracingCaves(out aState:TVolumeRender.TRaytracingState;out aIndices:TVolumeWords;out aMismatches:TpvUInt32):Boolean;
+       // The vertices of the ray tracing of the caves as published last and the meshlet pool they were copied from,
+       // read back from the GPU and waited for (for the self test), with the number of the snapshot the frames draw
+       function DownloadRaytracingCaveVertices(out aState:TVolumeRender.TRaytracingState;out aVertices,aPool:TVolumeWords;out aPublishedNumber:TpvUInt64):Boolean;
+       // A hit of a test ray (see TraceTestRays) decoded as the shaders of the hits decode it (for the self test): the
+       // cave acceleration structure of the tile of the point hit, the hit data of its geometry, the generation slot
+       // in the table of every frame, the triangle from the index ranges, its corners from the vertices it was built
+       // from (a vertex of the volume one of those of its meshlet), and the point of its barycentrics; 1 with aError
+       // the distance of that point from the point along the ray and aType the type of the geometry hit, 0 for a hit on
+       // no cave geometry, -1 with aText on a mismatch
+       function CheckRaytracingCaveHit(const aRay:TRaytracingTestRay;const aHit:TRaytracingTestHit;out aError:TpvDouble;out aType:TpvUInt32;out aText:string):TpvInt32;
+       // A device buffer read back whole, after all work before (for the self test)
+       function DownloadDeviceBuffer(const aBuffer:TpvVulkanBuffer;out aWords:TVolumeWords):Boolean;
        // The grid of the meshing read back from the GPU and waited for (for the self test): the square states (one
        // table of SquaresPerTile words per slot), the slot of each tile, the cut mask and the cut fine squares of
        // each tile; false where the volume has no GPU side
@@ -6943,6 +7146,7 @@ type TVector3Array=TpvDynamicArray<TpvVector3>;
      TVolumeCellShaderNames=array[0..TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1] of TpvUTF8String;
      // The variants of the cull of the volume: simple, first pass, second pass, voxelization
      TVolumeCullShaderNames=array[0..3] of TpvUTF8String;
+     TVolumeRaytracingShaderNames=array[TpvScene3DPlanet.TVolumeRender.TRaytracingPass] of TpvUTF8String;
 
      // Creates every pipeline of the volume once against the pipeline cache of the application and frees it again, in
      // the background while a planet is made, so that the GPU side of the volume, made with the first stroke or the
@@ -6988,6 +7192,10 @@ const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pa
       VolumeReleaseShaderName='planet_volume_release_comp.spv';
       VolumeBorderShaderName='planet_volume_border_comp.spv';
       VolumeCutListsShaderName='planet_volume_cut_lists_comp.spv';
+      VolumeRaytracingShaderNames:TVolumeRaytracingShaderNames=('planet_volume_raytracing_volume_count_comp.spv',
+                                                                'planet_volume_raytracing_surface_count_comp.spv',
+                                                                'planet_volume_raytracing_surface_fill_comp.spv',
+                                                                'planet_volume_raytracing_volume_fill_comp.spv');
       VolumeCullShaderNames:TVolumeCullShaderNames=('planet_volume_cull_simple_comp.spv',
                                                     'planet_volume_cull_pass0_comp.spv',
                                                     'planet_volume_cull_pass1_comp.spv',
@@ -22127,10 +22335,13 @@ begin
  end;
  fMeshletCapacity:=aCapacity;
  // The vertex buffer and the index buffer of the vertex path of the volume as well
+ // Also an input of the builds of the acceleration structures where the ray tracing is on (the vertices of the volume
+ // of the cave tiles, see TVolumeRender.RecordRaytracingFill)
  fMeshletPoolBuffer:=CreateDeviceBuffer(TVkDeviceSize(fMeshletCapacity)*MeshletBytes,
                                         'TpvScene3DPlanet.TVolumeUpdate.fMeshletPoolBuffer',
                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or
-                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT));
+                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT) or
+                                        TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
  fMeshletControlBuffer:=CreateDeviceBuffer((MeshletControlWords+TVkDeviceSize(fMeshletCapacity))*SizeOf(TpvUInt32),
                                            'TpvScene3DPlanet.TVolumeUpdate.fMeshletControlBuffer');
  fMeshletLiveBuffer:=CreateDeviceBuffer(MeshletLiveBytes(fMeshletCapacity),
@@ -22594,6 +22805,11 @@ begin
                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ // With the ray tracing on, the counts of the cave tiles from the copies of the snapshot, taken over after the batch
+ if TpvScene3D(fPlanet.fScene3D).RaytracingActive then begin
+  fPlanet.fVolumeRender.RecordRaytracingCounts(aCommandBuffer,fSnapshotSlot,fMesher.BlocksPerAxis,
+                                               TpvUInt32(Max(1,fMeshInfo.BlocksPerTileAxis)));
+ end;
 end;
 
 // The most tiles that can be cut (see the declaration)
@@ -24352,6 +24568,11 @@ begin
   if (fLastBatchOverflow and MeshletOverflowPool)<>0 then begin
    fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
   end else begin
+   // The counts of the ray tracing of the caves taken over before the snapshot is ready, so that it is published
+   // only with them
+   if TpvScene3D(fPlanet.fScene3D).RaytracingActive then begin
+    fPlanet.fVolumeRender.TakeRaytracingCounts(fSnapshotSlot);
+   end;
    fPlanet.fVolumeRender.SetSnapshotReady(fSnapshotSlot);
   end;
   fSnapshotSlot:=-1;
@@ -24473,6 +24694,8 @@ end;
 { TpvScene3DPlanet.TVolumeRender }
 
 constructor TpvScene3DPlanet.TVolumeRender.Create(const aPlanet:TpvScene3DPlanet);
+var RaytracingPass:TRaytracingPass;
+    Index:TpvSizeInt;
 begin
  inherited Create;
  fPlanet:=aPlanet;
@@ -24508,6 +24731,28 @@ begin
  fTileCommands:=nil;
  fTileGroups:=nil;
  fCountCutSlots:=0;
+ for RaytracingPass:=Low(TRaytracingPass) to High(TRaytracingPass) do begin
+  fRaytracingShaderModules[RaytracingPass]:=nil;
+  fRaytracingShaderStages[RaytracingPass]:=nil;
+  fRaytracingPipelines[RaytracingPass]:=nil;
+ end;
+ fRaytracingPipelineLayout:=nil;
+ fRaytracingTileGroups:=nil;
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fRaytracingGenerations[Index]:=nil;
+ end;
+ fRaytracingGenerationWords:=nil;
+ fRaytracingRanges:=nil;
+ fRaytracingState.Generation:=0;
+ fRaytracingRefresh:=false;
+ fRaytracingTestFlags:=0;
+ fRaytracingState.Counts:=nil;
+ fRaytracingState.Indices:=nil;
+ fRaytracingState.Vertices:=nil;
+ fRaytracingState.Pool:=nil;
+ fRaytracingState.Capacity:=0;
+ fRaytracingState.TileCounts:=nil;
+ fRaytracingState.TileFirsts:=nil;
  fMirrorPageBlocks:=nil;
  fMirrorPageBlockAddresses:=nil;
  fMirrorTableBlocks:=nil;
@@ -24534,6 +24779,7 @@ end;
 // the last references to them
 destructor TpvScene3DPlanet.TVolumeRender.Destroy;
 var Index:TpvSizeInt;
+    RaytracingPass:TRaytracingPass;
 begin
  FreeAndNil(fBorderPipeline);
  FreeAndNil(fBorderPipelineLayout);
@@ -24547,7 +24793,23 @@ begin
  FreeAndNil(fCutGroups);
  FreeAndNil(fTileCommands);
  FreeAndNil(fTileGroups);
+ for RaytracingPass:=Low(TRaytracingPass) to High(TRaytracingPass) do begin
+  FreeAndNil(fRaytracingPipelines[RaytracingPass]);
+  FreeAndNil(fRaytracingShaderStages[RaytracingPass]);
+  FreeAndNil(fRaytracingShaderModules[RaytracingPass]);
+ end;
+ FreeAndNil(fRaytracingPipelineLayout);
+ FreeAndNil(fRaytracingTileGroups);
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fRaytracingGenerations[Index]);
+ end;
+ fRaytracingGenerationWords:=nil;
+ FreeAndNil(fRaytracingRanges);
+ FreeAndNil(fRaytracingState.Indices);
+ FreeAndNil(fRaytracingState.Vertices);
  for Index:=0 to SnapshotSlots-1 do begin
+  FreeAndNil(fSnapshots[Index].RaytracingCounts);
+  FreeAndNil(fSnapshots[Index].RaytracingPlaces);
   FreeAndNil(fSnapshots[Index].CutMask);
   FreeAndNil(fSnapshots[Index].TileCutCounts);
   FreeAndNil(fSnapshots[Index].Live);
@@ -24923,6 +25185,461 @@ begin
  end;
 end;
 
+function TpvScene3DPlanet.TVolumeRender.RaytracingGenerationsAddress(const aInFlightFrameIndex:TpvSizeInt):TVkDeviceAddress;
+begin
+ fLock.Acquire;
+ try
+  if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) and
+     assigned(fRaytracingGenerations[aInFlightFrameIndex]) then begin
+   result:=fRaytracingGenerations[aInFlightFrameIndex].DeviceAddress;
+  end else begin
+   result:=0;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.RequestRaytracingRefresh;
+begin
+ fLock.Acquire;
+ try
+  fRaytracingRefresh:=true;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.RequestRaytracingTestFlags(const aFlags:TpvUInt32);
+begin
+ fLock.Acquire;
+ try
+  fRaytracingTestFlags:=aFlags;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.GetRaytracingState(out aState:TRaytracingState);
+begin
+ fLock.Acquire;
+ try
+  aState.Generation:=fRaytracingState.Generation;
+  aState.Counts:=fRaytracingState.Counts;
+  aState.Indices:=fRaytracingState.Indices;
+  aState.Vertices:=fRaytracingState.Vertices;
+  aState.Pool:=fRaytracingState.Pool;
+  aState.Capacity:=fRaytracingState.Capacity;
+  aState.TileCounts:=Copy(fRaytracingState.TileCounts);
+  aState.TileFirsts:=Copy(fRaytracingState.TileFirsts);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// A host visible storage buffer with a device address, for what the CPU writes or reads of the ray tracing of the
+// caves
+function TpvScene3DPlanet.TVolumeRender.CreateRaytracingHostBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
+begin
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                Max(aSize,16),
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                fPlanet.fGlobalBufferSharingMode,
+                                fPlanet.fGlobalBufferQueueFamilyIndices,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                0,
+                                pvAllocationGroupIDScene3DPlanetStatic,
+                                aName);
+ fVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_BUFFER,aName);
+end;
+
+// Writes words into a host visible buffer from its beginning
+procedure TpvScene3DPlanet.TVolumeRender.WriteRaytracingHostWords(const aBuffer:TpvVulkanBuffer;const aWords:TVolumeWords);
+var MappedPointer:Pointer;
+begin
+ if length(aWords)=0 then begin
+  exit;
+ end;
+ MappedPointer:=aBuffer.Memory.MapMemory;
+ if not assigned(MappedPointer) then begin
+  raise EpvScene3DPlanet.Create('A buffer of the ray tracing of the caves could not be mapped');
+ end;
+ try
+  Move(aWords[0],MappedPointer^,length(aWords)*SizeOf(TpvUInt32));
+  aBuffer.Flush(MappedPointer,0,length(aWords)*SizeOf(TpvUInt32));
+ finally
+  aBuffer.Memory.UnmapMemory;
+ end;
+end;
+
+// The passes of the ray tracing of the caves: their pipelines with push constants only, and the index groups of the
+// tiles (host visible, written once); called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.CreateRaytracingPasses;
+var RaytracingPass:TRaytracingPass;
+    Stream:TStream;
+    TileMapSize,TileIndex,CoarsestBase,Index:TpvSizeInt;
+    TileGroupWords:TVolumeWords;
+    Group:TpvScene3DPlanet.PTiledMeshIndexGroup;
+begin
+ if assigned(fRaytracingPipelineLayout) then begin
+  exit;
+ end;
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ fRaytracingPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fRaytracingPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TRaytracingPushConstants));
+ fRaytracingPipelineLayout.Initialize;
+ for RaytracingPass:=Low(TRaytracingPass) to High(TRaytracingPass) do begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeRaytracingShaderNames[RaytracingPass]);
+  try
+   fRaytracingShaderModules[RaytracingPass]:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  fVulkanDevice.DebugUtils.SetObjectName(fRaytracingShaderModules[RaytracingPass].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                         'TpvScene3DPlanet.TVolumeRender.fRaytracingShaderModules['+VolumeRaytracingShaderNames[RaytracingPass]+']');
+  fRaytracingShaderStages[RaytracingPass]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fRaytracingShaderModules[RaytracingPass],'main');
+  fRaytracingPipelines[RaytracingPass]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                                         pvApplication.VulkanPipelineCache,
+                                                                         TVkPipelineCreateFlags(0),
+                                                                         fRaytracingShaderStages[RaytracingPass],
+                                                                         fRaytracingPipelineLayout,
+                                                                         nil,
+                                                                         0);
+ end;
+ TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+ TileGroupWords:=nil;
+ SetLength(TileGroupWords,TileMapSize*4);
+ CoarsestBase:=(Max(1,fPlanet.fCountVisualMeshLODLevels)-1)*TileMapSize;
+ for TileIndex:=0 to TileMapSize-1 do begin
+  Group:=@fPlanet.fTiledVisualMeshIndexGroups.ItemArray[TileIndex];
+  TileGroupWords[(TileIndex*4)+0]:=Group^.FirstIndex;
+  TileGroupWords[(TileIndex*4)+1]:=Group^.CountIndices;
+  Group:=@fPlanet.fTiledVisualMeshIndexGroups.ItemArray[CoarsestBase+TileIndex];
+  TileGroupWords[(TileIndex*4)+2]:=Group^.FirstIndex;
+  TileGroupWords[(TileIndex*4)+3]:=Group^.CountIndices;
+ end;
+ fRaytracingTileGroups:=CreateRaytracingHostBuffer(TVkDeviceSize(TileMapSize)*4*SizeOf(TpvUInt32),
+                                                   'TpvScene3DPlanet.TVolumeRender.fRaytracingTileGroups');
+ WriteRaytracingHostWords(fRaytracingTileGroups,TileGroupWords);
+ // The generation slots, all empty, and a table of them per frame in flight (no frame reads them yet)
+ fRaytracingGenerationWords:=nil;
+ SetLength(fRaytracingGenerationWords,RaytracingCaveGenerations*4);
+ FillChar(fRaytracingGenerationWords[0],length(fRaytracingGenerationWords)*SizeOf(TpvUInt32),#0);
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fRaytracingGenerations[Index]:=CreateRaytracingHostBuffer(TVkDeviceSize(length(fRaytracingGenerationWords))*SizeOf(TpvUInt32),
+                                                            'TpvScene3DPlanet.TVolumeRender.fRaytracingGenerations['+IntToStr(Index)+']');
+  WriteRaytracingHostWords(fRaytracingGenerations[Index],fRaytracingGenerationWords);
+ end;
+end;
+
+// The push constants of the passes of the ray tracing of the caves common to all of them
+procedure TpvScene3DPlanet.TVolumeRender.RaytracingPushConstants(out aPushConstants:TRaytracingPushConstants);
+begin
+ FillChar(aPushConstants,SizeOf(TRaytracingPushConstants),#0);
+ aPushConstants.TileGroups:=fRaytracingTileGroups.DeviceAddress;
+ aPushConstants.SurfaceIndices:=fPlanet.fData.fVisualMeshIndexBuffer.DeviceAddress;
+ aPushConstants.TileResolution:=fPlanet.fVisualTileResolution;
+ aPushConstants.TileMapResolution:=fPlanet.fTileMapResolution;
+end;
+
+// The count passes for a snapshot after its copies (the cut mask, the cut counts, the live bits) were made, reading
+// those copies and its pool: the counts cleared, the meshlets counted per tile with their places, then the surfaces
+// of the tiles; made visible to the host, which takes them over after the batch (TakeRaytracingCounts)
+procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingCounts(const aCommandBuffer:TpvVulkanCommandBuffer;const aSlot:TpvSizeInt;
+                                                               const aBlocksPerAxis,aBlocksPerTileAxis:TpvUInt32);
+var Snapshot:PSnapshot;
+    TileMapSize:TpvSizeInt;
+    PushConstants:TRaytracingPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ fLock.Acquire;
+ try
+  CreateRaytracingPasses;
+  Snapshot:=@fSnapshots[aSlot];
+  TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+  if (not assigned(Snapshot^.RaytracingCounts)) or
+     (Snapshot^.RaytracingCounts.Size<(TVkDeviceSize(RaytracingCountsHeaderWords+(TileMapSize*2))*SizeOf(TpvUInt32))) then begin
+   FreeAndNil(Snapshot^.RaytracingCounts);
+   Snapshot^.RaytracingCounts:=CreateRaytracingHostBuffer(TVkDeviceSize(RaytracingCountsHeaderWords+(TileMapSize*2))*SizeOf(TpvUInt32),
+                                                          'TpvScene3DPlanet.TVolumeRender.Snapshot.RaytracingCounts');
+  end;
+  if (not assigned(Snapshot^.RaytracingPlaces)) or
+     (Snapshot^.RaytracingPlaces.Size<(TVkDeviceSize(Max(1,Snapshot^.Capacity))*SizeOf(TpvUInt32))) then begin
+   FreeAndNil(Snapshot^.RaytracingPlaces);
+   Snapshot^.RaytracingPlaces:=CreateBuffer(TVkDeviceSize(Max(1,Snapshot^.Capacity))*SizeOf(TpvUInt32),
+                                            'TpvScene3DPlanet.TVolumeRender.Snapshot.RaytracingPlaces');
+  end;
+  Snapshot^.RaytracingReady:=false;
+
+  RaytracingPushConstants(PushConstants);
+  PushConstants.CutMask:=Snapshot^.CutMask.DeviceAddress;
+  PushConstants.TileCutCounts:=Snapshot^.TileCutCounts.DeviceAddress;
+  PushConstants.Live:=Snapshot^.Live.DeviceAddress;
+  PushConstants.Pool:=Snapshot^.Pool.DeviceAddress;
+  PushConstants.Counts:=Snapshot^.RaytracingCounts.DeviceAddress;
+  PushConstants.MeshletPlaces:=Snapshot^.RaytracingPlaces.DeviceAddress;
+  PushConstants.CutResolution:=Snapshot^.CutResolution;
+  PushConstants.CutStep:=Snapshot^.CutStep;
+  PushConstants.Capacity:=Snapshot^.Capacity;
+  PushConstants.BlocksPerAxis:=aBlocksPerAxis;
+  PushConstants.BlocksPerTileAxis:=aBlocksPerTileAxis;
+  Snapshot^.RaytracingBlocksPerAxis:=aBlocksPerAxis;
+  Snapshot^.RaytracingBlocksPerTileAxis:=aBlocksPerTileAxis;
+
+  // The counts cleared, behind the copies of the snapshot and every writer before
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdFillBuffer(Snapshot^.RaytracingCounts.Handle,0,VK_WHOLE_SIZE,0);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+
+  // The meshlets, then the surfaces (which read how many triangles of meshlets each tile has)
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.VolumeCount].Handle);
+  aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TRaytracingPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(1,1,1);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.SurfaceCount].Handle);
+  aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TRaytracingPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(TileMapSize,1,1);
+
+  // For the host after the batch, and for the fill passes at the publication
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// The index ranges of the cave tiles from a snapshot just published (after the border pass, so that the builds after
+// see its vertices): every cave tile its range by the counts of the snapshot, in a new buffer (the old one freed once
+// the frames that may still read it are done), filled by the fill passes from the buffers of the snapshot, then made
+// visible to the builds of the acceleration structures and to the shaders; the state of the ray tracing of the caves
+// with a new generation; called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
+var TileMapSize,TileIndex:TpvSizeInt;
+    Total:TpvUInt64;
+    SurfaceTriangles,MeshletTriangles:TpvUInt32;
+    TileFirsts:TVolumeWords;
+    PushConstants:TRaytracingPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    Slot:TpvSizeInt;
+    Address:TVkDeviceAddress;
+begin
+ CreateRaytracingPasses;
+ TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+
+ // The ranges: the cave tiles one after the other, the surface of each before its meshlets
+ TileFirsts:=nil;
+ SetLength(TileFirsts,TileMapSize);
+ Total:=0;
+ for TileIndex:=0 to TileMapSize-1 do begin
+  if (aSnapshot^.RaytracingTileCounts[TileIndex*2] and RaytracingTileCave)<>0 then begin
+   SurfaceTriangles:=aSnapshot^.RaytracingTileCounts[TileIndex*2] and RaytracingTileCountMask;
+   MeshletTriangles:=aSnapshot^.RaytracingTileCounts[(TileIndex*2)+1];
+   if (TpvUInt64(SurfaceTriangles)+MeshletTriangles)=0 then begin
+    TileFirsts[TileIndex]:=RaytracingNoRange;
+   end else begin
+    TileFirsts[TileIndex]:=Total;
+    inc(Total,(TpvUInt64(SurfaceTriangles)+MeshletTriangles)*3);
+    // Their byte offsets go into the builds as 32 bits
+    if (Total*SizeOf(TpvUInt32))>TpvUInt64($ffffffff) then begin
+     raise EpvScene3DPlanet.Create('The index ranges of the ray tracing of the caves exceed 32 bits');
+    end;
+   end;
+  end else begin
+   TileFirsts[TileIndex]:=RaytracingNoRange;
+  end;
+ end;
+
+ // The old buffers to the garbage, the frames before may still read them (the acceleration structures of the cave
+ // tiles built from them are replaced at the latest with the update of the ray tracing of the next frame, see
+ // TpvScene3DPlanet.UpdateRaytracingCaves, and their generation slot is not reused for RaytracingCaveGenerations
+ // publications)
+ AddGarbage(fRaytracingState.Indices,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingState.Indices:=nil;
+ AddGarbage(fRaytracingState.Vertices,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingState.Vertices:=nil;
+ AddGarbage(fRaytracingRanges,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingRanges:=nil;
+
+ if Total>0 then begin
+  fRaytracingState.Indices:=CreateBuffer(Total*SizeOf(TpvUInt32),
+                                         'TpvScene3DPlanet.TVolumeRender.fRaytracingState.Indices',
+                                         TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
+  fRaytracingRanges:=CreateRaytracingHostBuffer(TVkDeviceSize(TileMapSize)*SizeOf(TpvUInt32),
+                                                'TpvScene3DPlanet.TVolumeRender.fRaytracingRanges');
+  WriteRaytracingHostWords(fRaytracingRanges,TileFirsts);
+  if aSnapshot^.Capacity>0 then begin
+   fRaytracingState.Vertices:=CreateBuffer(TVkDeviceSize(aSnapshot^.Capacity)*TVolumeUpdate.MeshletBytes,
+                                           'TpvScene3DPlanet.TVolumeRender.fRaytracingState.Vertices',
+                                           TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
+  end;
+
+  RaytracingPushConstants(PushConstants);
+  PushConstants.CutMask:=aSnapshot^.CutMask.DeviceAddress;
+  PushConstants.TileCutCounts:=aSnapshot^.TileCutCounts.DeviceAddress;
+  PushConstants.Live:=aSnapshot^.Live.DeviceAddress;
+  PushConstants.Pool:=aSnapshot^.Pool.DeviceAddress;
+  PushConstants.Counts:=aSnapshot^.RaytracingCounts.DeviceAddress;
+  PushConstants.MeshletPlaces:=aSnapshot^.RaytracingPlaces.DeviceAddress;
+  PushConstants.Ranges:=fRaytracingRanges.DeviceAddress;
+  PushConstants.Indices:=fRaytracingState.Indices.DeviceAddress;
+  PushConstants.CutResolution:=aSnapshot^.CutResolution;
+  PushConstants.CutStep:=aSnapshot^.CutStep;
+  PushConstants.Capacity:=aSnapshot^.Capacity;
+  PushConstants.BlocksPerAxis:=aSnapshot^.RaytracingBlocksPerAxis;
+  PushConstants.BlocksPerTileAxis:=aSnapshot^.RaytracingBlocksPerTileAxis;
+  PushConstants.TestFlags:=fRaytracingTestFlags;
+  fRaytracingTestFlags:=0;
+
+  if assigned(fRaytracingState.Vertices) then begin
+   PushConstants.Vertices:=fRaytracingState.Vertices.DeviceAddress;
+  end;
+
+  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeRaytracingFill',[0.25,0.5,0.75,1.0]);
+  // The mismatches of these fill passes counted from nought (the same snapshot may be filled again, see
+  // RequestRaytracingRefresh), after every reader and writer before
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdFillBuffer(aSnapshot^.RaytracingCounts.Handle,0,SizeOf(TpvUInt32),0);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.SurfaceFill].Handle);
+  aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TRaytracingPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(TileMapSize,1,1);
+  if (aSnapshot^.Capacity>0) and assigned(fRaytracingState.Vertices) then begin
+   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.VolumeFill].Handle);
+   aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TRaytracingPushConstants),@PushConstants);
+   aCommandBuffer.CmdDispatch((aSnapshot^.Capacity+63) shr 6,1,1);
+  end;
+  // Before the builds of the acceleration structures (which read them as indices and vertices) and the shaders of the
+  // hits, and the mismatches the fill passes counted in the header of the counts before the host (which reads them
+  // back for the self test)
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+ end;
+
+ inc(fRaytracingState.Generation);
+ // Its slot (the generations a slot held before are long out of every frame): its index ranges and its vertices, on
+ // the CPU (the table of each frame takes them over when the frame is recorded, see RecordFrame)
+ if length(fRaytracingGenerationWords)=(RaytracingCaveGenerations*4) then begin
+  Slot:=(fRaytracingState.Generation and (RaytracingCaveGenerations-1))*4;
+  if assigned(fRaytracingState.Indices) then begin
+   Address:=fRaytracingState.Indices.DeviceAddress;
+  end else begin
+   Address:=0;
+  end;
+  fRaytracingGenerationWords[Slot+0]:=TpvUInt32(Address and $ffffffff);
+  fRaytracingGenerationWords[Slot+1]:=TpvUInt32(Address shr 32);
+  if assigned(fRaytracingState.Vertices) then begin
+   Address:=fRaytracingState.Vertices.DeviceAddress;
+  end else begin
+   Address:=0;
+  end;
+  fRaytracingGenerationWords[Slot+2]:=TpvUInt32(Address and $ffffffff);
+  fRaytracingGenerationWords[Slot+3]:=TpvUInt32(Address shr 32);
+ end;
+ fRaytracingState.Counts:=aSnapshot^.RaytracingCounts;
+ fRaytracingState.Pool:=aSnapshot^.Pool;
+ fRaytracingState.Capacity:=aSnapshot^.Capacity;
+ fRaytracingState.TileCounts:=Copy(aSnapshot^.RaytracingTileCounts);
+ fRaytracingState.TileFirsts:=TileFirsts;
+end;
+
+// The counts of the ray tracing of a snapshot taken over after its batch completed (its fence signalled): copied to
+// the CPU side of the snapshot, which may be published with them from now on
+procedure TpvScene3DPlanet.TVolumeRender.TakeRaytracingCounts(const aSlot:TpvSizeInt);
+var Snapshot:PSnapshot;
+    TileMapSize:TpvSizeInt;
+    MappedPointer:Pointer;
+begin
+ fLock.Acquire;
+ try
+  Snapshot:=@fSnapshots[aSlot];
+  if not assigned(Snapshot^.RaytracingCounts) then begin
+   exit;
+  end;
+  TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+  MappedPointer:=Snapshot^.RaytracingCounts.Memory.MapMemory;
+  if not assigned(MappedPointer) then begin
+   raise EpvScene3DPlanet.Create('The counts of the ray tracing of the caves could not be mapped');
+  end;
+  try
+   Snapshot^.RaytracingCounts.Invalidate(MappedPointer,0,TVkDeviceSize(RaytracingCountsHeaderWords+(TileMapSize*2))*SizeOf(TpvUInt32));
+   Snapshot^.RaytracingTileCounts:=nil;
+   SetLength(Snapshot^.RaytracingTileCounts,TileMapSize*2);
+   Move(PpvUInt32(TpvPtrUInt(MappedPointer)+(RaytracingCountsHeaderWords*SizeOf(TpvUInt32)))^,
+        Snapshot^.RaytracingTileCounts[0],
+        TileMapSize*2*SizeOf(TpvUInt32));
+  finally
+   Snapshot^.RaytracingCounts.Memory.UnmapMemory;
+  end;
+  Snapshot^.RaytracingReady:=true;
+ finally
+  fLock.Release;
+ end;
+end;
+
 // The number of the published snapshot, under the lock (the update side, while the frames may publish)
 function TpvScene3DPlanet.TVolumeRender.PublishedNumberLocked:TpvUInt64;
 begin
@@ -25187,8 +25904,31 @@ begin
  end;
 end;
 
-// Whether a snapshot slot is free: one that is free, whose snapshot was passed over by a newer publication (no frame
-// reads it), or whose publication has run
+// Whether a snapshot slot may be taken for a new snapshot (called with the lock held): one that is free, whose
+// snapshot was passed over by a newer publication (no frame reads it), or whose publication has run; with ray tracing
+// never the snapshot the frames draw (the ray tracing of the caves is published anew from it when the surface changes,
+// see RequestRaytracingRefresh), and a snapshot read by such a publication only once the frames since are done (its
+// PublishFrame is the frame of its last fill)
+function TpvScene3DPlanet.TVolumeRender.SnapshotSlotUsable(const aSnapshot:PSnapshot):Boolean;
+begin
+ case aSnapshot^.State of
+  TSnapshotState.Free:begin
+   result:=true;
+  end;
+  TSnapshotState.Ready:begin
+   result:=aSnapshot^.Number<fPublishedNumber;
+  end;
+  TSnapshotState.Published:begin
+   result:=(fFrameCounter>=(aSnapshot^.PublishFrame+MaxInFlightFrames+1)) and
+           ((aSnapshot^.Number<>fPublishedNumber) or not TpvScene3D(fPlanet.fScene3D).RaytracingActive);
+  end;
+  else begin
+   result:=false;
+  end;
+ end;
+end;
+
+// Whether a snapshot slot is free (see SnapshotSlotUsable)
 function TpvScene3DPlanet.TVolumeRender.SnapshotSlotAvailable:Boolean;
 var Index:TpvSizeInt;
     Snapshot:PSnapshot;
@@ -25198,7 +25938,7 @@ begin
  try
   for Index:=0 to SnapshotSlots-1 do begin
    Snapshot:=@fSnapshots[Index];
-   case Snapshot^.State of
+{  case Snapshot^.State of
     TSnapshotState.Free:begin
      result:=true;
     end;
@@ -25210,7 +25950,8 @@ begin
     end;
     else begin
     end;
-   end;
+   end;}
+   result:=SnapshotSlotUsable(Snapshot);
    if result then begin
     break;
    end;
@@ -25233,7 +25974,7 @@ begin
  try
   for Index:=0 to SnapshotSlots-1 do begin
    Snapshot:=@fSnapshots[Index];
-   case Snapshot^.State of
+{  case Snapshot^.State of
     TSnapshotState.Free:begin
      Usable:=true;
     end;
@@ -25246,7 +25987,8 @@ begin
     else begin
      Usable:=false;
     end;
-   end;
+   end;}
+   Usable:=SnapshotSlotUsable(Snapshot);
    if Usable then begin
     EnsureBuffer(Snapshot^.CutMask,aCutMaskSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].CutMask',false);
     EnsureBuffer(Snapshot^.TileCutCounts,aTileCutCountsSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].TileCutCounts',false);
@@ -25261,6 +26003,10 @@ begin
     inc(fNextNumber);
     Snapshot^.Pool:=aPool;
     Snapshot^.Capacity:=aCapacity;
+    Snapshot^.RaytracingReady:=false;
+    Snapshot^.RaytracingTileCounts:=nil;
+    Snapshot^.RaytracingBlocksPerAxis:=0;
+    Snapshot^.RaytracingBlocksPerTileAxis:=0;
     Snapshot^.State:=TSnapshotState.Written;
     Snapshot^.PublishFrame:=0;
     result:=Index;
@@ -25360,17 +26106,19 @@ end;
 procedure TpvScene3DPlanet.TVolumeRender.RecordFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
                                                      const aSurfaceVertices:TVkDeviceAddress;const aDrawReady:Boolean);
 var Index,NewestIndex,CountKept:TpvSizeInt;
-    Snapshot:PSnapshot;
+    Snapshot,RaytracingSnapshot:PSnapshot;
     BufferCopy:TVkBufferCopy;
     MemoryBarrier:TVkMemoryBarrier;
     BorderPushConstants:TBorderPushConstants;
     FrameState:PFrameState;
-    MirrorTimed:Boolean;
+    MirrorTimed,Raytracing:Boolean;
 begin
  fLock.Acquire;
  try
 
   inc(fFrameCounter);
+  Raytracing:=TpvScene3D(fPlanet.fScene3D).RaytracingActive;
+  RaytracingSnapshot:=nil;
 
   // The copy into the page mirror the frame of this slot measured before, done by now (the frame waits for its slot)
   if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) and fMirrorTimerQueryStarted[aInFlightFrameIndex] then begin
@@ -25420,6 +26168,30 @@ begin
    fCutStep:=1;
    fPublishedNumber:=0;
    ClearMirror;
+   // The ray tracing of the caves empty as a generation of its own (so that the cave tiles go back to their levels of
+   // detail), its buffers freed once the frames recorded so far are done, the borrowed buffers of the snapshot let go
+   if assigned(fRaytracingState.Indices) or assigned(fRaytracingState.Vertices) or (length(fRaytracingState.TileFirsts)>0) then begin
+    AddGarbage(fRaytracingState.Indices,0,fFrameCounter+MaxInFlightFrames+1);
+    AddGarbage(fRaytracingState.Vertices,0,fFrameCounter+MaxInFlightFrames+1);
+    AddGarbage(fRaytracingRanges,0,fFrameCounter+MaxInFlightFrames+1);
+    fRaytracingState.Indices:=nil;
+    fRaytracingState.Vertices:=nil;
+    fRaytracingRanges:=nil;
+    inc(fRaytracingState.Generation);
+    if length(fRaytracingGenerationWords)=(RaytracingCaveGenerations*4) then begin
+     Index:=(fRaytracingState.Generation and (RaytracingCaveGenerations-1))*4;
+     fRaytracingGenerationWords[Index+0]:=0;
+     fRaytracingGenerationWords[Index+1]:=0;
+     fRaytracingGenerationWords[Index+2]:=0;
+     fRaytracingGenerationWords[Index+3]:=0;
+    end;
+   end;
+   fRaytracingState.Counts:=nil;
+   fRaytracingState.Pool:=nil;
+   fRaytracingState.Capacity:=0;
+   fRaytracingState.TileCounts:=nil;
+   fRaytracingState.TileFirsts:=nil;
+   fRaytracingRefresh:=false;
    for Index:=0 to fCountGarbage-1 do begin
     if (fGarbage[Index].FreeNumber=0) and (fGarbage[Index].FreeFrame=0) then begin
      fGarbage[Index].FreeFrame:=fFrameCounter+MaxInFlightFrames+1;
@@ -25446,11 +26218,14 @@ begin
   end;
   fCountGarbage:=CountKept;
 
-  // The newest ready snapshot published (unless publishing is held); older ready ones are passed over
+  // The newest ready snapshot published (unless publishing is held); older ready ones are passed over. With the ray
+  // tracing on only one with its counts taken over, so that the ray tracing switches with the frames to the same
+  // state (the counts of a ready snapshot always are, see TVolumeUpdate.FinishBatch)
   NewestIndex:=-1;
   if not fHoldPublication then begin
    for Index:=0 to SnapshotSlots-1 do begin
     if (fSnapshots[Index].State=TSnapshotState.Ready) and
+       ((not Raytracing) or fSnapshots[Index].RaytracingReady) and
        ((NewestIndex<0) or (fSnapshots[Index].Number>fSnapshots[NewestIndex].Number)) then begin
      NewestIndex:=Index;
     end;
@@ -25514,6 +26289,9 @@ begin
    fPool:=Snapshot^.Pool;
    fCapacity:=Snapshot^.Capacity;
    fPublishedNumber:=Snapshot^.Number;
+   if Raytracing then begin
+    RaytracingSnapshot:=Snapshot;
+   end;
    Snapshot^.State:=TSnapshotState.Published;
    Snapshot^.PublishFrame:=fFrameCounter;
    if fCountPublications>=SnapshotSlots then begin
@@ -25566,6 +26344,35 @@ begin
    fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
   end;
 
+  // A changed surface without a new snapshot: the ray tracing of the caves anew from the snapshot this frame draws
+  // (its border vertices follow the surface), the request kept until there is one
+  if Raytracing and fRaytracingRefresh then begin
+   if assigned(RaytracingSnapshot) then begin
+    fRaytracingRefresh:=false;
+   end else begin
+    for Index:=0 to SnapshotSlots-1 do begin
+     Snapshot:=@fSnapshots[Index];
+     if (Snapshot^.State=TSnapshotState.Published) and (Snapshot^.Number=fPublishedNumber) and Snapshot^.RaytracingReady then begin
+      RaytracingSnapshot:=Snapshot;
+      fRaytracingRefresh:=false;
+      // Its buffers read by this frame again: kept until the frames since are done (see SnapshotSlotUsable)
+      Snapshot^.PublishFrame:=fFrameCounter;
+      break;
+     end;
+    end;
+    if fPublishedNumber=0 then begin
+     fRaytracingRefresh:=false;
+    end;
+   end;
+  end;
+
+  // The index ranges of the cave tiles for the ray tracing from the snapshot published by this frame (or published
+  // before and taken again for a changed surface), after the border vertices, before the builds of the ray tracing of
+  // this frame
+  if assigned(RaytracingSnapshot) then begin
+   RecordRaytracingFill(aCommandBuffer,RaytracingSnapshot);
+  end;
+
   // What this frame draws; the volume only once its pipelines are ready in every render pass, and the cut of the
   // surface with it
   fDrawReady:=aDrawReady and (fPublishedNumber<>0) and assigned(fPool) and assigned(fLive) and (fCapacity>0) and
@@ -25587,6 +26394,12 @@ begin
    FrameState^.MirrorInfo:=fMirrorInfo;
    FrameState^.MeshInfo:=fMirrorMeshInfo;
    FrameState^.FrameCounter:=fFrameCounter;
+   // The generation slots as this frame reads them (its table, which no frame before reads any more, as the frame
+   // is recorded only once the one in its place before is done)
+   if assigned(fRaytracingGenerations[aInFlightFrameIndex]) and
+      (length(fRaytracingGenerationWords)=(RaytracingCaveGenerations*4)) then begin
+    WriteRaytracingHostWords(fRaytracingGenerations[aInFlightFrameIndex],fRaytracingGenerationWords);
+   end;
   end;
 
  finally
@@ -41156,6 +41969,10 @@ begin
 
  fRaytracingBLASGeometryInfoBufferItemIndex:=-1;
 
+ fCaveBLAS:=nil;
+
+ fCaveEmpty:=false;
+
  fLODLevels:=TLODLevels.Create(true);
 
  for LODLevelIndex:=0 to fPlanet.fCountVisualMeshLODLevels-1 do begin
@@ -41174,6 +41991,8 @@ begin
  FreeAndNil(fBLASBuffer);
 
  FreeAndNil(fBLASGeometry);}
+
+ FreeAndNil(fCaveBLAS);
 
  FreeAndNil(fLODLevels);
 
@@ -41228,6 +42047,7 @@ function TpvScene3DPlanet.TRaytracingTile.UpdateTransform(const aInFlightFrameIn
 var MustBeUpdated:Boolean;
     LODLevelIndex:TpvSizeInt;
     LODLevel:TLODLevel;
+    Matrix:TpvMatrix4x4;
 begin
 
  result:=false;
@@ -41242,6 +42062,53 @@ begin
 
  end;
 
+ if assigned(fCaveBLAS) and (fCaveBLAS.BottomLevelAccelerationStructureInstanceList.Count>0) then begin
+  Matrix:=TpvScene3D(fPlanet.fScene3D).TransformOrigin(fPlanet.fData.ModelMatrix,aInFlightFrameIndex,false);
+  if not fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.CompareTransform(Matrix) then begin
+   fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.Transform:=Matrix;
+   fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].NewGeneration;
+   result:=true;
+  end;
+ end;
+
+end;
+
+// The acceleration structure of the tile as a cave tile replaced by aBLAS (nil: no cave tile any more, or an empty one
+// with aEmpty), the old one freed (the manager of the ray tracing keeps it until the frames that may still trace it
+// are done); the cave tile active instead of every level of detail, an empty cave tile with nothing active, the level
+// of detail chosen active again otherwise
+procedure TpvScene3DPlanet.TRaytracingTile.SetCaveBLAS(const aInFlightFrameIndex:TpvSizeInt;const aBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;const aEmpty:Boolean);
+var Empty:Boolean;
+begin
+ Empty:=aEmpty and not assigned(aBLAS);
+ if (fCaveBLAS=aBLAS) and (fCaveEmpty=Empty) then begin
+  exit;
+ end;
+ if fCaveBLAS<>aBLAS then begin
+  FreeAndNil(fCaveBLAS);
+  fCaveBLAS:=aBLAS;
+ end;
+ fCaveEmpty:=Empty;
+ if fCaveEmpty then begin
+  if fActiveLODLevelIndex>=0 then begin
+   fLODLevels[fActiveLODLevelIndex].SetActive(aInFlightFrameIndex,false);
+   fActiveLODLevelIndex:=-1;
+  end;
+ end else if assigned(fCaveBLAS) then begin
+  if fActiveLODLevelIndex>=0 then begin
+   fLODLevels[fActiveLODLevelIndex].SetActive(aInFlightFrameIndex,false);
+   fActiveLODLevelIndex:=-1;
+  end;
+  if fCaveBLAS.BottomLevelAccelerationStructureInstanceList.Count=0 then begin
+   fCaveBLAS.AcquireInstance(TpvScene3D(fPlanet.fScene3D).TransformOrigin(fPlanet.fData.ModelMatrix,aInFlightFrameIndex,false),
+                             -1,
+                             $ff,
+                             0,
+                             0);
+  end;
+ end else begin
+  UpdateLOD(aInFlightFrameIndex);
+ end;
 end;
 
 function TpvScene3DPlanet.TRaytracingTile.UpdateLOD(const aInFlightFrameIndex:TpvSizeInt;const aLODLevelIndex:TpvSizeInt=-1):Boolean;
@@ -41249,6 +42116,11 @@ var ActiveLODLevelIndex:TpvSizeInt;
 begin
 
  result:=true;
+
+ // A cave tile traces its acceleration structure as a cave tile, an empty one nothing, no level of detail
+ if assigned(fCaveBLAS) or fCaveEmpty then begin
+  exit;
+ end;
 
  if aLODLevelIndex<0 then begin
   ActiveLODLevelIndex:=fPlanet.fPerInFlightFrameTileLODLevels.RawItems[aInFlightFrameIndex].ItemArray[fTileIndex];
@@ -51088,6 +51960,14 @@ begin
 
   fRaytracingTileNextQueue:=fRaytracingTileQueues[1];
 
+  fRaytracingCaveGeneration:=0;
+
+  fRaytracingCaveCheckEnabled:=false;
+
+  fRaytracingObjectIndex:=-1;
+
+  fRaytracingCaveCheck.Valid:=false;
+
  end else begin
 
   fRaytracingLock:=nil;
@@ -53394,6 +54274,12 @@ begin
 
     fRaytracingTileNextQueue:=CurrentRaytracingTileQueue;
 
+    // The ray tracing of the caves anew with the changed surface (the cut surface and the border vertices of the
+    // volume follow it)
+    if (fData.fCountDirtyTiles>0) and assigned(fRaytracingTiles) and assigned(fVolumeRender) then begin
+     fVolumeRender.RequestRaytracingRefresh;
+    end;
+
     fRaytracingTileQueueUpdateIndex:=(fRaytracingTileQueueUpdateIndex+1) and 1;
 
     if fData.fCountDirtyTiles=(fTileMapResolution*fTileMapResolution) then begin
@@ -55143,6 +56029,880 @@ begin
  end;
 end;
 
+function TpvScene3DPlanet.UpdateRaytracingCaves(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+var State:TVolumeRender.TRaytracingState;
+    TileIndex,GeometryIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    BLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+    SurfaceVertexBuffer:TpvVulkanBuffer;
+    SurfaceTriangles,MeshletTriangles,First:TpvUInt32;
+    GeometryInfo:PpvRaytracingBLASGeometryInfoBufferItem;
+    Item:TpvRaytracingBLASGeometryInfoBufferItem;
+    GenerationSlot:TpvUInt32;
+    Empty:Boolean;
+ // Each tile against the state: a cave tile exactly where it has a range, the geometries of its counts (the cut
+ // surface, then the volume) with their triangles, their offsets into the range in bytes and the hit data of each
+ procedure CheckCaveTiles;
+ var Check:TRaytracingCaveCheck;
+     CheckTileIndex,Geometry,CountExpected:TpvSizeInt;
+     CheckTile:TRaytracingTile;
+     CaveBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+     Has:Boolean;
+     Counts:array[0..1] of TpvUInt32;
+     Offsets:array[0..1] of TpvUInt64;
+     Types:array[0..1] of TpvUInt32;
+     Expected:array[0..1] of TpvSizeInt;
+  procedure Problem(const aText:string);
+  begin
+   if Check.Problems=0 then begin
+    Check.FirstProblem:='tile '+IntToStr(CheckTileIndex)+': '+aText;
+   end;
+   inc(Check.Problems);
+  end;
+ begin
+  Check.Valid:=true;
+  Check.Generation:=State.Generation;
+  Check.CaveTiles:=0;
+  Check.EmptyCaveTiles:=0;
+  Check.Problems:=0;
+  Check.FirstProblem:='';
+  if fRaytracingCaveGeneration<>State.Generation then begin
+   CheckTileIndex:=-1;
+   Problem('built for generation '+IntToStr(fRaytracingCaveGeneration)+', not '+IntToStr(State.Generation));
+  end;
+  for CheckTileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   CheckTile:=fRaytracingTiles[CheckTileIndex];
+   CaveBLAS:=CheckTile.fCaveBLAS;
+   Has:=assigned(State.Indices) and (length(State.TileFirsts)>CheckTileIndex) and
+        (State.TileFirsts[CheckTileIndex]<>TVolumeRender.RaytracingNoRange);
+   if Has<>assigned(CaveBLAS) then begin
+    if Has then begin
+     Problem('a range but no acceleration structure');
+    end else begin
+     Problem('an acceleration structure but no range');
+    end;
+    continue;
+   end;
+   if not Has then begin
+    // An empty cave tile (a cave tile without a range) traces nothing, any other tile its levels of detail
+    if (length(State.TileCounts)>((CheckTileIndex*2)+1)) and
+       ((State.TileCounts[CheckTileIndex*2] and TVolumeRender.RaytracingTileCave)<>0) then begin
+     inc(Check.EmptyCaveTiles);
+     if (not CheckTile.fCaveEmpty) or (CheckTile.fActiveLODLevelIndex>=0) then begin
+      Problem('an empty cave tile that traces its levels of detail');
+     end;
+    end else if CheckTile.fCaveEmpty then begin
+     Problem('an empty cave tile that is no cave tile');
+    end;
+    continue;
+   end;
+   if CheckTile.fCaveEmpty then begin
+    Problem('a cave tile with a range taken as empty');
+   end;
+   inc(Check.CaveTiles);
+   Counts[0]:=State.TileCounts[CheckTileIndex*2] and TVolumeRender.RaytracingTileCountMask;
+   Counts[1]:=State.TileCounts[(CheckTileIndex*2)+1];
+   Offsets[0]:=State.TileFirsts[CheckTileIndex];
+   Offsets[1]:=TpvUInt64(State.TileFirsts[CheckTileIndex])+(TpvUInt64(Counts[0])*3);
+   Types[0]:=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut;
+   Types[1]:=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume;
+   CountExpected:=0;
+   for Geometry:=0 to 1 do begin
+    if Counts[Geometry]>0 then begin
+     Expected[CountExpected]:=Geometry;
+     inc(CountExpected);
+    end;
+   end;
+   if (CaveBLAS.AccelerationStructureGeometry.BuildOffsets.Count<>CountExpected) or
+      (CaveBLAS.GeometryInfoBufferItemList.Count<>CountExpected) then begin
+    Problem(IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.Count)+' geometries and '+
+            IntToStr(CaveBLAS.GeometryInfoBufferItemList.Count)+' hit data, not '+IntToStr(CountExpected));
+    continue;
+   end;
+   for Geometry:=0 to CountExpected-1 do begin
+    if CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveCount<>Counts[Expected[Geometry]] then begin
+     Problem('geometry '+IntToStr(Geometry)+' with '+IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveCount)+
+             ' triangles, not '+IntToStr(Counts[Expected[Geometry]]));
+    end;
+    if CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveOffset<>(Offsets[Expected[Geometry]]*SizeOf(TpvUInt32)) then begin
+     Problem('geometry '+IntToStr(Geometry)+' at byte '+IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveOffset)+
+             ', not '+IntToStr(Offsets[Expected[Geometry]]*SizeOf(TpvUInt32)));
+    end;
+    if CaveBLAS.AccelerationStructureGeometry.Geometries.ItemArray[Geometry].geometry.triangles.indexData.deviceAddress<>State.Indices.DeviceAddress then begin
+     Problem('geometry '+IntToStr(Geometry)+' with indices of another state');
+    end;
+    if (Expected[Geometry]=1) and
+       ((not assigned(State.Vertices)) or
+        (CaveBLAS.AccelerationStructureGeometry.Geometries.ItemArray[Geometry].geometry.triangles.vertexData.deviceAddress<>State.Vertices.DeviceAddress)) then begin
+     Problem('geometry '+IntToStr(Geometry)+' with vertices of another state');
+    end;
+    if (CaveBLAS.GeometryInfoBufferItemList[Geometry].Type_<>Types[Expected[Geometry]]) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].IndexOffset<>Offsets[Expected[Geometry]]) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].ObjectIndex<>TpvUInt32(fIndex)) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].MaterialIndex<>TpvUInt32(State.Generation and (TVolumeRender.RaytracingCaveGenerations-1))) then begin
+     Problem('geometry '+IntToStr(Geometry)+' with the hit data of type '+IntToStr(CaveBLAS.GeometryInfoBufferItemList[Geometry].Type_)+
+             ' at '+IntToStr(CaveBLAS.GeometryInfoBufferItemList[Geometry].IndexOffset));
+    end;
+   end;
+   if CaveBLAS.BottomLevelAccelerationStructureInstanceList.Count=0 then begin
+    Problem('no instance');
+   end;
+  end;
+  fRaytracingLock.Acquire;
+  try
+   fRaytracingCaveCheck:=Check;
+  finally
+   fRaytracingLock.Release;
+  end;
+ end;
+begin
+ result:=false;
+ if (not TpvScene3D(fScene3D).RaytracingActive) or (not assigned(fRaytracingTiles)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVolumeRender.GetRaytracingState(State);
+ if not fVolumeRender.DrawReady then begin
+  // The volume not drawn (yet): no caves, as the rasterization shows none and the frames have not taken over the
+  // volume the shaders of the hits read the material of the volume through
+  State.Generation:=0;
+  State.Indices:=nil;
+  State.TileCounts:=nil;
+  State.TileFirsts:=nil;
+ end;
+ SurfaceVertexBuffer:=fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1];
+
+ if State.Generation<>fRaytracingCaveGeneration then begin
+
+  // A new state: every cave tile its acceleration structure anew (from the ranges and the vertices of this state and
+  // the surface as it is now, the old ones freed once the frames that may trace them are done, never rebuilt in place
+  // under the frames still tracing them), every other tile back to its levels of detail
+  fRaytracingCaveGeneration:=State.Generation;
+  for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   Tile:=fRaytracingTiles[TileIndex];
+   BLAS:=nil;
+   if assigned(State.Indices) and (length(State.TileFirsts)>TileIndex) and
+      (State.TileFirsts[TileIndex]<>TVolumeRender.RaytracingNoRange) then begin
+    SurfaceTriangles:=State.TileCounts[TileIndex*2] and TVolumeRender.RaytracingTileCountMask;
+    MeshletTriangles:=State.TileCounts[(TileIndex*2)+1];
+    First:=State.TileFirsts[TileIndex];
+    BLAS:=TpvScene3D(fScene3D).RaytracingBLASManager.AcquireBottomLevelAccelerationStructure(TVkBuildAccelerationStructureFlagsKHR(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR),
+                                                                                           true,
+                                                                                           false,
+                                                                                           pvAllocationGroupIDScene3DRaytracing,
+                                                                                           'PlanetCave');
+    // The cut surface (or the whole finest step of a tile with meshlets but no cut) from the vertices of the surface,
+    // then the triangles of the meshlets from the copy of the pool of the state (their highest vertex its last)
+    if SurfaceTriangles>0 then begin
+     BLAS.AccelerationStructureGeometry.AddTriangles(SurfaceVertexBuffer,
+                                                     0,
+                                                     (fTileMapResolution*fTileMapResolution*fVisualTileResolution*fVisualTileResolution)-1,
+                                                     SizeOf(TpvScene3DPlanet.TMeshVertex),
+                                                     State.Indices,
+                                                     TpvUInt64(First)*SizeOf(TpvUInt32),
+                                                     SurfaceTriangles*3,
+                                                     true,
+                                                     nil,
+                                                     0);
+    end;
+    if (MeshletTriangles>0) and assigned(State.Vertices) then begin
+     BLAS.AccelerationStructureGeometry.AddTriangles(State.Vertices,
+                                                     0,
+                                                     (TpvUInt64(State.Capacity)*(TVolumeUpdate.MeshletBytes div SizeOf(TpvScene3DPlanet.TMeshVertex)))-1,
+                                                     SizeOf(TpvScene3DPlanet.TMeshVertex),
+                                                     State.Indices,
+                                                     (TpvUInt64(First)+(TpvUInt64(SurfaceTriangles)*3))*SizeOf(TpvUInt32),
+                                                     MeshletTriangles*3,
+                                                     true,
+                                                     nil,
+                                                     0);
+    end;
+    BLAS.Initialize;
+    // The hit data of each geometry: the cut surface and the volume read their indices from the ranges (offsets in
+    // indices), the volume its vertices from the pool, both those of the generation slot in place of a material
+    GeometryIndex:=0;
+    GenerationSlot:=TpvUInt32(State.Generation and (TVolumeRender.RaytracingCaveGenerations-1));
+    if SurfaceTriangles>0 then begin
+     Item:=TpvRaytracingBLASGeometryInfoBufferItem.Create(TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut,fIndex,GenerationSlot,First);
+     GeometryInfo:=BLAS.GetGeometryInfo(GeometryIndex);
+     if assigned(GeometryInfo) then begin
+      GeometryInfo^:=Item;
+     end;
+     BLAS.GeometryInfoBufferItemList.Add(Item);
+     inc(GeometryIndex);
+    end;
+    if (MeshletTriangles>0) and assigned(State.Vertices) then begin
+     Item:=TpvRaytracingBLASGeometryInfoBufferItem.Create(TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume,fIndex,GenerationSlot,
+                                                          First+(SurfaceTriangles*3));
+     GeometryInfo:=BLAS.GetGeometryInfo(GeometryIndex);
+     if assigned(GeometryInfo) then begin
+      GeometryInfo^:=Item;
+     end;
+     BLAS.GeometryInfoBufferItemList.Add(Item);
+    end;
+    BLAS.Enqueue(false);
+   end;
+   // A cave tile with nothing left to trace (cut away entirely, no triangle of the volume): an empty cave tile
+   Empty:=(not assigned(BLAS)) and (length(State.TileCounts)>((TileIndex*2)+1)) and
+          ((State.TileCounts[TileIndex*2] and TVolumeRender.RaytracingTileCave)<>0);
+   if assigned(BLAS) or assigned(Tile.fCaveBLAS) or (Empty<>Tile.fCaveEmpty) then begin
+    Tile.SetCaveBLAS(aInFlightFrameIndex,BLAS,Empty);
+    result:=true;
+   end;
+  end;
+
+ end else begin
+
+  // The same state and surface: the vertices of the surface the frame reads (only the address, the structures built
+  // stay as they are)
+  for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   Tile:=fRaytracingTiles[TileIndex];
+   BLAS:=Tile.fCaveBLAS;
+   if assigned(BLAS) and assigned(BLAS.AccelerationStructureGeometry) and (BLAS.CountGeometries>0) then begin
+    if (BLAS.GeometryInfoBufferItemList.Count>0) and
+       (BLAS.GeometryInfoBufferItemList[0].Type_=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut) and
+       (BLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress<>SurfaceVertexBuffer.DeviceAddress) then begin
+     BLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress:=SurfaceVertexBuffer.DeviceAddress;
+    end;
+   end;
+  end;
+
+ end;
+
+ if fRaytracingCaveCheckEnabled then begin
+  CheckCaveTiles;
+ end;
+end;
+
+function TpvScene3DPlanet.UpdateRaytracingObjectIndex:Boolean;
+var TileIndex,LODLevelIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+ procedure Patch(const aBLAS:TpvRaytracing.TBottomLevelAccelerationStructure);
+ var GeometryIndex:TpvSizeInt;
+     GeometryInfo:PpvRaytracingBLASGeometryInfoBufferItem;
+ begin
+  if not assigned(aBLAS) then begin
+   exit;
+  end;
+  for GeometryIndex:=0 to aBLAS.GeometryInfoBufferItemList.Count-1 do begin
+   aBLAS.GeometryInfoBufferItemList.ItemArray[GeometryIndex].ObjectIndex:=TpvUInt32(fIndex);
+   GeometryInfo:=aBLAS.GetGeometryInfo(GeometryIndex);
+   if assigned(GeometryInfo) then begin
+    GeometryInfo^.ObjectIndex:=TpvUInt32(fIndex);
+   end;
+  end;
+ end;
+begin
+ result:=false;
+ if fRaytracingObjectIndex=fIndex then begin
+  exit;
+ end;
+ if fRaytracingObjectIndex>=0 then begin
+  if assigned(fRaytracingTiles) then begin
+   for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+    Tile:=fRaytracingTiles[TileIndex];
+    for LODLevelIndex:=0 to Tile.fLODLevels.Count-1 do begin
+     Patch(Tile.fLODLevels[LODLevelIndex].fBLAS);
+    end;
+    Patch(Tile.fCaveBLAS);
+   end;
+  end;
+  // The geometry infos uploaded anew
+  TpvScene3D(fScene3D).RaytracingBLASManager.GeometryInfoManager.Dirty:=true;
+  result:=true;
+ end;
+ fRaytracingObjectIndex:=fIndex;
+end;
+
+procedure TpvScene3DPlanet.RequestRaytracingCaveTestFlags(const aFlags:TpvUInt32);
+begin
+ if assigned(fVolumeRender) then begin
+  fVolumeRender.RequestRaytracingTestFlags(aFlags);
+ end;
+end;
+
+procedure TpvScene3DPlanet.EnableRaytracingCaveCheck;
+begin
+ fRaytracingCaveCheckEnabled:=true;
+end;
+
+function TpvScene3DPlanet.GetRaytracingCaveCheck(out aCheck:TRaytracingCaveCheck):Boolean;
+begin
+ if assigned(fRaytracingLock) then begin
+  fRaytracingLock.Acquire;
+  try
+   aCheck:=fRaytracingCaveCheck;
+  finally
+   fRaytracingLock.Release;
+  end;
+  result:=aCheck.Valid;
+ end else begin
+  aCheck.Valid:=false;
+  result:=false;
+ end;
+end;
+
+function TpvScene3DPlanet.DownloadRaytracingCaves(out aState:TVolumeRender.TRaytracingState;out aIndices:TVolumeWords;out aMismatches:TpvUInt32):Boolean;
+var MappedPointer:Pointer;
+begin
+ result:=false;
+ aIndices:=nil;
+ aMismatches:=0;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(aState);
+ if assigned(aState.Counts) then begin
+  MappedPointer:=aState.Counts.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    aState.Counts.Invalidate(MappedPointer,0,SizeOf(TpvUInt32));
+    aMismatches:=PpvUInt32(MappedPointer)^;
+   finally
+    aState.Counts.Memory.UnmapMemory;
+   end;
+  end;
+ end;
+ if not assigned(aState.Indices) then begin
+  result:=true;
+  exit;
+ end;
+ result:=DownloadDeviceBuffer(aState.Indices,aIndices);
+end;
+
+function TpvScene3DPlanet.DownloadRaytracingCaveVertices(out aState:TVolumeRender.TRaytracingState;out aVertices,aPool:TVolumeWords;out aPublishedNumber:TpvUInt64):Boolean;
+begin
+ result:=false;
+ aVertices:=nil;
+ aPool:=nil;
+ aPublishedNumber:=0;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(aState);
+ aPublishedNumber:=fVolumeRender.PublishedNumberLocked;
+ if (not assigned(aState.Vertices)) or (not assigned(aState.Pool)) then begin
+  exit;
+ end;
+ result:=DownloadDeviceBuffer(aState.Vertices,aVertices) and DownloadDeviceBuffer(aState.Pool,aPool);
+end;
+
+function TpvScene3DPlanet.CheckRaytracingCaveHit(const aRay:TRaytracingTestRay;const aHit:TRaytracingTestHit;out aError:TpvDouble;out aType:TpvUInt32;out aText:string):TpvInt32;
+var State:TVolumeRender.TRaytracingState;
+    HitPoint,Direction,Position:TpvVector3D;
+    u,v:TpvDouble;
+    TileX,TileY,GeometryIndex,Corner,Index,FrameIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    BLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+    Item:TpvRaytracingBLASGeometryInfoBufferItem;
+    Indices,Vertices,Table,Pool:TVolumeWords;
+    VertexBuffer:TpvVulkanBuffer;
+    VertexAddress:TVkDeviceAddress;
+    Vertex,Meshlet,Local,CountVertices:TpvUInt32;
+    Weights:array[0..2] of TpvDouble;
+    Slot:TpvUInt32;
+    Expected:array[0..3] of TpvUInt32;
+    MappedPointer:Pointer;
+    GlobalOffset:TpvInt32;
+    GlobalItem:PpvRaytracingBLASGeometryInfoBufferItem;
+ function WordFloat(const aWord:TpvUInt32):TpvDouble;
+ var Value:TpvFloat;
+ begin
+  Value:=TpvFloat(pointer(@aWord)^);
+  result:=Value;
+ end;
+begin
+ result:=-1;
+ aError:=0.0;
+ aType:=0;
+ aText:='';
+ if aHit.Kind=0 then begin
+  result:=0;
+  exit;
+ end;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) or (not assigned(fRaytracingTiles)) then begin
+  aText:='no ray tracing of the caves';
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(State);
+
+ // The tile of the point hit, and its cave acceleration structure (none: no hit on a cave tile)
+ Direction:=TpvVector3D.Create(aRay.Direction.x,aRay.Direction.y,aRay.Direction.z).Normalize;
+ HitPoint:=TpvVector3D.Create(aRay.Origin.x,aRay.Origin.y,aRay.Origin.z)+(Direction*aHit.Distance);
+ TpvScene3DPlanetVolumeData.OctEqualAreaUnsignedEncode(HitPoint.Normalize,u,v);
+ TileX:=Min(Max(Trunc(u*fTileMapResolution),0),fTileMapResolution-1);
+ TileY:=Min(Max(Trunc(v*fTileMapResolution),0),fTileMapResolution-1);
+ Tile:=fRaytracingTiles[(TileY*fTileMapResolution)+TileX];
+ BLAS:=Tile.fCaveBLAS;
+ if not assigned(BLAS) then begin
+  result:=0;
+  exit;
+ end;
+ GeometryIndex:=aHit.GeometryIndex;
+ if (GeometryIndex<0) or (GeometryIndex>=BLAS.GeometryInfoBufferItemList.Count) then begin
+  aText:='geometry '+IntToStr(GeometryIndex)+' beyond the '+IntToStr(BLAS.GeometryInfoBufferItemList.Count)+' of the cave tile';
+  exit;
+ end;
+ Item:=BLAS.GeometryInfoBufferItemList[GeometryIndex];
+ aType:=Item.Type_;
+
+ // The hit data the way the shaders of the hits find them (global_illumination_rt_gather.glsl, raytracing.glsl): the
+ // custom index of the instance as the offset into the geometry infos of all acceleration structures, or with its bit
+ // 23 set the offset of the instance from the offsets per instance; that entry has to be the one of this geometry
+ GlobalOffset:=aHit.InstanceCustomIndex;
+ if (GlobalOffset and $00800000)<>0 then begin
+  if (aHit.InstanceIndex<0) or (aHit.InstanceIndex>=TpvScene3D(fScene3D).RaytracingBLASManager.GeometryOffsetArrayList.Count) then begin
+   aText:='instance '+IntToStr(aHit.InstanceIndex)+' beyond the offsets per instance';
+   exit;
+  end;
+  GlobalOffset:=TpvInt32(TpvScene3D(fScene3D).RaytracingBLASManager.GeometryOffsetArrayList.ItemArray[aHit.InstanceIndex]);
+ end;
+ if GlobalOffset<>BLAS.GeometryInfoBaseIndex then begin
+  aText:='the instance hit leads to the geometry infos at '+IntToStr(GlobalOffset)+', the cave tile has them at '+IntToStr(BLAS.GeometryInfoBaseIndex);
+  exit;
+ end;
+ GlobalItem:=TpvScene3D(fScene3D).RaytracingBLASManager.GeometryInfoManager.GetGeometryInfo(GlobalOffset+GeometryIndex);
+ if (not assigned(GlobalItem)) or
+    (GlobalItem^.Type_<>Item.Type_) or (GlobalItem^.ObjectIndex<>Item.ObjectIndex) or
+    (GlobalItem^.MaterialIndex<>Item.MaterialIndex) or (GlobalItem^.IndexOffset<>Item.IndexOffset) then begin
+  aText:='the global geometry info of the hit differs from the one of the cave tile';
+  exit;
+ end;
+ if (Item.Type_<>TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut) and
+    (Item.Type_<>TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume) then begin
+  aText:='hit data of type '+IntToStr(Item.Type_);
+  exit;
+ end;
+ if Item.ObjectIndex<>TpvUInt32(fIndex) then begin
+  aText:='hit data of planet '+IntToStr(Item.ObjectIndex)+', not '+IntToStr(fIndex);
+  exit;
+ end;
+
+ // The generation slot of the hit data in the table of every frame: the index ranges and the vertices of this state,
+ // as the shaders of the hits take them
+ Slot:=Item.MaterialIndex;
+ if Slot<>TpvUInt32(State.Generation and (TVolumeRender.RaytracingCaveGenerations-1)) then begin
+  aText:='hit data of slot '+IntToStr(Slot)+', not of generation '+IntToStr(State.Generation);
+  exit;
+ end;
+ if not assigned(State.Indices) then begin
+  aText:='no index ranges';
+  exit;
+ end;
+ Expected[0]:=TpvUInt32(State.Indices.DeviceAddress and $ffffffff);
+ Expected[1]:=TpvUInt32(State.Indices.DeviceAddress shr 32);
+ if assigned(State.Vertices) then begin
+  Expected[2]:=TpvUInt32(State.Vertices.DeviceAddress and $ffffffff);
+  Expected[3]:=TpvUInt32(State.Vertices.DeviceAddress shr 32);
+ end else begin
+  Expected[2]:=0;
+  Expected[3]:=0;
+ end;
+ for FrameIndex:=0 to Min(MaxInFlightFrames,TpvScene3D(fScene3D).CountInFlightFrames)-1 do begin
+  if assigned(fVolumeRender.fRaytracingGenerations[FrameIndex]) then begin
+   // (host visible, read where it lies)
+   Table:=nil;
+   SetLength(Table,fVolumeRender.fRaytracingGenerations[FrameIndex].Size div SizeOf(TpvUInt32));
+   MappedPointer:=fVolumeRender.fRaytracingGenerations[FrameIndex].Memory.MapMemory;
+   if not assigned(MappedPointer) then begin
+    aText:='the generation table of frame '+IntToStr(FrameIndex)+' could not be mapped';
+    exit;
+   end;
+   try
+    fVolumeRender.fRaytracingGenerations[FrameIndex].Invalidate(MappedPointer,0,length(Table)*SizeOf(TpvUInt32));
+    Move(MappedPointer^,Table[0],length(Table)*SizeOf(TpvUInt32));
+   finally
+    fVolumeRender.fRaytracingGenerations[FrameIndex].Memory.UnmapMemory;
+   end;
+   for Index:=0 to 3 do begin
+    if (((Slot*4)+TpvUInt32(Index))>=TpvUInt32(length(Table))) or (Table[(Slot*4)+TpvUInt32(Index)]<>Expected[Index]) then begin
+     aText:='the generation table of frame '+IntToStr(FrameIndex)+' holds another slot '+IntToStr(Slot);
+     exit;
+    end;
+   end;
+  end;
+ end;
+
+ // The triangle hit from the index ranges, its corners from the vertices the geometry was built from, the point of
+ // its barycentrics against the point along the ray
+ if not DownloadDeviceBuffer(State.Indices,Indices) then begin
+  aText:='the index ranges could not be read back';
+  exit;
+ end;
+ VertexAddress:=BLAS.AccelerationStructureGeometry.Geometries.ItemArray[GeometryIndex].geometry.triangles.vertexData.deviceAddress;
+ VertexBuffer:=nil;
+ Pool:=nil;
+ if Item.Type_=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume then begin
+  VertexBuffer:=State.Vertices;
+  if (not assigned(State.Pool)) or (not DownloadDeviceBuffer(State.Pool,Pool)) then begin
+   aText:='the meshlet pool could not be read back';
+   exit;
+  end;
+ end else begin
+  for Index:=0 to 1 do begin
+   if assigned(fData.fVisualMeshVertexBuffers[Index]) and (fData.fVisualMeshVertexBuffers[Index].DeviceAddress=VertexAddress) then begin
+    VertexBuffer:=fData.fVisualMeshVertexBuffers[Index];
+   end;
+  end;
+ end;
+ if (not assigned(VertexBuffer)) or (VertexBuffer.DeviceAddress<>VertexAddress) then begin
+  aText:='the vertices of the geometry are none of the buffers they should be';
+  exit;
+ end;
+ if not DownloadDeviceBuffer(VertexBuffer,Vertices) then begin
+  aText:='the vertices could not be read back';
+  exit;
+ end;
+ Weights[1]:=aHit.Barycentrics.x;
+ Weights[2]:=aHit.Barycentrics.y;
+ Weights[0]:=1.0-(Weights[1]+Weights[2]);
+ Position:=TpvVector3D.Create(0.0,0.0,0.0);
+ for Corner:=0 to 2 do begin
+  Index:=TpvSizeInt(Item.IndexOffset)+(TpvSizeInt(aHit.PrimitiveIndex)*3)+Corner;
+  if (aHit.PrimitiveIndex<0) or (Index>=length(Indices)) then begin
+   aText:='primitive '+IntToStr(aHit.PrimitiveIndex)+' beyond the index ranges';
+   exit;
+  end;
+  Vertex:=Indices[Index];
+  if ((TpvSizeInt(Vertex)*4)+3)>=length(Vertices) then begin
+   aText:='vertex '+IntToStr(Vertex)+' beyond its buffer';
+   exit;
+  end;
+  if Item.Type_=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume then begin
+   // A vertex of a meshlet that holds it (as many vertices as its header says)
+   Meshlet:=Vertex div (TVolumeUpdate.MeshletBytes div SizeOf(TMeshVertex));
+   Local:=Vertex mod (TVolumeUpdate.MeshletBytes div SizeOf(TMeshVertex));
+   CountVertices:=Pool[(Meshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+1] and $ff;
+   if (Local<4) or ((Local-4)>=CountVertices) then begin
+    aText:='vertex '+IntToStr(Vertex)+' not one of the '+IntToStr(CountVertices)+' of its meshlet';
+    exit;
+   end;
+  end;
+  Position:=Position+(TpvVector3D.Create(WordFloat(Vertices[(Vertex*4)+0]),
+                                         WordFloat(Vertices[(Vertex*4)+1]),
+                                         WordFloat(Vertices[(Vertex*4)+2]))*Weights[Corner]);
+ end;
+ aError:=(Position-HitPoint).Length;
+ result:=1;
+end;
+
+// A device buffer read back whole (after every work before, waited for; for the self test)
+function TpvScene3DPlanet.DownloadDeviceBuffer(const aBuffer:TpvVulkanBuffer;out aWords:TVolumeWords):Boolean;
+var HostBuffer:TpvVulkanBuffer;
+    Region:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+    MappedPointer:Pointer;
+begin
+ result:=false;
+ aWords:=nil;
+ if (not assigned(fVulkanDevice)) or (not assigned(aBuffer)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                    aBuffer.Size,
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                    fGlobalBufferSharingMode,
+                                    fGlobalBufferQueueFamilyIndices,
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                    0,
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                    0,
+                                    pvAllocationGroupIDScene3DPlanetStatic,
+                                    'TpvScene3DPlanet.DownloadDeviceBuffer.HostBuffer');
+ try
+  BeginUpdate;
+  try
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+   Region.srcOffset:=0;
+   Region.dstOffset:=0;
+   Region.size:=aBuffer.Size;
+   fVulkanUpdateCommandBuffer.CmdCopyBuffer(aBuffer.Handle,HostBuffer.Handle,1,@Region);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+  finally
+   EndUpdate;
+  end;
+  SetLength(aWords,aBuffer.Size div SizeOf(TpvUInt32));
+  MappedPointer:=HostBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    HostBuffer.Invalidate(MappedPointer,0,aBuffer.Size);
+    if length(aWords)>0 then begin
+     Move(MappedPointer^,aWords[0],length(aWords)*SizeOf(TpvUInt32));
+    end;
+    result:=true;
+   finally
+    HostBuffer.Memory.UnmapMemory;
+   end;
+  end;
+ finally
+  FreeAndNil(HostBuffer);
+ end;
+end;
+
+function TpvScene3DPlanet.TraceTestRays(const aRays:TRaytracingTestRays;out aHits:TRaytracingTestHits):Boolean;
+type TPushConstants=packed record
+      TopLevelAccelerationStructure:TVkDeviceAddress;
+      Rays:TVkDeviceAddress;
+      Hits:TVkDeviceAddress;
+      CountRays:TpvUInt32;
+      CullMask:TpvUInt32;
+     end;
+var Raytracing:TpvRaytracing;
+    TileIndex,LODIndex,RayIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    LODLevel:TRaytracingTile.TLODLevel;
+    Matrix:TpvMatrix4x4;
+    HaveMatrix:Boolean;
+    Rays:TRaytracingTestRays;
+    RayBuffer,HitBuffer:TpvVulkanBuffer;
+    Stream:TStream;
+    ShaderModule:TpvVulkanShaderModule;
+    ShaderStage:TpvVulkanPipelineShaderStage;
+    PipelineLayout:TpvVulkanPipelineLayout;
+    Pipeline:TpvVulkanComputePipeline;
+    PushConstants:TPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    MappedPointer:Pointer;
+    AddressInfo:TVkAccelerationStructureDeviceAddressInfoKHR;
+    UniversalCommandPool:TpvVulkanCommandPool;
+    UniversalCommandBuffer:TpvVulkanCommandBuffer;
+    UniversalFence:TpvVulkanFence;
+ function CreateHostBuffer(const aSize:TVkDeviceSize;const aName:string):TpvVulkanBuffer;
+ begin
+  result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                 Max(aSize,16),
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                 fGlobalBufferSharingMode,
+                                 fGlobalBufferQueueFamilyIndices,
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                 0,
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                 0,
+                                 0,
+                                 0,
+                                 0,
+                                 [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                 0,
+                                 pvAllocationGroupIDScene3DPlanetStatic,
+                                 aName);
+ end;
+begin
+ result:=false;
+ aHits:=nil;
+ if (not assigned(fVulkanDevice)) or (not TpvScene3D(fScene3D).RaytracingActive) or (length(aRays)=0) then begin
+  exit;
+ end;
+ Raytracing:=TpvScene3D(fScene3D).Raytracing;
+ if (not assigned(Raytracing)) or (not assigned(Raytracing.TopLevelAccelerationStructure)) then begin
+  exit;
+ end;
+
+ fVulkanDevice.ThreadSafeWaitIdle;
+
+ // The rays from planet space into the space the instances of the planet have in the acceleration structure (the
+ // model matrix of the planet relative to the origin of the renderer), from one of them as it is there
+ HaveMatrix:=false;
+ Matrix:=TpvMatrix4x4.Identity;
+ for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+  Tile:=fRaytracingTiles[TileIndex];
+  if assigned(Tile.fCaveBLAS) and (Tile.fCaveBLAS.BottomLevelAccelerationStructureInstanceList.Count>0) then begin
+   Matrix:=Tile.fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.Transform;
+   HaveMatrix:=true;
+   break;
+  end;
+  for LODIndex:=0 to Tile.fLODLevels.Count-1 do begin
+   LODLevel:=Tile.fLODLevels[LODIndex];
+   if assigned(LODLevel.fBLAS) and (LODLevel.fBLAS.BottomLevelAccelerationStructureInstanceList.Count>0) then begin
+    Matrix:=LODLevel.fBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.Transform;
+    HaveMatrix:=true;
+    break;
+   end;
+  end;
+  if HaveMatrix then begin
+   break;
+  end;
+ end;
+ if not HaveMatrix then begin
+  exit;
+ end;
+ Rays:=nil;
+ SetLength(Rays,length(aRays));
+ for RayIndex:=0 to length(aRays)-1 do begin
+  Rays[RayIndex]:=aRays[RayIndex];
+  Rays[RayIndex].Origin:=Matrix*aRays[RayIndex].Origin;
+  Rays[RayIndex].Direction:=Matrix.MulBasis(aRays[RayIndex].Direction);
+ end;
+
+ RayBuffer:=nil;
+ HitBuffer:=nil;
+ ShaderModule:=nil;
+ ShaderStage:=nil;
+ PipelineLayout:=nil;
+ Pipeline:=nil;
+ UniversalCommandPool:=nil;
+ UniversalCommandBuffer:=nil;
+ UniversalFence:=nil;
+ try
+
+  RayBuffer:=CreateHostBuffer(length(Rays)*SizeOf(TRaytracingTestRay),'TpvScene3DPlanet.TraceTestRays.RayBuffer');
+  HitBuffer:=CreateHostBuffer(length(Rays)*SizeOf(TRaytracingTestHit),'TpvScene3DPlanet.TraceTestRays.HitBuffer');
+  MappedPointer:=RayBuffer.Memory.MapMemory;
+  if not assigned(MappedPointer) then begin
+   exit;
+  end;
+  try
+   Move(Rays[0],MappedPointer^,length(Rays)*SizeOf(TRaytracingTestRay));
+   RayBuffer.Flush(MappedPointer,0,length(Rays)*SizeOf(TRaytracingTestRay));
+  finally
+   RayBuffer.Memory.UnmapMemory;
+  end;
+
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('raytracing_test_rays_comp.spv');
+  try
+   ShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  ShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,ShaderModule,'main');
+  PipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+  PipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants));
+  PipelineLayout.Initialize;
+  Pipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                            pvApplication.VulkanPipelineCache,
+                                            TVkPipelineCreateFlags(0),
+                                            ShaderStage,
+                                            PipelineLayout,
+                                            nil,
+                                            0);
+
+  FillChar(AddressInfo,SizeOf(TVkAccelerationStructureDeviceAddressInfoKHR),#0);
+  AddressInfo.sType:=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+  AddressInfo.pNext:=nil;
+  AddressInfo.accelerationStructure:=Raytracing.TopLevelAccelerationStructure.AccelerationStructure;
+  PushConstants.TopLevelAccelerationStructure:=fVulkanDevice.Commands.Commands.GetAccelerationStructureDeviceAddressKHR(fVulkanDevice.Handle,@AddressInfo);
+  PushConstants.Rays:=RayBuffer.DeviceAddress;
+  PushConstants.Hits:=HitBuffer.DeviceAddress;
+  PushConstants.CountRays:=length(Rays);
+  PushConstants.CullMask:=$ff;
+
+  // On the queue the acceleration structures are built on (the universal queue of the frames): their buffers are
+  // exclusive to that family, so that a query from another family would read them without their ownership passed
+  // over. A command pool, buffer and fence of their own, as the universal ones of the planet are in use elsewhere.
+  UniversalCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                                    fVulkanDevice.UniversalQueueFamilyIndex,
+                                                    TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+  UniversalCommandBuffer:=TpvVulkanCommandBuffer.Create(UniversalCommandPool);
+  UniversalFence:=TpvVulkanFence.Create(fVulkanDevice);
+  if fRaytracingCaveCheckEnabled then begin
+   WriteLn('volume-selftest: test rays submitted to the queue family ',fVulkanDevice.UniversalQueue.QueueFamilyIndex,
+           ', the pool of the query of family ',UniversalCommandPool.QueueFamilyIndex,
+           ', the acceleration structures last built on family ',Raytracing.BuildQueueFamilyIndex);
+  end;
+  if (Raytracing.BuildQueueFamilyIndex<>TpvInt64(UniversalCommandPool.QueueFamilyIndex)) or
+     (fVulkanDevice.UniversalQueue.QueueFamilyIndex<>UniversalCommandPool.QueueFamilyIndex) then begin
+   // Another family than the one that built them: no query without their ownership passed over
+   exit;
+  end;
+  UniversalCommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR));
+  UniversalCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                            0,1,@MemoryBarrier,0,nil,0,nil);
+  UniversalCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,Pipeline.Handle);
+  UniversalCommandBuffer.CmdPushConstants(PipelineLayout.Handle,
+                                          TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                          0,
+                                          SizeOf(TPushConstants),
+                                          @PushConstants);
+  UniversalCommandBuffer.CmdDispatch((length(Rays)+63) shr 6,1,1);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  UniversalCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                            0,1,@MemoryBarrier,0,nil,0,nil);
+  UniversalCommandBuffer.EndRecording;
+  UniversalCommandBuffer.Execute(fVulkanDevice.UniversalQueue,
+                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+                                 nil,
+                                 nil,
+                                 UniversalFence,
+                                 true);
+{ BeginUpdate;
+  try
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR),
+                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+   fVulkanUpdateCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,Pipeline.Handle);
+   fVulkanUpdateCommandBuffer.CmdPushConstants(PipelineLayout.Handle,
+                                               TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                               0,
+                                               SizeOf(TPushConstants),
+                                               @PushConstants);
+   fVulkanUpdateCommandBuffer.CmdDispatch((length(Rays)+63) shr 6,1,1);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+  finally
+   EndUpdate;
+  end;}
+
+  SetLength(aHits,length(Rays));
+  MappedPointer:=HitBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    HitBuffer.Invalidate(MappedPointer,0,length(Rays)*SizeOf(TRaytracingTestHit));
+    Move(MappedPointer^,aHits[0],length(Rays)*SizeOf(TRaytracingTestHit));
+    result:=true;
+   finally
+    HitBuffer.Memory.UnmapMemory;
+   end;
+  end;
+
+ finally
+  FreeAndNil(Pipeline);
+  FreeAndNil(PipelineLayout);
+  FreeAndNil(UniversalFence);
+  FreeAndNil(UniversalCommandBuffer);
+  FreeAndNil(UniversalCommandPool);
+  FreeAndNil(ShaderStage);
+  FreeAndNil(ShaderModule);
+  FreeAndNil(HitBuffer);
+  FreeAndNil(RayBuffer);
+ end;
+end;
+
 // The CPU mesher of the grid the GPU meshes on
 function TpvScene3DPlanet.VolumeMesher:TpvScene3DPlanetVolumeMesher;
 begin
@@ -56173,26 +57933,32 @@ begin
 end;
 
 // Finishes the batch of the meshing submitted last, waiting for it where it is not done yet (it was submitted a frame
-// before, so that it nearly always is); bounded, so that a lost device cannot hang the update for ever
+// before, so that it nearly always is). Only a signalled fence finishes it: its results (the readback, the counts, the
+// snapshot) are taken over only once the GPU wrote them. A batch still running after ten seconds is reported, and
+// waited for on; a lost device (any result but a timeout) raises, as nothing of the batch may be taken over then.
 procedure TpvScene3DPlanet.WaitVolumeMeshBatch;
-const WaitSteps=100;
-      WaitStepNanoseconds=100000000;
-var Step:TpvSizeInt;
-    Signalled:Boolean;
+const WaitStepNanoseconds=100000000;
+      ReportSteps=100;
+var Steps:TpvSizeInt;
+    WaitResult:TVkResult;
 begin
  if not fVolumeMeshInFlight then begin
   exit;
  end;
- Signalled:=false;
- for Step:=1 to WaitSteps do begin
-  if fVolumeMeshFence.WaitFor(WaitStepNanoseconds)=VK_SUCCESS then begin
-   Signalled:=true;
+ Steps:=0;
+ repeat
+  WaitResult:=fVolumeMeshFence.WaitFor(WaitStepNanoseconds);
+  if WaitResult=VK_SUCCESS then begin
    break;
+  end else if WaitResult=VK_TIMEOUT then begin
+   inc(Steps);
+   if (Steps mod ReportSteps)=0 then begin
+    pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing has not finished after '+IntToStr(Steps div 10)+' seconds, waiting on');
+   end;
+  end else begin
+   raise EpvVulkanResultException.Create(WaitResult);
   end;
- end;
- if not Signalled then begin
-  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing did not finish within ten seconds');
- end;
+ until false;
  fVolumeMeshFence.Reset;
  fVolumeMeshInFlight:=false;
  if assigned(fVolumeUpdate) then begin
@@ -56333,8 +58099,7 @@ procedure TpvScene3DPlanet.GetVolumePlanetData(const aInFlightFrameIndex:TpvSize
 var InFlightFrameData:TData;
 begin
  fVolumeRender.GetCut(aInFlightFrameIndex,aData.CutMask,aData.TileCutCounts,aData.CutResolution,aData.CutStep);
- aData.CutUnused1:=0;
- aData.CutUnused2:=0;
+ aData.RaytracingGenerations:=fVolumeRender.RaytracingGenerationsAddress(aInFlightFrameIndex);
  fVolumeRender.GetRender(aInFlightFrameIndex,aData.Info,aData.MeshInfo,aData.Pool,aData.Live,aData.Capacity);
  aData.NormalMode:=TpvUInt32(Ord(fVolumeNormalMode));
  aData.Band:=fVolumeBand;

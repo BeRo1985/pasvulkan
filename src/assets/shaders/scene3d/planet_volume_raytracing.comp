@@ -1,0 +1,366 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The index ranges of the cave tiles for the ray tracing: a cave tile (cut by the volume, or holding meshlets of it)
+// gets one bottom level acceleration structure of the cut surface at its finest step and the triangles of its
+// meshlets, with uint32 indices into the vertices of the surface and into the vertices of the volume of the
+// publication (the layout of the meshlet pool, with only the vertices of its live meshlets copied over). Four passes:
+//
+//  VOLUME_COUNT  (with the snapshot of a batch, one workgroup): per live meshlet of the snapshot its tile (the tile of
+//                its block) and the place of its triangles among those of its tile, in the order of the slots of the
+//                pool; per tile the triangles of its meshlets.
+//  SURFACE_COUNT (with the snapshot, one workgroup per tile): per tile the triangles of its cut surface (the rule of
+//                the surface grid and the cut, as the cut lists of the vertex path), or of its whole finest step
+//                where it holds meshlets but is not cut; and whether it is a cave tile. Read back by the CPU, which
+//                gives each cave tile its range before the publication of the snapshot.
+//  SURFACE_FILL  (at the publication, one workgroup per tile): the indices of the cut surface into the range of the
+//                tile, the squares in the order of their rows (the same for each publication of the same cut).
+//  VOLUME_FILL   (at the publication, one invocation per meshlet): the indices of the triangles of each live meshlet
+//                after those of the surface in the range of its tile, at the place the count gave it, and its vertices
+//                (after the border pass of the publication) into the vertices of the volume at the same place as in
+//                the pool, so that the acceleration structures and the shaders of the hits read only what this
+//                publication holds, whatever the meshing beside the frames writes into the other slots of the pool.
+//
+// The fill passes read the same snapshot (its cut mask, its cut counts, its live bits, its pool) the counts were made
+// of, so they find the same triangles; every store is bounded by the range of its tile all the same, and a count
+// that does not match is reported in the header of the counts.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "planet_surface_grid.glsl"
+#include "planet_volume_cut_core.glsl"
+
+#if defined(VOLUME_COUNT)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#elif defined(SURFACE_COUNT) || defined(SURFACE_FILL)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#elif defined(VOLUME_FILL)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#else
+#error "No pass defined"
+#endif
+
+// The flags of the triangles of the surface of a tile in its counts
+#define RAYTRACING_TILE_CAVE 0x80000000u // a cave tile (cut, or holding meshlets)
+#define RAYTRACING_TILE_CUT 0x40000000u  // its surface is cut
+#define RAYTRACING_TILE_COUNT_MASK 0x3fffffffu
+
+// The flags of the self test: the fill of the volume reports one mismatch on purpose
+#define RAYTRACING_TEST_FLAG_MISMATCH 1u
+
+// The layout of a meshlet of the pool (planet_volume_meshlet.glsl): bytes and words
+#define RAYTRACING_MESHLET_WORDS 1072u
+#define RAYTRACING_MESHLET_VERTICES_WORD 16u
+#define RAYTRACING_MESHLET_INDICES_WORD 656u
+#define RAYTRACING_MESHLET_VERTEX_WORDS 4u
+#define RAYTRACING_MESHLET_FREE 0xffffffffu
+
+// Coherent: the count of the volume reads within its workgroup what its lanes wrote in the chunk before
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer RaytracingWords {
+  uint words[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer RaytracingUVec4s {
+  uvec4 items[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 cutMask;           // one bit per square of the fine columns (of the snapshot)
+  uvec2 tileCutCounts;     // the cut fine squares of each tile (of the snapshot)
+  uvec2 live;              // one bit per meshlet of the pool that belongs to a block (of the snapshot)
+  uvec2 pool;              // the meshlets of the pool (of the snapshot)
+  uvec2 tileGroups;        // per tile (first and count of indices at the finest step, the same at the coarsest step)
+  uvec2 surfaceIndices;    // the index buffer of the surface (the groups of tileGroups index it)
+  uvec2 counts;            // a header (x = mismatches of the fill passes), then per tile (triangles of the surface with the flags, triangles of the meshlets)
+  uvec2 meshletPlaces;     // per meshlet of the pool its place among the triangles of the meshlets of its tile, 0xffffffff for none
+  uvec2 ranges;            // per tile the first index of its range (0xffffffff for none), written by the CPU for the fill passes
+  uvec2 indices;           // the index ranges of the cave tiles
+  uvec2 vertices;          // the vertices of the volume of this publication (the pool's layout, only the live meshlets filled)
+  uint tileResolution;     // vertices of the surface per tile and axis
+  uint tileMapResolution;  // tiles per axis
+  uint cutResolution;      // fine columns per axis of the cut mask
+  uint cutStep;            // fine columns per square of the meshing grid and axis
+  uint capacity;           // meshlets of the pool
+  uint blocksPerAxis;      // blocks of the meshing grid per axis
+  uint blocksPerTileAxis;  // blocks of the meshing grid per tile and axis
+  uint testFlags;          // RAYTRACING_TEST_FLAG_* (for the self test), nought otherwise
+} pushConstants;
+
+uint totalResolution;
+
+// The parameters of the cut (planet_volume_cut_core.glsl)
+PlanetVolumeCutContext cutContext(){
+  PlanetVolumeCutContext context;
+  context.mask = pushConstants.cutMask;
+  context.fineResolution = pushConstants.cutResolution;
+  context.step = pushConstants.cutStep;
+  context.surfaceResolution = totalResolution;
+  return context;
+}
+
+// The counts of a tile (its surface with the flags, its meshlets)
+uvec2 tileCounts(const in uint aTile){
+  RaytracingWords counts = RaytracingWords(pushConstants.counts);
+  return uvec2(counts.words[4u + (aTile * 2u)], counts.words[4u + (aTile * 2u) + 1u]);
+}
+
+// The tile of a live meshlet of the pool (the tile of its block, as the meshing and the cull find it), or 0xffffffff
+// for a meshlet that is not live; and its triangles
+uint meshletTile(const in uint aMeshlet, out uint aTriangles){
+  aTriangles = 0u;
+  if((pushConstants.blocksPerAxis == 0u) || (pushConstants.blocksPerTileAxis == 0u) ||
+     ((RaytracingWords(pushConstants.live).words[aMeshlet >> 5u] & (1u << (aMeshlet & 31u))) == 0u)){
+    return 0xffffffffu;
+  }
+  RaytracingWords pool = RaytracingWords(pushConstants.pool);
+  uint base = aMeshlet * RAYTRACING_MESHLET_WORDS;
+  uint blockKey = pool.words[base + 0u];
+  if(blockKey == RAYTRACING_MESHLET_FREE){
+    return 0xffffffffu;
+  }
+  aTriangles = (pool.words[base + 1u] >> 8u) & 0xfffu;
+  uint blocksPerAxis = pushConstants.blocksPerAxis;
+  uvec2 block = uvec2(blockKey % blocksPerAxis, (blockKey / blocksPerAxis) % blocksPerAxis);
+  uvec2 tile = min(block / pushConstants.blocksPerTileAxis, uvec2(pushConstants.tileMapResolution - 1u));
+  return (tile.y * pushConstants.tileMapResolution) + tile.x;
+}
+
+#if defined(VOLUME_COUNT)
+
+shared uint sharedTiles[256];
+shared uint sharedTriangles[256];
+
+// The meshlets of the pool in chunks of the size of the workgroup, in the order of their slots: within a chunk each
+// sums the triangles of the meshlets of its tile in the lanes before it, and adds the triangles of its tile in the
+// chunks before (kept per tile in the counts); the last lane of a tile in the chunk adds the triangles of its tile in
+// the chunk to them. The counts are cleared before.
+void main(){
+  uint lane = gl_LocalInvocationIndex;
+  RaytracingWords counts = RaytracingWords(pushConstants.counts);
+  RaytracingWords places = RaytracingWords(pushConstants.meshletPlaces);
+  for(uint chunk = 0u; chunk < pushConstants.capacity; chunk += 256u){
+    uint meshlet = chunk + lane;
+    uint triangles = 0u;
+    uint tile = 0xffffffffu;
+    if(meshlet < pushConstants.capacity){
+      tile = meshletTile(meshlet, triangles);
+    }
+    sharedTiles[lane] = tile;
+    sharedTriangles[lane] = triangles;
+    barrier();
+    uint before = 0u;
+    bool last = true;
+    if(tile != 0xffffffffu){
+      for(uint other = 0u; other < 256u; other++){
+        if(sharedTiles[other] == tile){
+          if(other < lane){
+            before += sharedTriangles[other];
+          }else if(other > lane){
+            last = false;
+          }
+        }
+      }
+    }
+    uint inChunk = before + triangles;
+    if(meshlet < pushConstants.capacity){
+      places.words[meshlet] = (tile != 0xffffffffu) ? (counts.words[4u + (tile * 2u) + 1u] + before) : 0xffffffffu;
+    }
+    barrier();
+    memoryBarrierBuffer();
+    if((tile != 0xffffffffu) && last){
+      counts.words[4u + (tile * 2u) + 1u] += inChunk;
+    }
+    barrier();
+    memoryBarrierBuffer();
+  }
+}
+
+#elif defined(SURFACE_COUNT) || defined(SURFACE_FILL)
+
+shared uint sharedCut;
+shared uint sharedSums[256];
+
+// The triangles a square of the surface keeps (bit 0 the first, bit 1 the second): none where the rule of the surface
+// grid does not draw it, else those the volume does not cut
+uint squareTriangles(const in uvec2 aSquare){
+  uint result = 0u;
+  if(planetSurfaceGridSquareDrawn(aSquare, 1u, totalResolution)){
+    PlanetVolumeCutContext context = cutContext();
+    for(uint triangle = 0u; triangle < 2u; triangle++){
+      if(!planetVolumeCutTriangle(context, aSquare, triangle != 0u)){
+        result |= 1u << triangle;
+      }
+    }
+  }
+  return result;
+}
+
+void main(){
+  uint tile = gl_WorkGroupID.x;
+  uint lane = gl_LocalInvocationIndex;
+  uint tileResolution = pushConstants.tileResolution;
+  uint tileMapResolution = pushConstants.tileMapResolution;
+  totalResolution = tileResolution * tileMapResolution;
+  RaytracingWords counts = RaytracingWords(pushConstants.counts);
+  uvec4 groups = RaytracingUVec4s(pushConstants.tileGroups).items[tile];
+
+  if(lane == 0u){
+    sharedCut = planetVolumeCutTile(cutContext(), pushConstants.tileCutCounts, tile, tileResolution, tileMapResolution) ? 1u : 0u;
+  }
+  barrier();
+
+  // The squares of the tile in the order of their rows, a run of them per lane: the triangles of the run summed and
+  // added up over the lanes before (an inclusive scan), so that each lane knows where its triangles go
+  uint squares = tileResolution * tileResolution;
+  uint perLane = (squares + 255u) / 256u;
+  uint first = min(lane * perLane, squares);
+  uint end = min(first + perLane, squares);
+  uvec2 tileOrigin = uvec2((tile % tileMapResolution) * tileResolution, (tile / tileMapResolution) * tileResolution);
+  uint own = 0u;
+  if(sharedCut != 0u){
+    for(uint square = first; square < end; square++){
+      own += bitCount(squareTriangles(tileOrigin + uvec2(square % tileResolution, square / tileResolution)));
+    }
+  }
+  sharedSums[lane] = own;
+  barrier();
+  for(uint offset = 1u; offset < 256u; offset <<= 1u){
+    uint value = (lane >= offset) ? sharedSums[lane - offset] : 0u;
+    barrier();
+    sharedSums[lane] += value;
+    barrier();
+  }
+  uint total = sharedSums[255];
+
+#if defined(SURFACE_COUNT)
+
+  // The counts: the cut surface, or the whole finest step of a tile that holds meshlets but is not cut, or nothing
+  if(lane == 0u){
+    uint meshletTriangles = counts.words[4u + (tile * 2u) + 1u];
+    uint surface;
+    if(sharedCut != 0u){
+      surface = total | RAYTRACING_TILE_CAVE | RAYTRACING_TILE_CUT;
+    }else if(meshletTriangles > 0u){
+      surface = (groups.y / 3u) | RAYTRACING_TILE_CAVE;
+    }else{
+      surface = 0u;
+    }
+    counts.words[4u + (tile * 2u)] = surface;
+  }
+
+#else
+
+  uint rangeFirst = RaytracingWords(pushConstants.ranges).words[tile];
+  if(rangeFirst == 0xffffffffu){
+    return;
+  }
+  uvec2 tileCount = tileCounts(tile);
+  uint surfaceTriangles = tileCount.x & RAYTRACING_TILE_COUNT_MASK;
+  RaytracingWords indices = RaytracingWords(pushConstants.indices);
+  if(sharedCut != 0u){
+    if(total != surfaceTriangles){
+      if(lane == 0u){
+        atomicAdd(counts.words[0], 1u);
+      }
+    }
+    // Its triangles after those of the lanes before, never beyond the range of the surface of the tile
+    uint at = sharedSums[lane] - own;
+    for(uint square = first; square < end; square++){
+      uvec2 global = tileOrigin + uvec2(square % tileResolution, square / tileResolution);
+      uint kept = squareTriangles(global);
+      if(kept != 0u){
+        bool diagonal = planetSurfaceGridSquareDiagonal(global, 1u, totalResolution);
+        for(uint triangle = 0u; triangle < 2u; triangle++){
+          if((kept & (1u << triangle)) != 0u){
+            if(at < surfaceTriangles){
+              uvec2 corners[3];
+              planetSurfaceGridTriangleCorners(diagonal, triangle != 0u, corners[0], corners[1], corners[2]);
+              for(uint corner = 0u; corner < 3u; corner++){
+                indices.words[rangeFirst + (at * 3u) + corner] =
+                  planetSurfaceGridVertexIndex(planetSurfaceGridWrapVertex(global + corners[corner], 1u, totalResolution), tileResolution, tileMapResolution);
+              }
+            }
+            at++;
+          }
+        }
+      }
+    }
+  }else{
+    // Not cut but holding meshlets: the whole finest step of the tile, as the standard index groups have it
+    if((groups.y / 3u) != surfaceTriangles){
+      if(lane == 0u){
+        atomicAdd(counts.words[0], 1u);
+      }
+    }
+    RaytracingWords surfaceIndices = RaytracingWords(pushConstants.surfaceIndices);
+    uint countIndices = min(groups.y, surfaceTriangles * 3u);
+    for(uint index = lane; index < countIndices; index += 256u){
+      indices.words[rangeFirst + index] = surfaceIndices.words[groups.x + index];
+    }
+  }
+
+#endif
+}
+
+#elif defined(VOLUME_FILL)
+
+// The triangles of a live meshlet into the range of its tile after the surface, at its place: per local index the
+// vertex of the meshlet as an index into the vertices of the pool (16 bytes each, so that meshlet m begins at vertex
+// m*268, its vertices after the header of 64 bytes), never beyond the range of the meshlets of the tile
+void main(){
+  uint meshlet = gl_GlobalInvocationID.x;
+  if((meshlet == 0u) && ((pushConstants.testFlags & RAYTRACING_TEST_FLAG_MISMATCH) != 0u)){
+    // One mismatch reported on purpose, for the self test of the way back of the mismatches
+    atomicAdd(RaytracingWords(pushConstants.counts).words[0], 1u);
+  }
+  if(meshlet >= pushConstants.capacity){
+    return;
+  }
+  uint triangles;
+  uint tile = meshletTile(meshlet, triangles);
+  if(tile == 0xffffffffu){
+    return;
+  }
+  uint rangeFirst = RaytracingWords(pushConstants.ranges).words[tile];
+  if(rangeFirst == 0xffffffffu){
+    return;
+  }
+  RaytracingWords counts = RaytracingWords(pushConstants.counts);
+  uvec2 tileCount = tileCounts(tile);
+  uint surfaceTriangles = tileCount.x & RAYTRACING_TILE_COUNT_MASK;
+  uint meshletTriangles = tileCount.y;
+  uint place = RaytracingWords(pushConstants.meshletPlaces).words[meshlet];
+  if((place == 0xffffffffu) || ((place + triangles) > meshletTriangles)){
+    atomicAdd(counts.words[0], 1u);
+    return;
+  }
+  RaytracingWords pool = RaytracingWords(pushConstants.pool);
+  RaytracingWords indices = RaytracingWords(pushConstants.indices);
+  RaytracingWords vertices = RaytracingWords(pushConstants.vertices);
+  uint base = meshlet * RAYTRACING_MESHLET_WORDS;
+  uint countVertices = pool.words[base + 1u] & 0xffu;
+  // Its vertices (four words each) at the same place as in the pool
+  for(uint word = 0u; word < (countVertices * RAYTRACING_MESHLET_VERTEX_WORDS); word++){
+    uint vertexWord = base + RAYTRACING_MESHLET_VERTICES_WORD + word;
+    vertices.words[vertexWord] = pool.words[vertexWord];
+  }
+  uint vertexBase = (meshlet * (RAYTRACING_MESHLET_WORDS / RAYTRACING_MESHLET_VERTEX_WORDS)) + (RAYTRACING_MESHLET_VERTICES_WORD / RAYTRACING_MESHLET_VERTEX_WORDS);
+  uint at = rangeFirst + ((surfaceTriangles + place) * 3u);
+  for(uint index = 0u; index < (triangles * 3u); index++){
+    uint word = pool.words[base + RAYTRACING_MESHLET_INDICES_WORD + (index >> 1u)];
+    uint local = ((index & 1u) != 0u) ? (word >> 16u) : (word & 0xffffu);
+    if(local >= countVertices){
+      atomicAdd(counts.words[0], 1u);
+      local = 0u;
+    }
+    indices.words[at + index] = vertexBase + local;
+  }
+}
+
+#endif

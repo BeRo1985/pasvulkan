@@ -181,6 +181,15 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Ray
   uint planetIndices[];
 };
 
+// The ray tracing of the caves of a planet per generation of its acceleration structures (the slot the materialIndex of
+// the hit data of a cave geometry names): xy = the index ranges, zw = the copy of the meshlet pool its geometries were
+// built from (made at the publication of the generation)
+#define RAYTRACING_PLANET_CAVE_GENERATIONS 8u
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RaytracingPlanetCaveGenerations {
+  uvec4 generations[];
+};
+
 layout(set = 0, binding = 8) uniform accelerationStructureEXT uRaytracingTopLevelAccelerationStructure;
 
 layout(set = 0, binding = 9, std140) uniform RaytracingData {

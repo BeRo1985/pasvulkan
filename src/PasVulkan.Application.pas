@@ -3593,6 +3593,11 @@ var // Unassigned means nothing is attempted, which is what a program which neve
 // treated as the worst case rather than as the best one.
 procedure LogCrash(const aExceptionString:TpvUTF8String;const aHardCrash:Boolean=true);
 
+// Whether an exception says the device is lost or does not respond any more: a hang the watchdog found, or any
+// Vulkan call answered with VK_ERROR_DEVICE_LOST (a submission, a wait, a mapping), wherever it was noticed. From then
+// on nothing may wait for the device or read anything back from it.
+function IsDeviceLostException(const aException:Exception):Boolean;
+
 // Opens the recording file respectively loads the replay and starts counting frames from zero.
 // Deliberately not called at startup: the application decides when the comparable part of a run
 // begins - normally when the game itself is entered - because everything before that (menus,
@@ -4962,6 +4967,12 @@ begin
    InputRecordHandle:=THandle(-1);
   end;
  end;
+end;
+
+function IsDeviceLostException(const aException:Exception):Boolean;
+begin
+ result:=(aException is EpvVulkanDeviceHangException) or
+         ((aException is EpvVulkanResultException) and (EpvVulkanResultException(aException).ResultCode=VK_ERROR_DEVICE_LOST));
 end;
 
 procedure LogCrash(const aExceptionString:TpvUTF8String;const aHardCrash:Boolean);
@@ -12223,7 +12234,14 @@ begin
    // itself rather than some worker which merely noticed. The rescue below may
    // therefore do more than it dares from an unhandled fault. It happens before
    // the re-raise, so it runs from here and not from the handler of last resort.
-   LogCrash(ExceptionString,false);
+   // A lost device is the exception: then the rescue reads nothing back from it
+   // and nothing after waits for it.
+   if IsDeviceLostException(e) then begin
+    fApplication.fDeviceHung:=true;
+    LogCrash(ExceptionString,true);
+   end else begin
+    LogCrash(ExceptionString,false);
+   end;
    raise;
   end;
  end;
@@ -12772,7 +12790,12 @@ begin
   on e:Exception do begin
    ExceptionString:=DumpExceptionCallStack(e);
    TpvApplication.Log(LOG_ERROR,'TpvApplicationPresenterThread.Execute',ExceptionString);
-   LogCrash(ExceptionString,false);
+   if IsDeviceLostException(e) then begin
+    fApplication.fDeviceHung:=true;
+    LogCrash(ExceptionString,true);
+   end else begin
+    LogCrash(ExceptionString,false);
+   end;
    raise;
   end;
  end;
@@ -24256,7 +24279,7 @@ begin
            __android_log_write(ANDROID_LOG_ERROR,'PasVulkanApplication',PAnsiChar(TpvApplicationRawByteString(ExceptionString)));
 {$ifend}
            TpvApplication.Log(LOG_ERROR,'TpvApplication.Run',ExceptionString);
-           if (e is EpvVulkanDeviceHangException) or fDeviceHung then begin
+           if IsDeviceLostException(e) or fDeviceHung then begin
             // The device stopped responding, see HandleDeviceHang, which reported it
             // already, while the program was still whole. Only where that did not
             // happen, it is done here: a crash save which reads nothing back from the

@@ -553,6 +553,7 @@ compileshaderarguments=(
   # so a sample looking past a silhouette reads the sky's own air instead of borrowing anybody's.
   "-V volumetric_scattering_raymarch.comp -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_raymarch_dual_comp.spv"
   "-V volumetric_scattering_raymarch.comp --target-env spirv1.4 -DRAYTRACING -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_raymarch_raytracing_dual_comp.spv"
+  "-V raytracing_test_rays.comp --target-env spirv1.4 -o ${tempPath}/raytracing_test_rays_comp.spv" # ray query: SPIR-V 1.4 and GLSL 460
   "-V volumetric_scattering_blur.comp -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_blur_dual_comp.spv"
   "-V volumetric_scattering_compose.comp -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_compose_dual_comp.spv"
   "-V volumetric_scattering_compose.comp -DVOLUMETRIC_SCATTERING_MSAA -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_compose_msaa_dual_comp.spv"
@@ -838,6 +839,10 @@ compileshaderarguments=(
   "-V planet_volume_release.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_release_comp.spv"
   "-V planet_volume_border.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_border_comp.spv"
   "-V planet_volume_cut_lists.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_cut_lists_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DVOLUME_COUNT -o ${tempPath}/planet_volume_raytracing_volume_count_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DSURFACE_COUNT -o ${tempPath}/planet_volume_raytracing_surface_count_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DSURFACE_FILL -o ${tempPath}/planet_volume_raytracing_surface_fill_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DVOLUME_FILL -o ${tempPath}/planet_volume_raytracing_volume_fill_comp.spv"
   "-V planet_surface_grid_check.comp --target-env vulkan1.2 -o ${tempPath}/planet_surface_grid_check_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=0 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_clear_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=1 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_gather_comp.spv"

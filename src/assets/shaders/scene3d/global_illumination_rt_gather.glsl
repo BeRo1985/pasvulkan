@@ -97,8 +97,45 @@ struct GIGatherSurface {
   #ifndef GI_GATHER_PLANET_TEXTURES_SET
     #define GI_GATHER_PLANET_TEXTURES_SET 2
   #endif
+  #ifndef GI_GATHER_PLANET_TEXTURES_COUNT
+    // The planets with maps bound, as TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures
+    #define GI_GATHER_PLANET_TEXTURES_COUNT 32
+  #endif
   layout(set = GI_GATHER_PLANET_TEXTURES_SET, binding = 0) uniform sampler2DArray uGIPlanetBlendMaps[]; // per planet, 2 layers = 8 material layer weights
   layout(set = GI_GATHER_PLANET_TEXTURES_SET, binding = 1) uniform sampler2D uGIPlanetGrassMaps[];      // per planet, grass coverage
+
+  layout(set = GI_GATHER_PLANET_TEXTURES_SET, binding = 2) uniform sampler2D uGIPlanetHeightMaps[];     // per planet, the height map (for the volume)
+
+  // The volume of a planet (its page mirror and the grid of its fine columns through the volume info and the mesh info
+  // of the planet data), for the material of a hit on the volume: the same location of the fine cell and the same
+  // blend weights as the render pass of the planet (planetVolumeShade of planet_volume_render.glsl, the folds and the
+  // last column and row included), with the maps of the planet hit (giVolumePlanetIndex, set before every call)
+  uint giVolumePlanetIndex;
+  #define VOLUME_HEIGHT_MAP_TYPE sampler2D
+  #include "planet_volume.glsl"
+  #include "planet_volume_mesh.glsl"
+  #define VOLUME_FINE_HEIGHT_MAP uGIPlanetHeightMaps[nonuniformEXT(giVolumePlanetIndex)]
+  #include "planet_volume_fine.glsl"
+  #define VOLUME_RENDER_BLEND_MAP uGIPlanetBlendMaps[nonuniformEXT(giVolumePlanetIndex)]
+  #include "planet_volume_render.glsl"
+
+  // The blend weights of the volume at a planet-local point as the render pass of the planet takes them; the blend map
+  // at the direction where the frame has not taken over the volume (yet)
+  mat2x4 giPlanetVolumeWeights(const in PlanetData planetData, const in uint planetIndex, const in vec3 objectPosition){
+    if(all(equal(planetData.volumeInfoMeshInfo.xy, uvec2(0u))) || all(equal(planetData.volumeInfoMeshInfo.zw, uvec2(0u)))){
+      vec3 sphereNormal = normalize(objectPosition);
+      return mat2x4(texturePlanetOctahedralMapArray(uGIPlanetBlendMaps[nonuniformEXT(planetIndex)], sphereNormal, 0),
+                    texturePlanetOctahedralMapArray(uGIPlanetBlendMaps[nonuniformEXT(planetIndex)], sphereNormal, 1));
+    }
+    giVolumePlanetIndex = planetIndex;
+    volume = VolumeInfo(planetData.volumeInfoMeshInfo.xy);
+    mesh = MeshInfo(planetData.volumeInfoMeshInfo.zw);
+    meshSelectGrid(false);
+    vec3 normal;
+    mat2x4 weights;
+    planetVolumeShade(objectPosition, false, normal, weights);
+    return weights;
+  }
 #endif
 
 // Triplanar albedo of a single planet material: three axis-projected taps from the global bindless texture array at
@@ -112,7 +149,9 @@ vec3 giPlanetMaterialAlbedo(const in PlanetMaterial material, const in vec3 trip
          (textureLod(u2DTextures[nonuniformEXT(albedoTextureIndex)], p.xy, 0.0).xyz * weights.z);
 }
 
-vec3 giPlanetAlbedo(const in PlanetData planetData, const in uint planetIndex, const in vec3 objectPosition, const in vec3 objectNormal){
+// On the volume (fromVolume) the layer weights are those of the volume there and no grass grows (the surface of the
+// height map keeps it).
+vec3 giPlanetAlbedo(const in PlanetData planetData, const in uint planetIndex, const in vec3 objectPosition, const in vec3 objectNormal, const in bool fromVolume){
   vec3 triplanarPosition = (planetData.triplanarMatrix * vec4(objectPosition, 1.0)).xyz;
   vec3 triplanarNormal = normalize((planetData.triplanarNormalMatrix * vec4(objectNormal, 0.0)).xyz);
   vec3 weights = pow(abs(triplanarNormal), vec3(6.0));
@@ -120,13 +159,24 @@ vec3 giPlanetAlbedo(const in PlanetData planetData, const in uint planetIndex, c
 
 #ifdef GI_GATHER_PLANET_TEXTURES
 
+  // A planet beyond the maps bound (their array holds GI_GATHER_PLANET_TEXTURES_COUNT) gets the default ground material,
+  // as without the maps
+  if(planetIndex >= uint(GI_GATHER_PLANET_TEXTURES_COUNT)){
+    return giPlanetMaterialAlbedo(planetData.materials[15], triplanarPosition, weights);
+  }
+
   // Octahedral sphere normal = the object-space (sphere) position direction, exactly as the planet shaders address the maps.
   vec3 sphereNormal = normalize(objectPosition);
-  mat2x4 layerWeights = mat2x4(
-    texturePlanetOctahedralMapArray(uGIPlanetBlendMaps[nonuniformEXT(planetIndex)], sphereNormal, 0),
-    texturePlanetOctahedralMapArray(uGIPlanetBlendMaps[nonuniformEXT(planetIndex)], sphereNormal, 1)
-  );
-  float grass = clamp(texturePlanetOctahedralMap(uGIPlanetGrassMaps[nonuniformEXT(planetIndex)], sphereNormal).x, 0.0, 1.0);
+  mat2x4 layerWeights;
+  if(fromVolume){
+    layerWeights = giPlanetVolumeWeights(planetData, planetIndex, objectPosition);
+  }else{
+    layerWeights = mat2x4(
+      texturePlanetOctahedralMapArray(uGIPlanetBlendMaps[nonuniformEXT(planetIndex)], sphereNormal, 0),
+      texturePlanetOctahedralMapArray(uGIPlanetBlendMaps[nonuniformEXT(planetIndex)], sphereNormal, 1)
+    );
+  }
+  float grass = fromVolume ? 0.0 : clamp(texturePlanetOctahedralMap(uGIPlanetGrassMaps[nonuniformEXT(planetIndex)], sphereNormal).x, 0.0, 1.0);
 
   // Mirror the planet render pass blend: up to 8 weighted material layers, then the default ground material fills the
   // remaining weight, then the grass material is overlaid. (Albedo only - GI does not need normal/roughness/occlusion.)
@@ -311,14 +361,21 @@ GIGatherSurface giGatherClosestHit(const in vec3 origin, const in vec3 direction
 
     }
 
-    case 2u:{ // Planet. Geometry and the default-ground material albedo are unpacked from the planet data buffer reference (BDA).
+    case 2u:
+    case 3u:
+    case 4u:{ // Planet: its surface (2), its surface cut by its volume (3), its volume (4). Geometry and the default-ground material albedo are unpacked from the planet data buffer reference (BDA); the cut surface and the volume take their indices from the ray tracing index ranges of the cave tiles, the volume its vertices from the meshlet pool.
 
       mat4x3 objectToWorld = rayQueryGetIntersectionObjectToWorldEXT(rayQuery, true);
 
       ReferencedPlanetDataArray referencedPlanetDataArray = uRaytracingData.referencedPlanetDataArray;
       PlanetData planetData = referencedPlanetDataArray.planetData[geometryItem.objectIndex];
-      RaytracingPlanetVertices raytracingPlanetVertices = RaytracingPlanetVertices(uvec2(planetData.verticesIndices.xy));
-      RaytracingPlanetIndices raytracingPlanetIndices = RaytracingPlanetIndices(uvec2(planetData.verticesIndices.zw));
+      // The cave geometries from the indices and the pool of the generation they were built for (whatever this frame
+      // has taken over of the volume)
+      uvec4 caveGeneration = (geometryItem.objectType == 2u) ?
+                               uvec4(0u) :
+                               RaytracingPlanetCaveGenerations(planetData.volumeCutParameters.zw).generations[geometryItem.materialIndex & (RAYTRACING_PLANET_CAVE_GENERATIONS - 1u)];
+      RaytracingPlanetVertices raytracingPlanetVertices = RaytracingPlanetVertices(uvec2((geometryItem.objectType == 4u) ? caveGeneration.zw : planetData.verticesIndices.xy));
+      RaytracingPlanetIndices raytracingPlanetIndices = RaytracingPlanetIndices(uvec2((geometryItem.objectType == 2u) ? planetData.verticesIndices.zw : caveGeneration.xy));
 
       uvec3 indices = uvec3(
         raytracingPlanetIndices.planetIndices[indexOffset + 0u],
@@ -350,7 +407,8 @@ GIGatherSurface giGatherClosestHit(const in vec3 origin, const in vec3 direction
         s.normal = -s.normal;
       }
 
-      s.albedo = giPlanetAlbedo(planetData, geometryItem.objectIndex, objectPosition, objectNormal);
+      // On the volume its own material and no grass of the surface (the ceiling of a cave is no meadow)
+      s.albedo = giPlanetAlbedo(planetData, geometryItem.objectIndex, objectPosition, objectNormal, geometryItem.objectType == 4u);
       s.emission = vec3(0.0);
 
       break;

@@ -110,6 +110,7 @@ type { TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePass }
        fPlanetTexturesDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
        fBlendInfos:TVkDescriptorImageInfoArray;
        fGrassInfos:TVkDescriptorImageInfoArray;
+       fHeightInfos:TVkDescriptorImageInfoArray; // the height maps, for the volume of a planet (where its material is located as the render pass of the planet does)
        fIBLDescriptors:array[0..MaxInFlightFrames-1] of TpvScene3DRendererIBLDescriptor; // set 1 binding 4 (6 env cubemaps) for sky-on-miss
        fPipelineLayout:TpvVulkanPipelineLayout;
        fPipeline:TpvVulkanComputePipeline;
@@ -195,12 +196,13 @@ begin
  fPlanetTexturesDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fInstance.Renderer.VulkanDevice,0,true);
  fPlanetTexturesDescriptorSetLayout.AddBinding(0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
  fPlanetTexturesDescriptorSetLayout.AddBinding(1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
+ fPlanetTexturesDescriptorSetLayout.AddBinding(2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
  fPlanetTexturesDescriptorSetLayout.Initialize;
 
  fPlanetTexturesDescriptorPool:=TpvVulkanDescriptorPool.Create(fInstance.Renderer.VulkanDevice,
                                                                TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                                fInstance.Renderer.CountInFlightFrames);
- fPlanetTexturesDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,fInstance.Renderer.CountInFlightFrames*2*TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures);
+ fPlanetTexturesDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,fInstance.Renderer.CountInFlightFrames*3*TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures);
  fPlanetTexturesDescriptorPool.Initialize;
 
  fPipelineLayout:=TpvVulkanPipelineLayout.Create(fInstance.Renderer.VulkanDevice);
@@ -260,6 +262,7 @@ begin
  FreeAndNil(fPlanetTexturesDescriptorPool);
  fBlendInfos:=nil;
  fGrassInfos:=nil;
+ fHeightInfos:=nil;
  inherited ReleaseVolatileResources;
 end;
 
@@ -283,21 +286,23 @@ begin
 
  Sampler:=fInstance.Scene3D.GeneralComputeSampler;
 
- Count:=0;
+{Count:=0;
  Planets:=TpvScene3DPlanets(fInstance.Scene3D.Planets);
  Planets.Lock.AcquireRead;
  try
   for PlanetIndex:=0 to Min(Planets.Count,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures)-1 do begin
    Planet:=Planets.Items[PlanetIndex];
    Data:=Planet.InFlightFrameDataList[aUpdateInFlightFrameIndex];
-   if Planet.Ready and assigned(Data) and assigned(Data.BlendMapImage) and assigned(Data.GrassMapImage) then begin
+   if Planet.Ready and assigned(Data) and assigned(Data.BlendMapImage) and assigned(Data.GrassMapImage) and assigned(Data.HeightMapImage) then begin
     if length(fBlendInfos)<=Count then begin
      Capacity:=RoundUpToPowerOfTwoSizeUInt(Count+1);
      SetLength(fBlendInfos,Capacity);
      SetLength(fGrassInfos,Capacity);
+     SetLength(fHeightInfos,Capacity);
     end;
     fBlendInfos[Count]:=TVkDescriptorImageInfo.Create(Sampler.Handle,Data.BlendMapImage.VulkanArrayImageView.Handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     fGrassInfos[Count]:=TVkDescriptorImageInfo.Create(Sampler.Handle,Data.GrassMapImage.VulkanImageView.Handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    fHeightInfos[Count]:=TVkDescriptorImageInfo.Create(Sampler.Handle,Data.HeightMapImage.VulkanImageView.Handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     inc(Count);
    end else begin
     break;
@@ -310,6 +315,43 @@ begin
  if Count>0 then begin
   fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(0,0,Count,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),fBlendInfos,[],[],false);
   fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(1,0,Count,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),fGrassInfos,[],[],false);
+  fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(2,0,Count,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),fHeightInfos,[],[],false);
+  fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].Flush;
+ end;}
+
+ // Each planet at its place in the list of the planets (the object index its hit data of the ray tracing carry, as
+ // the planet data are indexed), a planet not ready or without its maps left out (partially bound; it has no
+ // acceleration structures, so nothing reads its element)
+ if length(fBlendInfos)<1 then begin
+  SetLength(fBlendInfos,1);
+  SetLength(fGrassInfos,1);
+  SetLength(fHeightInfos,1);
+ end;
+ Count:=0;
+ Planets:=TpvScene3DPlanets(fInstance.Scene3D.Planets);
+ Planets.Lock.AcquireRead;
+ try
+  for PlanetIndex:=0 to Min(Planets.Count,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures)-1 do begin
+   Planet:=Planets.Items[PlanetIndex];
+   if not assigned(Planet) then begin
+    continue;
+   end;
+   Data:=Planet.InFlightFrameDataList[aUpdateInFlightFrameIndex];
+   if Planet.Ready and assigned(Data) and assigned(Data.BlendMapImage) and assigned(Data.GrassMapImage) and assigned(Data.HeightMapImage) then begin
+    fBlendInfos[0]:=TVkDescriptorImageInfo.Create(Sampler.Handle,Data.BlendMapImage.VulkanArrayImageView.Handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    fGrassInfos[0]:=TVkDescriptorImageInfo.Create(Sampler.Handle,Data.GrassMapImage.VulkanImageView.Handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    fHeightInfos[0]:=TVkDescriptorImageInfo.Create(Sampler.Handle,Data.HeightMapImage.VulkanImageView.Handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(0,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[fBlendInfos[0]],[],[],false);
+    fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(1,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[fGrassInfos[0]],[],[],false);
+    fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(2,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[fHeightInfos[0]],[],[],false);
+    inc(Count);
+   end;
+  end;
+ finally
+  Planets.Lock.ReleaseRead;
+ end;
+
+ if Count>0 then begin
   fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].Flush;
  end;
 end;
