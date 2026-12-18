@@ -82,6 +82,8 @@ layout(push_constant) uniform PushConstants {
   uvec2 ranges;            // per tile the first index of its range (0xffffffff for none), written by the CPU for the fill passes
   uvec2 indices;           // the index ranges of the cave tiles
   uvec2 vertices;          // the vertices of the volume of this publication (the pool's layout, only the live meshlets filled)
+  uvec2 buildRanges;       // per tile two VkAccelerationStructureBuildRangeInfoKHR (its geometries, dense from the first), for
+                           // the indirect builds and the self test; nought for none
   uint tileResolution;     // vertices of the surface per tile and axis
   uint tileMapResolution;  // tiles per axis
   uint cutResolution;      // fine columns per axis of the cut mask
@@ -263,6 +265,27 @@ void main(){
   uvec2 tileCount = tileCounts(tile);
   uint surfaceTriangles = tileCount.x & RAYTRACING_TILE_COUNT_MASK;
   RaytracingWords indices = RaytracingWords(pushConstants.indices);
+
+  // The ranges of the geometries of the tile as the acceleration structure of the tile has them (the cut surface, then
+  // the volume, each only with triangles, dense from the first slot): the triangles and the byte offset of the first
+  // index, no first vertex and no transform
+  if((lane == 0u) && any(notEqual(pushConstants.buildRanges, uvec2(0u)))){
+    RaytracingWords buildRanges = RaytracingWords(pushConstants.buildRanges);
+    uint base = tile * 8u;
+    for(uint word = 0u; word < 8u; word++){
+      buildRanges.words[base + word] = 0u;
+    }
+    uint slot = base;
+    if(surfaceTriangles > 0u){
+      buildRanges.words[slot + 0u] = surfaceTriangles;
+      buildRanges.words[slot + 1u] = rangeFirst * 4u;
+      slot += 4u;
+    }
+    if(tileCount.y > 0u){
+      buildRanges.words[slot + 0u] = tileCount.y;
+      buildRanges.words[slot + 1u] = (rangeFirst + (surfaceTriangles * 3u)) * 4u;
+    }
+  }
   if(sharedCut != 0u){
     if(total != surfaceTriangles){
       if(lane == 0u){

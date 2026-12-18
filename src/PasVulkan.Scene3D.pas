@@ -316,11 +316,15 @@ type EpvScene3D=class(Exception);
               fPlanetTerrainMeshShaders:Boolean;
               fPlanetGrassMeshShaders:Boolean;
               fPlanetWaterMeshShaders:Boolean;
+              fRaytracingIndirectBuild:Boolean;
              public
               constructor Create; reintroduce;
               destructor Destroy; override;
              published
               property Raytracing:Boolean read fRaytracing write fRaytracing;
+              // The acceleration structures of the cave tiles of planets built indirectly (their ranges from the GPU), where
+              // the device has accelerationStructureIndirectBuild; untested on hardware so far, off by default
+              property RaytracingIndirectBuild:Boolean read fRaytracingIndirectBuild write fRaytracingIndirectBuild;
               property MeshShaders:Boolean read fMeshShaders write fMeshShaders;
               property UseParallelQueues:Boolean read fUseParallelQueues write fUseParallelQueues;
               property UseOwnPasMPInstance:Boolean read fUseOwnPasMPInstance write fUseOwnPasMPInstance;
@@ -4880,6 +4884,7 @@ type EpvScene3D=class(Exception);
        fTotalActiveMeshletCount:TPasMPInt64; // Atomic: total meshlet count across all active instances and renderinstances (for buffer sizing)
        fHardwareRaytracingSupport:Boolean;
        fRaytracingActive:Boolean;
+       fRaytracingIndirectBuild:Boolean;
        fUsePerInFlightFrameResources:Boolean;
        fPlanetSingleBuffers:Boolean;
        fFrameProcessingMode:TpvScene3DFrameProcessingMode;
@@ -6057,6 +6062,7 @@ type EpvScene3D=class(Exception);
        property TotalActiveMeshletCount:TPasMPInt64 read fTotalActiveMeshletCount;
        property HardwareRaytracingSupport:Boolean read fHardwareRaytracingSupport;
        property RaytracingActive:Boolean read fRaytracingActive;
+       property RaytracingIndirectBuild:Boolean read fRaytracingIndirectBuild;
        // The raytracing side itself, so that a pass can reach the top level acceleration structure without
        // having to take the whole global descriptor set with it. Nil while raytracing is not in use, so
        // RaytracingActive is the thing to ask first.
@@ -37579,6 +37585,7 @@ begin
  fPlanetTerrainMeshShaders:=false;
  fPlanetGrassMeshShaders:=true;
  fPlanetWaterMeshShaders:=false;
+ fRaytracingIndirectBuild:=false;
 
 end;
 
@@ -37766,6 +37773,22 @@ begin
                               (fVulkanDevice.RayQueryFeaturesKHR.rayQuery<>VK_FALSE);
 
   fRaytracingActive:=fHardwareRaytracingSupport and Configuration.fRaytracing;
+
+  // Indirect builds only where asked for and where the device has them (the feature enabled and the command loaded)
+  fRaytracingIndirectBuild:=false;
+  if fRaytracingActive and Configuration.fRaytracingIndirectBuild then begin
+   if (fVulkanDevice.AccelerationStructureFeaturesKHR.accelerationStructureIndirectBuild<>VK_FALSE) and
+      assigned(fVulkanDevice.Commands.Commands.CmdBuildAccelerationStructuresIndirectKHR) then begin
+    fRaytracingIndirectBuild:=true;
+    if assigned(pvApplication) then begin
+     pvApplication.Log(LOG_INFO,'TpvScene3D.Create','Acceleration structures of the cave tiles built indirectly (untested on hardware so far)');
+    end;
+   end else begin
+    if assigned(pvApplication) then begin
+     pvApplication.Log(LOG_ERROR,'TpvScene3D.Create','Indirect builds of acceleration structures asked for, but the device does not have them (accelerationStructureIndirectBuild), built directly');
+    end;
+   end;
+  end;
 
   if fRaytracingActive then begin
    fAccelerationStructureInputBufferUsageFlags:=TVkBufferUsageFlags(VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR) or

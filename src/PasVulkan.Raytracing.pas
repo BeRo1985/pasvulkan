@@ -210,17 +210,29 @@ type EpvRaytracing=class(Exception);
       public
        type TBuildGeometryInfos=TpvDynamicArrayList<TVkAccelerationStructureBuildGeometryInfoKHR>;
             TBuildOffsetInfoPtrs=TpvDynamicArrayList<PVkAccelerationStructureBuildRangeInfoKHR>;
-      private 
+            TIndirectDeviceAddresses=TpvDynamicArrayList<TVkDeviceAddress>;
+            TIndirectStrides=TpvDynamicArrayList<TVkUInt32>;
+            TMaxPrimitiveCountPtrs=TpvDynamicArrayList<PVkUInt32>;
+      private
        fDevice:TpvVulkanDevice;
        fBuildGeometryInfos:TBuildGeometryInfos;
        fBuildOffsetInfoPtrs:TBuildOffsetInfoPtrs;
+       // The indirect builds (their ranges read by the device from fIndirectDeviceAddresses), apart from the direct ones
+       fIndirectBuildGeometryInfos:TBuildGeometryInfos;
+       fIndirectDeviceAddresses:TIndirectDeviceAddresses;
+       fIndirectStrides:TIndirectStrides;
+       fMaxPrimitiveCountPtrs:TMaxPrimitiveCountPtrs;
       public
        constructor Create(const aDevice:TpvVulkanDevice); reintroduce;
        destructor Destroy; override;
        procedure Clear;
        function Empty:Boolean;
        procedure Enqueue(const aBuildGeometryInfo:TVkAccelerationStructureBuildGeometryInfoKHR;
-                         const aBuildOffsetInfoPtr:PVkAccelerationStructureBuildRangeInfoKHR); 
+                         const aBuildOffsetInfoPtr:PVkAccelerationStructureBuildRangeInfoKHR);
+       procedure EnqueueIndirect(const aBuildGeometryInfo:TVkAccelerationStructureBuildGeometryInfoKHR;
+                                 const aIndirectDeviceAddress:TVkDeviceAddress;
+                                 const aIndirectStride:TVkUInt32;
+                                 const aMaxPrimitiveCounts:PVkUInt32);
        procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer);
       published
        property Device:TpvVulkanDevice read fDevice;
@@ -236,9 +248,18 @@ type EpvRaytracing=class(Exception);
        fBuildSizesInfo:TVkAccelerationStructureBuildSizesInfoKHR;
        fBuildOffsetInfoPtr:PVkAccelerationStructureBuildRangeInfoKHR;
        fGeneration:TpvUInt64;
+       // Built indirectly where fIndirectDeviceAddress is not nought: the device reads the ranges of its geometries from
+       // there (fIndirectStride apart), at most the counts of the ranges set on the host (fIndirectMaxPrimitiveCounts,
+       // taken over from them with each build)
+       fIndirectDeviceAddress:TVkDeviceAddress;
+       fIndirectStride:TVkUInt32;
+       fIndirectMaxPrimitiveCounts:array of TVkUInt32;
       public
        constructor Create(const aDevice:TpvVulkanDevice;
-                          const aAccelerationStructureType:TVkAccelerationStructureTypeKHR=TVkAccelerationStructureTypeKHR(VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR)); reintroduce; 
+                          const aAccelerationStructureType:TVkAccelerationStructureTypeKHR=TVkAccelerationStructureTypeKHR(VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR)); reintroduce;
+       // The ranges of the next builds read by the device from aIndirectDeviceAddress (nought for direct builds again),
+       // the ranges set on the host as their maxima; for builds only, not for updates
+       procedure SetIndirectBuild(const aIndirectDeviceAddress:TVkDeviceAddress;const aIndirectStride:TVkUInt32);
        destructor Destroy; override;
        class function Reduce(const aStructures:TpvRaytracingAccelerationStructureList):TVkAccelerationStructureBuildSizesInfoKHR; static;
        function GetMemorySizes(const aCounts:PVkUInt32):TVkAccelerationStructureBuildSizesInfoKHR;
@@ -1120,12 +1141,20 @@ begin
  fDevice:=aDevice;
  fBuildGeometryInfos:=TBuildGeometryInfos.Create;
  fBuildOffsetInfoPtrs:=TBuildOffsetInfoPtrs.Create;
+ fIndirectBuildGeometryInfos:=TBuildGeometryInfos.Create;
+ fIndirectDeviceAddresses:=TIndirectDeviceAddresses.Create;
+ fIndirectStrides:=TIndirectStrides.Create;
+ fMaxPrimitiveCountPtrs:=TMaxPrimitiveCountPtrs.Create;
 end;
 
 destructor TpvRaytracingAccelerationStructureBuildQueue.Destroy;
 begin
  FreeAndNil(fBuildGeometryInfos);
  FreeAndNil(fBuildOffsetInfoPtrs);
+ FreeAndNil(fIndirectBuildGeometryInfos);
+ FreeAndNil(fIndirectDeviceAddresses);
+ FreeAndNil(fIndirectStrides);
+ FreeAndNil(fMaxPrimitiveCountPtrs);
  inherited Destroy;
 end;
 
@@ -1133,11 +1162,28 @@ procedure TpvRaytracingAccelerationStructureBuildQueue.Clear;
 begin
  fBuildGeometryInfos.ClearNoFree;
  fBuildOffsetInfoPtrs.ClearNoFree;
+ fIndirectBuildGeometryInfos.ClearNoFree;
+ fIndirectDeviceAddresses.ClearNoFree;
+ fIndirectStrides.ClearNoFree;
+ fMaxPrimitiveCountPtrs.ClearNoFree;
 end;
 
 function TpvRaytracingAccelerationStructureBuildQueue.Empty:Boolean;
 begin
- result:=fBuildGeometryInfos.Count=0;
+ result:=(fBuildGeometryInfos.Count=0) and (fIndirectBuildGeometryInfos.Count=0);
+end;
+
+// An indirect build: its ranges read by the device from aIndirectDeviceAddress (one VkAccelerationStructureBuildRangeInfoKHR
+// per geometry, aIndirectStride apart), aMaxPrimitiveCounts per geometry valid until the queue is executed
+procedure TpvRaytracingAccelerationStructureBuildQueue.EnqueueIndirect(const aBuildGeometryInfo:TVkAccelerationStructureBuildGeometryInfoKHR;
+                                                                       const aIndirectDeviceAddress:TVkDeviceAddress;
+                                                                       const aIndirectStride:TVkUInt32;
+                                                                       const aMaxPrimitiveCounts:PVkUInt32);
+begin
+ fIndirectBuildGeometryInfos.Add(aBuildGeometryInfo);
+ fIndirectDeviceAddresses.Add(aIndirectDeviceAddress);
+ fIndirectStrides.Add(aIndirectStride);
+ fMaxPrimitiveCountPtrs.Add(aMaxPrimitiveCounts);
 end;
 
 procedure TpvRaytracingAccelerationStructureBuildQueue.Enqueue(const aBuildGeometryInfo:TVkAccelerationStructureBuildGeometryInfoKHR;
@@ -1152,6 +1198,34 @@ var Index:TpvSizeInt;
 begin
  Assert(assigned(aCommandBuffer));
  Assert(fDevice=aCommandBuffer.Device);
+ // The indirect builds first (each scratch region is its own, so that they may run alongside the direct ones), the
+ // direct ones then clear the whole queue
+ if fIndirectBuildGeometryInfos.Count>0 then begin
+  Assert(fIndirectBuildGeometryInfos.Count=fIndirectDeviceAddresses.Count);
+  Assert(fIndirectBuildGeometryInfos.Count=fIndirectStrides.Count);
+  Assert(fIndirectBuildGeometryInfos.Count=fMaxPrimitiveCountPtrs.Count);
+  if assigned(pvApplication) and pvApplication.VulkanDebugging then begin
+   for Index:=0 to fIndirectBuildGeometryInfos.Count-1 do begin
+    fDevice.Commands.Commands.CmdBuildAccelerationStructuresIndirectKHR(aCommandBuffer.Handle,
+                                                                        1,
+                                                                        @fIndirectBuildGeometryInfos.ItemArray[Index],
+                                                                        @fIndirectDeviceAddresses.ItemArray[Index],
+                                                                        @fIndirectStrides.ItemArray[Index],
+                                                                        @fMaxPrimitiveCountPtrs.ItemArray[Index]);
+   end;
+  end else begin
+   fDevice.Commands.Commands.CmdBuildAccelerationStructuresIndirectKHR(aCommandBuffer.Handle,
+                                                                       fIndirectBuildGeometryInfos.Count,
+                                                                       @fIndirectBuildGeometryInfos.ItemArray[0],
+                                                                       @fIndirectDeviceAddresses.ItemArray[0],
+                                                                       @fIndirectStrides.ItemArray[0],
+                                                                       @fMaxPrimitiveCountPtrs.ItemArray[0]);
+  end;
+  fIndirectBuildGeometryInfos.ClearNoFree;
+  fIndirectDeviceAddresses.ClearNoFree;
+  fIndirectStrides.ClearNoFree;
+  fMaxPrimitiveCountPtrs.ClearNoFree;
+ end;
  if fBuildGeometryInfos.Count>0 then begin
   Assert(fBuildGeometryInfos.Count=fBuildOffsetInfoPtrs.Count);
   try
@@ -1298,12 +1372,20 @@ begin
  end;
 end;
 
+procedure TpvRaytracingAccelerationStructure.SetIndirectBuild(const aIndirectDeviceAddress:TVkDeviceAddress;const aIndirectStride:TVkUInt32);
+begin
+ fIndirectDeviceAddress:=aIndirectDeviceAddress;
+ fIndirectStride:=aIndirectStride;
+end;
+
 procedure TpvRaytracingAccelerationStructure.Build(const aCommandBuffer:TpvVulkanCommandBuffer;
                                                    const aScratchBuffer:TpvVulkanBuffer;
                                                    const aScratchBufferOffset:TVkDeviceSize;
                                                    const aUpdate:Boolean;   
                                                    const aSourceAccelerationStructure:TpvRaytracingAccelerationStructure;
                                                    const aQueue:TpvRaytracingAccelerationStructureBuildQueue);
+var Index:TpvSizeInt;
+    MaxPrimitiveCounts:PVkUInt32;
 begin
 
  Assert(assigned(aCommandBuffer));
@@ -1339,7 +1421,30 @@ begin
  
  fBuildGeometryInfo.scratchData.deviceAddress:=aScratchBuffer.DeviceAddress+aScratchBufferOffset;
 
- if assigned(aQueue) then begin
+ if (fIndirectDeviceAddress<>0) and not aUpdate then begin
+
+  // Built indirectly: the ranges from the device, the ranges set on the host as their maxima (kept here until the
+  // queue or the command has them)
+  SetLength(fIndirectMaxPrimitiveCounts,fBuildGeometryInfo.geometryCount);
+  for Index:=0 to TpvSizeInt(fBuildGeometryInfo.geometryCount)-1 do begin
+   fIndirectMaxPrimitiveCounts[Index]:=PVkAccelerationStructureBuildRangeInfoKHR(TpvPtrUInt(fBuildOffsetInfoPtr)+(TpvPtrUInt(Index)*SizeOf(TVkAccelerationStructureBuildRangeInfoKHR)))^.primitiveCount;
+  end;
+  if fBuildGeometryInfo.geometryCount>0 then begin
+   MaxPrimitiveCounts:=@fIndirectMaxPrimitiveCounts[0];
+  end else begin
+   MaxPrimitiveCounts:=nil;
+  end;
+  if assigned(aQueue) then begin
+   aQueue.EnqueueIndirect(fBuildGeometryInfo,fIndirectDeviceAddress,fIndirectStride,MaxPrimitiveCounts);
+  end else begin
+   fDevice.Commands.Commands.CmdBuildAccelerationStructuresIndirectKHR(aCommandBuffer.Handle,
+                                                                       1,@fBuildGeometryInfo,
+                                                                       @fIndirectDeviceAddress,
+                                                                       @fIndirectStride,
+                                                                       @MaxPrimitiveCounts);
+  end;
+
+ end else if assigned(aQueue) then begin
 
   // Enqueue build acceleration structure command to queue for parallel building
 
