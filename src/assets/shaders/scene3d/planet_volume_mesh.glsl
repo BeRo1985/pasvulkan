@@ -525,7 +525,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
 // The counts and the free list of the pool: its capacity, how many meshlets were ever handed out (the high-water mark,
 // the free ones among them on the free list), how many are free, how many belong to blocks, what overflowed (1 the
 // pool, 2 a cell table) since the CPU last looked, and how many are retired (no longer of a block, but perhaps still
-// drawn by a frame, see MeshMeshletRetired)
+// drawn by a frame, see MeshMeshletRetired), and which faults the guards of the chains and lists of the pool met
+// (MESH_FAULT_*, sticky; each a broken invariant, cut short instead of looping on or writing beyond the buffers)
 layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer MeshMeshletControl {
   uint capacity;
   uint highWater;
@@ -533,10 +534,18 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
   uint countLive;
   uint overflow;
   uint countRetired;
-  uint unused1;
+  uint faults;
   uint unused2;
   uint freeList[];
 };
+
+#define MESH_FAULT_CHAIN 1u         // a chain of meshlets said to be longer than the pool, or leading out of it
+#define MESH_FAULT_FREE_LIST 2u     // the free list would have grown beyond the pool (a meshlet freed twice)
+#define MESH_FAULT_RETIRED_LIST 4u  // the retired chains would have grown beyond the pool
+#define MESH_FAULT_FREE_COUNT 8u    // the free list found holding more meshlets than the pool
+#define MESH_FAULT_CAPACITY 16u     // the capacity in the counts differs from the one the CPU gave the pool
+#define MESH_FAULT_FREE_ENTRY 32u   // an entry of the free list outside of the meshlets handed out, or not free
+#define MESH_FAULT_DOUBLE_FREE 64u  // a meshlet given back that was free already (or two chains with a common end)
 
 // The retired chains of meshlets: per chain its first meshlet, its count and the number of the first snapshot of the
 // render data it is no longer in; given back to the pool by the release pass once the render data of that snapshot or
@@ -557,7 +566,9 @@ MeshMeshlet meshMeshlet(const in uint index){
   return MeshMeshlet(volumeAddressOffset(mesh.meshletPool, index * MESH_MESHLET_BYTES));
 }
 
-// The bounds of a meshlet from its vertices, and its bounding sphere (around the middle of its bounds, as on the CPU)
+// The bounds of a meshlet from its vertices, and its bounding sphere (around the middle of its bounds, as on the CPU);
+// the w of the upper bound kept (the number of the snapshot a head of a chain is first in, see pass 13 of the cells,
+// which the border pass must not touch on published meshlets)
 void meshMeshletBounds(const in MeshMeshlet meshlet, const in uint countVertices){
   vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
   vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
@@ -572,20 +583,62 @@ void meshMeshletBounds(const in MeshMeshlet meshlet, const in uint countVertices
     radius = max(radius, length(uintBitsToFloat(meshlet.vertices[vertexIndex].xyz) - center));
   }
   meshlet.boundsMin = vec4(boundsMin, radius);
-  meshlet.boundsMax = vec4(boundsMax, 0.0);
+  meshlet.boundsMax.xyz = boundsMax;
+//meshlet.boundsMax = vec4(boundsMax, 0.0);
   meshlet.sphereCenter = vec4(center, 0.0);
+}
+
+// The capacity of the pool as the CPU gave it (the mesh info), the fault noted where the counts of the pool hold
+// another one (the bound of every index into the pool and its lists, whatever the counts say)
+uint meshPoolCapacity(const in MeshMeshletControl control){
+  uint capacity = mesh.meshletCapacity;
+  if(control.capacity != capacity){
+    atomicOr(control.faults, MESH_FAULT_CAPACITY);
+  }
+  return capacity;
 }
 
 // Gives a chain of meshlets back to the pool
 void freeMeshletChain(const in MeshMeshletControl control, const in uint head, const in uint count){
+  uint capacity = meshPoolCapacity(control);
+  // No chain is longer than the pool (else it loops on a cycle)
+  if(count > capacity){
+    atomicOr(control.faults, MESH_FAULT_CHAIN);
+  }
   uint index = head;
-  for(uint step = 0u; (step < count) && (index != MESH_MESHLET_NONE) && (index < control.capacity); step++){
+  uint step = 0u;
+  bool broken = false;
+  for(; (step < min(count, capacity)) && (index != MESH_MESHLET_NONE); step++){
+    // Never out of the pool
+    if(index >= capacity){
+      atomicOr(control.faults, MESH_FAULT_CHAIN);
+      broken = true;
+      break;
+    }
     MeshMeshlet meshlet = meshMeshlet(index);
+    // Taken over once: a meshlet free already (given back twice, or two chains with a common end) is not given back
+    // again, nor is the chain followed on from it
+    if(atomicExchange(meshlet.blockKey, MESH_MESHLET_FREE) == MESH_MESHLET_FREE){
+      atomicOr(control.faults, MESH_FAULT_DOUBLE_FREE);
+      broken = true;
+      break;
+    }
     uint next = meshlet.next;
-    meshlet.blockKey = MESH_MESHLET_FREE;
+    // meshlet.blockKey = MESH_MESHLET_FREE;
     meshlet.next = MESH_MESHLET_NONE;
-    control.freeList[atomicAdd(control.countFree, 1u)] = index;
+    // Never beyond the free list (a meshlet freed twice): the slot taken back and the fault noted
+    uint slot = atomicAdd(control.countFree, 1u);
+    if(slot < capacity){
+      control.freeList[slot] = index;
+    }else{
+      atomicAdd(control.countFree, 0xffffffffu);
+      atomicOr(control.faults, MESH_FAULT_FREE_LIST);
+    }
     index = next;
+  }
+  // As many meshlets as the chain says, and its end after the last: a chain that ends early (or goes on) is broken
+  if((!broken) && (count > 0u) && ((step != count) || (index != MESH_MESHLET_NONE))){
+    atomicOr(control.faults, MESH_FAULT_CHAIN);
   }
 }
 

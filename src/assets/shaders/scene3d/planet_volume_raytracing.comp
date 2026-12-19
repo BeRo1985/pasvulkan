@@ -59,6 +59,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define RAYTRACING_MESHLET_VERTICES_WORD 16u
 #define RAYTRACING_MESHLET_INDICES_WORD 656u
 #define RAYTRACING_MESHLET_VERTEX_WORDS 4u
+#define RAYTRACING_MESHLET_DENSE_VERTICES 128u // the vertices of a meshlet in the dense vertices (MESH_MESHLET_VERTICES)
 #define RAYTRACING_MESHLET_FREE 0xffffffffu
 
 // Coherent: the count of the volume reads within its workgroup what its lanes wrote in the chunk before
@@ -77,13 +78,17 @@ layout(push_constant) uniform PushConstants {
   uvec2 pool;              // the meshlets of the pool (of the snapshot)
   uvec2 tileGroups;        // per tile (first and count of indices at the finest step, the same at the coarsest step)
   uvec2 surfaceIndices;    // the index buffer of the surface (the groups of tileGroups index it)
-  uvec2 counts;            // a header (x = mismatches of the fill passes), then per tile (triangles of the surface with the flags, triangles of the meshlets)
-  uvec2 meshletPlaces;     // per meshlet of the pool its place among the triangles of the meshlets of its tile, 0xffffffff for none
-  uvec2 ranges;            // per tile the first index of its range (0xffffffff for none), written by the CPU for the fill passes
-  uvec2 indices;           // the index ranges of the cave tiles
-  uvec2 vertices;          // the vertices of the volume of this publication (the pool's layout, only the live meshlets filled)
-  uvec2 buildRanges;       // per tile two VkAccelerationStructureBuildRangeInfoKHR (its geometries, dense from the first), for
-                           // the indirect builds and the self test; nought for none
+  uvec2 counts;            // a header (x = mismatches of the fill passes, y = the live meshlets of the tiles), then per tile
+                           // (triangles of the surface with the flags, triangles of the meshlets), then per tile its meshlets
+  uvec2 meshletPlaces;     // per meshlet of the pool its place among the triangles of the meshlets of its tile, 0xffffffff for none,
+                           // then (from word capacity on) per meshlet its place among the meshlets of its tile (its meshlet
+                           // in the dense vertices of the tile), both in no fixed order within the tile
+  uvec2 targets;           // per tile the addresses of its indices and of its dense vertices (an uvec4), written by the CPU
+                           // for the fill passes, nought for a tile not to be filled
+  uvec2 fillTiles;         // the tiles to be filled, one per workgroup of the fill of the surface
+  uvec2 unused0;
+  uvec2 buildRanges;       // per tile filled (in the order of fillTiles) two VkAccelerationStructureBuildRangeInfoKHR (its
+                           // geometries, dense from the first), for the indirect builds and the self test; nought for none
   uint tileResolution;     // vertices of the surface per tile and axis
   uint tileMapResolution;  // tiles per axis
   uint cutResolution;      // fine columns per axis of the cut mask
@@ -135,17 +140,50 @@ uint meshletTile(const in uint aMeshlet, out uint aTriangles){
 
 #if defined(VOLUME_COUNT)
 
+// One meshlet of the pool per invocation (as many workgroups as the pool needs): a live meshlet of a tile takes its
+// place among the triangles of the meshlets of its tile and its place among the meshlets of its tile by atomic adds
+// to the counts of its tile (cleared before), so in no fixed order within the tile (the fill passes and the shaders
+// of the hits only need the places dense and each once; each tile notes the meshlet of the pool behind each of its
+// dense meshlets when it is filled), and adds itself to the live meshlets of all tiles in word 1 of the header
+void main(){
+  uint meshlet = gl_GlobalInvocationID.x;
+  if(meshlet >= pushConstants.capacity){
+    return;
+  }
+  RaytracingWords counts = RaytracingWords(pushConstants.counts);
+  RaytracingWords places = RaytracingWords(pushConstants.meshletPlaces);
+  uint triangles = 0u;
+  uint tile = meshletTile(meshlet, triangles);
+  if(tile == 0xffffffffu){
+    places.words[meshlet] = 0xffffffffu;
+    places.words[pushConstants.capacity + meshlet] = 0xffffffffu;
+    return;
+  }
+  uint meshletCounts = 4u + (pushConstants.tileMapResolution * pushConstants.tileMapResolution * 2u);
+  places.words[meshlet] = atomicAdd(counts.words[4u + (tile * 2u) + 1u], triangles);
+  places.words[pushConstants.capacity + meshlet] = atomicAdd(counts.words[meshletCounts + tile], 1u);
+  atomicAdd(counts.words[1], 1u);
+}
+
+/*
 shared uint sharedTiles[256];
 shared uint sharedTriangles[256];
+shared uint sharedDense;
 
 // The meshlets of the pool in chunks of the size of the workgroup, in the order of their slots: within a chunk each
 // sums the triangles of the meshlets of its tile in the lanes before it, and adds the triangles of its tile in the
 // chunks before (kept per tile in the counts); the last lane of a tile in the chunk adds the triangles of its tile in
-// the chunk to them. The counts are cleared before.
+// the chunk to them. The counts are cleared before. Each live meshlet of a tile also takes its place among the
+// meshlets of its tile (those before it in the order of the slots), the meshlets of each tile counted after the counts
+// of the tiles, and the live meshlets of all tiles into word 1 of the header.
 void main(){
   uint lane = gl_LocalInvocationIndex;
   RaytracingWords counts = RaytracingWords(pushConstants.counts);
   RaytracingWords places = RaytracingWords(pushConstants.meshletPlaces);
+  if(lane == 0u){
+    sharedDense = 0u;
+  }
+  barrier();
   for(uint chunk = 0u; chunk < pushConstants.capacity; chunk += 256u){
     uint meshlet = chunk + lane;
     uint triangles = 0u;
@@ -158,11 +196,19 @@ void main(){
     barrier();
     uint before = 0u;
     bool last = true;
+    uint meshletsBefore = 0u;
+    uint denseInChunk = 0u;
+    for(uint other = 0u; other < 256u; other++){
+      if(sharedTiles[other] != 0xffffffffu){
+        denseInChunk++;
+      }
+    }
     if(tile != 0xffffffffu){
       for(uint other = 0u; other < 256u; other++){
         if(sharedTiles[other] == tile){
           if(other < lane){
             before += sharedTriangles[other];
+            meshletsBefore++;
           }else if(other > lane){
             last = false;
           }
@@ -170,18 +216,29 @@ void main(){
       }
     }
     uint inChunk = before + triangles;
+    uint meshletCounts = 4u + (pushConstants.tileMapResolution * pushConstants.tileMapResolution * 2u);
     if(meshlet < pushConstants.capacity){
       places.words[meshlet] = (tile != 0xffffffffu) ? (counts.words[4u + (tile * 2u) + 1u] + before) : 0xffffffffu;
+      places.words[pushConstants.capacity + meshlet] = (tile != 0xffffffffu) ? (counts.words[meshletCounts + tile] + meshletsBefore) : 0xffffffffu;
+      places.words[(pushConstants.capacity * 2u) + meshlet] = tile;
     }
     barrier();
     memoryBarrierBuffer();
     if((tile != 0xffffffffu) && last){
       counts.words[4u + (tile * 2u) + 1u] += inChunk;
+      counts.words[meshletCounts + tile] += meshletsBefore + 1u;
+    }
+    if(lane == 0u){
+      sharedDense += denseInChunk;
     }
     barrier();
     memoryBarrierBuffer();
   }
+  if(lane == 0u){
+    counts.words[1] = sharedDense;
+  }
 }
+*/
 
 #elif defined(SURFACE_COUNT) || defined(SURFACE_FILL)
 
@@ -204,7 +261,12 @@ uint squareTriangles(const in uvec2 aSquare){
 }
 
 void main(){
+#if defined(SURFACE_FILL)
+  // The tiles to be filled only, one per workgroup
+  uint tile = RaytracingWords(pushConstants.fillTiles).words[gl_WorkGroupID.x];
+#else
   uint tile = gl_WorkGroupID.x;
+#endif
   uint lane = gl_LocalInvocationIndex;
   uint tileResolution = pushConstants.tileResolution;
   uint tileMapResolution = pushConstants.tileMapResolution;
@@ -258,20 +320,23 @@ void main(){
 
 #else
 
-  uint rangeFirst = RaytracingWords(pushConstants.ranges).words[tile];
-  if(rangeFirst == 0xffffffffu){
+  // The indices of the tile in its own buffer, from its beginning
+  uvec4 target = RaytracingUVec4s(pushConstants.targets).items[tile];
+  if(all(equal(target.xy, uvec2(0u)))){
     return;
   }
+  uint rangeFirst = 0u;
   uvec2 tileCount = tileCounts(tile);
   uint surfaceTriangles = tileCount.x & RAYTRACING_TILE_COUNT_MASK;
-  RaytracingWords indices = RaytracingWords(pushConstants.indices);
+  RaytracingWords indices = RaytracingWords(target.xy);
 
   // The ranges of the geometries of the tile as the acceleration structure of the tile has them (the cut surface, then
   // the volume, each only with triangles, dense from the first slot): the triangles and the byte offset of the first
   // index, no first vertex and no transform
   if((lane == 0u) && any(notEqual(pushConstants.buildRanges, uvec2(0u)))){
     RaytracingWords buildRanges = RaytracingWords(pushConstants.buildRanges);
-    uint base = tile * 8u;
+    // At the place of the tile among the tiles filled (its workgroup)
+    uint base = gl_WorkGroupID.x * 8u;
     for(uint word = 0u; word < 8u; word++){
       buildRanges.words[base + word] = 0u;
     }
@@ -333,9 +398,10 @@ void main(){
 
 #elif defined(VOLUME_FILL)
 
-// The triangles of a live meshlet into the range of its tile after the surface, at its place: per local index the
-// vertex of the meshlet as an index into the vertices of the pool (16 bytes each, so that meshlet m begins at vertex
-// m*268, its vertices after the header of 64 bytes), never beyond the range of the meshlets of the tile
+// The triangles of a live meshlet of a tile to be filled into the indices of its tile after the surface, at its place:
+// per local index the vertex of the meshlet as an index into the dense vertices of its tile (16 bytes each, its
+// vertices copied there at its place among the meshlets of its tile, d*128 for place d), never beyond the range of
+// the meshlets of the tile
 void main(){
   uint meshlet = gl_GlobalInvocationID.x;
   if((meshlet == 0u) && ((pushConstants.testFlags & RAYTRACING_TEST_FLAG_MISMATCH) != 0u)){
@@ -350,10 +416,11 @@ void main(){
   if(tile == 0xffffffffu){
     return;
   }
-  uint rangeFirst = RaytracingWords(pushConstants.ranges).words[tile];
-  if(rangeFirst == 0xffffffffu){
+  uvec4 target = RaytracingUVec4s(pushConstants.targets).items[tile];
+  if(all(equal(target.xy, uvec2(0u))) || all(equal(target.zw, uvec2(0u)))){
     return;
   }
+  uint rangeFirst = 0u;
   RaytracingWords counts = RaytracingWords(pushConstants.counts);
   uvec2 tileCount = tileCounts(tile);
   uint surfaceTriangles = tileCount.x & RAYTRACING_TILE_COUNT_MASK;
@@ -363,17 +430,35 @@ void main(){
     atomicAdd(counts.words[0], 1u);
     return;
   }
+  uint dense = RaytracingWords(pushConstants.meshletPlaces).words[pushConstants.capacity + meshlet];
+  uint tileMeshlets = counts.words[4u + (pushConstants.tileMapResolution * pushConstants.tileMapResolution * 2u) + tile];
+  if((dense == 0xffffffffu) || (dense >= tileMeshlets)){
+    atomicAdd(counts.words[0], 1u);
+    return;
+  }
   RaytracingWords pool = RaytracingWords(pushConstants.pool);
-  RaytracingWords indices = RaytracingWords(pushConstants.indices);
-  RaytracingWords vertices = RaytracingWords(pushConstants.vertices);
+  RaytracingWords indices = RaytracingWords(target.xy);
+  RaytracingWords vertices = RaytracingWords(target.zw);
   uint base = meshlet * RAYTRACING_MESHLET_WORDS;
   uint countVertices = pool.words[base + 1u] & 0xffu;
+  // Its vertices (four words each) at its place among the meshlets of its tile, RAYTRACING_MESHLET_DENSE_VERTICES per
+  // meshlet
+  uint denseBase = dense * RAYTRACING_MESHLET_DENSE_VERTICES * RAYTRACING_MESHLET_VERTEX_WORDS;
+  for(uint word = 0u; word < (countVertices * RAYTRACING_MESHLET_VERTEX_WORDS); word++){
+    vertices.words[denseBase + word] = pool.words[base + RAYTRACING_MESHLET_VERTICES_WORD + word];
+  }
+  uint vertexBase = dense * RAYTRACING_MESHLET_DENSE_VERTICES;
+  // After the dense vertices of the tile, per dense meshlet its meshlet in the pool (for the self test, which compares
+  // the vertices of a tile with the pool whatever snapshot filled it)
+  vertices.words[(tileMeshlets * RAYTRACING_MESHLET_DENSE_VERTICES * RAYTRACING_MESHLET_VERTEX_WORDS) + dense] = meshlet;
+  /*
   // Its vertices (four words each) at the same place as in the pool
   for(uint word = 0u; word < (countVertices * RAYTRACING_MESHLET_VERTEX_WORDS); word++){
     uint vertexWord = base + RAYTRACING_MESHLET_VERTICES_WORD + word;
     vertices.words[vertexWord] = pool.words[vertexWord];
   }
   uint vertexBase = (meshlet * (RAYTRACING_MESHLET_WORDS / RAYTRACING_MESHLET_VERTEX_WORDS)) + (RAYTRACING_MESHLET_VERTICES_WORD / RAYTRACING_MESHLET_VERTEX_WORDS);
+  */
   uint at = rangeFirst + ((surfaceTriangles + place) * 3u);
   for(uint index = 0u; index < (triangles * 3u); index++){
     uint word = pool.words[base + RAYTRACING_MESHLET_INDICES_WORD + (index >> 1u)];

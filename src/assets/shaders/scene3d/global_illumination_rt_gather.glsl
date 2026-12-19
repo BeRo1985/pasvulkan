@@ -369,11 +369,11 @@ GIGatherSurface giGatherClosestHit(const in vec3 origin, const in vec3 direction
 
       ReferencedPlanetDataArray referencedPlanetDataArray = uRaytracingData.referencedPlanetDataArray;
       PlanetData planetData = referencedPlanetDataArray.planetData[geometryItem.objectIndex];
-      // The cave geometries from the indices and the pool of the generation they were built for (whatever this frame
-      // has taken over of the volume)
+      // The cave geometries from the indices and the vertices of their tile in the generation they were built for
+      // (whatever this frame has taken over of the volume)
       uvec4 caveGeneration = (geometryItem.objectType == 2u) ?
                                uvec4(0u) :
-                               RaytracingPlanetCaveGenerations(planetData.volumeCutParameters.zw).generations[geometryItem.materialIndex & (RAYTRACING_PLANET_CAVE_GENERATIONS - 1u)];
+                               RaytracingPlanetCaveGenerations(planetData.volumeCutParameters.zw).generations[geometryItem.materialIndex];
       RaytracingPlanetVertices raytracingPlanetVertices = RaytracingPlanetVertices(uvec2((geometryItem.objectType == 4u) ? caveGeneration.zw : planetData.verticesIndices.xy));
       RaytracingPlanetIndices raytracingPlanetIndices = RaytracingPlanetIndices(uvec2((geometryItem.objectType == 2u) ? planetData.verticesIndices.zw : caveGeneration.xy));
 

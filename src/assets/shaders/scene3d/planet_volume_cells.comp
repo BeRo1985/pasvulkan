@@ -650,28 +650,49 @@ void meshletVertexOf(const in MeshCellBlock cellBlock, const in uint reference, 
 
 // A meshlet of the pool for a block: one from the free list, else one never handed out yet, none where the pool is
 // full; linked into the chain of the new meshlets of the block. The free list only shrinks within the pass that hands
-// out meshlets (they go back in pass 13), so that taking from its top by compare and swap is safe.
+// out meshlets (they go back in pass 13), so that taking from its top by compare and swap is safe. The counters other
+// invocations change by compare and swap are only read atomically here; a meshlet of the free list is claimed by a
+// compare and swap of its block key from free to the block, so that a meshlet in the free list twice goes to one
+// chain only (the other claim a fault that keeps the batch from being published)
 uint allocateMeshlet(const in MeshCellBlock cellBlock, const in uint blockKey){
   MeshMeshletControl control = MeshMeshletControl(mesh.meshletControl);
+  uint capacity = meshPoolCapacity(control);
   uint index = MESH_MESHLET_NONE;
+  bool fresh = false;
   for(uint attempt = 0u; attempt < 65536u; attempt++){
-    uint countFree = control.countFree;
+    uint countFree = atomicAdd(control.countFree, 0u);
     if(countFree == 0u){
+      break;
+    }
+    // Never more free meshlets than the pool has (else the free list is read beyond its end)
+    if(countFree > capacity){
+      atomicOr(control.faults, MESH_FAULT_FREE_COUNT);
       break;
     }
     if(atomicCompSwap(control.countFree, countFree, countFree - 1u) == countFree){
       index = control.freeList[countFree - 1u];
+      // An entry of the free list is a meshlet handed out before and free: anything else is a broken free list, not
+      // used (the block runs out of meshlets instead); the bounds first, then the claim
+      if((index >= capacity) || (index >= atomicAdd(control.highWater, 0u))){
+        atomicOr(control.faults, MESH_FAULT_FREE_ENTRY);
+        return MESH_MESHLET_NONE;
+      }
+      if(atomicCompSwap(meshMeshlet(index).blockKey, MESH_MESHLET_FREE, blockKey) != MESH_MESHLET_FREE){
+        atomicOr(control.faults, MESH_FAULT_FREE_ENTRY);
+        return MESH_MESHLET_NONE;
+      }
       break;
     }
   }
   if(index == MESH_MESHLET_NONE){
     for(uint attempt = 0u; attempt < 65536u; attempt++){
-      uint highWater = control.highWater;
-      if(highWater >= control.capacity){
+      uint highWater = atomicAdd(control.highWater, 0u);
+      if(highWater >= capacity){
         return MESH_MESHLET_NONE;
       }
       if(atomicCompSwap(control.highWater, highWater, highWater + 1u) == highWater){
         index = highWater;
+        fresh = true;
         break;
       }
     }
@@ -680,7 +701,10 @@ uint allocateMeshlet(const in MeshCellBlock cellBlock, const in uint blockKey){
     }
   }
   MeshMeshlet meshlet = meshMeshlet(index);
-  meshlet.blockKey = blockKey;
+  // A meshlet never handed out yet is this invocation's alone (the one of the free list claimed above)
+  if(fresh){
+    meshlet.blockKey = blockKey;
+  }
   meshlet.counts = 0u;
   meshlet.countBorder = 0u;
   meshlet.next = atomicExchange(cellBlock.newHead, index);
@@ -694,6 +718,8 @@ void finishMeshlet(const in uint index, const in uint countVertices, const in ui
   MeshMeshlet meshlet = meshMeshlet(index);
   meshlet.counts = countVertices | (countTriangles << 8u) | (subBlock << 20u);
   meshMeshletBounds(meshlet, countVertices);
+  // A new meshlet first in no snapshot (pass 13 marks the head of its chain)
+  meshlet.boundsMax.w = 0.0;
 }
 
 #if CELL_PASS == 12
@@ -1476,27 +1502,76 @@ void main(){
       }else{
         MeshWords entry = MeshWords(table);
         MeshWords live = MeshWords(mesh.meshletLive);
+        uint capacity = meshPoolCapacity(control);
         uint oldHead = entry.words[entryWord];
         uint oldCount = entry.words[entryWord + 1];
         uint meshletIndex = oldHead;
-        for(uint index = 0u; (index < oldCount) && (meshletIndex != MESH_MESHLET_NONE) && (meshletIndex < control.capacity); index++){
+        // No chain is longer than the pool (else it loops on a cycle), none leads out of it
+        if((oldCount > capacity) || ((oldCount > 0u) && (oldHead >= capacity))){
+          atomicOr(control.faults, MESH_FAULT_CHAIN);
+        }
+        uint visited = 0u;
+        for(; (visited < min(oldCount, capacity)) && (meshletIndex != MESH_MESHLET_NONE) && (meshletIndex < capacity); visited++){
           atomicAnd(live.words[meshletIndex >> 5u], ~(1u << (meshletIndex & 31u)));
           meshletIndex = meshMeshlet(meshletIndex).next;
         }
-        if((oldCount > 0u) && (oldHead != MESH_MESHLET_NONE)){
-          MeshMeshletRetired retired = MeshMeshletRetired(mesh.meshletRetired);
-          retired.entries[atomicAdd(retired.count, 1u)] = uvec4(oldHead, oldCount, pushConstants.retireNumber, 0u);
-          atomicAdd(control.countRetired, oldCount);
+        // As many meshlets as the entry says, and the end of the chain after the last (a block without meshlets has
+        // the head its entry was cleared with, not followed)
+        if((oldCount > 0u) && ((visited != oldCount) || (meshletIndex != MESH_MESHLET_NONE))){
+          atomicOr(control.faults, MESH_FAULT_CHAIN);
+        }
+        /*
+        for(uint index = 0u; (index < min(oldCount, capacity)) && (meshletIndex != MESH_MESHLET_NONE) && (meshletIndex < capacity); index++){
+          atomicAnd(live.words[meshletIndex >> 5u], ~(1u << (meshletIndex & 31u)));
+          meshletIndex = meshMeshlet(meshletIndex).next;
+        }
+        */
+        if((oldCount > 0u) && (oldHead != MESH_MESHLET_NONE) && (oldHead < capacity)){
+          if(floatBitsToUint(meshMeshlet(oldHead).boundsMax.w) == pushConstants.retireNumber){
+            // Made for the same snapshot it leaves again (its first meshlet holds the number of the snapshot it was first
+            // in, see below): in no snapshot at all, so that no frame can draw it, free at once instead of retired (else
+            // a meshing that never completes while the volume keeps changing fills the pool with retired meshlets)
+            freeMeshletChain(control, oldHead, oldCount);
+          }else{
+            MeshMeshletRetired retired = MeshMeshletRetired(mesh.meshletRetired);
+            // Never beyond the retired chains (as many as the pool has meshlets): the slot taken back and the fault noted
+            uint retiredSlot = atomicAdd(retired.count, 1u);
+            if(retiredSlot < capacity){
+              retired.entries[retiredSlot] = uvec4(oldHead, oldCount, pushConstants.retireNumber, 0u);
+              atomicAdd(control.countRetired, oldCount);
+            }else{
+              atomicAdd(retired.count, 0xffffffffu);
+              atomicOr(control.faults, MESH_FAULT_RETIRED_LIST);
+            }
+            // retired.entries[atomicAdd(retired.count, 1u)] = uvec4(oldHead, oldCount, pushConstants.retireNumber, 0u);
+            // atomicAdd(control.countRetired, oldCount);
+          }
         }
         vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
         vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
         meshletIndex = cellBlock.newHead;
-        for(uint index = 0u; (index < cellBlock.newCount) && (meshletIndex != MESH_MESHLET_NONE); index++){
+        uint newVisited = 0u;
+        bool newBroken = false;
+        for(; (newVisited < min(cellBlock.newCount, capacity)) && (meshletIndex != MESH_MESHLET_NONE); newVisited++){
+          // Never out of the pool
+          if(meshletIndex >= capacity){
+            atomicOr(control.faults, MESH_FAULT_CHAIN);
+            newBroken = true;
+            break;
+          }
           MeshMeshlet meshlet = meshMeshlet(meshletIndex);
           boundsMin = min(boundsMin, meshlet.boundsMin.xyz);
           boundsMax = max(boundsMax, meshlet.boundsMax.xyz);
           atomicOr(live.words[meshletIndex >> 5u], 1u << (meshletIndex & 31u));
           meshletIndex = meshlet.next;
+        }
+        // As many new meshlets as were handed out, and the end of the chain after the last
+        if((!newBroken) && (cellBlock.newCount > 0u) && ((newVisited != cellBlock.newCount) || (meshletIndex != MESH_MESHLET_NONE))){
+          atomicOr(control.faults, MESH_FAULT_CHAIN);
+        }
+        // The number of the snapshot the new meshlets are first in, in the spare w of the upper bounds of the first
+        if((cellBlock.newCount > 0u) && (cellBlock.newHead != MESH_MESHLET_NONE) && (cellBlock.newHead < capacity)){
+          meshMeshlet(cellBlock.newHead).boundsMax.w = uintBitsToFloat(pushConstants.retireNumber);
         }
         entry.words[entryWord] = cellBlock.newHead;
         entry.words[entryWord + 1] = cellBlock.newCount;

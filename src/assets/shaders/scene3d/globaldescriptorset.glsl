@@ -181,9 +181,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Ray
   uint planetIndices[];
 };
 
-// The ray tracing of the caves of a planet per generation of its acceleration structures (the slot the materialIndex of
-// the hit data of a cave geometry names): xy = the index ranges, zw = the copy of the meshlet pool its geometries were
-// built from (made at the publication of the generation)
+// The ray tracing of the caves of a planet per cave tile and generation of its acceleration structure (the slot the
+// materialIndex of the hit data of a cave geometry names, tile * RAYTRACING_PLANET_CAVE_GENERATIONS + the generation of
+// the tile modulo it): xy = the indices of the tile, zw = its dense vertices (made when the tile was filled last)
 #define RAYTRACING_PLANET_CAVE_GENERATIONS 8u
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RaytracingPlanetCaveGenerations {

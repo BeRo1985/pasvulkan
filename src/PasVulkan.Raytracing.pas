@@ -257,8 +257,9 @@ type EpvRaytracing=class(Exception);
       public
        constructor Create(const aDevice:TpvVulkanDevice;
                           const aAccelerationStructureType:TVkAccelerationStructureTypeKHR=TVkAccelerationStructureTypeKHR(VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR)); reintroduce;
-       // The ranges of the next builds read by the device from aIndirectDeviceAddress (nought for direct builds again),
-       // the ranges set on the host as their maxima; for builds only, not for updates
+       // The ranges of the next build read by the device from aIndirectDeviceAddress (nought for direct builds again),
+       // the ranges set on the host as their maxima; for builds only, not for updates, and for the next build only
+       // (let go once it is recorded or queued, see Build)
        procedure SetIndirectBuild(const aIndirectDeviceAddress:TVkDeviceAddress;const aIndirectStride:TVkUInt32);
        destructor Destroy; override;
        class function Reduce(const aStructures:TpvRaytracingAccelerationStructureList):TVkAccelerationStructureBuildSizesInfoKHR; static;
@@ -1443,6 +1444,10 @@ begin
                                                                        @fIndirectStride,
                                                                        @MaxPrimitiveCounts);
   end;
+
+  // For this build only: the ranges are those of the data the build reads now, and the memory they are in may go once
+  // the build is done, so that a later build of this structure is a direct one unless set again
+  fIndirectDeviceAddress:=0;
 
  end else if assigned(aQueue) then begin
 

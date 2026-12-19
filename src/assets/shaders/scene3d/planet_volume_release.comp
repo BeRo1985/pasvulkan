@@ -42,6 +42,15 @@ void main(){
   MeshMeshletRetired retired = MeshMeshletRetired(mesh.meshletRetired);
   uint invocation = gl_LocalInvocationIndex;
   uint count = retired.count;
+  // Never more retired chains than the pool has meshlets, by the capacity the CPU gave it (else the loop below runs on
+  // over garbage); the same for every invocation, as all read the same count and the mesh info
+  uint capacity = mesh.meshletCapacity;
+  if(count > capacity){
+    if(invocation == 0u){
+      atomicOr(control.faults, MESH_FAULT_RETIRED_LIST);
+    }
+    count = capacity;
+  }
   if(invocation == 0u){
     sharedKept = 0u;
     sharedFreed = 0u;
