@@ -96,12 +96,19 @@ type EpvVirtualFileSystem=class(Exception);
        fStream:TStream;
        fVirtualSymLinkHashMap:TVirtualSymLinkHashMap;
        fRaiseOnNonFoundFiles:Boolean;
+       // The file the archive was read from ('' for the data given), and the xxHash64 of the archive bytes
+       fSourceFileName:string;
+       fSourceHash:TpvUInt64;
       public
        constructor Create(const aData:pointer;const aDataSize:TpvSizeInt;const aFileName:string='';const aRaiseOnNonFoundFiles:Boolean=false); reintroduce; virtual;
        destructor Destroy; override;
        function ExistFile(const aFileName:string):boolean;
        function GetFile(const aFileName:string):TStream;
       published
+       // The file the archive was read from, empty where it came from the data given (no file name, or no such file)
+       property SourceFileName:string read fSourceFileName;
+       // The xxHash64 of the bytes of the archive as read, compressed or not, to tell which archive was taken
+       property SourceHash:TpvUInt64 read fSourceHash;
        property ArchiveType:TArchiveType read fArchiveType;
        property ArchiveSPK:TpvArchiveSPK read fArchiveSPK;
        property ArchiveZIP:TpvArchiveZIP read fArchiveZIP;
@@ -109,7 +116,7 @@ type EpvVirtualFileSystem=class(Exception);
 
 implementation
 
-uses PasVulkan.Application,PasVulkan.Compression;
+uses PasVulkan.Application,PasVulkan.Compression,PasVulkan.Hash.xxHash64;
 
 { TpvVirtualFileSystem }
 
@@ -156,16 +163,23 @@ begin
  
  if (length(aFileName)>0) and FileExists(aFileName) then begin
   Stream:=TFileStream.Create(aFileName,fmOpenRead or fmShareDenyWrite);
+  fSourceFileName:=aFileName;
  end else begin
   Stream:=TMemoryStream.Create;
   if assigned(aData) and (aDataSize>0) then begin
    Stream.Write(aData^,aDataSize);
    Stream.Seek(0,soBeginning);
   end;
+  fSourceFileName:='';
  end;
  try
   fStream.CopyFrom(Stream,Stream.Size);
   fStream.Seek(0,soBeginning);
+  if fStream.Size>0 then begin
+   fSourceHash:=TpvHashXXHash64.Process(TMemoryStream(fStream).Memory,fStream.Size);
+  end else begin
+   fSourceHash:=0;
+  end;
   case fArchiveType of
    TArchiveType.SPK:begin
     if Compressed then begin

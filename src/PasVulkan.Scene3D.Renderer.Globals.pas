@@ -422,6 +422,15 @@ function pvScene3DRendererRenderPassesToMask(const aPasses:TpvScene3DRendererRen
 
 var pvScene3DShaderVirtualFileSystem:TpvVirtualFileSystem=nil;
 
+    // The shader package file the environment variable PASVULKAN_SCENE3D_SHADER_PACKAGE names, empty where it is not
+    // set (see LogScene3DShaderPackage)
+    pvScene3DShaderPackageRequested:string='';
+
+// Tells the log which shader package is used (the file and the hash of its bytes, or the embedded one), and an error
+// where PASVULKAN_SCENE3D_SHADER_PACKAGE names a file that was not read when the package was loaded (the embedded
+// package is used then)
+procedure LogScene3DShaderPackage;
+
 implementation
 
 uses PasVulkan.Scene3D.Assets;
@@ -843,9 +852,40 @@ begin
          TpvUInt32(ord(TpvScene3DRendererRenderPass.Voxelization in aPasses) and 1) shl TpvUInt32(ord(TpvScene3DRendererRenderPass.Voxelization));
 end;
 
+// The shader package file that takes the place of the embedded one where it exists: the one the environment variable
+// PASVULKAN_SCENE3D_SHADER_PACKAGE names, else aDefault (a tree other than the default one runs with its own shaders
+// that way)
+function Scene3DShaderPackageFileName(const aDefault:string):string;
+begin
+ pvScene3DShaderPackageRequested:=GetEnvironmentVariable('PASVULKAN_SCENE3D_SHADER_PACKAGE');
+ result:=pvScene3DShaderPackageRequested;
+ if length(result)=0 then begin
+  result:=aDefault;
+ end;
+end;
+
+procedure LogScene3DShaderPackage;
+var Name:string;
+begin
+ if not (assigned(pvApplication) and assigned(pvScene3DShaderVirtualFileSystem)) then begin
+  exit;
+ end;
+ // A file asked for but not read when the package was loaded (whatever the file system says now)
+ //if (length(pvScene3DShaderPackageRequested)>0) and not FileExists(pvScene3DShaderPackageRequested) then begin
+ if (length(pvScene3DShaderPackageRequested)>0) and (length(pvScene3DShaderVirtualFileSystem.SourceFileName)=0) then begin
+  pvApplication.Log(LOG_ERROR,'Scene3D','PASVULKAN_SCENE3D_SHADER_PACKAGE names "'+pvScene3DShaderPackageRequested+'", which could not be read; the embedded shader package is used');
+ end;
+ Name:=pvScene3DShaderVirtualFileSystem.SourceFileName;
+ if length(Name)=0 then begin
+  Name:='(embedded)';
+ end;
+ pvApplication.Log(LOG_INFO,'Scene3D','Shader package: '+Name+', xxHash64 '+IntToHex(pvScene3DShaderVirtualFileSystem.SourceHash,16));
+end;
+
 initialization
 {$if declared(get_pasvulkan_scene3dshaders_spk_data) and declared(get_pasvulkan_scene3dshaders_spk_size)}
- pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.spk'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.spk'{$endif},true);
+ pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,Scene3DShaderPackageFileName({$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.spk'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.spk'{$endif}),true);
+ //pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.spk'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.spk'{$endif},true);
 {$elseif declared(get_pasvulkan_scene3dshaders_zip_data) and declared(get_pasvulkan_scene3dshaders_zip_size)}
  pvScene3DShaderVirtualFileSystem:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_zip_data,get_pasvulkan_scene3dshaders_zip_size,{$ifdef Windows}'d:\GitHub\pasvulkan\src\assets\shaders\scene3d\scene3dshaders.zip'{$else}'/home/bero/Projects/GitHub/pasvulkan/src/assets/shaders/scene3d/scene3dshaders.zip'{$endif},true);
 {$else}

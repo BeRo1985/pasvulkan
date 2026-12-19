@@ -2172,6 +2172,9 @@ type TpvScene3DPlanets=class;
                     KindFlagsMaskShape:TUnsignedWords;
                     StrokeFormSteps:TUnsignedWords;
                     SmoothBlur:TpvVector4;
+                    // The places of the way between the previous and the current position (xyz), their count in
+                    // StrokeFormSteps[3]
+                    Way:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay-1] of TpvVector4;
                    end;
                    // A listed page as the stroke passes read it: slot, key, flags (bit 0 untouched before, bit 1 new
                    // to the press of a smoothing), snapshot index, and the columns of the page the stroke works on
@@ -23922,6 +23925,11 @@ begin
  Stroke.StrokeFormSteps[1]:=TpvUInt32(Ord(aStroke.Form));
  Stroke.StrokeFormSteps[2]:=TpvUInt32(Max(aStroke.FormSteps,0));
  Stroke.SmoothBlur:=TpvVector4.InlineableCreate(aPlan.SmoothBlur.x,aPlan.SmoothBlur.y,aPlan.SmoothBlur.z,aPlan.SmoothBlur.w);
+ // The way, as many places as it has
+ Stroke.StrokeFormSteps[3]:=TpvUInt32(TpvScene3DPlanetVolumeStrokes.WayCount(aStroke)-2);
+ for Index:=0 to TpvSizeInt(Stroke.StrokeFormSteps[3])-1 do begin
+  Stroke.Way[Index]:=TpvVector4.InlineableCreate(aStroke.Way[Index].x,aStroke.Way[Index].y,aStroke.Way[Index].z,0.0);
+ end;
 
  if length(fBatchStrokes)<=fCountBatchStrokes then begin
   SetLength(fBatchStrokes,(fCountBatchStrokes*2)+16);

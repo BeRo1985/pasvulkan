@@ -51,7 +51,9 @@ void main(){
   int cellY = int(cellIndex / uint(width)) - cells;
   float reach = min(max(stroke.positionRadius.w * 0.6, 0.5), 1.2);
   vec3 normal = stroke.normalValue.xyz;
-  vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
+  // The center of the stroke: of the one capsule as ever, of a way the center of the box of its places the CPU worked out
+  vec3 center = (stroke.strokeFormSteps.w == 0u) ? ((stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5) : stroke.centerReach.xyz;
+  //vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
   vec3 planeCenter = center - (normal * (dot(normal, center) - stroke.normalValue.w));
   vec3 up = normalize(planeCenter);
   vec3 side = normalize(cross(up, normal));

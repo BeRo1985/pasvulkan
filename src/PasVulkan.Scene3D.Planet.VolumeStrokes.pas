@@ -63,7 +63,12 @@ unit PasVulkan.Scene3D.Planet.VolumeStrokes;
 // against, and the description of a stroke that both share.
 //
 // A stroke works along a capsule from its previous to its current position; a stroke of length zero is a stamp at
-// one place. The kinds:
+// one place. A stroke of a capsule may have a way of further places between the two (see
+// TpvScene3DPlanetVolumeStroke.Way): it then works along all of its pieces at once, each sample once by the piece that
+// reaches it most, so that the way of one tick of a gesture works as much as one capsule, however many pieces it has
+// (a melt by the largest weight of the pieces that reach down to the level of the sample, a flatten looking for
+// something to fill as deep as its deepest piece in reach).
+// The kinds:
 //  Dig      a capsule of the radius carved out (Carve = max, what was filled there taken away)
 //  Fill     the same capsule heaped up (Fill = max)
 //  Bore     a cylinder along the normal (radius, half length Inner) or a ball, carved or heaped, only above the
@@ -130,16 +135,28 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
       public
        // Flags: a bore heaps up instead of carving; a flattening works on a ceiling; a flattening fills all that is
        // open under it; a smoothing takes a new picture to smooth towards
+       // ... and the way of the stroke is a stamp at each of its places rather than capsules between them
        const FlagBuild=TpvUInt32(1) shl 0;
              FlagCeiling=TpvUInt32(1) shl 1;
              FlagDeep=TpvUInt32(1) shl 2;
              FlagRestart=TpvUInt32(1) shl 3;
+             FlagStamps=TpvUInt32(1) shl 4;
+             // The most places of the way between the previous and the current position
+             MaximumWay=8;
       public
        Kind:TpvScene3DPlanetVolumeStrokeKind;
        Flags:TpvUInt32;
        // The capsule: from the previous to the current position (the foot of a form)
        Position:TpvVector3D;
        PreviousPosition:TpvVector3D;
+       // The way of a stroke of a capsule (dig, fill, melt, wall, flatten, smooth, push) between the previous and the
+       // current position: the places PreviousPosition, Way[0], ..., Way[CountWay-1], Position, with a capsule from each
+       // to the next (or with FlagStamps a stamp of length zero at each). The stroke works each sample once, by the
+       // piece of the way that reaches it most (the nearest, for a brush shape the largest weight, for a melt the largest
+       // weight of those that reach down to its level), so a way laid in one stroke works no sample twice where its
+       // pieces overlap. Without a way (CountWay zero) the one capsule.
+       CountWay:TpvInt32;
+       Way:array[0..MaximumWay-1] of TpvVector3D;
        // The axis of a bore, the normal a brush shape lies on, the normal of a plane (zero for a flattening onto a
        // radius)
        Normal:TpvVector3D;
@@ -190,6 +207,15 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        // The texels of a brush shape along each axis, and its smoothing levels
        const ShapeSize=256;
              ShapeLevels=4;
+
+       // StableShapeFrame: below this length the tangent of ShapeFrame counts as vanished (it is sqrt(3) times the
+       // sine of the angle between the up axis and the diagonal); below this 1 + cos the normal counts as pointing
+       // straight against the up axis. Both lie well above the rounding of single precision, but a value right at
+       // either of them can still be decided one way in double and the other in single precision, and the two frames
+       // on both sides differ by up to a half turn about the normal: a shader that makes the frame itself has to take
+       // the frame (or the side of each threshold) the CPU took, not decide again.
+       const StableFrameTangent=1e-3;
+             StableFrameAntiparallel=1e-4;
 
        // How far an earth form reaches into the ground, and the heights of the cube and the pyramid, relative to the
        // size
@@ -358,7 +384,28 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        class function Smoothstep(const aValue:TpvDouble):TpvDouble; static; inline;
        class function ClosestOnSegment(const aPoint,aFrom,aTo:TpvVector3D):TpvVector3D; static;
        class function RaySegmentDistance(const aDirection,aFrom,aTo:TpvVector3D;out aClosest:TpvVector3D):TpvDouble; static;
+       // The way of a stroke (see TpvScene3DPlanetVolumeStroke.Way): its places in order, its pieces (a capsule from a
+       // place to the next, or a stamp at each place with FlagStamps), the distance of the way from the line through the
+       // planet center along aDirection with the point of the nearest piece nearest to it (the first of equally near
+       // ones), the point of the way nearest to aPoint, the center of the box of its places with the farthest distance
+       // of a place from it, and the least and the most of its places along aDirection
+       class function WayCount(const aStroke:TpvScene3DPlanetVolumeStroke):TpvInt32; static;
+       class function WayPlace(const aStroke:TpvScene3DPlanetVolumeStroke;const aIndex:TpvInt32):TpvVector3D; static;
+       class function WayPieces(const aStroke:TpvScene3DPlanetVolumeStroke):TpvInt32; static;
+       class procedure WayPiece(const aStroke:TpvScene3DPlanetVolumeStroke;const aIndex:TpvInt32;out aFrom,aTo:TpvVector3D); static;
+       class function WayRayDistance(const aStroke:TpvScene3DPlanetVolumeStroke;const aDirection:TpvVector3D;out aClosest:TpvVector3D):TpvDouble; static;
+       class function WayClosest(const aStroke:TpvScene3DPlanetVolumeStroke;const aPoint:TpvVector3D):TpvVector3D; static;
+       class procedure WayBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aHalfLength:TpvDouble); static;
+       class procedure WayAlong(const aStroke:TpvScene3DPlanetVolumeStroke;const aDirection:TpvVector3D;out aLow,aHigh:TpvDouble); static;
        class function ShapeFrame(const aCenter,aNormal:TpvVector3D;const aRotation:TpvDouble):TFrame; static;
+       // The frame of ShapeFrame, with the same axes wherever ShapeFrame is well defined (to rounding), orthonormal and
+       // finite everywhere: where the tangent of ShapeFrame vanishes (the up axis along +-(1,1,1)/sqrt(3)) the tangent
+       // is taken from the fixed axis (1,-1,0)/sqrt(2), which is perpendicular to that diagonal; where the normal turns
+       // against the up axis further than ShapeFrame follows exactly, the exact shortest turn is taken, and where it
+       // points straight against it (within StableFrameAntiparallel) the half turn about the rotated x axis. Every
+       // frame field on a sphere has such places; this one keeps them few, small and the same for the stamp and the
+       // cursor that shows it.
+       class function StableShapeFrame(const aCenter,aNormal:TpvVector3D;const aRotation:TpvDouble):TFrame; static;
        class procedure FormBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aRadius:TpvDouble); static;
        class function FormDistance(const aForm:TpvScene3DPlanetVolumeForm;const aPlace,aSize:TpvVector3D;const aSteps:TpvInt32):TpvDouble; static;
        function ShapeWeightAt(const aStroke:TpvScene3DPlanetVolumeStroke;const aFrame:TFrame;const aOffset:TpvVector3D):TpvDouble;
@@ -578,6 +625,7 @@ end;
 // table. The pages of the plan are the only ones the GPU writes.
 procedure TpvScene3DPlanetVolumeStrokes.Plan(const aStroke:TpvScene3DPlanetVolumeStroke;out aPlan:TStrokePlan);
 var Center:TpvVector3D;
+    HalfLength:TpvDouble;
 begin
  fPlan.Pages:=nil;
  fPlan.CountPages:=0;
@@ -588,7 +636,8 @@ begin
  fPlanPageTable.Clear;
 
  // The frame and the reach of the brush shape, as the kinds work them out
- Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ //Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ WayBounds(aStroke,Center,HalfLength);
  case aStroke.Kind of
   TpvScene3DPlanetVolumeStrokeKind.Flatten:begin
    fPlan.Frame:=ShapeFrame(Center,Center.Normalize,aStroke.ShapeRotation);
@@ -614,7 +663,8 @@ begin
   end;
   else begin
    fPlan.HullCenter:=Center;
-   fPlan.HullReach:=aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5);
+   fPlan.HullReach:=aStroke.Radius+HalfLength;
+   //fPlan.HullReach:=aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5);
   end;
  end;
 
@@ -684,6 +734,118 @@ begin
  result:=(FromLateral+(Segment*t)).Length;
 end;
 
+class function TpvScene3DPlanetVolumeStrokes.WayCount(const aStroke:TpvScene3DPlanetVolumeStroke):TpvInt32;
+begin
+ result:=Min(Max(aStroke.CountWay,0),TpvScene3DPlanetVolumeStroke.MaximumWay)+2;
+end;
+
+class function TpvScene3DPlanetVolumeStrokes.WayPlace(const aStroke:TpvScene3DPlanetVolumeStroke;const aIndex:TpvInt32):TpvVector3D;
+var Count:TpvInt32;
+begin
+ Count:=WayCount(aStroke);
+ if aIndex<=0 then begin
+  result:=aStroke.PreviousPosition;
+ end else if aIndex>=(Count-1) then begin
+  result:=aStroke.Position;
+ end else begin
+  result:=aStroke.Way[aIndex-1];
+ end;
+end;
+
+class function TpvScene3DPlanetVolumeStrokes.WayPieces(const aStroke:TpvScene3DPlanetVolumeStroke):TpvInt32;
+begin
+ if (aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagStamps)<>0 then begin
+  result:=WayCount(aStroke);
+ end else begin
+  result:=WayCount(aStroke)-1;
+ end;
+end;
+
+class procedure TpvScene3DPlanetVolumeStrokes.WayPiece(const aStroke:TpvScene3DPlanetVolumeStroke;const aIndex:TpvInt32;out aFrom,aTo:TpvVector3D);
+begin
+ if (aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagStamps)<>0 then begin
+  aFrom:=WayPlace(aStroke,aIndex);
+  aTo:=aFrom;
+ end else begin
+  aFrom:=WayPlace(aStroke,aIndex);
+  aTo:=WayPlace(aStroke,aIndex+1);
+ end;
+end;
+
+class function TpvScene3DPlanetVolumeStrokes.WayRayDistance(const aStroke:TpvScene3DPlanetVolumeStroke;const aDirection:TpvVector3D;out aClosest:TpvVector3D):TpvDouble;
+var Index:TpvInt32;
+    PieceFrom,PieceTo,Closest:TpvVector3D;
+    Distance:TpvDouble;
+begin
+ WayPiece(aStroke,0,PieceFrom,PieceTo);
+ result:=RaySegmentDistance(aDirection,PieceFrom,PieceTo,aClosest);
+ for Index:=1 to WayPieces(aStroke)-1 do begin
+  WayPiece(aStroke,Index,PieceFrom,PieceTo);
+  Distance:=RaySegmentDistance(aDirection,PieceFrom,PieceTo,Closest);
+  if Distance<result then begin
+   result:=Distance;
+   aClosest:=Closest;
+  end;
+ end;
+end;
+
+class function TpvScene3DPlanetVolumeStrokes.WayClosest(const aStroke:TpvScene3DPlanetVolumeStroke;const aPoint:TpvVector3D):TpvVector3D;
+var Index:TpvInt32;
+    PieceFrom,PieceTo,Closest:TpvVector3D;
+    Distance,Nearest:TpvDouble;
+begin
+ WayPiece(aStroke,0,PieceFrom,PieceTo);
+ result:=ClosestOnSegment(aPoint,PieceFrom,PieceTo);
+ Nearest:=(aPoint-result).SquaredLength;
+ for Index:=1 to WayPieces(aStroke)-1 do begin
+  WayPiece(aStroke,Index,PieceFrom,PieceTo);
+  Closest:=ClosestOnSegment(aPoint,PieceFrom,PieceTo);
+  Distance:=(aPoint-Closest).SquaredLength;
+  if Distance<Nearest then begin
+   Nearest:=Distance;
+   result:=Closest;
+  end;
+ end;
+end;
+
+class procedure TpvScene3DPlanetVolumeStrokes.WayBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aHalfLength:TpvDouble);
+var Index,Count:TpvInt32;
+    Place,Low,High:TpvVector3D;
+begin
+ Count:=WayCount(aStroke);
+ if Count<=2 then begin
+  // The one capsule, exactly as ever
+  aCenter:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+  aHalfLength:=(aStroke.Position-aStroke.PreviousPosition).Length*0.5;
+  exit;
+ end;
+ Low:=aStroke.PreviousPosition;
+ High:=Low;
+ for Index:=1 to Count-1 do begin
+  Place:=WayPlace(aStroke,Index);
+  Low:=TpvVector3D.Create(Min(Low.x,Place.x),Min(Low.y,Place.y),Min(Low.z,Place.z));
+  High:=TpvVector3D.Create(Max(High.x,Place.x),Max(High.y,Place.y),Max(High.z,Place.z));
+ end;
+ aCenter:=(Low+High)*0.5;
+ aHalfLength:=0.0;
+ for Index:=0 to Count-1 do begin
+  aHalfLength:=Max(aHalfLength,(WayPlace(aStroke,Index)-aCenter).Length);
+ end;
+end;
+
+class procedure TpvScene3DPlanetVolumeStrokes.WayAlong(const aStroke:TpvScene3DPlanetVolumeStroke;const aDirection:TpvVector3D;out aLow,aHigh:TpvDouble);
+var Index:TpvInt32;
+    Along:TpvDouble;
+begin
+ aLow:=aStroke.PreviousPosition.Dot(aDirection);
+ aHigh:=aLow;
+ for Index:=1 to WayCount(aStroke)-1 do begin
+  Along:=WayPlace(aStroke,Index).Dot(aDirection);
+  aLow:=Min(aLow,Along);
+  aHigh:=Max(aHigh,Along);
+ end;
+end;
+
 // The frame a brush shape lies in: the tangent frame at the stroke center rotated by aRotation about the up axis,
 // then turned the shortest way from the up axis onto aNormal (z of the frame)
 class function TpvScene3DPlanetVolumeStrokes.ShapeFrame(const aCenter,aNormal:TpvVector3D;const aRotation:TpvDouble):TFrame;
@@ -700,6 +862,51 @@ begin
  result.AxisX:=(result.AxisX-(Half*result.AxisX.Dot(aNormal))).Normalize;
  result.AxisY:=(result.AxisY-(Half*result.AxisY.Dot(aNormal))).Normalize;
  result.AxisZ:=aNormal;
+end;
+
+class function TpvScene3DPlanetVolumeStrokes.StableShapeFrame(const aCenter,aNormal:TpvVector3D;const aRotation:TpvDouble):TFrame;
+var Up,Normal,TangentX,TangentY,Half,Fallback:TpvVector3D;
+    s,c,Facing,Length_:TpvDouble;
+begin
+ Length_:=aCenter.Length;
+ if Length_>1e-12 then begin
+  Up:=aCenter/Length_;
+ end else begin
+  // No direction at the center of the planet
+  Up:=TpvVector3D.Create(0.0,1.0,0.0);
+ end;
+ Length_:=aNormal.Length;
+ if Length_>1e-12 then begin
+  Normal:=aNormal/Length_;
+ end else begin
+  Normal:=Up;
+ end;
+ // The tangent of ShapeFrame, and where it vanishes the fixed axis perpendicular to the diagonal it vanishes on
+ TangentX:=TpvVector3D.Create(Up.y-Up.z,Up.z-Up.x,Up.x-Up.y);
+ Length_:=TangentX.Length;
+ if Length_>=StableFrameTangent then begin
+  TangentX:=TangentX/Length_;
+ end else begin
+  Fallback:=TpvVector3D.Create(1.0,-1.0,0.0)*sqrt(0.5);
+  TangentX:=(Fallback-(Up*Fallback.Dot(Up))).Normalize;
+ end;
+ TangentY:=Up.Cross(TangentX).Normalize;
+ SinCos(aRotation,s,c);
+ result.AxisX:=(TangentX*c)-(TangentY*s);
+ result.AxisY:=(TangentX*s)+(TangentY*c);
+ Facing:=1.0+Up.Dot(Normal);
+ if Facing>=StableFrameAntiparallel then begin
+  // The shortest turn from the up axis onto the normal, exact (ShapeFrame bounds the divisor at 1e-2, which leaves
+  // the axes skewed where the normal turns further than about 172 degrees)
+  Half:=(Up+Normal)*(1.0/Facing);
+  result.AxisX:=(result.AxisX-(Half*result.AxisX.Dot(Normal))).Normalize;
+ end else begin
+  // Straight against it: the half turn about the x axis, which keeps x and turns y round
+  result.AxisX:=(result.AxisX-(Normal*result.AxisX.Dot(Normal))).Normalize;
+ end;
+ // Right handed and orthonormal whatever the rounding: y from z and x
+ result.AxisZ:=Normal;
+ result.AxisY:=Normal.Cross(result.AxisX).Normalize;
 end;
 
 // The weight in [0, 1] of the brush shape at aOffset from its center: the shape texture over the square of half side
@@ -745,12 +952,26 @@ end;
 // The weight of the brush shape swept along the capsule at aPosition: the largest weight of the shape placed along the
 // capsule at steps of a sixteenth of its radius
 function TpvScene3DPlanetVolumeStrokes.ShapeWeight(const aStroke:TpvScene3DPlanetVolumeStroke;const aFrame:TFrame;const aPosition:TpvVector3D):TpvDouble;
-var Segment:TpvVector3D;
-    Steps,StepIndex:TpvInt32;
+var Segment,PieceFrom,PieceTo:TpvVector3D;
+    Steps,StepIndex,PieceIndex:TpvInt32;
 begin
- // The count of steps with a hundredth of a step of slack, so that a length of a whole number of steps gives the same
- // count in single precision on the GPU as here
- Segment:=aStroke.Position-aStroke.PreviousPosition;
+ // Along each piece of the way, the largest of all: the count of steps with a hundredth of a step of slack, so that a
+ // length of a whole number of steps gives the same count in single precision on the GPU as here
+ result:=0.0;
+ for PieceIndex:=0 to WayPieces(aStroke)-1 do begin
+  WayPiece(aStroke,PieceIndex,PieceFrom,PieceTo);
+  Segment:=PieceTo-PieceFrom;
+  Steps:=Max(0,Ceil((Segment.Length/(aStroke.Radius*Double(0.0625)))-Double(0.01)));
+  for StepIndex:=0 to Steps do begin
+   if Steps>0 then begin
+    result:=Max(result,
+                ShapeWeightAt(aStroke,aFrame,aPosition-(PieceFrom+(Segment*(TpvDouble(StepIndex)/Steps)))));
+   end else begin
+    result:=Max(result,ShapeWeightAt(aStroke,aFrame,aPosition-PieceTo));
+   end;
+  end;
+ end;
+ {Segment:=aStroke.Position-aStroke.PreviousPosition;
  Steps:=Max(0,Ceil((Segment.Length/(aStroke.Radius*Double(0.0625)))-Double(0.01)));
  result:=0.0;
  for StepIndex:=0 to Steps do begin
@@ -760,7 +981,7 @@ begin
   end else begin
    result:=Max(result,ShapeWeightAt(aStroke,aFrame,aPosition-aStroke.Position));
   end;
- end;
+ end;}
 end;
 
 // The round falloff at aDistance from the capsule: one inside the inner radius, smoothly down to zero at the radius
@@ -1212,7 +1433,8 @@ var Columns:TColumns;
     result:=FormDistance(aStroke.Form,Place,aStroke.FormSize,aStroke.FormSteps);
    end;
    else begin
-    result:=aStroke.Radius-(Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).Length;
+    result:=aStroke.Radius-(Position-WayClosest(aStroke,Position)).Length;
+    //result:=aStroke.Radius-(Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).Length;
    end;
   end;
   // The mask edge limits the shape
@@ -1235,8 +1457,10 @@ begin
    Build:=true;
   end;
   else begin
-   Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
-   Reach:=aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5);
+   {Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+   Reach:=aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5);}
+   WayBounds(aStroke,Center,Reach);
+   Reach:=aStroke.Radius+Reach;
    Build:=aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Fill;
   end;
  end;
@@ -1251,7 +1475,8 @@ begin
 
   // The lateral distance of the column from the shape: the capsule axis, or the center of the others
   if aStroke.Kind in [TpvScene3DPlanetVolumeStrokeKind.Dig,TpvScene3DPlanetVolumeStrokeKind.Fill] then begin
-   Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
+   Lateral:=WayRayDistance(aStroke,Direction,Closest);
+   //Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
    Along:=Closest.Dot(Direction);
   end else begin
    Along:=Center.Dot(Direction);
@@ -1264,8 +1489,11 @@ begin
 
   // The levels the shape may reach on this column
   if aStroke.Kind in [TpvScene3DPlanetVolumeStrokeKind.Dig,TpvScene3DPlanetVolumeStrokeKind.Fill] then begin
-   LowRadius:=Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-(aStroke.Radius+Band);
-   HighRadius:=Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+(aStroke.Radius+Band);
+   WayAlong(aStroke,Direction,LowRadius,HighRadius);
+   LowRadius:=LowRadius-(aStroke.Radius+Band);
+   HighRadius:=HighRadius+(aStroke.Radius+Band);
+   {LowRadius:=Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-(aStroke.Radius+Band);
+   HighRadius:=Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+(aStroke.Radius+Band);}
   end else begin
    Radius:=sqrt(Max(sqr(Outer)-sqr(Lateral),0.0));
    LowRadius:=Along-Radius;
@@ -1364,28 +1592,61 @@ var Columns:TColumns;
     Column:PColumn;
     ColumnIndex:TpvSizeInt;
     Center,Direction,Closest:TpvVector3D;
-    Lateral,Along,Height,Weight,Plain,Old,Wanted,MaskDistance,MaskCoverage,CenterRadius:TpvDouble;
-    ColumnX,ColumnY,Level,FirstLevel,PageZ:TpvInt32;
+    Lateral,Along,Height,Weight,Plain,Old,Wanted,MaskDistance,MaskCoverage,CenterRadius,HalfLength:TpvDouble;
+    ColumnX,ColumnY,Level,FirstLevel,PageZ,CountPieces,PieceIndex:TpvInt32;
     Before,After,Reset:TpvScene3DPlanetVolumeData.TSample;
     Entry:TpvUInt32;
+    PieceFrom,PieceTo:TpvVector3D;
+    PieceFirstLevels:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TpvInt32;
+    PieceWeights:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TpvDouble;
 begin
- Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ //Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ WayBounds(aStroke,Center,HalfLength);
  Reset.Carve:=TpvScene3DPlanetVolumeData.SampleNever;
  Reset.Fill:=TpvScene3DPlanetVolumeData.SampleNever;
  Reset.Delta:=0;
- Columns:=CollectColumns(Center,aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
+ Columns:=CollectColumns(Center,aStroke.Radius+HalfLength);
+ //Columns:=CollectColumns(Center,aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
  for ColumnIndex:=0 to length(Columns)-1 do begin
   Column:=@Columns[ColumnIndex];
   ColumnX:=Column^.ColumnX;
   ColumnY:=Column^.ColumnY;
   Direction:=fData.ColumnDirection(ColumnX,ColumnY);
-  Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
+  {Lateral:=WayRayDistance(aStroke,Direction,Closest);
+  //Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
   Along:=Closest.Dot(Direction);
   if (Lateral>=aStroke.Radius) or (Along<=0.0) then begin
    continue;
-  end;
+  end;}
 
-  // At least a sixth of the strength even at the rim, less where masked
+  // Each piece of the way by the rule of one capsule: its distance, its first level (from the radius below the lower of
+  // the ground and the piece) and its weight, at least a sixth of the strength even at the rim, less where masked. A
+  // level takes the largest weight of the pieces that reach down to it, so that a piece higher up takes nothing from
+  // one deeper down; the first level of the column is the deepest of all.
+  Height:=fData.ColumnHeight(ColumnX,ColumnY);
+  MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
+  FirstLevel:=fData.CountLevels;
+  CountPieces:=WayPieces(aStroke);
+  for PieceIndex:=0 to CountPieces-1 do begin
+   WayPiece(aStroke,PieceIndex,PieceFrom,PieceTo);
+   Lateral:=RaySegmentDistance(Direction,PieceFrom,PieceTo,Closest);
+   Along:=Closest.Dot(Direction);
+   PieceFirstLevels[PieceIndex]:=fData.CountLevels;
+   PieceWeights[PieceIndex]:=0.0;
+   if (Lateral<aStroke.Radius) and (Along>0.0) then begin
+    Weight:=Max(FalloffWeight(aStroke,Lateral),Double(0.15))*aStroke.Amount*(1.0-MaskCoverage);
+    if Weight>0.0 then begin
+     CenterRadius:=Along;
+     PieceWeights[PieceIndex]:=Weight;
+     PieceFirstLevels[PieceIndex]:=Max(0,Floor((Min(Height,CenterRadius)-(aStroke.Radius+fData.BottomRadius))/fData.LevelHeight));
+     FirstLevel:=Min(FirstLevel,PieceFirstLevels[PieceIndex]);
+    end;
+   end;
+  end;
+  if FirstLevel>=fData.CountLevels then begin
+   continue;
+  end;
+  {// At least a sixth of the strength even at the rim, less where masked
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
   Weight:=Max(FalloffWeight(aStroke,Lateral),Double(0.15))*aStroke.Amount*(1.0-MaskCoverage);
   if Weight<=0.0 then begin
@@ -1395,7 +1656,7 @@ begin
   // From the radius below the lower of the ground and the stroke to the top, on the pages with volume only
   Height:=fData.ColumnHeight(ColumnX,ColumnY);
   CenterRadius:=Along;
-  FirstLevel:=Max(0,Floor((Min(Height,CenterRadius)-(aStroke.Radius+fData.BottomRadius))/fData.LevelHeight));
+  FirstLevel:=Max(0,Floor((Min(Height,CenterRadius)-(aStroke.Radius+fData.BottomRadius))/fData.LevelHeight));}
   if fPlanning then begin
    // A margin of one page below, for the ground of the GPU, which the CPU only knows approximately
    PlanColumn(ColumnX,ColumnY);
@@ -1408,6 +1669,13 @@ begin
                          ColumnY shr TpvScene3DPlanetVolumeData.PageShift,PageZ);
    if Entry=TpvScene3DPlanetVolumeData.EntryUntouched then begin
     continue;
+   end;
+   // The largest weight of the pieces that reach down to this level
+   Weight:=0.0;
+   for PieceIndex:=0 to CountPieces-1 do begin
+    if (PieceFirstLevels[PieceIndex]<=Level) and (PieceWeights[PieceIndex]>Weight) then begin
+     Weight:=PieceWeights[PieceIndex];
+    end;
    end;
    fData.GetSample(ColumnX,ColumnY,Level,Before);
    Plain:=Min(Max(fData.LevelRadius(Level)-Height,-1.0),1.0);
@@ -1440,15 +1708,16 @@ var Columns:TColumns;
     Column:PColumn;
     ColumnIndex:TpvSizeInt;
     Center,PlaneCenter,Up,Side,Place,Direction,Closest,Position:TpvVector3D;
-    Reach,HalfLength,Outer,ShapeReach,Lateral,Along,Radius,Distance,Weight,Old,Wanted,MaskDistance,MaskCoverage:TpvDouble;
+    Reach,HalfLength,Outer,ShapeReach,Lateral,Along,Radius,Distance,Weight,Old,Wanted,MaskDistance,MaskCoverage,LowAlong,HighAlong:TpvDouble;
     Cells,CellX,CellY,ColumnX,ColumnY,Level,FirstLevel,LastLevel:TpvInt32;
     Near:TNearCells;
     Frame:TFrame;
     Before,After:TpvScene3DPlanetVolumeData.TSample;
 begin
  Reach:=Min(Max(aStroke.Radius*Double(0.6),0.5),Double(1.2));
- Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
- HalfLength:=(aStroke.Position-aStroke.PreviousPosition).Length*0.5;
+ WayBounds(aStroke,Center,HalfLength);
+ {Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ HalfLength:=(aStroke.Position-aStroke.PreviousPosition).Length*0.5;}
  // A shape reaches to the corners of its square
  if aStroke.Shape>0 then begin
   Frame:=ShapeFrame(Center,aStroke.Normal,aStroke.ShapeRotation);
@@ -1483,15 +1752,19 @@ begin
   ColumnX:=Column^.ColumnX;
   ColumnY:=Column^.ColumnY;
   Direction:=fData.ColumnDirection(ColumnX,ColumnY);
-  Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
+  Lateral:=WayRayDistance(aStroke,Direction,Closest);
+  //Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
   Along:=Closest.Dot(Direction);
   if (Along<=0.0) or (Lateral>=ShapeReach) then begin
    continue;
   end;
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
   Radius:=sqrt(sqr(ShapeReach)-sqr(Lateral));
-  FirstLevel:=Max(2,Ceil(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
-  LastLevel:=Min(fData.CountLevels-3,Floor(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  WayAlong(aStroke,Direction,LowAlong,HighAlong);
+  FirstLevel:=Max(2,Ceil(((LowAlong-Radius)-fData.BottomRadius)/fData.LevelHeight));
+  LastLevel:=Min(fData.CountLevels-3,Floor(((HighAlong+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  {FirstLevel:=Max(2,Ceil(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
+  LastLevel:=Min(fData.CountLevels-3,Floor(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));}
   if fPlanning then begin
    PlanLevels(ColumnX,ColumnY,FirstLevel,LastLevel,false);
    continue;
@@ -1511,8 +1784,9 @@ begin
    if aStroke.Shape>0 then begin
     Weight:=ShapeWeight(aStroke,Frame,Position);
    end else begin
-    Weight:=FalloffWeight(aStroke,
-                          (Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).Length);
+    Weight:=FalloffWeight(aStroke,(Position-WayClosest(aStroke,Position)).Length);
+    {Weight:=FalloffWeight(aStroke,
+                          (Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).Length);}
    end;
    Weight:=Weight*aStroke.Amount*(1.0-MaskCoverage);
    if Weight<Double(1e-3) then begin
@@ -1547,7 +1821,9 @@ var Columns:TColumns;
     ColumnIndex:TpvSizeInt;
     Center,Direction,Closest:TpvVector3D;
     Frame:TFrame;
-    Rim,Outer,ShapeReach,Distance,Side,Weight,Target,Cosine,Top,Depth,p,u,Wanted,Old,MaskDistance,MaskCoverage:TpvDouble;
+    Rim,Outer,ShapeReach,Distance,Side,Weight,Target,Cosine,Top,Depth,p,u,Wanted,Old,MaskDistance,MaskCoverage,HalfLength,PieceDistance:TpvDouble;
+    PieceFrom,PieceTo,PieceClosest:TpvVector3D;
+    PieceIndex:TpvInt32;
     Way,ColumnX,ColumnY,TargetLevel,FloorLevel,Level,KeepIndex,FirstChanged,LastChanged,FirstVisited,LastVisited:TpvInt32;
     RoundBody,Earth,Fill,Again,Plate,Changed,Any,Ceiling,Deep:Boolean;
     ColumnKey:TpvInt64;
@@ -1589,7 +1865,8 @@ begin
  if RoundBody then begin
   Outer:=Outer+0.25;
  end;
- Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ //Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ WayBounds(aStroke,Center,HalfLength);
  if aStroke.Shape>0 then begin
   Frame:=ShapeFrame(Center,Center.Normalize,aStroke.ShapeRotation);
  end;
@@ -1598,15 +1875,17 @@ begin
  SetLength(Used,fData.CountLevels);
  SetLength(Changes,fData.CountLevels);
 
- Columns:=CollectColumns(Center,Outer+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
+ Columns:=CollectColumns(Center,Outer+HalfLength);
+ //Columns:=CollectColumns(Center,Outer+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
  for ColumnIndex:=0 to length(Columns)-1 do begin
   Column:=@Columns[ColumnIndex];
   ColumnX:=Column^.ColumnX;
   ColumnY:=Column^.ColumnY;
   Direction:=fData.ColumnDirection(ColumnX,ColumnY);
 
-  // The distance of the column from the capsule, and from the side of the drawn out body
-  Distance:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
+  // The distance of the column from the capsule (the nearest piece of the way), and from the side of the drawn out body
+  Distance:=WayRayDistance(aStroke,Direction,Closest);
+  //Distance:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
   Side:=Distance-Rim;
   if (Distance>=Outer) or (Closest.Dot(Direction)<=0.0) then begin
    continue;
@@ -1648,6 +1927,15 @@ begin
    Depth:=1e3;
   end else begin
    Depth:=Double(1.2)+Max(abs(aStroke.Start-Target),(Target-Closest.Length)*Way*2.0);
+   // As deep as any piece of the way in reach would look on its own: the nearest piece gives the weight and the air
+   // over the target, a deeper one may reach further down for something to fill
+   for PieceIndex:=0 to WayPieces(aStroke)-1 do begin
+    WayPiece(aStroke,PieceIndex,PieceFrom,PieceTo);
+    PieceDistance:=RaySegmentDistance(Direction,PieceFrom,PieceTo,PieceClosest);
+    if (PieceDistance<Outer) and (PieceClosest.Dot(Direction)>0.0) then begin
+     Depth:=Max(Depth,Double(1.2)+Max(abs(aStroke.Start-Target),(Target-PieceClosest.Length)*Way*2.0));
+    end;
+   end;
   end;
 
   // The last level under the target
@@ -1844,7 +2132,7 @@ var Columns:TColumns;
     Column:PColumn;
     ColumnIndex:TpvSizeInt;
     Center,Direction,Closest,Position:TpvVector3D;
-    Spacing,SigmaColumns,SigmaLevels,Lateral,Radius,Value,Weight,Sum,Total,w,MaskDistance,MaskCoverage,Delta:TpvDouble;
+    Spacing,SigmaColumns,SigmaLevels,Lateral,Radius,Value,Weight,Sum,Total,w,MaskDistance,MaskCoverage,Delta,HalfLength,LowAlong,HighAlong:TpvDouble;
     Reach,ReachLevels,ColumnX,ColumnY,Level,FirstLevel,LastLevel,OffsetX,OffsetY,OffsetLevel,At,SnapIndex,CenterX,CenterY:TpvInt32;
     Changes:TChanges;
     CountChanges,ChangeIndex:TpvSizeInt;
@@ -1913,7 +2201,8 @@ begin
  end;
 
  // The blur, in columns and levels, from the spacing of the columns at the center
- Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ //Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ WayBounds(aStroke,Center,HalfLength);
  fData.NearestColumn(Center,CenterX,CenterY);
  Spacing:=Max((fData.ColumnDirection(CenterX+1,CenterY)-fData.ColumnDirection(CenterX,CenterY)).Length*Center.Length,
               Double(0.01));
@@ -1925,13 +2214,15 @@ begin
 
  Changes:=nil;
  CountChanges:=0;
- Columns:=CollectColumns(Center,aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
+ Columns:=CollectColumns(Center,aStroke.Radius+HalfLength);
+ //Columns:=CollectColumns(Center,aStroke.Radius+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
  for ColumnIndex:=0 to length(Columns)-1 do begin
   Column:=@Columns[ColumnIndex];
   ColumnX:=Column^.ColumnX;
   ColumnY:=Column^.ColumnY;
   Direction:=fData.ColumnDirection(ColumnX,ColumnY);
-  Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
+  Lateral:=WayRayDistance(aStroke,Direction,Closest);
+  //Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
   if (Lateral>=aStroke.Radius) or (Closest.Dot(Direction)<=0.0) then begin
    continue;
   end;
@@ -1940,8 +2231,11 @@ begin
    continue;
   end;
   Radius:=sqrt(sqr(aStroke.Radius)-sqr(Lateral));
-  FirstLevel:=Max(Margin,Floor(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
-  LastLevel:=Min(fData.CountLevels-(1+Margin),Ceil(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  WayAlong(aStroke,Direction,LowAlong,HighAlong);
+  FirstLevel:=Max(Margin,Floor(((LowAlong-Radius)-fData.BottomRadius)/fData.LevelHeight));
+  LastLevel:=Min(fData.CountLevels-(1+Margin),Ceil(((HighAlong+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  {FirstLevel:=Max(Margin,Floor(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
+  LastLevel:=Min(fData.CountLevels-(1+Margin),Ceil(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));}
   if FirstLevel>LastLevel then begin
    continue;
   end;
@@ -1980,8 +2274,9 @@ begin
     continue;
    end;
    Position:=Direction*fData.LevelRadius(Level);
-   Weight:=1.0-((Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).SquaredLength/
-                sqr(aStroke.Radius));
+   Weight:=1.0-((Position-WayClosest(aStroke,Position)).SquaredLength/sqr(aStroke.Radius));
+   {Weight:=1.0-((Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).SquaredLength/
+                sqr(aStroke.Radius));}
    if Weight<=0.0 then begin
     continue;
    end;
@@ -2059,7 +2354,7 @@ var Columns:TColumns;
     ColumnIndex:TpvSizeInt;
     Center,Direction,Closest,Position,Gradient:TpvVector3D;
     Frame:TFrame;
-    ShapeReach,Lateral,Radius,Value,Distance,Weight,MaskDistance,MaskCoverage,GradientLength,CapsuleDistance:TpvDouble;
+    ShapeReach,Lateral,Radius,Value,Distance,Weight,MaskDistance,MaskCoverage,GradientLength,CapsuleDistance,HalfLength,LowAlong,HighAlong:TpvDouble;
     ColumnX,ColumnY,Level,FirstLevel,LastLevel:TpvInt32;
     Build:Boolean;
     Changes:TChanges;
@@ -2068,7 +2363,8 @@ var Columns:TColumns;
     Change:PChange;
 begin
  Build:=(aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagBuild)<>0;
- Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ //Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
+ WayBounds(aStroke,Center,HalfLength);
  if aStroke.Shape>0 then begin
   Frame:=ShapeFrame(Center,aStroke.Normal,aStroke.ShapeRotation);
   ShapeReach:=aStroke.Radius*ShapeCornerFactor;
@@ -2076,29 +2372,36 @@ begin
   ShapeReach:=aStroke.Radius;
  end;
 
+ // Every sample once, by the piece of the way that reaches it most, from the field before the stroke
  Changes:=nil;
  CountChanges:=0;
- Columns:=CollectColumns(Center,ShapeReach+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
+ Columns:=CollectColumns(Center,ShapeReach+HalfLength);
+ //Columns:=CollectColumns(Center,ShapeReach+((aStroke.Position-aStroke.PreviousPosition).Length*0.5));
  for ColumnIndex:=0 to length(Columns)-1 do begin
   Column:=@Columns[ColumnIndex];
   ColumnX:=Column^.ColumnX;
   ColumnY:=Column^.ColumnY;
   Direction:=fData.ColumnDirection(ColumnX,ColumnY);
-  Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
+  Lateral:=WayRayDistance(aStroke,Direction,Closest);
+  //Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
   if (Closest.Dot(Direction)<=0.0) or (Lateral>=ShapeReach) then begin
    continue;
   end;
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
   Radius:=sqrt(sqr(ShapeReach)-sqr(Lateral));
-  FirstLevel:=Max(1,Floor(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
-  LastLevel:=Min(fData.CountLevels-2,Ceil(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  WayAlong(aStroke,Direction,LowAlong,HighAlong);
+  FirstLevel:=Max(1,Floor(((LowAlong-Radius)-fData.BottomRadius)/fData.LevelHeight));
+  LastLevel:=Min(fData.CountLevels-2,Ceil(((HighAlong+Radius)-fData.BottomRadius)/fData.LevelHeight));
+  {FirstLevel:=Max(1,Floor(((Min(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))-Radius)-fData.BottomRadius)/fData.LevelHeight));
+  LastLevel:=Min(fData.CountLevels-2,Ceil(((Max(aStroke.Position.Dot(Direction),aStroke.PreviousPosition.Dot(Direction))+Radius)-fData.BottomRadius)/fData.LevelHeight));}
   if fPlanning then begin
    PlanLevels(ColumnX,ColumnY,FirstLevel,LastLevel,false);
    continue;
   end;
   for Level:=FirstLevel to LastLevel do begin
    Position:=Direction*fData.LevelRadius(Level);
-   CapsuleDistance:=(Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).Length;
+   CapsuleDistance:=(Position-WayClosest(aStroke,Position)).Length;
+   //CapsuleDistance:=(Position-ClosestOnSegment(Position,aStroke.PreviousPosition,aStroke.Position)).Length;
    if CapsuleDistance>=ShapeReach then begin
     continue;
    end;

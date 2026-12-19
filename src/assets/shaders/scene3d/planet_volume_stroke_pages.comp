@@ -109,7 +109,8 @@ float carveFillShapeDistance(const in vec3 direction, const in int level, const 
                                 stroke.formSize.xyz,
                                 int(stroke.strokeFormSteps.z));
   }else{
-    result = stroke.positionRadius.w - length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
+    result = stroke.positionRadius.w - length(position - volumeWayClosest(stroke, position));
+    //result = stroke.positionRadius.w - length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
   }
   return min(result, -maskDistance);
 }
@@ -124,12 +125,20 @@ ivec3 carveFillSample(const in ivec3 s, const in ivec3 before){
   float along, lateral, lowRadius, highRadius;
   if((kind == VOLUME_STROKE_DIG) || (kind == VOLUME_STROKE_FILL)){
     vec3 closest;
+    lateral = volumeWayRayDistance(stroke, direction, closest);
+    along = dot(closest, direction);
+    float low, high;
+    volumeWayAlong(stroke, direction, low, high);
+    lowRadius = low - (stroke.positionRadius.w + band);
+    highRadius = high + (stroke.positionRadius.w + band);
+    /*
     lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
     along = dot(closest, direction);
     float a = dot(stroke.positionRadius.xyz, direction);
     float b = dot(stroke.previousInner.xyz, direction);
     lowRadius = min(a, b) - (stroke.positionRadius.w + band);
     highRadius = max(a, b) + (stroke.positionRadius.w + band);
+    */
   }else{
     along = dot(stroke.centerReach.xyz, direction);
     lateral = length(stroke.centerReach.xyz - (direction * along));
@@ -176,16 +185,23 @@ ivec3 wallSample(const in ivec3 s, const in ivec3 before){
   float shapeReach = stroke.shapeY.w;
   vec3 direction = volumeColumnDirection(s.xy);
   vec3 closest;
-  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float lateral = volumeWayRayDistance(stroke, direction, closest);
+  //float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   float along = dot(closest, direction);
   if((along <= 0.0) || (lateral >= shapeReach)){
     return before;
   }
   float columnRadius = sqrt((shapeReach * shapeReach) - (lateral * lateral));
+  float a, b;
+  volumeWayAlong(stroke, direction, a, b);
+  int firstLevel = max(2, int(ceil(((a - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - 3, int(floor(((b + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  /*
   float a = dot(stroke.positionRadius.xyz, direction);
   float b = dot(stroke.previousInner.xyz, direction);
   int firstLevel = max(2, int(ceil(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
   int lastLevel = min(volume.countLevels - 3, int(floor(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  */
   if((s.z < firstLevel) || (s.z > lastLevel)){
     return before;
   }
@@ -195,7 +211,9 @@ ivec3 wallSample(const in ivec3 s, const in ivec3 before){
   if(abs(planeDistance) > reach){
     return before;
   }
-  vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
+  // The center of the stroke: of the one capsule as ever, of a way the center of the box of its places the CPU worked out
+  vec3 center = (stroke.strokeFormSteps.w == 0u) ? ((stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5) : stroke.centerReach.xyz;
+  //vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
   vec3 planeCenter = center - (normal * (dot(normal, center) - stroke.normalValue.w));
   vec3 up = normalize(planeCenter);
   vec3 side = normalize(cross(up, normal));
@@ -212,7 +230,8 @@ ivec3 wallSample(const in ivec3 s, const in ivec3 before){
   if(stroke.kindFlagsMaskShape.w > 0u){
     weight = volumeShapeWeight(stroke, position);
   }else{
-    weight = volumeFalloffWeight(stroke, length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz)));
+    weight = volumeFalloffWeight(stroke, length(position - volumeWayClosest(stroke, position)));
+    //weight = volumeFalloffWeight(stroke, length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz)));
   }
   weight *= stroke.amountStartOppositePlate.x * (1.0 - volumeMaskAt(stroke, s.xy).y);
   if(weight < 1e-3){
@@ -234,20 +253,28 @@ float pushValue(const in ivec3 s){
   float shapeReach = stroke.shapeY.w;
   vec3 direction = volumeColumnDirection(s.xy);
   vec3 closest;
-  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float lateral = volumeWayRayDistance(stroke, direction, closest);
+  //float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   if((dot(closest, direction) <= 0.0) || (lateral >= shapeReach)){
     return VOLUME_NO_CHANGE;
   }
   float columnRadius = sqrt((shapeReach * shapeReach) - (lateral * lateral));
+  float a, b;
+  volumeWayAlong(stroke, direction, a, b);
+  int firstLevel = max(1, int(floor(((a - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - 2, int(ceil(((b + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  /*
   float a = dot(stroke.positionRadius.xyz, direction);
   float b = dot(stroke.previousInner.xyz, direction);
   int firstLevel = max(1, int(floor(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
   int lastLevel = min(volume.countLevels - 2, int(ceil(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  */
   if((s.z < firstLevel) || (s.z > lastLevel)){
     return VOLUME_NO_CHANGE;
   }
   vec3 position = direction * volumeLevelRadius(s.z);
-  float capsuleDistance = length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
+  float capsuleDistance = length(position - volumeWayClosest(stroke, position));
+  //float capsuleDistance = length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
   if(capsuleDistance >= shapeReach){
     return VOLUME_NO_CHANGE;
   }
@@ -320,7 +347,8 @@ float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int s
   float radius = stroke.positionRadius.w;
   vec3 direction = volumeColumnDirection(s.xy);
   vec3 closest;
-  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float lateral = volumeWayRayDistance(stroke, direction, closest);
+  //float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   if((lateral >= radius) || (dot(closest, direction) <= 0.0)){
     return 0.0;
   }
@@ -329,10 +357,16 @@ float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int s
     return 0.0;
   }
   float columnRadius = sqrt((radius * radius) - (lateral * lateral));
+  float a, b;
+  volumeWayAlong(stroke, direction, a, b);
+  int firstLevel = max(VOLUME_SMOOTH_MARGIN, int(floor(((a - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - (1 + VOLUME_SMOOTH_MARGIN), int(ceil(((b + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  /*
   float a = dot(stroke.positionRadius.xyz, direction);
   float b = dot(stroke.previousInner.xyz, direction);
   int firstLevel = max(VOLUME_SMOOTH_MARGIN, int(floor(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
   int lastLevel = min(volume.countLevels - (1 + VOLUME_SMOOTH_MARGIN), int(ceil(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  */
   if((s.z < firstLevel) || (s.z > lastLevel)){
     return 0.0;
   }
@@ -341,7 +375,8 @@ float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int s
     return 0.0;
   }
   vec3 position = direction * volumeLevelRadius(s.z);
-  vec3 offset = position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz);
+  vec3 offset = position - volumeWayClosest(stroke, position);
+  //vec3 offset = position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz);
   float weight = 1.0 - (dot(offset, offset) / (radius * radius));
   if(weight <= 0.0){
     return 0.0;

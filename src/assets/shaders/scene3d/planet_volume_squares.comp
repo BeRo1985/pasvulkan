@@ -88,9 +88,55 @@ ivec2 bandOfColumn(const in ivec2 column){
   return ivec2(ground - 1, ground + 2);
 }
 
-// Whether the field of a sample differs from the bare height map
+// The larger of both, rounded off where they are less than the blend apart, without a division (whose precision a GPU
+// need not keep): times the reciprocal of four times the blend (0.2), 1.25 exactly
+float specialSmoothMaximum(const in float a, const in float b){
+  precise float h = VOLUME_BLEND - abs(a - b);
+  precise float result = max(a, b);
+  if(h > 0.0){
+    precise float square = h * h;
+    precise float term = square * 1.25;
+    result = result + term;
+  }
+  return result;
+}
+
+// Whether the field of a sample differs from the bare height map by more than the edit threshold, decided as the CPU
+// mesher decides it (SampleSpecial), bit for bit: a field that differs by its correction alone (no carve, no fill, and
+// neither the composed nor the bare value so near zero that the rule against zero moves it) by the count of its stored
+// units, more than four (the threshold of a millimeter in units of a quarter of one), as the difference in meters may
+// round to either side of the threshold when the correction is exactly that; every other field by the composed value
+// worked out step by step in single precision, nothing contracted
 bool specialSample(const in ivec3 sampleCoordinate){
-  return abs(volumeGetValue(uTextureHeightMap, sampleCoordinate) - plainValue(sampleCoordinate)) > mesh.editThreshold;
+  //return abs(volumeGetValue(uTextureHeightMap, sampleCoordinate) - plainValue(sampleCoordinate)) > mesh.editThreshold;
+  if((sampleCoordinate.z <= 0) || (sampleCoordinate.z >= (volume.countLevels - 1))){
+    return false;
+  }
+  ivec3 fields = volumeGetSample(sampleCoordinate);
+  precise float levelOffset = float(sampleCoordinate.z) * volume.levelHeight;
+  precise float radius = volume.bottomRadius + levelOffset;
+  precise float distance = clamp(radius - volumeComposeHeight(uTextureHeightMap, sampleCoordinate), -VOLUME_GROUND_RANGE, VOLUME_GROUND_RANGE);
+  precise float value = distance;
+  if(fields.x != VOLUME_SAMPLE_NEVER){
+    precise float carve = float(fields.x) * 0.00025;
+    value = specialSmoothMaximum(value, carve);
+  }
+  if(fields.y != VOLUME_SAMPLE_NEVER){
+    precise float fill = float(fields.y) * 0.00025;
+    value = -specialSmoothMaximum(-value, fill);
+  }
+  precise float correction = float(fields.z) * 0.00025;
+  value = value + correction;
+  if((fields.x == VOLUME_SAMPLE_NEVER) && (fields.y == VOLUME_SAMPLE_NEVER) &&
+     (abs(value) >= VOLUME_MINIMUM_VALUE) && (abs(distance) >= VOLUME_MINIMUM_VALUE)){
+    // The correction alone
+    return abs(fields.z) > 4;
+  }else{
+    precise float composed = (abs(value) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : value;
+    precise float plain = (abs(distance) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : distance;
+    precise float difference = composed - plain;
+    return abs(difference) > mesh.editThreshold;
+  }
 }
 
 // The candidate columns of a square: for a physically sampled square every fine column within the reach around each

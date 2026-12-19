@@ -116,7 +116,8 @@ void flattenColumn(const in ivec2 column){
 
   vec3 direction = volumeColumnDirection(column);
   vec3 closest;
-  float distanceToCapsule = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float distanceToCapsule = volumeWayRayDistance(stroke, direction, closest);
+  //float distanceToCapsule = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   float side = distanceToCapsule - rim;
   if((distanceToCapsule >= outer) || (dot(closest, direction) <= 0.0)){
     return;
@@ -156,6 +157,16 @@ void flattenColumn(const in ivec2 column){
     searchDepth = 1e3;
   }else{
     searchDepth = 1.2 + max(abs(start - target), (target - length(closest)) * float(way) * 2.0);
+    // As deep as any piece of the way in reach would look on its own (see ApplyFlatten)
+    int countPieces = volumeWayPieces(stroke);
+    for(int piece = 0; piece < countPieces; piece++){
+      vec3 from, to, pieceClosest;
+      volumeWayPiece(stroke, piece, from, to);
+      float pieceDistance = volumeRaySegmentDistance(direction, from, to, pieceClosest);
+      if((pieceDistance < outer) && (dot(pieceClosest, direction) > 0.0)){
+        searchDepth = max(searchDepth, 1.2 + max(abs(start - target), (target - length(pieceClosest)) * float(way) * 2.0));
+      }
+    }
   }
 
   // The last level under the target
@@ -331,8 +342,10 @@ void flattenColumn(const in ivec2 column){
 void meltColumn(const in ivec2 column){
   float radius = stroke.positionRadius.w;
   vec3 direction = volumeColumnDirection(column);
+  /*
   vec3 closest;
-  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float lateral = volumeWayRayDistance(stroke, direction, closest);
+  //float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   float along = dot(closest, direction);
   if((lateral >= radius) || (along <= 0.0)){
     return;
@@ -344,10 +357,45 @@ void meltColumn(const in ivec2 column){
   }
   float height = volumeHeightMapColumnHeight(uTextureHeightMap, column);
   int firstLevel = max(0, int(floor((min(height, along) - (radius + volume.bottomRadius)) / volume.levelHeight)));
+  */
+  // Each piece of the way by the rule of one capsule: its distance, its first level and its weight; a level takes the
+  // largest weight of the pieces that reach down to it, the first level of the column is the deepest of all
+  float height = volumeHeightMapColumnHeight(uTextureHeightMap, column);
+  vec2 mask = volumeMaskAt(stroke, column);
+  int pieceFirstLevels[VOLUME_STROKE_MAXIMUM_WAY + 2];
+  float pieceWeights[VOLUME_STROKE_MAXIMUM_WAY + 2];
+  int countPieces = volumeWayPieces(stroke);
+  int firstLevel = volume.countLevels;
+  for(int piece = 0; piece < countPieces; piece++){
+    vec3 from, to, closest;
+    volumeWayPiece(stroke, piece, from, to);
+    float lateral = volumeRaySegmentDistance(direction, from, to, closest);
+    float along = dot(closest, direction);
+    pieceFirstLevels[piece] = volume.countLevels;
+    pieceWeights[piece] = 0.0;
+    if((lateral < radius) && (along > 0.0)){
+      float weight = max(volumeFalloffWeight(stroke, lateral), 0.15) * stroke.amountStartOppositePlate.x * (1.0 - mask.y);
+      if(weight > 0.0){
+        pieceWeights[piece] = weight;
+        pieceFirstLevels[piece] = max(0, int(floor((min(height, along) - (radius + volume.bottomRadius)) / volume.levelHeight)));
+        firstLevel = min(firstLevel, pieceFirstLevels[piece]);
+      }
+    }
+  }
+  if(firstLevel >= volume.countLevels){
+    return;
+  }
   ivec2 wrapped = volumeWrapColumn(column);
   for(int level = firstLevel; level < volume.countLevels; level++){
     if(volumeEntry(ivec3(wrapped >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT)) == VOLUME_ENTRY_UNTOUCHED){
       continue;
+    }
+    // The largest weight of the pieces that reach down to this level
+    float weight = 0.0;
+    for(int piece = 0; piece < countPieces; piece++){
+      if((pieceFirstLevels[piece] <= level) && (pieceWeights[piece] > weight)){
+        weight = pieceWeights[piece];
+      }
     }
     ivec3 s = ivec3(wrapped, level);
     ivec3 fields = volumeGetSample(s);
