@@ -209,9 +209,20 @@ ivec3 volumeGetSample(const in ivec3 sampleCoordinate){
   }
 }
 
+#ifdef VOLUME_COLUMN_HEIGHT_HOOK
+// Where a shader defines VOLUME_COLUMN_HEIGHT_HOOK: its own ground height of a column (wrapped), where it returns true
+bool volumeColumnHeightHook(const in ivec2 column, out float height);
+#endif
+
 // The ground height of the height map at a column in meters from the center
 float volumeHeightMapColumnHeight(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec2 column){
   ivec2 c = volumeWrapColumn(column);
+#ifdef VOLUME_COLUMN_HEIGHT_HOOK
+  float hookedHeight;
+  if(volumeColumnHeightHook(c, hookedHeight)){
+    return hookedHeight;
+  }
+#endif
   ivec2 texel = (c * volume.heightMapResolution) / volume.columnResolution;
   return mix(volume.bottomRadius, volume.topRadius, texelFetch(heightMap, texel, 0).x);
 }

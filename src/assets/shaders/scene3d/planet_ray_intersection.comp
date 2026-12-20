@@ -12,6 +12,230 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uImageHeightMap;
 
+#ifdef VOLUME_RAY
+
+// The ray test against the composed ground of the planet, the height map where no page of the volume is near and the
+// volume near its pages, the twin of TpvScene3DPlanetVolumeQueries.RayCast on the CPU: the same field (the composed
+// values of the corners of the fine cell trilinear, located as meshLocateFine locates it), the same march (the step
+// the value over its bound, within the limits of the place, both ends and at the least step the middle as well), the
+// first earth sought from the front of its step and halved. Planet-local, one ray per dispatch; the result is read
+// back by the CPU a frame later, without waiting.
+
+#define USE_BUFFER_REFERENCE
+
+/* clang-format on */
+
+#include "bufferreference_definitions.glsl"
+#include "octahedralmap.glsl"
+#include "octahedral.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer VolumeRayResult {
+  vec4 positionDistance; // xyz = the point on the ray, w = the distance along it, negative for no hit
+  vec4 normalSource;     // xyz = the normal out of the earth, w = the surface (0 height map, 1 volume)
+};
+
+layout(push_constant) uniform PushConstants {
+  vec4 rayOriginMaximumDistance; // xyz = planet-local ray origin, w = the maximum distance
+  vec4 rayDirection;             // xyz = ray direction
+  vec4 radii;                    // x = bottom radius, y = top radius
+  uvec2 info;                    // the volume info of the page mirror the frame draws, zero without volume
+  uvec2 meshInfo;                // the mesh info of the frame
+  uvec2 result;                  // the result of this in-flight frame
+  uvec2 unused;
+} pushConstants;
+
+#define VOLUME_HEIGHT_MAP_TYPE sampler2D
+#include "planet_volume.glsl"
+#include "planet_volume_mesh.glsl"
+#define VOLUME_FINE_HEIGHT_MAP uImageHeightMap
+#include "planet_volume_fine.glsl"
+
+// The bounds of the march, as RayVolumeLipschitz and the others of the CPU
+#define RAY_VOLUME_LIPSCHITZ 2.0
+#define RAY_VOLUME_MINIMUM_STEP_LEVELS (1.0 / 64.0) // the least step near the volume, in levels (as on the CPU)
+#define RAY_VOLUME_MAXIMUM_STEP 0.25
+#define RAY_HEIGHT_MAP_LIPSCHITZ 4.0
+#define RAY_HEIGHT_MAP_MINIMUM_STEP 0.02
+#define RAY_HEIGHT_MAP_MAXIMUM_STEP 2.0
+#define RAY_MAXIMUM_STEPS 65536
+
+bool rayHasVolume;
+
+// Whether a page of the volume (other than untouched) lies at or next to the page of a point (NearVolume)
+bool rayNearVolume(const in vec3 position){
+  if(!rayHasVolume){
+    return false;
+  }
+  vec2 map = octPlanetUnsignedEncode(normalize(position)) * float(volume.columnResolution);
+  ivec2 column = volumeWrapColumn(ivec2(roundEven(map)));
+  int level = clamp(int(roundEven((length(position) - volume.bottomRadius) / volume.levelHeight)), 0, volume.countLevels - 1);
+  for(int offsetY = -1; offsetY <= 1; offsetY++){
+    for(int offsetX = -1; offsetX <= 1; offsetX++){
+      ivec2 wrapped = volumeWrapColumn(column + (ivec2(offsetX, offsetY) * VOLUME_PAGE_SIZE));
+      for(int offsetZ = -1; offsetZ <= 1; offsetZ++){
+        int pageZ = (level >> VOLUME_PAGE_SHIFT) + offsetZ;
+        if((pageZ >= 0) && (pageZ < volume.pageLayers) &&
+           (volumeEntry(ivec3(wrapped >> ivec2(VOLUME_PAGE_SHIFT), pageZ)) != VOLUME_ENTRY_UNTOUCHED)){
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// The field of the ground at a point, greater than zero in air (FieldAt): from the volume near its pages, else from the
+// height map; false where there is no value
+bool rayFieldAt(const in vec3 position, out float value){
+  if(rayNearVolume(position)){
+    ivec2 columns[MESH_SQUARE_CORNERS];
+    vec2 uv;
+    int level;
+    float w;
+    vec3 directions[MESH_SQUARE_CORNERS];
+    if(!meshLocateFine(position, columns, uv, level, w, directions)){
+      value = 0.0;
+      return false;
+    }
+    float values[CELL_CORNERS];
+    for(int corner = 0; corner < CELL_CORNERS; corner++){
+      values[corner] = volumeGetValue(uImageHeightMap, ivec3(columns[corner & 3], level + (corner >> 2)));
+    }
+    value = cellTrilinear(values, vec3(uv, w));
+    return true;
+  }else{
+    float distanceToCenter = length(position);
+    value = distanceToCenter - mix(pushConstants.radii.x, pushConstants.radii.y,
+                                   textureCatmullRomPlanetOctahedralMap(uImageHeightMap, position / distanceToCenter).x);
+    return true;
+  }
+}
+
+// The first earth on a stretch of the ray from the front, then halved (FirstCrossingOnRay)
+bool rayFirstCrossing(const in vec3 origin, const in vec3 direction, const in float fromTime, const in float toTime, out float hitTime){
+  float step = rayHasVolume ? (volume.levelHeight * 0.25) : 0.01;
+  int samples = clamp(int(ceil((toTime - fromTime) / step)), 1, 256);
+  float lower = fromTime, upper = toTime, value;
+  bool found = false;
+  for(int index = 1; index <= samples; index++){
+    float time = fromTime + (((toTime - fromTime) * float(index)) / float(samples));
+    if(rayFieldAt(origin + (direction * time), value) && (value <= 0.0)){
+      upper = time;
+      found = true;
+      break;
+    }
+    lower = time;
+  }
+  if(found){
+    for(int iteration = 0; (iteration < 32) && ((upper - lower) > 1e-6); iteration++){
+      float middle = (lower + upper) * 0.5;
+      if(rayFieldAt(origin + (direction * middle), value) && (value <= 0.0)){
+        upper = middle;
+      }else{
+        lower = middle;
+      }
+    }
+  }
+  hitTime = (lower + upper) * 0.5;
+  return found;
+}
+
+void main(){
+
+  VolumeRayResult result = VolumeRayResult(pushConstants.result);
+  result.positionDistance = vec4(0.0, 0.0, 0.0, -1.0);
+  result.normalSource = vec4(0.0);
+
+  rayHasVolume = any(notEqual(pushConstants.info, uvec2(0u))) && any(notEqual(pushConstants.meshInfo, uvec2(0u)));
+  if(rayHasVolume){
+    volume = VolumeInfo(pushConstants.info);
+    mesh = MeshInfo(pushConstants.meshInfo);
+  }
+
+  vec3 origin = pushConstants.rayOriginMaximumDistance.xyz;
+  vec3 direction = normalize(pushConstants.rayDirection.xyz);
+  float maximumDistance = pushConstants.rayOriginMaximumDistance.w;
+
+  // Bounded by the top radius
+  float b = dot(origin, direction);
+  float discriminant = (b * b) - (dot(origin, origin) - (pushConstants.radii.y * pushConstants.radii.y));
+  if(discriminant < 0.0){
+    return;
+  }
+  float root = sqrt(discriminant);
+  float startTime = max(-b - root, 0.0);
+  float endTime = min(-b + root, maximumDistance);
+  if(startTime >= endTime){
+    return;
+  }
+
+  float time = startTime, value, nextValue, middleValue, hitTime = 0.0;
+  bool valid = rayFieldAt(origin + (direction * time), value);
+  bool inside = valid && (value <= 0.0);
+  bool found = false;
+  for(int stepIndex = 0; (stepIndex < RAY_MAXIMUM_STEPS) && (time < endTime); stepIndex++){
+    vec3 point = origin + (direction * time);
+    float lipschitz, minimumStep, maximumStep;
+    if(rayNearVolume(point)){
+      lipschitz = RAY_VOLUME_LIPSCHITZ;
+      minimumStep = volume.levelHeight * RAY_VOLUME_MINIMUM_STEP_LEVELS;
+      maximumStep = RAY_VOLUME_MAXIMUM_STEP;
+    }else{
+      lipschitz = RAY_HEIGHT_MAP_LIPSCHITZ;
+      minimumStep = RAY_HEIGHT_MAP_MINIMUM_STEP;
+      maximumStep = RAY_HEIGHT_MAP_MAXIMUM_STEP;
+    }
+    float step = valid ? clamp(abs(value) / lipschitz, minimumStep, maximumStep) : minimumStep;
+    float nextTime = min(time + step, endTime);
+    bool nextValid = rayFieldAt(origin + (direction * nextTime), nextValue);
+    if(inside){
+      if(nextValid && (nextValue > 0.0)){
+        inside = false;
+      }
+    }else if(nextValid && (nextValue <= 0.0)){
+      if(rayFirstCrossing(origin, direction, time, nextTime, hitTime)){
+        found = true;
+        break;
+      }
+    }else if(nextValid && valid && (step <= (minimumStep * 1.000001))){
+      // Both ends in the air at the least step: the middle as well, sought from the front up to the middle known in
+      // the earth (the whole stretch would end in the air)
+      if(rayFieldAt(origin + (direction * ((time + nextTime) * 0.5)), middleValue) && (middleValue <= 0.0)){
+        if(rayFirstCrossing(origin, direction, time, (time + nextTime) * 0.5, hitTime)){
+          found = true;
+          break;
+        }
+      }
+    }
+    time = nextTime;
+    value = nextValue;
+    valid = nextValid;
+  }
+  if(!found){
+    return;
+  }
+
+  // The normal by central differences of the field, out of the earth
+  vec3 position = origin + (direction * hitTime);
+  bool near = rayNearVolume(position);
+  float h = near ? (volume.levelHeight * 0.5) : 0.05;
+  vec3 gradient = vec3(0.0);
+  float plus, minus;
+  bool gradientValid = true;
+  for(int axis = 0; axis < 3; axis++){
+    vec3 offset = vec3(0.0);
+    offset[axis] = h;
+    gradientValid = gradientValid && rayFieldAt(position + offset, plus) && rayFieldAt(position - offset, minus);
+    gradient[axis] = plus - minus;
+  }
+  vec3 normal = (gradientValid && (length(gradient) > 1e-9)) ? normalize(gradient) : -direction;
+  result.positionDistance = vec4(position, hitTime);
+  result.normalSource = vec4(normal, near ? 1.0 : 0.0);
+
+}
+
+#else
+
 layout(set = 0, binding = 1) buffer Result {
   vec4 hitNormalTime; // xyz = hit normal, w = hit time
 } result;
@@ -21,7 +245,7 @@ layout(set = 0, binding = 1) buffer Result {
 layout(push_constant) uniform PushConstants {
   vec4 rayOriginPlanetBottomRadius; // xyz = ray origin, w = planet bottom radius
   vec4 rayDirectionPlanetTopRadius; // xyz = ray direction, w = planet top radius
-  vec4 planetCenter;                // xyz = planet center, w = unused 
+  vec4 planetCenter;                // xyz = planet center, w = unused
 } pushConstants;
 
 #include "octahedralmap.glsl"
@@ -179,3 +403,5 @@ void main(){
   result.hitNormalTime = hitNormalTime;
 
 }
+
+#endif

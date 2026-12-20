@@ -859,6 +859,7 @@ compileshaderarguments=(
   "-V planet_volume_cells.comp -DCELL_PASS=12 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_meshlets_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=13 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_blocks_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=14 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_gradient_normals_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=15 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_physics_comp.spv"
 
   "-V planet_precipitationmap_initialization.comp -o ${tempPath}/planet_precipitationmap_initialization_comp.spv"
 
@@ -935,6 +936,7 @@ compileshaderarguments=(
   "-V planet_tiled_mesh_boundingvolumes_generation.comp -o ${tempPath}/planet_tiled_mesh_boundingvolumes_generation_comp.spv"
 
   "-V planet_ray_intersection.comp -o ${tempPath}/planet_ray_intersection_comp.spv"
+  "-V planet_ray_intersection.comp --target-env vulkan1.2 -DVOLUME_RAY -o ${tempPath}/planet_ray_intersection_volume_comp.spv"
 
   "-V planet_cull.comp -o ${tempPath}/planet_cull_simple_comp.spv"
   "-V planet_cull.comp -DPASS0 -o ${tempPath}/planet_cull_pass0_comp.spv"

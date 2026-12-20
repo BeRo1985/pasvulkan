@@ -47,6 +47,9 @@
 // 14 (gradient normals): per vertex its normal as the gradient of the fine field at its position (CellGradientNormals),
 //   dispatched right after the finish pass (8) and before the polygons (9), only where the mesh info asks for it; a
 //   pass of its own, as RADV/ACO miscompiles the finish pass with it.
+// 15 (physics): per triangle its positions into the output of the physics mesh (MeshPhysicsOutput), in place of the
+//   passes 10 to 13, for the physics mesh of the volume with a mesh info of its own (the vertices of the surface on
+//   the physics mesh of the surface).
 //
 // A corner of a triangle is a reference: the index of a vertex of a cell, the slot of a ring vertex in the hash table,
 // the index of a center vertex (of a polygon of more than four corners) or the index of a vertex of the surface of the
@@ -61,10 +64,15 @@
 
 #define USE_BUFFER_REFERENCE
 
+// The ground heights of the columns of the physics pass from the vertices of the physics (see
+// planet_volume_physics_height.glsl)
+#define VOLUME_COLUMN_HEIGHT_HOOK
+
 #include "bufferreference_definitions.glsl"
 #include "octahedral.glsl"
 #include "planet_volume.glsl"
 #include "planet_volume_mesh.glsl"
+#include "planet_surface_grid.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -119,7 +127,7 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 // its index among the ring vertices and CELL_RING_LISTED as its list index); the list of the slots of the cells with
 // the values of the field at the corners of each (two vectors); per listed cell and edge its crossing (the gradient
 // there in cell coordinates and the fraction along the edge); the vertices (two vectors each: after pass 7 the point
-// in cell coordinates with the component, the flag to project and the slot as bits; after pass 8 the position with
+// in cell coordinates with the component, the projection weight and the slot as bits; after pass 8 the position with
 // the component as bits, and the normal).
 // Behind these the counts of the ring vertices, of the owned edges, of the cells around them, of the center vertices,
 // of the triangles, of the polygons of four corners split into four (CountQuartered) and of the triangles folded
@@ -188,6 +196,24 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Mes
   uint keys[];
 };
 
+// The output of the physics pass (15): the count of the triangles it wrote (also those beyond the capacity, which it
+// left out), the count of the blocks whose table overflowed and the keys of the first of them; then per triangle four
+// vectors: the key of its block with the indices of the surface of its corners plus one (zero for a vertex of the
+// volume), and the positions of its three corners
+#define MESH_PHYSICS_OVERFLOW_KEYS 64u
+
+// The difference of the cosines of the kinks of the two splits of a quad within which they count as the same, see the
+// polygon pass (9)
+#define CELL_KINK_TOLERANCE 1e-5
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer MeshPhysicsOutput {
+  uint countTriangles;
+  uint countOverflows;
+  uint unused0;
+  uint unused1;
+  uint overflowKeys[MESH_PHYSICS_OVERFLOW_KEYS];
+  uvec4 triangles[];
+};
+
 layout(push_constant) uniform PushConstants {
   uvec2 info;
   uvec2 meshInfo;
@@ -199,7 +225,7 @@ layout(push_constant) uniform PushConstants {
   uint unused0;
 } pushConstants;
 
-// Pass 6 keeps the point of least error in cell coordinates and the flag to project of each vertex in place of the
+// Pass 6 keeps the point of least error in cell coordinates and the projection weight of each vertex in place of the
 // crossings of the edges (which nothing needs any more then), for the self test
 #define CELL_FLAG_KEEP_SOLUTIONS 1u
 
@@ -273,11 +299,86 @@ uint meshSurfaceIndex(const in ivec2 coordinates){
   return (uint(c.y) * uint(mesh.surfaceResolution)) + uint(c.x);
 }
 
+// The vertices of the physics mesh of the surface and the ground heights of the columns for the physics pass
+// (meshPhysicsVertex, volumeColumnHeightHook)
+#include "planet_volume_physics_height.glsl"
+
+// The square of the physics along one axis that a coordinate of the surface of the columns lies in, and where within it
+// (0 to 1), as TpvScene3DPlanetVolumePhysicsTileBuilder.PhysicsAxis has it: both grids put their last column (row) half
+// of one of their columns before the fold, the square of the physics beyond its last column is the band over the fold
+// to the mirrored last column, three halves of a column of the physics on each side
+void meshPhysicsAxis(const in int surface, const in bool last, out int square, out float fraction){
+  int sub = max(1, mesh.surfaceResolution / mesh.physicsResolution);
+  int resolution = mesh.physicsResolution;
+  float position = last ? ((float(surface) - 0.5) / float(sub)) : (float(surface) / float(sub));
+  float lastVertex = float(resolution) - 1.5;
+  if(position > lastVertex){
+    square = resolution - 1;
+    fraction = min((position - lastVertex) / 3.0, 1.0);
+  }else if(position >= float(resolution - 2)){
+    square = resolution - 2;
+    fraction = min((position - float(resolution - 2)) * 2.0, 1.0);
+  }else{
+    square = clamp(int(position), 0, resolution - 2);
+    fraction = position - float(square);
+  }
+}
+
+// The position and the normal of a vertex of the surface at its canonical grid coordinates on the physics mesh of the
+// surface, as TpvScene3DPlanetVolumePhysicsTileBuilder.SurfaceVertex places it: linear within the triangle of the
+// square of the physics it lies in (so that a vertex on a side of a square of the physics mesh lies on that side, and
+// one within it on the triangles the physics mesh of the surface has there), the normal pointing outwards
+void meshPhysicsSurfaceVertex(const in ivec2 c, out vec3 position, out vec3 normal){
+  int resolution = mesh.physicsResolution;
+  int squareX, squareY;
+  float t, s;
+  meshPhysicsAxis(c.x, c.x == (mesh.surfaceResolution - 1), squareX, t);
+  meshPhysicsAxis(c.y, c.y == (mesh.surfaceResolution - 1), squareY, s);
+  // A square of the band over the fold at its second place: the same four corners as at its place drawn, the other way
+  // round, so that the point lies within the triangles drawn
+  if(!planetSurfaceGridSquareDrawn(uvec2(ivec2(squareX, squareY)), 1u, uint(resolution))){
+    if((squareX == (resolution - 1)) && (squareY < (resolution - 1))){
+      squareY = (resolution - 2) - squareY;
+      t = 1.0 - t;
+      s = 1.0 - s;
+    }else if((squareY == (resolution - 1)) && (squareX < (resolution - 1))){
+      squareX = (resolution - 2) - squareX;
+      t = 1.0 - t;
+      s = 1.0 - s;
+    }
+  }
+  uvec2 square = uvec2(ivec2(squareX, squareY));
+  vec3 p00 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square, 1u, uint(resolution))));
+  vec3 p10 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square + uvec2(1u, 0u), 1u, uint(resolution))));
+  vec3 p01 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square + uvec2(0u, 1u), 1u, uint(resolution))));
+  vec3 p11 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square + uvec2(1u, 1u), 1u, uint(resolution))));
+  if(planetSurfaceGridSquareDiagonal(square, 1u, uint(resolution))){
+    // Triangles (00, 10, 11) and (00, 11, 01)
+    if(t >= s){
+      position = p00 + ((p10 - p00) * t) + ((p11 - p10) * s);
+    }else{
+      position = p00 + ((p01 - p00) * s) + ((p11 - p01) * t);
+    }
+  }else{
+    // Triangles (00, 10, 01) and (10, 11, 01)
+    if((t + s) <= 1.0){
+      position = p00 + ((p10 - p00) * t) + ((p01 - p00) * s);
+    }else{
+      position = p11 + ((p01 - p11) * (1.0 - t)) + ((p10 - p11) * (1.0 - s));
+    }
+  }
+  normal = normalize(position);
+}
+
 // The position and the normal of a vertex of the surface by its index (CornerPosition without anybody to ask): on the
 // ground of its column, pointing outwards, with the direction of the grid of the surface (ColumnDirectionAt, the last
 // row and column moved by half a column)
 void meshSurfaceVertex(const in uint index, out vec3 position, out vec3 normal){
   ivec2 c = ivec2(int(index % uint(mesh.surfaceResolution)), int(index / uint(mesh.surfaceResolution)));
+  if((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u){
+    meshPhysicsSurfaceVertex(c, position, normal);
+    return;
+  }
   int last = mesh.surfaceResolution - 1;
   vec2 uv = vec2(c);
   if(c.x == last){
@@ -618,6 +719,19 @@ void polygonCorner(const in MeshCellBlock cellBlock, const in uint reference, ou
     position = cellBlock.vertices[index * 2u].xyz;
     normal = cellBlock.vertices[(index * 2u) + 1u].xyz;
   }
+}
+
+// Whether two corners of a polygon are one: the same reference, or two vertices at the same place (the mirrored
+// vertices of the cells of the middle of a fold), within CELL_SAME_CORNER (as SameCorner of AddPolygon on the CPU)
+#define CELL_SAME_CORNER 1e-5
+bool polygonSameCorner(const in MeshCellBlock cellBlock, const in uint a, const in uint b){
+  if(a == b){
+    return true;
+  }
+  vec3 positionA, normalA, positionB, normalB;
+  polygonCorner(cellBlock, a, positionA, normalA);
+  polygonCorner(cellBlock, b, positionB, normalB);
+  return length(positionA - positionB) <= CELL_SAME_CORNER;
 }
 
 // The position and the normal of a vertex by its reference, after pass 8: a vertex of a cell, a ring vertex, a center
@@ -1202,7 +1316,7 @@ void main(){
           }
         }
         for(int vertexIndex = 0; vertexIndex < vertices.count; vertexIndex++){
-          uint bits = uint(vertices.components[vertexIndex]) | (vertices.project[vertexIndex] ? 0x100u : 0u) | (slot << 16u);
+          uint bits = uint(vertices.components[vertexIndex]) | (vertices.projectWeights[vertexIndex] << CELL_PROJECT_WEIGHT_SHIFT) | (slot << 16u);
           cellBlock.vertices[(first + uint(vertexIndex)) * 2u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
           cellBlock.vertices[((first + uint(vertexIndex)) * 2u) + 1u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
         }
@@ -1225,13 +1339,14 @@ void main(){
       MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
       vec3 position;
       vec3 normal;
-      meshFinishCellVertex(cell, stored.xyz, (bits & 0x100u) != 0u, forNormal, position, normal);      if(forNormal){
+      uint projectWeightSteps = (bits >> CELL_PROJECT_WEIGHT_SHIFT) & CELL_PROJECT_WEIGHT_MASK;
+      meshFinishCellVertex(cell, stored.xyz, projectWeightSteps, forNormal, position, normal);      if(forNormal){
         cellBlock.vertices[vectorIndex] = vec4(normal, 0.0);
       }else{
         if((pushConstants.flags & CELL_FLAG_KEEP_SOLUTIONS) != 0u){
-          cellBlock.edges[vertexIndex] = vec4(stored.xyz, ((bits & 0x100u) != 0u) ? 1.0 : 0.0);
+          cellBlock.edges[vertexIndex] = vec4(stored.xyz, float(projectWeightSteps) * (1.0 / CELL_PROJECT_WEIGHT_STEPS));
         }
-        cellBlock.vertices[vectorIndex] = vec4(position, uintBitsToFloat(bits & 0xffu));
+        cellBlock.vertices[vectorIndex] = vec4(position, uintBitsToFloat(bits & 0xfu));
       }
     }
 
@@ -1250,6 +1365,11 @@ void main(){
       uint first = (owned.y >> 10u) & 8191u;
       bool complete = true;
       int count = 0;
+      // A vertex left out as the same corner at the same place is kept by a bridge without area between the corners
+      // before and after it, so that the edges of the mesh stay paired (as AddPolygon on the CPU)
+      int countBridges = 0;
+      int bridgeBefore[4];
+      uint bridgeDropped[4];
       for(int index = 0; index < countCells; index++){
         uint ordered = cellBlock.incidentOrdered[first + uint(index)];
         uint entry = cellBlock.incident[first + (ordered & CELL_ORDERED_INDEX_MASK)];
@@ -1271,16 +1391,52 @@ void main(){
           }
           complete = complete && (vertex != uint(CELL_NO_VERTEX));
         }
-        if((count == 0) || (cellBlock.incidentOrdered[first + uint(count - 1)] != reference)){
+        // (one after the other the same corner, also two vertices at the same place, see polygonSameCorner)
+        if((count == 0) || !(complete && polygonSameCorner(cellBlock, cellBlock.incidentOrdered[first + uint(count - 1)], reference))){
           cellBlock.incidentOrdered[first + uint(count)] = reference;
           count++;
+        }else if(complete && (cellBlock.incidentOrdered[first + uint(count - 1)] != reference) && (countBridges < 4)){
+          bridgeBefore[countBridges] = count - 1;
+          bridgeDropped[countBridges] = reference;
+          countBridges++;
         }
       }
-      while((count > 1) && (cellBlock.incidentOrdered[first + uint(count - 1)] == cellBlock.incidentOrdered[first])){
+      while(complete && (count > 1) && polygonSameCorner(cellBlock, cellBlock.incidentOrdered[first + uint(count - 1)], cellBlock.incidentOrdered[first])){
+        if((cellBlock.incidentOrdered[first + uint(count - 1)] != cellBlock.incidentOrdered[first]) && (count > 2) && (countBridges < 4)){
+          bridgeBefore[countBridges] = count - 2;
+          bridgeDropped[countBridges] = cellBlock.incidentOrdered[first + uint(count - 1)];
+          countBridges++;
+        }
         count--;
+      }
+      if(complete && (count == 2) && (countBridges > 0)){
+        // Fewer than three places left (a polygon across the middle of a fold, between two pairs of mirrored vertices):
+        // the corners as they were, without area, as a fan (as AddPolygon on the CPU)
+        uint subBlock = subBlockOf(block, ivec3(int(ownerSquareKey % uint(mesh.resolution)), int(ownerSquareKey / uint(mesh.resolution)), ownerZ));
+        uint sequence[6];
+        int countSequence = 0;
+        for(int index = 0; index < 2; index++){
+          sequence[countSequence++] = cellBlock.incidentOrdered[first + uint(index)];
+          for(int bridge = 0; bridge < countBridges; bridge++){
+            if(bridgeBefore[bridge] == index){
+              sequence[countSequence++] = bridgeDropped[bridge];
+            }
+          }
+        }
+        for(int index = 1; index < (countSequence - 1); index++){
+          addTriangle(cellBlock, sequence[0], sequence[index], sequence[index + 1], subBlock, false);
+        }
       }
       if(complete && (count >= 3)){
         uint subBlock = subBlockOf(block, ivec3(int(ownerSquareKey % uint(mesh.resolution)), int(ownerSquareKey / uint(mesh.resolution)), ownerZ));
+
+        // The bridges without area, before the polygon itself
+        for(int bridge = 0; bridge < countBridges; bridge++){
+          if(bridgeBefore[bridge] < count){
+            addTriangle(cellBlock, cellBlock.incidentOrdered[first + uint(bridgeBefore[bridge])], bridgeDropped[bridge],
+                        cellBlock.incidentOrdered[first + uint((bridgeBefore[bridge] + 1) % count)], subBlock, false);
+          }
+        }
 
         // The corners: the first four by themselves, all of them summed up for the middle
         vec3 positions[4];
@@ -1316,7 +1472,9 @@ void main(){
           if((foldsFirst == 0) || (foldsSecond == 0)){
             float kinkFirst = cellKink(positions[0], positions[1], positions[2], positions[0], positions[2], positions[3]);
             float kinkSecond = cellKink(positions[0], positions[1], positions[3], positions[1], positions[2], positions[3]);
-            if((foldsFirst < foldsSecond) || ((foldsFirst == foldsSecond) && (kinkFirst >= kinkSecond))){
+            // Kinks within CELL_KINK_TOLERANCE of each other count as the same (a flat quad), the first diagonal then, as
+            // on the CPU (TpvScene3DPlanetVolumeMesher.KinkTolerance)
+            if((foldsFirst < foldsSecond) || ((foldsFirst == foldsSecond) && (kinkFirst >= (kinkSecond - CELL_KINK_TOLERANCE)))){
               addTriangle(cellBlock, references[0], references[1], references[2], subBlock, folded012);
               addTriangle(cellBlock, references[0], references[2], references[3], subBlock, folded023);
             }else{
@@ -1482,6 +1640,41 @@ void main(){
       vec3 normal = meshCellGradientNormal(cellBlock.vertices[item * 2u].xyz);
       if(dot(normal, normal) > 0.0){
         cellBlock.vertices[(item * 2u) + 1u] = vec4(normal, 0.0);
+      }
+    }
+
+#elif CELL_PASS == 15
+
+    // The triangles of the block for the physics, run after the polygons (9) instead of the passes of the meshlets,
+    // with a mesh info of its own that asks for the vertices of the surface on the physics mesh: each triangle with the
+    // key of its block, the indices of the surface of its corners plus one (zero for a vertex of the volume) and the
+    // positions of its corners, in the output in no particular order; a block whose table overflowed counted and listed
+    // instead
+    // (a block beyond the test limit of its triangles, where one is set, counts as overflowed as well)
+    MeshPhysicsOutput physicsOutput = MeshPhysicsOutput(mesh.physicsOutput);
+    if((cellBlock.overflow != 0u) ||
+       ((mesh.physicsBlockTriangleLimit != 0u) && (min(cellBlock.countTriangles, CELL_BLOCK_TRIANGLES) > mesh.physicsBlockTriangleLimit))){
+      if(item == 0u){
+        uint overflowIndex = atomicAdd(physicsOutput.countOverflows, 1u);
+        if(overflowIndex < MESH_PHYSICS_OVERFLOW_KEYS){
+          physicsOutput.overflowKeys[overflowIndex] = blockKey;
+        }
+      }
+    }else if(item < min(cellBlock.countTriangles, CELL_BLOCK_TRIANGLES)){
+      uvec4 triangle = cellBlock.triangles[item];
+      uint index = atomicAdd(physicsOutput.countTriangles, 1u);
+      if(index < mesh.physicsCapacity){
+        uvec4 header = uvec4(blockKey, 0u, 0u, 0u);
+        for(uint corner = 0u; corner < 3u; corner++){
+          vec3 position;
+          vec3 normal;
+          meshletVertexOf(cellBlock, triangle[corner], position, normal);
+          if((triangle[corner] >> 30u) == CELL_REFERENCE_SURFACE){
+            header[corner + 1u] = (triangle[corner] & CELL_REFERENCE_INDEX_MASK) + 1u;
+          }
+          physicsOutput.triangles[(index * 4u) + 1u + corner] = uvec4(floatBitsToUint(position), 0u);
+        }
+        physicsOutput.triangles[index * 4u] = header;
       }
     }
 

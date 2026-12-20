@@ -173,6 +173,10 @@ type // The cut of the surface by the volume as the shaders read it from the cut
              SquareSides=4;
              MaximumSquareParts=2;
 
+       // The difference of the cosines of the kinks of the two splits of a quad within which they count as the same (the
+       // first diagonal then), the twin of CELL_KINK_TOLERANCE of planet_volume_cells.comp
+       const KinkTolerance=Double(1e-5);
+
        // The difference to the bare height map in meters from which a column counts as worked on
        const EditThreshold=Double(1e-3);
              // The same in stored units of a correction (TpvScene3DPlanetVolumeData.SampleScale): a sample whose field
@@ -190,6 +194,13 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        // tunnel of 0.5 m) spreads as wide as next to an edge, and its sheet is taken as curved, so that it lies on the
        // surface of the fine field as the physics does, at the price of rounder edges there.
        const DefaultSmoothSheetCosine=Double(0.76604444311897803520);
+
+       // The half width of the band around that cosine over which a vertex is blended from its point to its projection
+       // onto the fine surface (smoothstep of the spread over the band), so that a spread on the edge of the cosine,
+       // which single and double precision may put on either side, moves the vertex only a little; and the steps of
+       // that weight (as the work buffer of the GPU keeps it, in twelve bits)
+       const SmoothSheetBand=Double(0.01);
+             ProjectionWeightSteps=4095;
 
        // The kinds of vertices, in the two top bits of a vertex key
        const VertexKindCell=0;
@@ -272,9 +283,11 @@ type // The cut of the surface by the volume as the shaders read it from the cut
              Position:TpvVector3D;
              Normal:TpvVector3D;
              // Of the vertex of a cell: its point of least error in cell coordinates and whether it was moved onto
-             // the surface of the fine field (for comparisons, as the GPU self test does them)
+             // the surface of the fine field (for comparisons, as the GPU self test does them), and whether all the
+             // way onto it (with the full weight of the projection)
              Solution:TpvVector3D;
              Projected:Boolean;
+             FullyProjected:Boolean;
             end;
             PVertex=^TVertex;
             TVertices=array of TVertex;
@@ -553,6 +566,8 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        procedure GetMergedPair(const aIndex:TpvInt32;out aFirstX,aFirstY,aSecondX,aSecondY:TpvInt32);
        function FineFieldAt(const aPosition:TpvVector3D):TpvDouble;
        function FineFieldGradientAt(const aPosition:TpvVector3D):TpvVector3D;
+       function LocateFineCell(const aPosition:TpvVector3D;out aCorners:TSquareCorners;out aU,aV:TpvDouble;
+                               out aLevel:TpvInt32;out aW:TpvDouble):Boolean;
        function SquaresAroundCorner(const aKey:TpvUInt32;out aSquares:TSquareKeys):TpvInt32;
        function SquareBand(const aX,aY:TpvInt32;out aLow,aHigh:TpvInt32):Boolean;
        function BandColumns(const aSquare:TSquare;out aColumnsX,aColumnsY:TColumnCoordinates):TpvInt32;
@@ -1264,6 +1279,22 @@ begin
  result:=ProjectionGradientAt(aPosition);
 end;
 
+// The fine cell a point lies in, as the physical sampling locates it (for the queries of the volume outside of the
+// meshing): the keys of the fine columns at its four corners (y times the fine resolution plus x, in the order of the
+// corners of a square: the second along aU, the third along aV), its coordinates within it, and the fine level under it
+// with the share towards the next; false where it lies in none
+function TpvScene3DPlanetVolumeMesher.LocateFineCell(const aPosition:TpvVector3D;out aCorners:TSquareCorners;
+                                                     out aU,aV:TpvDouble;out aLevel:TpvInt32;out aW:TpvDouble):Boolean;
+var Square:TSquare;
+begin
+ result:=LocateFine(aPosition,Square,aU,aV,aLevel,aW);
+ if result then begin
+  aCorners:=Square.Corners;
+ end else begin
+  FillChar(aCorners,SizeOf(TSquareCorners),#0);
+ end;
+end;
+
 // The gradient of the fine field at a point for the projection onto the fine surface: for the field of the parts the
 // exact one in the fine cell the point lies in (FieldPartsGradientInCell), whose central differences would lose the
 // slope where large parts cancel each other, taken a hundredth of a level away from the point along a fixed slanted
@@ -1513,7 +1544,11 @@ var Directions:TSquareDirections;
     Known:Boolean;
 begin
  Directions:=SquareDirections(aSquare);
- Margin:=1.0/fStep;
+ // Less than a fine column outside: a column exactly a fine column outside lies on the lattice right at a margin of a
+ // whole column, where the rounding of the GPU and of the CPU decide each its own way; the margin a 64th of a column
+ // short of it, off the lattice, as on the GPU (squareCandidateColumn)
+ //Margin:=1.0/fStep;
+ Margin:=(63.0/64.0)/fStep;
  Reach:=(fStep*2)+1;
  for CornerIndex:=0 to SquareCorners-1 do begin
   fData.NearestColumn(Directions[CornerIndex],CenterX,CenterY);
@@ -3045,6 +3080,7 @@ begin
  Vertex^.Normal:=aNormal;
  Vertex^.Solution:=TpvVector3D.Create(0.0,0.0,0.0);
  Vertex^.Projected:=false;
+ Vertex^.FullyProjected:=false;
  fBlockTable.Add(aKey,result);
 end;
 
@@ -3296,6 +3332,8 @@ var Groups:TCellEdgeGroups;
     Values,Right:TVector3Values;
     Key:TpvUInt64;
     Projected:Boolean;
+    ProjectionWeight,Blend:TpvDouble;
+    PointPosition,ProjectionPosition,PointNormal,ProjectionNormal:TpvVector3D;
 
  // A component of a vector by index
  function Component3(const aVector:TpvVector3D;const aIndex:TpvInt32):TpvDouble;
@@ -3481,12 +3519,30 @@ begin
   // The vertex, keyed by its cell and the lowest edge of its group, moved onto the surface of the fine field: on a
   // coarser grid always, in a merged square (two squares wide, with its corner in the middle) always, and else where
   // the gradients at its crossings lie close together (a smoothly curved sheet, whose vertex the error function puts
-  // inside its bend; next to an edge or a corner they spread, and the vertex stays sharp)
+  // inside its bend; next to an edge or a corner they spread, and the vertex stays sharp). Around the cosine of a
+  // smoothly curved sheet blended in over SmoothSheetBand (smoothstep of the spread), the vertex as far from its point
+  // towards its projection, in the steps of the weight the GPU keeps (ProjectionWeightSteps)
   Key:=(TpvUInt64(VertexKindCell) shl 62) or (aCell^.Key shl 4) or TpvUInt64(Component);
-  Position:=CellMap(aCell,Solution.x,Solution.y,Solution.z);
-  Projected:=fSurfaceProjection and ((fStep>1) or aCell^.Square.Merged or (Spread>=fSmoothSheetCosine));
+  PointPosition:=CellMap(aCell,Solution.x,Solution.y,Solution.z);
+  Position:=PointPosition;
+  ProjectionWeight:=0.0;
+  if fSurfaceProjection then begin
+   if (fStep>1) or aCell^.Square.Merged then begin
+    ProjectionWeight:=1.0;
+   end else begin
+    Blend:=Min(Max((Spread-(fSmoothSheetCosine-SmoothSheetBand))/(2.0*SmoothSheetBand),0.0),1.0);
+    ProjectionWeight:=Floor((((Blend*Blend)*(3.0-(2.0*Blend)))*ProjectionWeightSteps)+0.5)/ProjectionWeightSteps;
+   end;
+  end;
+  Projected:=ProjectionWeight>0.0;
+  ProjectionPosition:=PointPosition;
   if Projected then begin
-   Position:=ProjectOntoFineSurface(aCell,Position);
+   ProjectionPosition:=ProjectOntoFineSurface(aCell,PointPosition);
+   if ProjectionWeight<1.0 then begin
+    Position:=PointPosition+((ProjectionPosition-PointPosition)*ProjectionWeight);
+   end else begin
+    Position:=ProjectionPosition;
+   end;
   end;
   // The normal at the final position: of a projected vertex the stored normals over the fine cell it lies in; with
   // CellGradientNormals the gradient of the field of the fine cell at the vertex instead (the stored normals where it
@@ -3504,6 +3560,21 @@ begin
   end;
   if Normal.Length>Double(1e-12) then begin
    Root:=AddVertex(Key,Position,Normal.Normalize);
+  end else if Projected and (ProjectionWeight<1.0) then begin
+   // Blended: the stored normals at its position, in a cell that is not sampled physically blended as far from the
+   // normal of the samples of the cell (CellNormal) towards them
+   ProjectionNormal:=NormalAt(Position);
+   if aCell^.Physical then begin
+    Root:=AddVertex(Key,Position,ProjectionNormal);
+   end else begin
+    PointNormal:=CellNormal(aCell,Solution.x,Solution.y,Solution.z);
+    Normal:=PointNormal+((ProjectionNormal-PointNormal)*ProjectionWeight);
+    if Normal.Length>Double(1e-12) then begin
+     Root:=AddVertex(Key,Position,Normal.Normalize);
+    end else begin
+     Root:=AddVertex(Key,Position,ProjectionNormal);
+    end;
+   end;
   end else if Projected then begin
    Root:=AddVertex(Key,Position,NormalAt(Position));
   end else begin
@@ -3511,6 +3582,7 @@ begin
   end;
   fBlock.Vertices[Root].Solution:=Solution;
   fBlock.Vertices[Root].Projected:=Projected;
+  fBlock.Vertices[Root].FullyProjected:=Projected and (ProjectionWeight>=1.0);
   for Other:=0 to CellEdges-1 do begin
    if Crossed[Other] and (Groups[Other]=Component) then begin
     aCell^.EdgeVertices[Other]:=Root;
@@ -3946,10 +4018,13 @@ end;
 // both diagonals fold; more corners around a middle as well. The middle gets the key aCenterKey.
 procedure TpvScene3DPlanetVolumeMesher.AddPolygon(const aPolygon:TPolygon;const aCount:TpvInt32;
                                                   const aCenterKey:TpvUInt64;const aSubBlock:TpvInt32);
+const MaximumBridges=4;
 var Corners:TPolygon;
-    Count,Index,Center,FoldsFirst,FoldsSecond:TpvInt32;
+    Count,Index,Other,Center,FoldsFirst,FoldsSecond,CountBridges,CountSequence:TpvInt32;
     Position,Normal,CornerPositionValue,CornerNormal,P0,P1,P2,P3,N0,N1,N2,N3:TpvVector3D;
     KinkFirst,KinkSecond:TpvDouble;
+    BridgeBefore,BridgeDropped:array[0..MaximumBridges-1] of TpvInt32;
+    Sequence:array[0..MaximumBridges+1] of TpvInt32;
 
  // The cosine between the faces of two triangles
  function Kink(const aA,aB,aC,aD,aE,aF:TpvVector3D):TpvDouble;
@@ -3964,22 +4039,74 @@ var Corners:TPolygon;
   end;
  end;
 
+ // Whether two corners are one: the same, or at the same place within a hundredth of a millimeter
+ function SameCorner(const aA,aB:TpvInt32):Boolean;
+ var PositionA,PositionB,NormalA,NormalB:TpvVector3D;
+ begin
+  if aA=aB then begin
+   result:=true;
+  end else begin
+   CornerPosition(aA,PositionA,NormalA);
+   CornerPosition(aB,PositionB,NormalB);
+   result:=(PositionA-PositionB).Length<=Double(1e-5);
+  end;
+ end;
+
 begin
- // Without corners that repeat one after the other
+ // Without corners that repeat one after the other, also two vertices at the same place (the mirrored vertices of the
+ // cells of the middle of a fold), as polygonSameCorner of planet_volume_cells.comp
+ // A vertex left out that way is no other corner (its neighbours still use it), so it is kept in the mesh by a bridge
+ // without area between the corner before it and the one after it, which keeps the edges of the mesh paired (the
+ // physics leaves such triangles out, see TpvScene3DPlanetVolumePhysicsTileBuilder.RemoveFacingPairs)
  Corners:=nil;
  SetLength(Corners,aCount);
  Count:=0;
+ CountBridges:=0;
  for Index:=0 to aCount-1 do begin
-  if (Count=0) or (Corners[Count-1]<>aPolygon[Index]) then begin
+  if (Count=0) or not SameCorner(Corners[Count-1],aPolygon[Index]) then begin
    Corners[Count]:=aPolygon[Index];
    inc(Count);
+  end else begin
+   if (Corners[Count-1]<>aPolygon[Index]) and (CountBridges<MaximumBridges) then begin
+    BridgeBefore[CountBridges]:=Count-1;
+    BridgeDropped[CountBridges]:=aPolygon[Index];
+    inc(CountBridges);
+   end;
   end;
  end;
- while (Count>1) and (Corners[Count-1]=Corners[0]) do begin
+ while (Count>1) and SameCorner(Corners[Count-1],Corners[0]) do begin
+  if (Corners[Count-1]<>Corners[0]) and (Count>2) and (CountBridges<MaximumBridges) then begin
+   BridgeBefore[CountBridges]:=Count-2;
+   BridgeDropped[CountBridges]:=Corners[Count-1];
+   inc(CountBridges);
+  end;
   dec(Count);
  end;
  if Count<3 then begin
+  // Fewer than three places left (a polygon across the middle of a fold, between two pairs of mirrored vertices): the
+  // corners as they were, without area, as a fan, so that the edges of the mesh stay paired
+  if (Count=2) and (CountBridges>0) then begin
+   CountSequence:=0;
+   for Index:=0 to Count-1 do begin
+    Sequence[CountSequence]:=Corners[Index];
+    inc(CountSequence);
+    for Other:=0 to CountBridges-1 do begin
+     if BridgeBefore[Other]=Index then begin
+      Sequence[CountSequence]:=BridgeDropped[Other];
+      inc(CountSequence);
+     end;
+    end;
+   end;
+   for Index:=1 to CountSequence-2 do begin
+    AddTriangle(Sequence[0],Sequence[Index],Sequence[Index+1],aSubBlock);
+   end;
+  end;
   exit;
+ end;
+ for Index:=0 to CountBridges-1 do begin
+  if BridgeBefore[Index]<Count then begin
+   AddTriangle(Corners[BridgeBefore[Index]],BridgeDropped[Index],Corners[(BridgeBefore[Index]+1) mod Count],aSubBlock);
+  end;
  end;
 
  if Count=3 then begin
@@ -3999,7 +4126,9 @@ begin
   if (FoldsFirst=0) or (FoldsSecond=0) then begin
    KinkFirst:=Kink(P0,P1,P2,P0,P2,P3);
    KinkSecond:=Kink(P0,P1,P3,P1,P2,P3);
-   if (FoldsFirst<FoldsSecond) or ((FoldsFirst=FoldsSecond) and (KinkFirst>=KinkSecond)) then begin
+   // Kinks within KinkTolerance of each other count as the same (a flat quad, whose kinks single and double precision
+   // tell apart by their rounding alone), so that the CPU and the GPU split it along the same diagonal, the first one
+   if (FoldsFirst<FoldsSecond) or ((FoldsFirst=FoldsSecond) and (KinkFirst>=(KinkSecond-KinkTolerance))) then begin
     AddTriangle(Corners[0],Corners[1],Corners[2],aSubBlock);
     AddTriangle(Corners[0],Corners[2],Corners[3],aSubBlock);
    end else begin

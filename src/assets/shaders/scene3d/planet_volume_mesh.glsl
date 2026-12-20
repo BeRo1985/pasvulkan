@@ -21,6 +21,7 @@
 #define MESH_FLAG_CROSSING_MONOTONE 16u     // crossings on monotone tangents (a comparison mode), else linear
 #define MESH_FLAG_FIELD_OF_PARTS 32u        // the field between samples composed from their parts mixed (FieldOfParts)
 #define MESH_FLAG_CELL_GRADIENT_NORMALS 64u // the normal of a vertex of a cell from the gradient of the field of its fine cell (CellGradientNormals)
+#define MESH_FLAG_PHYSICS_SURFACE 128u      // the vertices of the surface on the physics mesh of the surface (the physics grid)
 
 // The square states in the square tables: the band in fine levels, whether the square is worked on (special),
 // whether it is cut, and whether the band and the cut are known
@@ -59,6 +60,14 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Me
   uvec2 blockDirectory;                         // one block table address per tile, zero for a tile without one
   uvec2 meshletLive;                            // one bit per meshlet of the pool, set for the meshlets of blocks
   uvec2 meshletRetired;                         // the retired chains of meshlets (MeshMeshletRetired)
+  uvec2 physicsOutput;                          // the output of the physics pass (MeshPhysicsOutput), zero for none
+  int physicsResolution;                        // vertices per axis of the physics mesh of the surface
+  int physicsTileResolution;                    // vertices per axis of a tile of the physics mesh
+  uint physicsCapacity;                         // the triangles the output of the physics pass holds
+  int physicsTileMapResolution;                 // tiles per axis of the physics mesh
+  uvec2 physicsVertices;                        // the vertices of the physics mesh of the surface (16 bytes each, by tiles)
+  uint physicsBlockTriangleLimit;               // a test limit of the triangles of a block in the physics pass, which counts as overflowed beyond it (zero for none)
+  uint physicsPadding;
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer MeshWords {
@@ -401,6 +410,44 @@ MeshSquare meshSquareOfKey(const in uint key){
   return meshSquareAt(ivec2(int(key % uint(meshGridResolution)), int(key / uint(meshGridResolution))));
 }
 
+// The sine of an angle from 0 to pi / 2 by its Taylor series up to the 13th power (below half a unit in the last
+// place of a float), accurate relative to the result also for small angles, as the sine of a GPU need not be (whose
+// error may be absolute and differ from GPU to GPU)
+float meshQuarterSine(const in float angle){
+  float squared = angle * angle;
+  float series = (-1.0 / 39916800.0) + (squared * (1.0 / 6227020800.0));
+  series = (1.0 / 362880.0) + (squared * series);
+  series = (-1.0 / 5040.0) + (squared * series);
+  series = (1.0 / 120.0) + (squared * series);
+  series = (-1.0 / 6.0) + (squared * series);
+  series = 1.0 + (squared * series);
+  return angle * series;
+}
+
+// The direction of a point of the octahedral map of the planet (octPlanetUnsignedDecode, equal area, the base axis z)
+// without the sine of the GPU and without differences of nearly equal values, so that each component is exact to a few
+// units in its last place, also the small ones: the coordinates of the grid are exact in a float (multiples of a power
+// of two), and so are the distance d from the equator of the octahedron and r = 1 - |d|; the quarter turn is split
+// into its two shares (1 + t and 1 - t of t = (|v| - |u|) / r) worked out from the coordinates directly, its cosine
+// the sine of the other share; the height 1 - r^2 as |d| * (2 - |d|). The directions of the corners span a cell of the
+// grid by differences of a few millionths, which the cells turn into the derivatives of their map, so that an absolute
+// error of the sine there would tilt the normals of the crossings by far more.
+vec3 meshOctPlanetUnsignedDecode(const in vec2 coordinates){
+  vec2 uv = (coordinates * 2.0) - vec2(1.0);
+  vec2 absUV = abs(uv);
+  float d = (1.0 - max(absUV.x, absUV.y)) - min(absUV.x, absUV.y);
+  float absD = abs(d);
+  float r = 1.0 - absD;
+  float towardsX = (d >= 0.0) ? absUV.x : (1.0 - absUV.y);
+  float towardsY = (d >= 0.0) ? absUV.y : (1.0 - absUV.x);
+  float scale = (r > 0.0) ? (1.5707963267948966 / r) : 0.0;
+  float height = absD * (2.0 - absD);
+  float across = r * sqrt(1.0 + height);
+  return vec3(meshQuarterSine(towardsX * scale) * across * ((uv.x >= 0.0) ? 1.0 : -1.0),
+              meshQuarterSine(towardsY * scale) * across * ((uv.y >= 0.0) ? 1.0 : -1.0),
+              height * ((d >= 0.0) ? 1.0 : -1.0));
+}
+
 // The direction of a corner by its canonical coordinates: where its fine sample lies; with the sampling from the
 // corners alone (for comparisons) the direction a grid of this resolution of its own would give it
 vec3 meshCornerDirectionAt(const in ivec2 canonical){
@@ -424,7 +471,13 @@ vec3 meshCornerDirectionAt(const in ivec2 canonical){
   }else if(column.y == last){
     uv.y -= 0.5;
   }
+#if defined(CELL_PASS) && (CELL_PASS == 7)
+  // For the spread of the gradients at the crossings of the vertices of a cell (the derivatives of its map from the
+  // differences of these directions), where an error of the sine of the GPU would decide otherwise than the CPU
+  return meshOctPlanetUnsignedDecode(uv / vec2(float(resolution)));
+#else
   return octPlanetUnsignedDecode(uv / vec2(float(resolution)));
+#endif
 }
 
 // The direction of a corner by its key

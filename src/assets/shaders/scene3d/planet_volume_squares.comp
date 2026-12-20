@@ -29,10 +29,15 @@
 
 #define USE_BUFFER_REFERENCE
 
+// The ground heights of the columns of the physics pass from the vertices of the physics (see
+// planet_volume_physics_height.glsl)
+#define VOLUME_COLUMN_HEIGHT_HOOK
+
 #include "bufferreference_definitions.glsl"
 #include "octahedral.glsl"
 #include "planet_volume.glsl"
 #include "planet_volume_mesh.glsl"
+#include "planet_volume_physics_height.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -172,7 +177,11 @@ bool squareCandidateColumn(const in MeshSquare square,
     column = meshCanonicalFineColumn(center + offset);
     vec2 start = square.merged ? vec2(0.5) : clamp((vec2(column) / float(mesh.step)) - vec2(square.coordinates), vec2(0.0), vec2(1.0));
     vec2 uv;
-    float margin = 1.0 / float(mesh.step);
+    // Less than a fine column outside: the columns lie on the lattice of the square, so that one exactly a fine column
+    // outside lies right on a margin of a whole column, where the rounding of the GPU and of the CPU (in double)
+    // decide each its own way; the margin a 64th of a column short of it, off the lattice, as on the CPU
+    //float margin = 1.0 / float(mesh.step);
+    float margin = (63.0 / 64.0) / float(mesh.step);
     return meshInverseBilinear(directions, volumeColumnDirection(column), start, uv) &&
            !(any(lessThan(uv, vec2(-margin))) || any(greaterThan(uv, vec2(1.0 + margin))));
   }else{
