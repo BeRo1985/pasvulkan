@@ -175,6 +175,9 @@ type // The cut of the surface by the volume as the shaders read it from the cut
 
        // The difference to the bare height map in meters from which a column counts as worked on
        const EditThreshold=Double(1e-3);
+             // The same in stored units of a correction (TpvScene3DPlanetVolumeData.SampleScale): a sample whose field
+             // differs by its correction alone counts as worked on from one unit more (see SampleSpecial)
+             EditThresholdSamples=4;
 
        // The Newton steps on a crossing, and the share of the largest eigenvalue below which the error function
        // ignores a direction
@@ -553,6 +556,9 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        function SquaresAroundCorner(const aKey:TpvUInt32;out aSquares:TSquareKeys):TpvInt32;
        function SquareBand(const aX,aY:TpvInt32;out aLow,aHigh:TpvInt32):Boolean;
        function BandColumns(const aSquare:TSquare;out aColumnsX,aColumnsY:TColumnCoordinates):TpvInt32;
+       // Whether the field of a sample differs from the bare height map by more than EditThreshold, as the square pass
+       // of the GPU decides it, which of its two ways decided and by what difference (see the implementation)
+       function SampleSpecial(const aColumnX,aColumnY,aLevel:TpvInt32;out aByCorrection:Boolean;out aDifference:TpvFloat):Boolean;
        function SquareSpecial(const aX,aY:TpvInt32):Boolean;
        function SquareCut(const aX,aY:TpvInt32):Boolean;
        function SurfaceSquareCut(const aX,aY:TpvInt32):Boolean;
@@ -1854,6 +1860,97 @@ begin
  end;
 end;
 
+// Whether the field of a sample differs from the bare height map by more than EditThreshold, decided as the square
+// pass of the GPU decides it (specialSample), bit for bit: a field that differs by its correction alone (no carve, no
+// fill, and neither the composed nor the bare value so near zero that the rule against zero moves it) by the count of
+// its stored units, more than EditThresholdSamples, as the difference in meters may round to either side of the
+// threshold when the correction is exactly that; every other field by the composed value worked out step by step in
+// single precision as there, with the smooth maximum without a division (whose precision a GPU need not keep).
+// aByCorrection tells which of both decided, aDifference the difference in meters it went by (the correction alone,
+// or the composed value less the bare one, both in single precision; zero on the lowest and the highest level).
+function TpvScene3DPlanetVolumeMesher.SampleSpecial(const aColumnX,aColumnY,aLevel:TpvInt32;out aByCorrection:Boolean;out aDifference:TpvFloat):Boolean;
+var Sample:TpvScene3DPlanetVolumeData.TSample;
+    Radius,Ground,Distance,Value,Plain,Difference,Scale,Range,Minimum,Field:TpvFloat;
+
+ // The larger of both, rounded off where they are less than the blend apart, as specialSmoothMaximum
+ function SmoothMaximum(const aA,aB:TpvFloat):TpvFloat;
+ var h:TpvFloat;
+ begin
+  h:=aA-aB;
+  h:=abs(h);
+  h:=TpvFloat(TpvScene3DPlanetVolumeData.Blend)-h;
+  if aA>aB then begin
+   result:=aA;
+  end else begin
+   result:=aB;
+  end;
+  if h>0.0 then begin
+   // Times the reciprocal of four times the blend (0.2), 1.25 exactly in single precision
+   h:=h*h;
+   h:=h*TpvFloat(1.25);
+   result:=result+h;
+  end;
+ end;
+
+begin
+ if (aLevel<=0) or (aLevel>=(fData.CountLevels-1)) then begin
+  // Always earth and always air, as the bare height map has them
+  aByCorrection:=false;
+  aDifference:=0.0;
+  result:=false;
+  exit;
+ end;
+ fData.GetSample(aColumnX,aColumnY,aLevel,Sample);
+ Scale:=TpvFloat(0.00025);
+ Range:=TpvFloat(TpvScene3DPlanetVolumeData.GroundRange);
+ Minimum:=TpvFloat(TpvScene3DPlanetVolumeData.MinimumValue);
+ Radius:=aLevel;
+ Radius:=Radius*TpvFloat(fData.LevelHeight);
+ Radius:=TpvFloat(fData.BottomRadius)+Radius;
+ Ground:=fData.GetComposeHeight(aColumnX,aColumnY,aLevel);
+ Distance:=Radius-Ground;
+ if Distance<-Range then begin
+  Distance:=-Range;
+ end else if Distance>Range then begin
+  Distance:=Range;
+ end;
+ Value:=Distance;
+ if Sample.Carve<>TpvScene3DPlanetVolumeData.SampleNever then begin
+  Field:=Sample.Carve;
+  Field:=Field*Scale;
+  Value:=SmoothMaximum(Value,Field);
+ end;
+ if Sample.Fill<>TpvScene3DPlanetVolumeData.SampleNever then begin
+  Field:=Sample.Fill;
+  Field:=Field*Scale;
+  Value:=-SmoothMaximum(-Value,Field);
+ end;
+ Field:=Sample.Delta;
+ Field:=Field*Scale;
+ Value:=Value+Field;
+ if (Sample.Carve=TpvScene3DPlanetVolumeData.SampleNever) and
+    (Sample.Fill=TpvScene3DPlanetVolumeData.SampleNever) and
+    (abs(Value)>=Minimum) and
+    (abs(Distance)>=Minimum) then begin
+  // The correction alone
+  aByCorrection:=true;
+  aDifference:=Field;
+  result:=abs(TpvInt32(Sample.Delta))>EditThresholdSamples;
+ end else begin
+  if abs(Value)<Minimum then begin
+   Value:=Minimum;
+  end;
+  Plain:=Distance;
+  if abs(Plain)<Minimum then begin
+   Plain:=Minimum;
+  end;
+  Difference:=Value-Plain;
+  aByCorrection:=false;
+  aDifference:=Difference;
+  result:=abs(Difference)>TpvFloat(EditThreshold);
+ end;
+end;
+
 // The cached state of a square
 function TpvScene3DPlanetVolumeMesher.SquareStateOf(const aSquare:TSquare):PSquareState;
 var Index:TpvInt32;
@@ -1915,6 +2012,8 @@ end;
 procedure TpvScene3DPlanetVolumeMesher.ComputeBand(const aSquare:TSquare;const aState:PSquareState);
 var ColumnsX,ColumnsY:TColumnCoordinates;
     CountColumns,Index,ColumnX,ColumnY,Level,Ground:TpvInt32;
+    ByCorrection:Boolean;
+    Difference:TpvFloat;
 begin
  CountColumns:=BandColumns(aSquare,ColumnsX,ColumnsY);
 
@@ -1935,7 +2034,8 @@ begin
   ColumnX:=ColumnsX[Index];
   ColumnY:=ColumnsY[Index];
   for Level:=aState^.BandLow to aState^.BandHigh do begin
-   if abs(fData.GetValue(ColumnX,ColumnY,Level)-PlainValue(ColumnX,ColumnY,Level))>EditThreshold then begin
+   //if abs(fData.GetValue(ColumnX,ColumnY,Level)-PlainValue(ColumnX,ColumnY,Level))>EditThreshold then begin
+   if SampleSpecial(ColumnX,ColumnY,Level,ByCorrection,Difference) then begin
     aState^.Special:=true;
     break;
    end;

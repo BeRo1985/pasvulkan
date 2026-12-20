@@ -2197,6 +2197,9 @@ type TpvScene3DPlanets=class;
                     KindFlagsMaskShape:TUnsignedWords;
                     StrokeFormSteps:TUnsignedWords;
                     SmoothBlur:TpvVector4;
+                    // The places of the way between the previous and the current position (xyz), their count in
+                    // StrokeFormSteps[3]
+                    Way:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay-1] of TpvVector4;
                    end;
                    // A listed page as the stroke passes read it: slot, key, flags (bit 0 untouched before, bit 1 new
                    // to the press of a smoothing), snapshot index, and the columns of the page the stroke works on
@@ -21957,20 +21960,38 @@ end;
 
 // Stages bytes and notes their copy into a buffer at an offset
 procedure TpvScene3DPlanet.TVolumeUpdate.AddUpload(const aBuffer:TpvVulkanBuffer;const aDestinationOffset:TVkDeviceSize;const aData;const aSize:TpvSizeInt);
-var Index:TpvSizeInt;
+var Index,CopyIndex:TpvSizeInt;
     Upload,Candidate:PUpload;
     Offset:TpvSizeInt;
     BufferCopy:PVkBufferCopy;
 begin
  Offset:=Stage(aData,aSize);
+ // The last group of copies into this buffer, unless one of its copies writes bytes this one writes as well (the
+ // regions of one copy command must not overlap, and the later write has to win): then a new group after it, which
+ // the recording orders after the first by a barrier
  Upload:=nil;
+ for Index:=fCountUploads-1 downto 0 do begin
+  Candidate:=@fUploads[Index];
+  if Candidate^.Buffer=aBuffer then begin
+   Upload:=Candidate;
+   for CopyIndex:=0 to Upload^.CountCopies-1 do begin
+    if (Upload^.Copies[CopyIndex].dstOffset<(aDestinationOffset+TVkDeviceSize(aSize))) and
+       (aDestinationOffset<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size)) then begin
+     Upload:=nil;
+     break;
+    end;
+   end;
+   break;
+  end;
+ end;
+ { Upload:=nil;
  for Index:=0 to fCountUploads-1 do begin
   Candidate:=@fUploads[Index];
   if Candidate^.Buffer=aBuffer then begin
    Upload:=Candidate;
    break;
   end;
- end;
+ end; }
  if not assigned(Upload) then begin
   if length(fUploads)<=fCountUploads then begin
    SetLength(fUploads,(fCountUploads*2)+16);
@@ -23967,7 +23988,7 @@ end;
 // Records the copies of what Prepare staged, then the initialization of the new pages, each with the barrier the
 // next step needs
 procedure TpvScene3DPlanet.TVolumeUpdate.RecordUploadAndInitialization(const aCommandBuffer:TpvVulkanCommandBuffer);
-var Index:TpvSizeInt;
+var Index,OtherIndex:TpvSizeInt;
     MemoryBarrier:TVkMemoryBarrier;
     PushConstants:TInitializationPushConstants;
     Upload:PUpload;
@@ -23988,6 +24009,20 @@ begin
                                     0,nil);
   for Index:=0 to fCountUploads-1 do begin
    Upload:=@fUploads[Index];
+   // A later group into a buffer an earlier group wrote (see AddUpload): after the copies before it
+   for OtherIndex:=0 to Index-1 do begin
+    if fUploads[OtherIndex].Buffer=Upload^.Buffer then begin
+     MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                            TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+     aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                       TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                       0,
+                                       1,@MemoryBarrier,
+                                       0,nil,
+                                       0,nil);
+     break;
+    end;
+   end;
    aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies,@Upload^.Copies[0]);
   end;
   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
@@ -24274,6 +24309,11 @@ begin
  Stroke.StrokeFormSteps[1]:=TpvUInt32(Ord(aStroke.Form));
  Stroke.StrokeFormSteps[2]:=TpvUInt32(Max(aStroke.FormSteps,0));
  Stroke.SmoothBlur:=TpvVector4.InlineableCreate(aPlan.SmoothBlur.x,aPlan.SmoothBlur.y,aPlan.SmoothBlur.z,aPlan.SmoothBlur.w);
+ // The way, as many places as it has
+ Stroke.StrokeFormSteps[3]:=TpvUInt32(TpvScene3DPlanetVolumeStrokes.WayCount(aStroke)-2);
+ for Index:=0 to TpvSizeInt(Stroke.StrokeFormSteps[3])-1 do begin
+  Stroke.Way[Index]:=TpvVector4.InlineableCreate(aStroke.Way[Index].x,aStroke.Way[Index].y,aStroke.Way[Index].z,0.0);
+ end;
 
  if length(fBatchStrokes)<=fCountBatchStrokes then begin
   SetLength(fBatchStrokes,(fCountBatchStrokes*2)+16);

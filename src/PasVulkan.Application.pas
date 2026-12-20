@@ -667,7 +667,40 @@ type EpvApplication=class(Exception)
 
      TpvApplicationInputKeyAction=class;
 
+     TpvApplicationInputKeyShortcut=class;
+
      TpvApplicationInputKeyActions=TpvObjectGenericList<TpvApplicationInputKeyAction>;
+
+     // Whether an action is in hand now, see TpvApplicationInput.OnKeyActionActive
+     TpvApplicationInputKeyActionActiveEvent=function(const aAction:TpvApplicationInputKeyAction):boolean of object;
+
+     // Whether an action is in hand now for a key held with these modifiers beyond those of its binding (its variant;
+     // empty for the action itself), see TpvApplicationInput.OnKeyActionVariantActive; aShortcut is the binding that
+     // answered, nil where none is asked about (the held state of a press)
+     TpvApplicationInputKeyActionVariantActiveEvent=function(const aAction:TpvApplicationInputKeyAction;const aShortcut:TpvApplicationInputKeyShortcut;const aVariantModifiers:TpvApplicationInputKeyModifiers):boolean of object;
+
+     // Called before the press of a key is noted, see TpvApplicationInput.OnKeyPressCapture
+     TpvApplicationInputKeyPressCaptureEvent=procedure of object;
+
+     // Called when the window lost the keyboard, see TpvApplicationInput.OnKeyboardFocusLost
+     TpvApplicationInputKeyboardFocusLostEvent=procedure of object;
+
+     // One key pressed, as TpvApplicationInput.NoteKeyEvent keeps it: by both halves, whether it is still held, and
+     // the actions that answered to its press with the modifiers of the binding that answered
+     TpvApplicationInputKeyPress=record
+      KeyCode:TpvInt32;
+      ScanCode:TpvInt32;
+      Held:boolean;
+      // Let go of by a release that is no letting go, see TpvApplicationInputKeyEvent.Cancelled
+      Cancelled:boolean;
+      CountActions:TpvSizeInt;
+      ActionIDs:array of TpvUInt64;
+      BoundModifiers:array of TpvApplicationInputKeyModifiers;
+      // The modifiers held at the press beyond those of the binding that answered (its variant), for the held state
+      Variants:array of TpvApplicationInputKeyModifiers;
+     end;
+     PpvApplicationInputKeyPress=^TpvApplicationInputKeyPress;
+     TpvApplicationInputKeyPresses=array of TpvApplicationInputKeyPress;
 
      TpvApplicationInputKeyShortcut=class
       private
@@ -720,7 +753,8 @@ type EpvApplication=class(Exception)
        procedure AddKeyShortcut(const aShortcut:TpvApplicationInputKeyShortcut);
        procedure RemoveKeyShortcut(const aShortcut:TpvApplicationInputKeyShortcut);
        function HasKeyShortcut(const aShortcut:TpvApplicationInputKeyShortcut):boolean;
-       // True while any key bound to this action is currently held (modifier-agnostic live poll).
+       // True while any key bound to this action is currently held, with the modifiers held right now
+       // answering as for a key event (see TpvApplicationInput.KeyActionHeld); a live poll.
        function IsPressed:boolean;
        // True if aKeyCode is bound to this action (modifier-agnostic).
        function HasKeyCode(const aKeyCode:TpvInt32):boolean;
@@ -821,6 +855,10 @@ type EpvApplication=class(Exception)
        ScanCode:TpvInt32;
        KeyModifiers:TpvApplicationInputKeyModifiers;
        KeyShortcut:TpvApplicationInputKeyShortcut;
+       // A release that is no letting go: the key was let go of because the window lost the keyboard or a replay
+       // began or ended (see TpvApplicationInput.KeyboardFocusLost). A handler for which letting go of a key does
+       // something (a throw) takes it as calling that off. False for every event of a key.
+       Cancelled:boolean;
        constructor Create(const aKeyEventType:TpvApplicationInputKeyEventType;
                           const aKeyCode:TpvInt32;
                           const aScanCode:TpvInt32;
@@ -1149,7 +1187,9 @@ type EpvApplication=class(Exception)
        MouseLeave,
        TouchDown,
        TouchUp,
-       TouchMotion
+       TouchMotion,
+       // The window lost the keyboard to another one
+       FocusLost
       );
 
      PpvApplicationNativeEventKind=^TpvApplicationNativeEventKind;
@@ -1259,6 +1299,12 @@ type EpvApplication=class(Exception)
        // The same for the physical key positions, indexed by their reference key code. A binding by
        // position has no key code of its own, so asking fKeyDown about it would always answer no.
        fScanCodeDown:array[0..$ffff] of boolean;
+       // Each half of the last key that went down by the other half: the position a key code came
+       // from, and the key code a position gave, -1 where none has yet. A binding answers by one half
+       // of a held key, and whether another binding holds that key with the modifiers held is asked
+       // by both halves (see KeyActionHeld).
+       fKeyCodeScanCodes:array[0..$ffff] of TpvInt32;
+       fScanCodeKeyCodes:array[0..$ffff] of TpvInt32;
        fKeyDownCount:TpvInt32;
        fJustKeyDown:array[0..$ffff] of boolean;
        fPointerX:array[0..$ffff] of TpvFloat;
@@ -1292,6 +1338,60 @@ type EpvApplication=class(Exception)
        fGamepadBindingIDCounter:TpvUInt64;
        fGamepadActions:TpvApplicationInputGamepadActions;
        fGamepadActionIDCounter:TpvUInt64;
+       // What a key name calls each modifier a shortcut is bound with, see GetKeyModifiersName
+       fKeyModifierNames:array[TpvApplicationInputKeyModifier] of TpvUTF8String;
+       // Which actions are in hand, see OnKeyActionActive
+       fOnKeyActionActive:TpvApplicationInputKeyActionActiveEvent;
+       // Which actions are in hand for which variant, see OnKeyActionVariantActive
+       fOnKeyActionVariantActive:TpvApplicationInputKeyActionVariantActiveEvent;
+       // Called before a press is noted, see OnKeyPressCapture
+       fOnKeyPressCapture:TpvApplicationInputKeyPressCaptureEvent;
+       // Called when the window lost the keyboard, see OnKeyboardFocusLost
+       fOnKeyboardFocusLost:TpvApplicationInputKeyboardFocusLostEvent;
+       // The window the keys are taken from, see InputWindowID
+       fInputWindowID:TpvUInt32;
+{$if defined(Windows) and not (defined(PasVulkanUseSDL2) or defined(PasVulkanHeadless))}
+       // The keyboard layout of the window the keys come from, see Win32KeyboardLayout
+       fWin32KeyboardLayout:HKL;
+{$ifend}
+       // The keys pressed and what answered to their press, see NoteKeyEvent
+       fKeyPresses:TpvApplicationInputKeyPresses;
+       fCountKeyPresses:TpvSizeInt;
+       function GetKeyModifierName(const aModifier:TpvApplicationInputKeyModifier):TpvUTF8String;
+       procedure SetKeyModifierName(const aModifier:TpvApplicationInputKeyModifier;const aName:TpvUTF8String);
+       // Notes each half of a key that went down by the other, see fKeyCodeScanCodes
+       procedure NoteKeyHalves(const aKeyCode,aScanCode:TpvInt32);
+       // Whether a shortcut belongs to an action in hand (one at least)
+       function KeyShortcutActive(const aShortcut:TpvApplicationInputKeyShortcut):boolean; overload;
+       // The same for a key held with these modifiers: each action asked for the variant the shortcut leaves
+       function KeyShortcutActive(const aShortcut:TpvApplicationInputKeyShortcut;const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean; overload;
+       // Whether an action is in hand for a variant (the modifiers held beyond those of its binding), see
+       // OnKeyActionVariantActive and OnKeyActionActive
+       function KeyActionActive(const aAction:TpvApplicationInputKeyAction;const aShortcut:TpvApplicationInputKeyShortcut;const aVariantModifiers:TpvApplicationInputKeyModifiers):boolean;
+       // The press of a key by either half, nil where it is not kept
+       //function FindKeyPress(const aKeyCode,aScanCode:TpvInt32):PpvApplicationInputKeyPress;
+       // The press of a physical key, nil where none is kept: one key is the same position where both the press and
+       // the asking event have one, the same key code otherwise (a backend without positions, or a key it has none
+       // for), so that a release finds its press although the layout gave it another character meanwhile, and one
+       // character at two positions is two keys. Of a held and a let go of press of the key the one aHeld says.
+       function FindKeyPress(const aKeyCode,aScanCode:TpvInt32;const aHeld:boolean):PpvApplicationInputKeyPress;
+       // Whether a press is of the key of an event, see FindKeyPress
+       class function KeyPressIsKey(const aPress:PpvApplicationInputKeyPress;const aKeyCode,aScanCode:TpvInt32):boolean; static;
+       // The raw held state of the halves of a key (IsKeyPressed, IsPhysicalKeyPressed, the count of held keys) as
+       // the held presses give it, so that one half held by two keys stays held until both are let go of
+       procedure UpdateKeyDownState(const aKeyCode,aScanCode:TpvInt32);
+       // Takes a key event in without the replay's guard, see FeedKeyEvent
+       function DispatchKeyEvent(const aKeyEvent:TpvApplicationInputKeyEvent):boolean;
+       // Lets go of every held key, each by a release handed on as FeedKeyEvent would
+       procedure ReleaseHeldKeys;
+       // Whether a kept press answered with an action, and with which modifiers of its binding
+       function KeyPressOwns(const aPress:PpvApplicationInputKeyPress;const aActionID:TpvUInt64;out aBoundModifiers:TpvApplicationInputKeyModifiers):boolean;
+       // Whether a shortcut answers to a key with these modifiers (masked), by the rule of
+       // KeyActionMatchesKey: the key by either half, then the modifiers
+       function KeyShortcutAnswers(const aShortcut:TpvApplicationInputKeyShortcut;
+                                   const aKeyCode:TpvInt32;
+                                   const aScanCode:TpvInt32;
+                                   const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
 {$if defined(PasVulkanUseSDL2) and not defined(PasVulkanHeadless)}
        function TranslateSDLKeyCode(const aKeyCode,aScanCode:TpvInt32):TpvInt32;
        function TranslateSDLScanCode(const aKeyCode,aScanCode:TpvInt32):TpvInt32;
@@ -1305,9 +1405,113 @@ type EpvApplication=class(Exception)
        constructor Create(const aVulkanApplication:TpvApplication); reintroduce;
        destructor Destroy; override;
        procedure ClearKeyDefinitions;
+       // The shortcut a key event carries, by the rule the actions answer by (see KeyActionMatchesKeyWith): with
+       // modifiers the winner of GetExactKeyShortcut, else one for any modifiers (by position before by character);
+       // without modifiers the shortcut of the key without them, by position, by character, by both halves
        function GetKeyShortcut(const aKeyCode:TpvInt32;
                                const aScanCode:TpvInt32;
                                const aKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyShortcut;
+       // The shortcut registered with exactly these halves and modifiers, nil where there is none: the lookup of the
+       // management of the bindings, by no rule of who is in hand
+       function FindKeyShortcut(const aKeyCode:TpvInt32;
+                                const aScanCode:TpvInt32;
+                                const aKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyShortcut;
+       // Whether some action in hand holds this key with these modifiers or a part of them by a shortcut which does
+       // not answer to any modifiers (see GetExactKeyShortcut). Always false without modifiers, where a key answers
+       // to its shortcuts of both kinds alike.
+       function HasExactKeyShortcut(const aKeyCode:TpvInt32;
+                                    const aScanCode:TpvInt32;
+                                    const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
+       // The one shortcut of an action in hand (aAlso is not let past that any more) that holds this key with the most of
+       // these modifiers (exactly these first, then fewer of them; the modifiers held beyond it are a variant of its
+       // action), not one for any modifiers; of the same key bound by position and by character the one by position.
+       // nil without modifiers and where none holds it. Of two with as many of the held modifiers the one whose
+       // modifiers come first in the order Ctrl, Alt, Shift, Meta (compared from the first: Ctrl+Meta before
+       // Alt+Shift, Ctrl+W before Alt+W), whichever way each is bound.
+       function GetExactKeyShortcut(const aKeyCode:TpvInt32;
+                                    const aScanCode:TpvInt32;
+                                    const aKeyModifiers:TpvApplicationInputKeyModifiers;
+                                    const aAlso:TpvApplicationInputKeyShortcut):TpvApplicationInputKeyShortcut;
+       // The modifiers of a key event that shortcuts are bound with: Ctrl, Alt, Shift and Meta, without an Alt that
+       // comes with AltGr (MODE without the left Alt)
+       class function EffectiveKeyModifiers(const aKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyModifiers; static;
+       // KeyActionMatchesKey, and the modifiers of the binding that answered: those of a binding with modifiers, none
+       // for one that answers to any (a binding with modifiers is preferred where both answer)
+       function KeyActionMatchesKeyWith(const aAction:TpvApplicationInputKeyAction;
+                                        const aKeyCode:TpvInt32;
+                                        const aScanCode:TpvInt32;
+                                        const aKeyModifiers:TpvApplicationInputKeyModifiers;
+                                        out aBoundModifiers:TpvApplicationInputKeyModifiers):boolean;
+       // Keeps what answered to the press of a key, for its repeats and its release: called with every key event
+       // before it is handed on (the event loop does, as the replay of recorded input and the tests may)
+       procedure NoteKeyEvent(const aKeyEvent:TpvApplicationInputKeyEvent);
+       // Whether an action answers to a key event: to a press by the bindings and the modifiers (KeyActionMatchesKey),
+       // to its repeats and its release exactly when it answered to the press, whatever the modifiers are by then, and
+       // to a release only when no other key still held keeps the action held. Also the modifiers of the binding that
+       // answered, which those of the event go beyond for a variant of the action.
+       function KeyActionAnswersEvent(const aAction:TpvApplicationInputKeyAction;
+                                      const aKeyEvent:TpvApplicationInputKeyEvent;
+                                      out aBoundModifiers:TpvApplicationInputKeyModifiers):boolean;
+       // The key code the layout puts at a position now, -1 where the platform does not say: the key code a key
+       // event of that position carries, in SDL by SDL_GetKeyFromScancode, natively under Windows by the virtual key
+       // the current keyboard layout gives the position (see Win32PositionKeyCode)
+       function GetPositionKeyCode(const aScanCode:TpvInt32):TpvInt32;
+{$if defined(Windows) and not (defined(PasVulkanUseSDL2) or defined(PasVulkanHeadless))}
+       // The key code of a virtual key, as the key events of the window carry it
+       class function Win32VirtualKeyToKeyCode(const aVirtualKey:TpvUInt32):TpvInt32; static;
+       // The key code a key event of a position (PS/2 set 1, an extended one with $e000) carries under a keyboard
+       // layout: its virtual key by MapVirtualKeyEx, which changes no state of the keyboard (no dead key is taken
+       // up), then Win32VirtualKeyToKeyCode; -1 where the layout has no virtual key there
+       class function Win32PositionKeyCode(const aNativeScanCode:TpvUInt32;const aKeyboardLayout:HKL):TpvInt32; static;
+       // The keyboard layout positions are named by, that of the window's thread at the start and whatever
+       // WM_INPUTLANGCHANGE says from then on
+       property Win32KeyboardLayout:HKL read fWin32KeyboardLayout write fWin32KeyboardLayout;
+{$ifend}
+       // Whether an action answers to a key pressed with these modifiers, by either half of the key (see
+       // TpvApplicationInputKeyAction.HasKey). A shortcut bound with modifiers answers where they are all held and no
+       // shortcut with more of the held ones holds the key (see GetExactKeyShortcut), the modifiers beyond its own
+       // then a variant (see KeyActionMatchesKeyWith); a shortcut which answers to any modifiers does so unless a
+       // shortcut with modifiers holds the key that way: that binding wins, the other one keeps the rest.
+       function KeyActionMatchesKey(const aAction:TpvApplicationInputKeyAction;
+                                    const aKeyCode:TpvInt32;
+                                    const aScanCode:TpvInt32;
+                                    const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
+       // Whether an action is held: a key whose press it answered to (see NoteKeyEvent) is still down, whatever the
+       // modifiers are by now, so that a held Alt+1 holds an action bound to Alt+1 until the 1 is let go of, and the
+       // bare 1 held does not. TpvApplicationInputKeyAction.IsPressed is this.
+       function KeyActionHeld(const aAction:TpvApplicationInputKeyAction):boolean;
+       // Whether the key just let go of was let go of by a release that is no letting go (see
+       // TpvApplicationInputKeyEvent.Cancelled): for those that see a release without its event record, as scripts
+       // do, while the release is handed on
+       function KeyReleaseCancelled(const aKeyCode,aScanCode:TpvInt32):boolean;
+       //function KeyActionHeld(const aAction:TpvApplicationInputKeyAction;const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
+       //function KeyActionHeldNow(const aAction:TpvApplicationInputKeyAction):boolean;
+       // The other half of a key known by one: the position the key code came from when it last went
+       // down, and the key code a position gave; -1 where none went down yet
+       function KeyCodeToLastScanCode(const aKeyCode:TpvInt32):TpvInt32;
+       function ScanCodeToLastKeyCode(const aScanCode:TpvInt32):TpvInt32;
+       // Sets a key held or let go of by both halves without an event loop, as a replay of recorded input and the
+       // tests do: what is held is noted, and the press or release noted as by NoteKeyEvent, with these modifiers
+       procedure SetKeyHeld(const aKeyCode,aScanCode:TpvInt32;const aHeld:boolean;const aKeyModifiers:TpvApplicationInputKeyModifiers);
+       // A key event of the keyboard taken in and handed on: the shortcut it carries looked up, what is held and what
+       // answered to a press noted, then the application asked and after it the input processor. The event loops of
+       // every backend take their key events in here, the replay of recorded input its own.
+       function FeedKeyEvent(const aKeyEvent:TpvApplicationInputKeyEvent):boolean;
+       // The keyboard went to another window: every key still held is let go of, as if its release had come
+       procedure KeyboardFocusLost;
+       // Whether an event of the window with this id is one of the window the keys are taken from (see InputWindowID)
+       function IsInputWindow(const aWindowID:TpvUInt32):boolean;
+       // An event of the backend queued for the next ProcessQueuedEvents, as the event loop queues them (tests feed
+       // the same way), and the queued events taken in, as the event loop does once a frame
+       procedure QueueEvent(const aEvent:TpvApplicationEvent);
+       procedure ProcessQueuedEvents;
+       // The modifiers a shortcut is bound with as they are named in front of its key, "Ctrl+Alt+" and the like,
+       // in the order Ctrl, Alt, Shift, Meta; empty without modifiers
+       function GetKeyModifiersName(const aKeyModifiers:TpvApplicationInputKeyModifiers;const aSeparator:TpvUTF8String='+'):TpvUTF8String;
+       // The name of a shortcut: its modifiers where it is bound with some (see GetKeyModifiersName), then its key by
+       // the character or, bound by position, by what the layout prints there; aWithReference adds the reference
+       // name of a position in angle brackets where it differs (see TpvApplicationInputKeyAction.KeyNamesWithReference)
+       function GetKeyShortcutName(const aShortcut:TpvApplicationInputKeyShortcut;const aWithReference:boolean):TpvUTF8String;
        function AddKeyShortcut(const aKeyCode:TpvInt32;
                                const aScanCode:TpvInt32;
                                const aKeyModifiers:TpvApplicationInputKeyModifiers;
@@ -1411,6 +1615,29 @@ type EpvApplication=class(Exception)
        function GetJoystick(const aID:TpvInt64=-1):TpvApplicationJoystick;
        function GetJoystickByID(const aID:TpvInt64=-1):TpvApplicationJoystick;
        function GetJoystickByIndex(const aIndex:TpvSizeInt=-1):TpvApplicationJoystick;
+       // What key names call the modifiers SHIFT, CTRL, ALT and META, English by default; an application in another
+       // language sets its own ("Strg" for CTRL in German)
+       property KeyModifierNames[const aModifier:TpvApplicationInputKeyModifier]:TpvUTF8String read GetKeyModifierName write SetKeyModifierName;
+       // Asked which actions are in hand right now (nil: all of them). Only a shortcut of an action in hand takes a
+       // key with its modifiers away from a shortcut for any modifiers; an application with modes sets it to the
+       // actions of the mode it is in.
+       property OnKeyActionActive:TpvApplicationInputKeyActionActiveEvent read fOnKeyActionActive write fOnKeyActionActive;
+       // Asked, where set, instead of OnKeyActionActive, with the modifiers held beyond those of the binding that
+       // answered: an application whose action is in hand in more modes with a variant (Ctrl and its key) than
+       // without one answers by the variant
+       property OnKeyActionVariantActive:TpvApplicationInputKeyActionVariantActiveEvent read fOnKeyActionVariantActive write fOnKeyActionVariantActive;
+       // Called right before the press of a key is noted (see NoteKeyEvent), in the thread the key events are taken
+       // in: an application with modes brings the mode OnKeyActionActive answers by up to date here, so that a press
+       // right after a change of the mode is taken by the actions of the new one
+       property OnKeyPressCapture:TpvApplicationInputKeyPressCaptureEvent read fOnKeyPressCapture write fOnKeyPressCapture;
+       // Called whenever the window lost the keyboard (see KeyboardFocusLost), after the keys still held were let go
+       // of, and also where none was held any more: what letting go of a key would set off (a throw charged) is to be
+       // called off, whether its release came before (SDL sends the releases first) or comes with it
+       property OnKeyboardFocusLost:TpvApplicationInputKeyboardFocusLostEvent read fOnKeyboardFocusLost write fOnKeyboardFocusLost;
+       // The id of the window the keys are taken from (the SDL window id of the application's window, set when it is
+       // made): only the loss of the focus of this window lets go of the keys and calls off what they set off; 0
+       // where no window is known, then the loss of the focus of any window does
+       property InputWindowID:TpvUInt32 read fInputWindowID write fInputWindowID;
       published
        property KeyShortcuts:TpvApplicationInputKeyShortcuts read fKeyShortcuts;
        property KeyActions:TpvApplicationInputKeyActions read fKeyActions;
@@ -4621,7 +4848,7 @@ end;
 
 type TpvApplicationInputRecordEntry=record
       Frame:TpvInt64;
-      Kind:AnsiChar; // 'K' key, 'P' pointer, 'S' scroll
+      Kind:AnsiChar; // 'K' key, 'P' pointer, 'S' scroll, 'F' the keyboard lost
       KeyEvent:TpvApplicationInputKeyEvent;
       PointerEvent:TpvApplicationInputPointerEvent;
       ScrollAmount:TpvVector2;
@@ -4641,6 +4868,9 @@ var InputFrameIndex:TpvInt64=-1;
     // True only while the replay itself is feeding an event, so that the three entry points can
     // tell an injected event from one a person at the keyboard produced during the run.
     InputReplayInjecting:Boolean=false;
+    // Set when a replay begins: the keys still held of the keyboard are let go of in its first frame, in the thread
+    // that takes the key events in, before the replay feeds its own
+    InputReplayReleasePending:Boolean=false;
 
 // Sets are written as their raw bit pattern. Enough for record and replay with the same binary,
 // which is the only combination this is meant for, and it saves enumerating every member.
@@ -4705,7 +4935,9 @@ begin
                        TpvUTF8String(IntToStr(aKeyEvent.KeyCode))+' '+
                        TpvUTF8String(IntToStr(aKeyEvent.ScanCode))+' '+
                        TpvUTF8String(IntToStr(InputSetToInt(aKeyEvent.KeyModifiers,SizeOf(aKeyEvent.KeyModifiers))))+' '+
-                       TpvUTF8String(IntToStr(KeyShortcutID)));
+                       TpvUTF8String(IntToStr(KeyShortcutID))+' '+
+                       TpvUTF8String(IntToStr(Ord(aKeyEvent.Cancelled))));
+                       //TpvUTF8String(IntToStr(KeyShortcutID)));
  end;
 end;
 
@@ -4724,6 +4956,15 @@ begin
                        TpvUTF8String(IntToStr(ord(aPointerEvent.Button)))+' '+
                        TpvUTF8String(IntToStr(InputSetToInt(aPointerEvent.Buttons,SizeOf(aPointerEvent.Buttons))))+' '+
                        TpvUTF8String(IntToStr(InputSetToInt(aPointerEvent.KeyModifiers,SizeOf(aPointerEvent.KeyModifiers)))));
+ end;
+end;
+
+// The window lost the keyboard (see TpvApplicationInput.KeyboardFocusLost): the releases that come of it are recorded
+// as key events of their own, this tells the replay to call off what the game would (OnKeyboardFocusLost)
+procedure pvInputRecordKeyboardFocusLost;
+begin
+ if InputRecordHandle<>THandle(-1) then begin
+  InputRecordWriteLine('F '+TpvUTF8String(IntToStr(InputFrameIndex)));
  end;
 end;
 
@@ -4784,6 +5025,12 @@ begin
       // Field 6 holds the ID the shortcut had while recording, which is diagnostic information only.
       // The shortcut itself is resolved when the event is fed, in pvInputRecorderFrame.
       Entry.KeyEvent.KeyShortcut:=nil;
+      // Field 7, where there is one, whether a release was no letting go (TpvApplicationInputKeyEvent.Cancelled);
+      // a recording of before has none, and every release of it is a letting go
+      Entry.KeyEvent.Cancelled:=Field(7)<>0;
+     end;
+     'F':begin
+      // The window lost the keyboard, see pvInputRecordKeyboardFocusLost
      end;
      'P':begin
       Entry.PointerEvent.PointerEventType:=TpvApplicationInputPointerEventType(Field(2));
@@ -4837,6 +5084,14 @@ begin
  if InputReplayActive and assigned(pvApplication) then begin
   InputReplayInjecting:=true;
   try
+   // What the keyboard held when the replay began is let go of first, so that no key of the person at it stays held
+   // into the replay, whose release is kept out
+   if InputReplayReleasePending then begin
+    InputReplayReleasePending:=false;
+    if assigned(pvApplication.Input) then begin
+     pvApplication.Input.ReleaseHeldKeys;
+    end;
+   end;
    while (InputReplayCursor<InputReplayCount) and
          (InputReplayEntries[InputReplayCursor].Frame<=InputFrameIndex) do begin
     Entry:=@InputReplayEntries[InputReplayCursor];
@@ -4846,19 +5101,33 @@ begin
       // The shortcut belongs to the run, not to the recording, so it is looked up again here, from
       // exactly the key code, scan code and modifiers which were recorded. That is the same lookup a
       // real event goes through, so a replayed event carries the same shortcut a live one would.
+      // Taken in as a live key event is (see TpvApplicationInput.FeedKeyEvent): what is held and what answered to a
+      // press noted, the shortcut looked up, then handed on
       KeyEvent:=Entry^.KeyEvent;
       if assigned(pvApplication.Input) then begin
+       pvApplication.Input.FeedKeyEvent(KeyEvent);
+      end else begin
+       KeyEvent.KeyShortcut:=nil;
+       pvApplication.KeyEvent(KeyEvent);
+      end;
+      {if assigned(pvApplication.Input) then begin
        KeyEvent.KeyShortcut:=pvApplication.Input.GetKeyShortcut(KeyEvent.KeyCode,KeyEvent.ScanCode,KeyEvent.KeyModifiers);
       end else begin
        KeyEvent.KeyShortcut:=nil;
       end;
-      pvApplication.KeyEvent(KeyEvent);
+      pvApplication.KeyEvent(KeyEvent);}
      end;
      'P':begin
       pvApplication.PointerEvent(Entry^.PointerEvent);
      end;
      'S':begin
       pvApplication.Scrolled(Entry^.ScrollAmount);
+     end;
+     'F':begin
+      // The releases of the lost keyboard come as key events of their own, the game is told of the loss
+      if assigned(pvApplication.Input) and assigned(pvApplication.Input.fOnKeyboardFocusLost) then begin
+       pvApplication.Input.fOnKeyboardFocusLost;
+      end;
      end;
     end;
    end;
@@ -4900,6 +5169,7 @@ begin
    InputReplayActive:=false;
   end;
   if InputReplayActive then begin
+   InputReplayReleasePending:=true;
    TpvApplication.Log(LOG_INFO,'PasVulkanApplication','Replaying '+TpvUTF8String(IntToStr(InputReplayCount))+' input events from: '+pvInputReplayFileName);
   end else begin
    TpvApplication.Log(LOG_ERROR,'PasVulkanApplication','Could not read input replay from: '+pvInputReplayFileName);
@@ -4958,6 +5228,16 @@ end;
 
 procedure pvInputRecorderStop;
 begin
+ // What the replay held is let go of as the replay would have, before the keyboard is let in again
+ if InputReplayActive and assigned(pvApplication) and assigned(pvApplication.Input) then begin
+  InputReplayInjecting:=true;
+  try
+   pvApplication.Input.ReleaseHeldKeys;
+  finally
+   InputReplayInjecting:=false;
+  end;
+ end;
+ InputReplayReleasePending:=false;
  InputRecorderRunning:=false;
  InputReplayActive:=false;
  if InputRecordHandle<>THandle(-1) then begin
@@ -5852,6 +6132,18 @@ begin
 end;
 
 function TpvApplicationInputKeyAction.IsPressed:boolean;
+//var Index:TpvSizeInt;
+//    Shortcut:TpvApplicationInputKeyShortcut;
+begin
+ result:=false;
+ if assigned(fApplication) then begin
+  // Held while a key whose press it answered to is down, whatever the modifiers are by now (see
+  // TpvApplicationInput.KeyActionHeld and NoteKeyEvent)
+  result:=fApplication.Input.KeyActionHeld(self);
+ end;
+end;
+
+{function TpvApplicationInputKeyAction.IsPressed:boolean;
 var Index:TpvSizeInt;
     Shortcut:TpvApplicationInputKeyShortcut;
 begin
@@ -5870,7 +6162,7 @@ begin
    end;
   end;
  end;
-end;
+end;}
 
 function TpvApplicationInputKeyAction.HasKeyCode(const aKeyCode:TpvInt32):boolean;
 begin
@@ -5908,7 +6200,7 @@ end;
 function TpvApplicationInputKeyAction.KeyNamesWithReference(const aSeparator:TpvUTF8String=' / '):TpvUTF8String;
 var Index:TpvSizeInt;
     Shortcut:TpvApplicationInputKeyShortcut;
-    Name,Reference:TpvUTF8String;
+//  Name,Reference:TpvUTF8String;
 begin
  result:='';
  if assigned(fApplication) then begin
@@ -5918,7 +6210,9 @@ begin
     if length(result)>0 then begin
      result:=result+aSeparator;
     end;
-    if Shortcut.fKey.KeyCode>=0 then begin
+    // With the modifiers of a shortcut bound with some, see TpvApplicationInput.GetKeyShortcutName
+    result:=result+fApplication.Input.GetKeyShortcutName(Shortcut,true);
+    {if Shortcut.fKey.KeyCode>=0 then begin
      result:=result+TpvUTF8String(fApplication.Input.GetKeyName(Shortcut.fKey.KeyCode));
     end else begin
      Name:=TpvUTF8String(fApplication.Input.GetPhysicalKeyName(Shortcut.fKey.ScanCode));
@@ -5930,7 +6224,7 @@ begin
         (PUCUUTF8LowerCase(Name)<>PUCUUTF8LowerCase(Reference)) then begin
       result:=result+' <'+Reference+'>';
      end;
-    end;
+    end;}
    end;
   end;
  end;
@@ -5948,14 +6242,16 @@ begin
     if length(result)>0 then begin
      result:=result+aSeparator;
     end;
+    // With the modifiers of a shortcut bound with some, see TpvApplicationInput.GetKeyShortcutName
+    result:=result+fApplication.Input.GetKeyShortcutName(Shortcut,false);
     // A shortcut bound by position has no key code to name, and naming its position by the reference
     // layout would print a letter which is not on that key. Ask the platform what the player's
     // layout puts there instead.
-    if Shortcut.fKey.KeyCode>=0 then begin
+    {if Shortcut.fKey.KeyCode>=0 then begin
      result:=result+TpvUTF8String(fApplication.Input.GetKeyName(Shortcut.fKey.KeyCode));
     end else begin
      result:=result+TpvUTF8String(fApplication.Input.GetPhysicalKeyName(Shortcut.fKey.ScanCode));
-    end;
+    end;}
    end;
   end;
  end;
@@ -5972,6 +6268,7 @@ begin
  ScanCode:=aScanCode;
  KeyModifiers:=aKeyModifiers;
  KeyShortcut:=aKeyShortcut;
+ Cancelled:=false;
 end;
 
 constructor TpvApplicationInputPointerEvent.Create(const aPointerEventType:TpvApplicationInputPointerEventType;
@@ -7065,6 +7362,11 @@ var Index:TpvInt32;
 begin
  inherited Create;
  fVulkanApplication:=aVulkanApplication;
+ fInputWindowID:=0;
+{$if defined(Windows) and not (defined(PasVulkanUseSDL2) or defined(PasVulkanHeadless))}
+ // That of this thread until the window says another one, see WM_INPUTLANGCHANGE
+ fWin32KeyboardLayout:=GetKeyboardLayout(0);
+{$ifend}
  fKeyCodeNameHashmap:=TpvApplicationInputKeycodeStringHashMap.Create(KEYCODE_UNKNOWN);
  FillChar(fKeyCodeNames,SizeOf(fKeyCodeNames),AnsiChar(#0));
  FillChar(fKeyCodeLowerCaseNames,SizeOf(fKeyCodeLowerCaseNames),AnsiChar(#0));
@@ -7384,6 +7686,8 @@ begin
  fCurrentEventTime:=0;
  FillChar(fKeyDown,SizeOf(fKeyDown),AnsiChar(#0));
  FillChar(fScanCodeDown,SizeOf(fScanCodeDown),AnsiChar(#0));
+ FillChar(fKeyCodeScanCodes,SizeOf(fKeyCodeScanCodes),AnsiChar(#$ff));
+ FillChar(fScanCodeKeyCodes,SizeOf(fScanCodeKeyCodes),AnsiChar(#$ff));
  fKeyDownCount:=0;
  FillChar(fJustKeyDown,SizeOf(fJustKeyDown),AnsiChar(#0));
  FillChar(fPointerX,SizeOf(fPointerX),AnsiChar(#0));
@@ -7419,6 +7723,10 @@ begin
  fGamepadBindingIDCounter:=0;
  fGamepadActions:=TpvApplicationInputGamepadActions.Create;
  fGamepadActionIDCounter:=0;
+ fKeyModifierNames[TpvApplicationInputKeyModifier.SHIFT]:='Shift';
+ fKeyModifierNames[TpvApplicationInputKeyModifier.CTRL]:='Ctrl';
+ fKeyModifierNames[TpvApplicationInputKeyModifier.ALT]:='Alt';
+ fKeyModifierNames[TpvApplicationInputKeyModifier.META]:='Meta';
  BuildKeyCodeToNativeScanCodes;
 end;
 
@@ -7813,16 +8121,67 @@ begin
  fKeyShortcutIDCounter:=0;
  fKeyActions.Clear;
  fKeyActionIDCounter:=0;
+ // What the presses answered with names actions by ids that are handed out anew from here on
+ fKeyPresses:=nil;
+ fCountKeyPresses:=0;
+end;
+
+function TpvApplicationInput.FindKeyShortcut(const aKeyCode:TpvInt32;
+                                             const aScanCode:TpvInt32;
+                                             const aKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyShortcut;
+begin
+ result:=fKeyShortcutHashMap[TpvApplicationInputKey.Create(aKeyCode,aScanCode,aKeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask)];
 end;
 
 function TpvApplicationInput.GetKeyShortcut(const aKeyCode:TpvInt32;
                                             const aScanCode:TpvInt32;
                                             const aKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyShortcut;
 var KeyModifiers:TpvApplicationInputKeyModifiers;
+ function Lookup(const aCandidateKeyCode,aCandidateScanCode:TpvInt32;const aAny:boolean):TpvApplicationInputKeyShortcut;
+ begin
+  result:=fKeyShortcutHashMap[TpvApplicationInputKey.Create(aCandidateKeyCode,aCandidateScanCode,[])];
+  // Only one of an action in hand, as the actions answer (see KeyActionMatchesKeyWith)
+  if assigned(result) and ((aAny and not result.fAnyKeyModifiers) or not KeyShortcutActive(result,KeyModifiers)) then begin
+   result:=nil;
+  end;
+  {if assigned(result) and aAny and not result.fAnyKeyModifiers then begin
+   result:=nil;
+  end;}
+ end;
+begin
+ KeyModifiers:=EffectiveKeyModifiers(aKeyModifiers);
+ result:=nil;
+ if KeyModifiers<>[] then begin
+  // The binding with modifiers that wins the key, see KeyShortcutAnswers
+  result:=GetExactKeyShortcut(aKeyCode,aScanCode,KeyModifiers,nil);
+  if assigned(result) then begin
+   exit;
+  end;
+ end;
+ // Without one: the shortcut of the key without modifiers, with modifiers held only one for any modifiers; in the
+ // order of GetExactKeyShortcut, the position alone, the character alone, both halves. A position of zero names no
+ // key.
+ if aScanCode>0 then begin
+  result:=Lookup(-1,aScanCode,KeyModifiers<>[]);
+ end;
+ if (not assigned(result)) and (aKeyCode>=0) then begin
+  result:=Lookup(aKeyCode,-1,KeyModifiers<>[]);
+ end;
+ if (not assigned(result)) and (aKeyCode>=0) and (aScanCode>0) then begin
+  result:=Lookup(aKeyCode,aScanCode,KeyModifiers<>[]);
+ end;
+end;
+
+{function TpvApplicationInput.GetKeyShortcut(const aKeyCode:TpvInt32;
+                                            const aScanCode:TpvInt32;
+                                            const aKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyShortcut;
+var KeyModifiers:TpvApplicationInputKeyModifiers;
     Key:TpvApplicationInputKey;
     Candidate:TpvApplicationInputKeyShortcut;
 begin
- KeyModifiers:=aKeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask;
+ // The modifiers shortcuts are bound with, see EffectiveKeyModifiers
+ KeyModifiers:=EffectiveKeyModifiers(aKeyModifiers);
+ //KeyModifiers:=aKeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask;
 
  Key:=TpvApplicationInputKey.Create(aKeyCode,aScanCode,KeyModifiers);
  result:=fKeyShortcutHashMap[Key];
@@ -7865,6 +8224,1106 @@ begin
   end;
  end;
 
+ // The same for a shortcut bound by position, which carries no key code to be found by above
+ if (not assigned(result)) and (KeyModifiers<>[]) and (aScanCode>0) then begin
+  Key:=TpvApplicationInputKey.Create(-1,aScanCode,[]);
+  Candidate:=fKeyShortcutHashMap[Key];
+  if assigned(Candidate) and Candidate.fAnyKeyModifiers then begin
+   result:=Candidate;
+  end;
+ end;
+
+end;}
+
+function TpvApplicationInput.HasExactKeyShortcut(const aKeyCode:TpvInt32;
+                                                 const aScanCode:TpvInt32;
+                                                 const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
+begin
+ result:=assigned(GetExactKeyShortcut(aKeyCode,aScanCode,aKeyModifiers,nil));
+end;
+
+class function TpvApplicationInput.EffectiveKeyModifiers(const aKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyModifiers;
+begin
+ result:=aKeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask;
+ // AltGr comes on some systems as MODE with the right Alt as well; with MODE held and the left Alt not, the Alt is
+ // the AltGr's and no modifier of a shortcut
+ if (TpvApplicationInputKeyModifier.MODE in aKeyModifiers) and not (TpvApplicationInputKeyModifier.LALT in aKeyModifiers) then begin
+  Exclude(result,TpvApplicationInputKeyModifier.ALT);
+ end;
+end;
+
+function TpvApplicationInput.KeyActionActive(const aAction:TpvApplicationInputKeyAction;const aShortcut:TpvApplicationInputKeyShortcut;const aVariantModifiers:TpvApplicationInputKeyModifiers):boolean;
+begin
+ if assigned(fOnKeyActionVariantActive) then begin
+  result:=fOnKeyActionVariantActive(aAction,aShortcut,aVariantModifiers);
+ end else if assigned(fOnKeyActionActive) then begin
+  result:=fOnKeyActionActive(aAction);
+ end else begin
+  result:=true;
+ end;
+end;
+
+function TpvApplicationInput.KeyShortcutActive(const aShortcut:TpvApplicationInputKeyShortcut;const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
+var Index:TpvSizeInt;
+    Variant:TpvApplicationInputKeyModifiers;
+begin
+ result:=false;
+ if assigned(aShortcut) then begin
+  // The modifiers held beyond those of the shortcut (all of them for one answering to any modifiers)
+  Variant:=EffectiveKeyModifiers(aKeyModifiers)-(aShortcut.fKey.KeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask);
+  for Index:=0 to aShortcut.fKeyActions.Count-1 do begin
+   if KeyActionActive(aShortcut.fKeyActions[Index],aShortcut,Variant) then begin
+    result:=true;
+    exit;
+   end;
+  end;
+ end;
+end;
+
+function TpvApplicationInput.KeyShortcutActive(const aShortcut:TpvApplicationInputKeyShortcut):boolean;
+var Index:TpvSizeInt;
+begin
+ result:=false;
+ if assigned(aShortcut) then begin
+  for Index:=0 to aShortcut.fKeyActions.Count-1 do begin
+   if (not assigned(fOnKeyActionActive)) or fOnKeyActionActive(aShortcut.fKeyActions[Index]) then begin
+    result:=true;
+    exit;
+   end;
+  end;
+ end;
+end;
+
+function TpvApplicationInput.GetExactKeyShortcut(const aKeyCode:TpvInt32;
+                                                 const aScanCode:TpvInt32;
+                                                 const aKeyModifiers:TpvApplicationInputKeyModifiers;
+                                                 const aAlso:TpvApplicationInputKeyShortcut):TpvApplicationInputKeyShortcut;
+ function Candidate(const aCandidateKeyCode,aCandidateScanCode:TpvInt32;const aCandidateKeyModifiers:TpvApplicationInputKeyModifiers):TpvApplicationInputKeyShortcut;
+ begin
+  result:=fKeyShortcutHashMap[TpvApplicationInputKey.Create(aCandidateKeyCode,aCandidateScanCode,aCandidateKeyModifiers)];
+  // Only a shortcut of an action in hand, also where it is the one asked about: one of an action out of hand wins
+  // nothing, so that the shortcut it would hide answers instead
+  if assigned(result) and
+     (result.fAnyKeyModifiers or not KeyShortcutActive(result,aKeyModifiers)) then begin
+   result:=nil;
+  end;
+  {if assigned(result) and
+     (result.fAnyKeyModifiers or
+      ((result<>aAlso) and not KeyShortcutActive(result))) then begin
+   result:=nil;
+  end;}
+ end;
+const ModifierOrder:array[0..3] of TpvApplicationInputKeyModifier=
+       (
+        TpvApplicationInputKeyModifier.CTRL,
+        TpvApplicationInputKeyModifier.ALT,
+        TpvApplicationInputKeyModifier.SHIFT,
+        TpvApplicationInputKeyModifier.META
+       );
+var KeyModifiers,Part:TpvApplicationInputKeyModifiers;
+    Held:array[0..3] of TpvApplicationInputKeyModifier;
+    CountHeld,Index,Size,Mask,Bits:TpvInt32;
+begin
+ result:=nil;
+ KeyModifiers:=EffectiveKeyModifiers(aKeyModifiers);
+ if KeyModifiers=[] then begin
+  exit;
+ end;
+ CountHeld:=0;
+ for Index:=0 to length(ModifierOrder)-1 do begin
+  if ModifierOrder[Index] in KeyModifiers then begin
+   Held[CountHeld]:=ModifierOrder[Index];
+   inc(CountHeld);
+  end;
+ end;
+ // The binding with the most of the held modifiers wins, exactly these first, so that Ctrl+Shift+X reaches Ctrl+X
+ // where nothing holds Ctrl+Shift+X (Shift then is a variant of it, see KeyActionMatchesKeyWith); of as many the
+ // one whose modifiers come first by the order Ctrl, Alt, Shift, Meta, compared from the first one on. The first
+ // held modifier is the highest bit of the mask, so that the masks counted down go in exactly that order.
+ for Size:=CountHeld downto 1 do begin
+  for Mask:=(1 shl CountHeld)-1 downto 1 do begin
+   Bits:=0;
+   Part:=[];
+   for Index:=0 to CountHeld-1 do begin
+    if (Mask and (1 shl ((CountHeld-1)-Index)))<>0 then begin
+     inc(Bits);
+     Include(Part,Held[Index]);
+    end;
+   end;
+  {for Mask:=1 to (1 shl CountHeld)-1 do begin
+   Bits:=0;
+   Part:=[];
+   for Index:=0 to CountHeld-1 do begin
+    if (Mask and (1 shl Index))<>0 then begin
+     inc(Bits);
+     Include(Part,Held[Index]);
+    end;
+   end;}
+   if Bits<>Size then begin
+    continue;
+   end;
+   // In this order, so that one key with the same modifiers bound by position and by character is one binding's:
+   // the position alone (the same place on every layout), the character alone, both halves. A key code of zero
+   // (KEYCODE_UNKNOWN) or a position of zero name no key, see TpvApplicationInputKeyAction.HasKey.
+   if aScanCode>0 then begin
+    result:=Candidate(-1,aScanCode,Part);
+   end;
+   if (not assigned(result)) and (aKeyCode>=0) then begin
+    result:=Candidate(aKeyCode,-1,Part);
+   end;
+   if (not assigned(result)) and (aKeyCode>=0) and (aScanCode>0) then begin
+    result:=Candidate(aKeyCode,aScanCode,Part);
+   end;
+   if assigned(result) then begin
+    exit;
+   end;
+  end;
+ end;
+end;
+
+function TpvApplicationInput.KeyActionMatchesKey(const aAction:TpvApplicationInputKeyAction;
+                                                 const aKeyCode:TpvInt32;
+                                                 const aScanCode:TpvInt32;
+                                                 const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
+var BoundModifiers:TpvApplicationInputKeyModifiers;
+begin
+ result:=KeyActionMatchesKeyWith(aAction,aKeyCode,aScanCode,aKeyModifiers,BoundModifiers);
+end;
+
+function TpvApplicationInput.KeyActionMatchesKeyWith(const aAction:TpvApplicationInputKeyAction;
+                                                     const aKeyCode:TpvInt32;
+                                                     const aScanCode:TpvInt32;
+                                                     const aKeyModifiers:TpvApplicationInputKeyModifiers;
+                                                     out aBoundModifiers:TpvApplicationInputKeyModifiers):boolean;
+var Index,Pass:TpvSizeInt;
+    Shortcut:TpvApplicationInputKeyShortcut;
+    BoundModifiers:TpvApplicationInputKeyModifiers;
+begin
+ result:=false;
+ aBoundModifiers:=[];
+ // Only an action in hand takes a key, by whichever of its bindings and for the variant of it the modifiers held
+ // beyond the binding make (see KeyActionActive); what took a press keeps its release whatever is in hand by then,
+ // see KeyActionAnswersEvent
+ if assigned(aAction) then begin
+ //if assigned(aAction) and ((not assigned(fOnKeyActionActive)) or fOnKeyActionActive(aAction)) then begin
+  // The bindings with modifiers first, so that the modifiers they take are known
+  for Pass:=0 to 1 do begin
+   for Index:=0 to aAction.fKeyShortcuts.Count-1 do begin
+    Shortcut:=aAction.fKeyShortcuts[Index];
+    {if assigned(Shortcut) and
+       (Shortcut.fAnyKeyModifiers=(Pass=1)) and
+       (Shortcut.fAnyKeyModifiers or
+        ((Shortcut.fKey.KeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask)=[]) or
+        (not assigned(fOnKeyActionActive)) or
+        fOnKeyActionActive(aAction)) and
+       KeyShortcutAnswers(Shortcut,aKeyCode,aScanCode,aKeyModifiers) then begin}
+    if assigned(Shortcut) and
+       (Shortcut.fAnyKeyModifiers=(Pass=1)) and
+       KeyShortcutAnswers(Shortcut,aKeyCode,aScanCode,aKeyModifiers) then begin
+     if Shortcut.fAnyKeyModifiers then begin
+      BoundModifiers:=[];
+     end else begin
+      BoundModifiers:=Shortcut.fKey.KeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask;
+     end;
+     if KeyActionActive(aAction,Shortcut,EffectiveKeyModifiers(aKeyModifiers)-BoundModifiers) then begin
+      aBoundModifiers:=BoundModifiers;
+      result:=true;
+      exit;
+     end;
+    end;
+    {if assigned(Shortcut) and
+       (Shortcut.fAnyKeyModifiers=(Pass=1)) and
+       KeyShortcutAnswers(Shortcut,aKeyCode,aScanCode,aKeyModifiers) then begin
+     if not Shortcut.fAnyKeyModifiers then begin
+      aBoundModifiers:=Shortcut.fKey.KeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask;
+     end;
+     result:=true;
+     exit;
+    end;}
+   end;
+  end;
+ end;
+end;
+
+class function TpvApplicationInput.KeyPressIsKey(const aPress:PpvApplicationInputKeyPress;const aKeyCode,aScanCode:TpvInt32):boolean;
+begin
+ if (aScanCode>0) and (aPress^.ScanCode>0) then begin
+  result:=aPress^.ScanCode=aScanCode;
+ end else begin
+  result:=(aKeyCode>=0) and (aPress^.KeyCode=aKeyCode);
+ end;
+end;
+
+function TpvApplicationInput.FindKeyPress(const aKeyCode,aScanCode:TpvInt32;const aHeld:boolean):PpvApplicationInputKeyPress;
+var Index:TpvSizeInt;
+    Press:PpvApplicationInputKeyPress;
+begin
+ result:=nil;
+ for Index:=0 to fCountKeyPresses-1 do begin
+  Press:=@fKeyPresses[Index];
+  if KeyPressIsKey(Press,aKeyCode,aScanCode) then begin
+   if Press^.Held=aHeld then begin
+    result:=Press;
+    exit;
+   end else if not assigned(result) then begin
+    result:=Press;
+   end;
+  end;
+ end;
+end;
+
+{function TpvApplicationInput.FindKeyPress(const aKeyCode,aScanCode:TpvInt32):PpvApplicationInputKeyPress;
+var Index:TpvSizeInt;
+    Press:PpvApplicationInputKeyPress;
+begin
+ result:=nil;
+ for Index:=0 to fCountKeyPresses-1 do begin
+  Press:=@fKeyPresses[Index];
+  if ((aKeyCode>=0) and (Press^.KeyCode=aKeyCode)) or
+     ((aKeyCode<0) and (aScanCode>0) and (Press^.ScanCode=aScanCode)) then begin
+   result:=Press;
+   exit;
+  end;
+ end;
+end;}
+
+procedure TpvApplicationInput.UpdateKeyDownState(const aKeyCode,aScanCode:TpvInt32);
+var Index,Count:TpvSizeInt;
+    KeyHeld,ScanCodeHeld:boolean;
+    Press:PpvApplicationInputKeyPress;
+begin
+ KeyHeld:=false;
+ ScanCodeHeld:=false;
+ Count:=0;
+ for Index:=0 to fCountKeyPresses-1 do begin
+  Press:=@fKeyPresses[Index];
+  if Press^.Held then begin
+   inc(Count);
+   if (aKeyCode>=0) and (Press^.KeyCode=aKeyCode) then begin
+    KeyHeld:=true;
+   end;
+   if (aScanCode>0) and (Press^.ScanCode=aScanCode) then begin
+    ScanCodeHeld:=true;
+   end;
+  end;
+ end;
+ if aKeyCode>=0 then begin
+  fKeyDown[aKeyCode and $ffff]:=KeyHeld;
+ end;
+ if aScanCode>0 then begin
+  fScanCodeDown[aScanCode and $ffff]:=ScanCodeHeld;
+ end;
+ fKeyDownCount:=Count;
+end;
+
+function TpvApplicationInput.KeyPressOwns(const aPress:PpvApplicationInputKeyPress;const aActionID:TpvUInt64;out aBoundModifiers:TpvApplicationInputKeyModifiers):boolean;
+var Index:TpvSizeInt;
+begin
+ result:=false;
+ aBoundModifiers:=[];
+ if assigned(aPress) then begin
+  for Index:=0 to aPress^.CountActions-1 do begin
+   if aPress^.ActionIDs[Index]=aActionID then begin
+    aBoundModifiers:=aPress^.BoundModifiers[Index];
+    result:=true;
+    exit;
+   end;
+  end;
+ end;
+end;
+
+procedure TpvApplicationInput.NoteKeyEvent(const aKeyEvent:TpvApplicationInputKeyEvent);
+var Index,Count:TpvSizeInt;
+    Press:PpvApplicationInputKeyPress;
+    Action:TpvApplicationInputKeyAction;
+    BoundModifiers:TpvApplicationInputKeyModifiers;
+    OldKeyCode,OldScanCode:TpvInt32;
+begin
+ // The mode the actions in hand are asked by, brought up to date before the press is taken by them
+ if (aKeyEvent.KeyEventType=TpvApplicationInputKeyEventType.Down) and assigned(fOnKeyPressCapture) then begin
+  fOnKeyPressCapture;
+ end;
+ fCriticalSection.Acquire;
+ try
+  // What was let go of was kept for the handling of its release, which is over by the next event
+  Count:=0;
+  for Index:=0 to fCountKeyPresses-1 do begin
+   if fKeyPresses[Index].Held then begin
+    if Count<>Index then begin
+     fKeyPresses[Count]:=fKeyPresses[Index];
+    end;
+    inc(Count);
+   end;
+  end;
+  for Index:=Count to fCountKeyPresses-1 do begin
+   fKeyPresses[Index].ActionIDs:=nil;
+   fKeyPresses[Index].BoundModifiers:=nil;
+   fKeyPresses[Index].Variants:=nil;
+  end;
+  fCountKeyPresses:=Count;
+  case aKeyEvent.KeyEventType of
+   TpvApplicationInputKeyEventType.Down:begin
+    // A key named by neither half can be no press: nothing could ever let go of it
+    if (aKeyEvent.KeyCode>=0) or (aKeyEvent.ScanCode>0) then begin
+     Press:=FindKeyPress(aKeyEvent.KeyCode,aKeyEvent.ScanCode,true);
+     if assigned(Press) and Press^.Held then begin
+      // The key is held already (a press again without its release): it keeps what took its first press, and the
+      // halves it is known by now
+      OldKeyCode:=Press^.KeyCode;
+      OldScanCode:=Press^.ScanCode;
+      if aKeyEvent.KeyCode>=0 then begin
+       Press^.KeyCode:=aKeyEvent.KeyCode;
+      end;
+      if aKeyEvent.ScanCode>0 then begin
+       Press^.ScanCode:=aKeyEvent.ScanCode;
+      end;
+      UpdateKeyDownState(OldKeyCode,OldScanCode);
+      // The character it had is not just pressed any more, unless another key holds it
+      if (OldKeyCode>=0) and (OldKeyCode<>Press^.KeyCode) and not fKeyDown[OldKeyCode and $ffff] then begin
+       fJustKeyDown[OldKeyCode and $ffff]:=false;
+      end;
+     end else begin
+      if length(fKeyPresses)<=fCountKeyPresses then begin
+       SetLength(fKeyPresses,(fCountKeyPresses*2)+8);
+      end;
+      Press:=@fKeyPresses[fCountKeyPresses];
+      inc(fCountKeyPresses);
+      Press^.KeyCode:=aKeyEvent.KeyCode;
+      Press^.ScanCode:=aKeyEvent.ScanCode;
+      Press^.Held:=true;
+      Press^.Cancelled:=false;
+      Press^.CountActions:=0;
+      // Every action that answers to the press, by the bindings and modifiers and the actions in hand of this moment
+      for Index:=0 to fKeyActions.Count-1 do begin
+       Action:=fKeyActions[Index];
+       if assigned(Action) and KeyActionMatchesKeyWith(Action,aKeyEvent.KeyCode,aKeyEvent.ScanCode,aKeyEvent.KeyModifiers,BoundModifiers) then begin
+        if length(Press^.ActionIDs)<=Press^.CountActions then begin
+         SetLength(Press^.ActionIDs,(Press^.CountActions*2)+4);
+         SetLength(Press^.BoundModifiers,(Press^.CountActions*2)+4);
+         SetLength(Press^.Variants,(Press^.CountActions*2)+4);
+        end;
+        Press^.ActionIDs[Press^.CountActions]:=Action.fID;
+        Press^.BoundModifiers[Press^.CountActions]:=BoundModifiers;
+        Press^.Variants[Press^.CountActions]:=EffectiveKeyModifiers(aKeyEvent.KeyModifiers)-BoundModifiers;
+        inc(Press^.CountActions);
+       end;
+      end;
+     end;
+     NoteKeyHalves(aKeyEvent.KeyCode,aKeyEvent.ScanCode);
+    end;
+    UpdateKeyDownState(aKeyEvent.KeyCode,aKeyEvent.ScanCode);
+   end;
+   TpvApplicationInputKeyEventType.Up:begin
+    Press:=FindKeyPress(aKeyEvent.KeyCode,aKeyEvent.ScanCode,true);
+    if assigned(Press) and Press^.Held then begin
+     Press^.Held:=false;
+     Press^.Cancelled:=aKeyEvent.Cancelled;
+     UpdateKeyDownState(Press^.KeyCode,Press^.ScanCode);
+    end;
+    UpdateKeyDownState(aKeyEvent.KeyCode,aKeyEvent.ScanCode);
+   end;
+   else begin
+   end;
+  end;
+ finally
+  fCriticalSection.Release;
+ end;
+end;
+
+{procedure TpvApplicationInput.NoteKeyEvent(const aKeyEvent:TpvApplicationInputKeyEvent);
+var Index,Count:TpvSizeInt;
+    Press:PpvApplicationInputKeyPress;
+    Action:TpvApplicationInputKeyAction;
+    BoundModifiers:TpvApplicationInputKeyModifiers;
+begin
+ fCriticalSection.Acquire;
+ try
+  // What was let go of was kept for the handling of its release, which is over by the next event
+  Count:=0;
+  for Index:=0 to fCountKeyPresses-1 do begin
+   if fKeyPresses[Index].Held then begin
+    if Count<>Index then begin
+     fKeyPresses[Count]:=fKeyPresses[Index];
+    end;
+    inc(Count);
+   end;
+  end;
+  for Index:=Count to fCountKeyPresses-1 do begin
+   fKeyPresses[Index].ActionIDs:=nil;
+   fKeyPresses[Index].BoundModifiers:=nil;
+  end;
+  fCountKeyPresses:=Count;
+  case aKeyEvent.KeyEventType of
+   TpvApplicationInputKeyEventType.Down:begin
+    Press:=FindKeyPress(aKeyEvent.KeyCode,aKeyEvent.ScanCode);
+    if not assigned(Press) then begin
+     if length(fKeyPresses)<=fCountKeyPresses then begin
+      SetLength(fKeyPresses,(fCountKeyPresses*2)+8);
+     end;
+     Press:=@fKeyPresses[fCountKeyPresses];
+     inc(fCountKeyPresses);
+    end;
+    Press^.KeyCode:=aKeyEvent.KeyCode;
+    Press^.ScanCode:=aKeyEvent.ScanCode;
+    Press^.Held:=true;
+    Press^.CountActions:=0;
+    // Every action that answers to the press, by the bindings and modifiers of this moment
+    for Index:=0 to fKeyActions.Count-1 do begin
+     Action:=fKeyActions[Index];
+     if assigned(Action) and KeyActionMatchesKeyWith(Action,aKeyEvent.KeyCode,aKeyEvent.ScanCode,aKeyEvent.KeyModifiers,BoundModifiers) then begin
+      if length(Press^.ActionIDs)<=Press^.CountActions then begin
+       SetLength(Press^.ActionIDs,(Press^.CountActions*2)+4);
+       SetLength(Press^.BoundModifiers,(Press^.CountActions*2)+4);
+      end;
+      Press^.ActionIDs[Press^.CountActions]:=Action.fID;
+      Press^.BoundModifiers[Press^.CountActions]:=BoundModifiers;
+      inc(Press^.CountActions);
+     end;
+    end;
+    NoteKeyHalves(aKeyEvent.KeyCode,aKeyEvent.ScanCode);
+   end;
+   TpvApplicationInputKeyEventType.Up:begin
+    Press:=FindKeyPress(aKeyEvent.KeyCode,aKeyEvent.ScanCode);
+    if assigned(Press) then begin
+     Press^.Held:=false;
+    end;
+   end;
+   else begin
+   end;
+  end;
+ finally
+  fCriticalSection.Release;
+ end;
+end;}
+
+function TpvApplicationInput.KeyActionAnswersEvent(const aAction:TpvApplicationInputKeyAction;
+                                                   const aKeyEvent:TpvApplicationInputKeyEvent;
+                                                   out aBoundModifiers:TpvApplicationInputKeyModifiers):boolean;
+var Index:TpvSizeInt;
+    Press:PpvApplicationInputKeyPress;
+    OtherBoundModifiers:TpvApplicationInputKeyModifiers;
+begin
+ result:=false;
+ aBoundModifiers:=[];
+ if not assigned(aAction) then begin
+  exit;
+ end;
+ case aKeyEvent.KeyEventType of
+  TpvApplicationInputKeyEventType.Typed,
+  TpvApplicationInputKeyEventType.Up:begin
+   fCriticalSection.Acquire;
+   try
+    // A repeat is of the press still held, a release of the one just let go of
+    Press:=FindKeyPress(aKeyEvent.KeyCode,aKeyEvent.ScanCode,aKeyEvent.KeyEventType=TpvApplicationInputKeyEventType.Typed);
+    //Press:=FindKeyPress(aKeyEvent.KeyCode,aKeyEvent.ScanCode);
+    if assigned(Press) then begin
+     result:=KeyPressOwns(Press,aAction.fID,aBoundModifiers);
+     if result and (aKeyEvent.KeyEventType=TpvApplicationInputKeyEventType.Up) then begin
+      // Still held by another key: that key's release lets go of it
+      for Index:=0 to fCountKeyPresses-1 do begin
+       if (@fKeyPresses[Index]<>Press) and
+          fKeyPresses[Index].Held and
+          KeyPressOwns(@fKeyPresses[Index],aAction.fID,OtherBoundModifiers) then begin
+        result:=false;
+        break;
+       end;
+      end;
+     end;
+    end else if aKeyEvent.KeyEventType=TpvApplicationInputKeyEventType.Typed then begin
+     // A key whose press was not noted repeats by the bindings
+     result:=KeyActionMatchesKeyWith(aAction,aKeyEvent.KeyCode,aKeyEvent.ScanCode,aKeyEvent.KeyModifiers,aBoundModifiers);
+    end;
+   finally
+    fCriticalSection.Release;
+   end;
+  end;
+  else begin
+   result:=KeyActionMatchesKeyWith(aAction,aKeyEvent.KeyCode,aKeyEvent.ScanCode,aKeyEvent.KeyModifiers,aBoundModifiers);
+  end;
+ end;
+end;
+
+function TpvApplicationInput.GetPositionKeyCode(const aScanCode:TpvInt32):TpvInt32;
+{$if defined(PasVulkanUseSDL2) and not defined(PasVulkanHeadless)}
+var NativeScanCode,KeyCodeOfLayout:TpvInt32;
+{$elseif defined(Windows) and not defined(PasVulkanHeadless)}
+var NativeScanCode:TpvInt32;
+{$ifend}
+begin
+ result:=-1;
+{$if defined(PasVulkanUseSDL2) and not defined(PasVulkanHeadless)}
+ NativeScanCode:=KeyCodeToNativeScanCode(aScanCode);
+ if NativeScanCode>=0 then begin
+  KeyCodeOfLayout:=SDL_GetKeyFromScancode(NativeScanCode);
+  if KeyCodeOfLayout<>SDLK_UNKNOWN then begin
+   result:=TranslateSDLKeyCode(KeyCodeOfLayout,NativeScanCode);
+  end;
+ end;
+{$elseif defined(Windows) and not defined(PasVulkanHeadless)}
+ // The index of the PS/2 table (see TranslateNativeScanCode): the plain scan code, bit 7 for an extended one
+ NativeScanCode:=KeyCodeToNativeScanCode(aScanCode);
+ if NativeScanCode>=0 then begin
+  if (NativeScanCode and $80)<>0 then begin
+   result:=Win32PositionKeyCode($e000 or TpvUInt32(NativeScanCode and $7f),fWin32KeyboardLayout);
+  end else begin
+   result:=Win32PositionKeyCode(TpvUInt32(NativeScanCode),fWin32KeyboardLayout);
+  end;
+ end;
+{$ifend}
+end;
+
+{$if defined(Windows) and not (defined(PasVulkanUseSDL2) or defined(PasVulkanHeadless))}
+class function TpvApplicationInput.Win32PositionKeyCode(const aNativeScanCode:TpvUInt32;const aKeyboardLayout:HKL):TpvInt32;
+var VirtualKey:TpvUInt32;
+begin
+ // MapVirtualKeyEx only looks the position up in the layout; unlike ToUnicodeEx it neither takes up nor leaves a dead
+ // key, and the key code of a key event is that of its virtual key anyway (see Win32VirtualKeyToKeyCode), not the
+ // character the layout would type with it
+ VirtualKey:=MapVirtualKeyEx(aNativeScanCode,MAPVK_VSC_TO_VK_EX,aKeyboardLayout);
+ if VirtualKey=0 then begin
+  result:=-1;
+ end else begin
+  result:=Win32VirtualKeyToKeyCode(VirtualKey);
+  if result=KEYCODE_UNKNOWN then begin
+   result:=-1;
+  end;
+ end;
+end;
+
+class function TpvApplicationInput.Win32VirtualKeyToKeyCode(const aVirtualKey:TpvUInt32):TpvInt32;
+begin
+ case aVirtualKey of
+  VK_F1:begin
+   result:=KEYCODE_F1;
+  end;
+  VK_F2:begin
+   result:=KEYCODE_F2;
+  end;
+  VK_F3:begin
+   result:=KEYCODE_F3;
+  end;
+  VK_F4:begin
+   result:=KEYCODE_F4;
+  end;
+  VK_F5:begin
+   result:=KEYCODE_F5;
+  end;
+  VK_F6:begin
+   result:=KEYCODE_F6;
+  end;
+  VK_F7:begin
+   result:=KEYCODE_F7;
+  end;
+  VK_F8:begin
+   result:=KEYCODE_F8;
+  end;
+  VK_F9:begin
+   result:=KEYCODE_F9;
+  end;
+  VK_F10:begin
+   result:=KEYCODE_F10;
+  end;
+  VK_F11:begin
+   result:=KEYCODE_F11;
+  end;
+  VK_F12:begin
+   result:=KEYCODE_F12;
+  end;
+  VK_F13:begin
+   result:=KEYCODE_F13;
+  end;
+  VK_F14:begin
+   result:=KEYCODE_F14;
+  end;
+  VK_F15:begin
+   result:=KEYCODE_F15;
+  end;
+  ord('A')..ord('Z'):begin
+   result:=(TpvInt32(aVirtualKey)-ord('A'))+KEYCODE_A;
+  end;
+  ord('0')..ord('9'):begin
+   result:=(TpvInt32(aVirtualKey)-ord('0'))+KEYCODE_0;
+  end;
+  VK_ESCAPE:begin
+   result:=KEYCODE_ESCAPE;
+  end;
+  VK_LCONTROL:begin
+   result:=KEYCODE_LCTRL;
+  end;
+  VK_LSHIFT:begin
+   result:=KEYCODE_LSHIFT;
+  end;
+  VK_LMENU:begin
+   result:=KEYCODE_LALT;
+  end;
+  VK_LWIN:begin
+   result:=KEYCODE_LGUI;
+  end;
+  VK_RCONTROL:begin
+   result:=KEYCODE_RCTRL;
+  end;
+  VK_RSHIFT:begin
+   result:=KEYCODE_RSHIFT;
+  end;
+  VK_RMENU:begin
+   result:=KEYCODE_RALT;
+  end;
+  VK_RWIN:begin
+   result:=KEYCODE_RGUI;
+  end;
+  VK_APPS:begin
+   result:=KEYCODE_APPLICATION;
+  end;
+  VK_OEM_4:begin
+   result:=KEYCODE_LEFTBRACKET;
+  end;
+  VK_OEM_6:begin
+   result:=KEYCODE_RIGHTBRACKET;
+  end;
+  VK_OEM_1:begin
+   result:=KEYCODE_SEMICOLON;
+  end;
+  VK_OEM_COMMA:begin
+   result:=KEYCODE_COMMA;
+  end;
+  VK_OEM_PERIOD:begin
+   result:=KEYCODE_PERIOD;
+  end;
+  VK_OEM_7:begin
+   result:=KEYCODE_APOSTROPHE;
+  end;
+  VK_OEM_2:begin
+   result:=KEYCODE_SLASH;
+  end;
+  VK_OEM_5:begin
+   result:=KEYCODE_BACKSLASH;
+  end;
+  VK_OEM_3:begin
+   result:=KEYCODE_TILDE;
+  end;
+  VK_OEM_PLUS:begin
+   result:=KEYCODE_EQUALS;
+  end;
+  VK_OEM_MINUS:begin
+   result:=KEYCODE_MINUS;
+  end;
+  VK_SPACE:begin
+   result:=KEYCODE_SPACE;
+  end;
+  VK_RETURN:begin
+   result:=KEYCODE_RETURN;
+  end;
+  VK_ADD:begin
+   result:=KEYCODE_PLUS;
+  end;
+  VK_SUBTRACT:begin
+   result:=KEYCODE_MINUS;
+  end;
+  VK_MULTIPLY:begin
+   result:=KEYCODE_ASTERISK;
+  end;
+  VK_DIVIDE:begin
+   result:=KEYCODE_SLASH;
+  end;
+  VK_NUMPAD0..VK_NUMPAD9:begin
+   result:=(TpvInt32(aVirtualKey)-VK_NUMPAD0)+KEYCODE_KP0;
+  end;
+  VK_BACK:begin
+   result:=KEYCODE_BACKSPACE;
+  end;
+  VK_TAB:begin
+   result:=KEYCODE_TAB;
+  end;
+  VK_PRIOR:begin
+   result:=KEYCODE_PAGEUP;
+  end;
+  VK_NEXT:begin
+   result:=KEYCODE_PAGEDOWN;
+  end;
+  VK_END:begin
+   result:=KEYCODE_END;
+  end;
+  VK_HOME:begin
+   result:=KEYCODE_HOME;
+  end;
+  VK_INSERT:begin
+   result:=KEYCODE_INSERT;
+  end;
+  VK_DELETE:begin
+   result:=KEYCODE_DELETE;
+  end;
+  VK_LEFT:begin
+   result:=KEYCODE_LEFT;
+  end;
+  VK_RIGHT:begin
+   result:=KEYCODE_RIGHT;
+  end;
+  VK_UP:begin
+   result:=KEYCODE_UP;
+  end;
+  VK_DOWN:begin
+   result:=KEYCODE_DOWN;
+  end;
+  VK_PAUSE:begin
+   result:=KEYCODE_PAUSE;
+  end;
+  //VK_OEM_102
+  $e2:begin
+   result:=KEYCODE_102ND;
+  end;
+  $f2:begin
+   result:=KEYCODE_KATAKANAHIRAGANA;
+  end;
+  $1c:begin
+   result:=KEYCODE_HENKAN;
+  end;
+  $1d:begin
+   result:=KEYCODE_MUHENKAN;
+  end;
+  $15:begin
+   result:=KEYCODE_HANGEUL;
+  end;
+  $19:begin
+   result:=KEYCODE_HANJA;
+  end;
+  else begin
+   result:=KEYCODE_UNKNOWN;
+  end;
+ end;
+end;
+{$ifend}
+
+function TpvApplicationInput.KeyShortcutAnswers(const aShortcut:TpvApplicationInputKeyShortcut;
+                                                const aKeyCode:TpvInt32;
+                                                const aScanCode:TpvInt32;
+                                                const aKeyModifiers:TpvApplicationInputKeyModifiers):boolean;
+var KeyModifiers:TpvApplicationInputKeyModifiers;
+begin
+ result:=false;
+ if assigned(aShortcut) and
+    (((aShortcut.fKey.KeyCode>=0) and (aShortcut.fKey.KeyCode=aKeyCode)) or
+     ((aShortcut.fKey.ScanCode>0) and (aShortcut.fKey.ScanCode=aScanCode))) then begin
+  KeyModifiers:=EffectiveKeyModifiers(aKeyModifiers);
+  if aShortcut.fAnyKeyModifiers then begin
+   // Unless a shortcut of an action in hand holds the key with these modifiers or a part of them
+   result:=(KeyModifiers=[]) or not assigned(GetExactKeyShortcut(aKeyCode,aScanCode,KeyModifiers,nil));
+  end else if (aShortcut.fKey.KeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask)=[] then begin
+   // Bound to the bare key and to it only
+   result:=KeyModifiers=[];
+  end else if ((aShortcut.fKey.KeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask)-KeyModifiers)<>[] then begin
+   // Not all of its modifiers held
+   result:=false;
+  end else begin
+   // The one shortcut that holds the key with the most of these modifiers, see GetExactKeyShortcut: of two that
+   // hold the same key the same way (one by its position, one by its character) only one answers, and a
+   // shortcut with fewer of the modifiers only where none with more holds the key
+   result:=GetExactKeyShortcut(aKeyCode,aScanCode,KeyModifiers,aShortcut)=aShortcut;
+  end;
+ end;
+end;
+
+function TpvApplicationInput.KeyActionHeld(const aAction:TpvApplicationInputKeyAction):boolean;
+var Index,OwnerIndex:TpvSizeInt;
+    Press:PpvApplicationInputKeyPress;
+begin
+ result:=false;
+ if not assigned(aAction) then begin
+  exit;
+ end;
+ fCriticalSection.Acquire;
+ try
+  // A press that took the action, still held, of an action in hand now for the variant it was pressed with: what is
+  // held is asked of the actions in hand now, while the release goes to what took the press (KeyActionAnswersEvent)
+  for Index:=0 to fCountKeyPresses-1 do begin
+   Press:=@fKeyPresses[Index];
+   if Press^.Held then begin
+    for OwnerIndex:=0 to Press^.CountActions-1 do begin
+     if (Press^.ActionIDs[OwnerIndex]=aAction.fID) and KeyActionActive(aAction,nil,Press^.Variants[OwnerIndex]) then begin
+      result:=true;
+      exit;
+     end;
+    end;
+   end;
+  end;
+  {for Index:=0 to fCountKeyPresses-1 do begin
+   if fKeyPresses[Index].Held and KeyPressOwns(@fKeyPresses[Index],aAction.fID,BoundModifiers) then begin
+    result:=true;
+    exit;
+   end;
+  end;}
+ finally
+  fCriticalSection.Release;
+ end;
+end;
+
+function TpvApplicationInput.KeyReleaseCancelled(const aKeyCode,aScanCode:TpvInt32):boolean;
+var Press:PpvApplicationInputKeyPress;
+begin
+ fCriticalSection.Acquire;
+ try
+  Press:=FindKeyPress(aKeyCode,aScanCode,false);
+  result:=assigned(Press) and (not Press^.Held) and Press^.Cancelled;
+ finally
+  fCriticalSection.Release;
+ end;
+end;
+
+procedure TpvApplicationInput.NoteKeyHalves(const aKeyCode,aScanCode:TpvInt32);
+begin
+ if (aKeyCode>=0) and (aKeyCode<=$ffff) then begin
+  if aScanCode>0 then begin
+   fKeyCodeScanCodes[aKeyCode]:=aScanCode;
+  end else begin
+   fKeyCodeScanCodes[aKeyCode]:=-1;
+  end;
+ end;
+ if (aScanCode>0) and (aScanCode<=$ffff) then begin
+  fScanCodeKeyCodes[aScanCode]:=aKeyCode;
+ end;
+end;
+
+function TpvApplicationInput.KeyCodeToLastScanCode(const aKeyCode:TpvInt32):TpvInt32;
+begin
+ fCriticalSection.Acquire;
+ try
+  if (aKeyCode>=0) and (aKeyCode<=$ffff) then begin
+   result:=fKeyCodeScanCodes[aKeyCode];
+  end else begin
+   result:=-1;
+  end;
+ finally
+  fCriticalSection.Release;
+ end;
+end;
+
+function TpvApplicationInput.ScanCodeToLastKeyCode(const aScanCode:TpvInt32):TpvInt32;
+begin
+ fCriticalSection.Acquire;
+ try
+  if (aScanCode>0) and (aScanCode<=$ffff) then begin
+   result:=fScanCodeKeyCodes[aScanCode];
+  end else begin
+   result:=-1;
+  end;
+ finally
+  fCriticalSection.Release;
+ end;
+end;
+
+procedure TpvApplicationInput.SetKeyHeld(const aKeyCode,aScanCode:TpvInt32;const aHeld:boolean;const aKeyModifiers:TpvApplicationInputKeyModifiers);
+begin
+ // What is held of both halves follows the presses, see UpdateKeyDownState
+ if aHeld then begin
+  NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,aKeyCode,aScanCode,aKeyModifiers,nil));
+ end else begin
+  NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,aKeyCode,aScanCode,aKeyModifiers,nil));
+ end;
+end;
+
+{procedure TpvApplicationInput.SetKeyHeld(const aKeyCode,aScanCode:TpvInt32;const aHeld:boolean;const aKeyModifiers:TpvApplicationInputKeyModifiers);
+begin
+ fCriticalSection.Acquire;
+ try
+  if (aKeyCode>=0) and (aKeyCode<=$ffff) then begin
+   fKeyDown[aKeyCode]:=aHeld;
+  end;
+  if (aScanCode>0) and (aScanCode<=$ffff) then begin
+   fScanCodeDown[aScanCode]:=aHeld;
+  end;
+ finally
+  fCriticalSection.Release;
+ end;
+ if aHeld then begin
+  NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,aKeyCode,aScanCode,aKeyModifiers,nil));
+ end else begin
+  NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,aKeyCode,aScanCode,aKeyModifiers,nil));
+ end;
+end;}
+
+function TpvApplicationInput.DispatchKeyEvent(const aKeyEvent:TpvApplicationInputKeyEvent):boolean;
+var KeyEvent:TpvApplicationInputKeyEvent;
+    Press:PpvApplicationInputKeyPress;
+begin
+ KeyEvent:=aKeyEvent;
+ // Noted first (the press by the mode of this moment, see OnKeyPressCapture), so that the shortcut the event
+ // carries and every handler see what is held with it
+ case KeyEvent.KeyEventType of
+  TpvApplicationInputKeyEventType.Down:begin
+   NoteKeyEvent(KeyEvent);
+   if KeyEvent.KeyCode>=0 then begin
+    fJustKeyDown[KeyEvent.KeyCode and $ffff]:=true;
+   end;
+  end;
+  TpvApplicationInputKeyEventType.Up:begin
+   NoteKeyEvent(KeyEvent);
+   // Not just pressed any more: the character of the release and that of its press (the layout may have given the
+   // key another one meanwhile), each unless another key still holds it
+   fCriticalSection.Acquire;
+   try
+    Press:=FindKeyPress(KeyEvent.KeyCode,KeyEvent.ScanCode,false);
+    if assigned(Press) and (Press^.KeyCode>=0) and not fKeyDown[Press^.KeyCode and $ffff] then begin
+     fJustKeyDown[Press^.KeyCode and $ffff]:=false;
+    end;
+    if (KeyEvent.KeyCode>=0) and not fKeyDown[KeyEvent.KeyCode and $ffff] then begin
+     fJustKeyDown[KeyEvent.KeyCode and $ffff]:=false;
+    end;
+   finally
+    fCriticalSection.Release;
+   end;
+   {if KeyEvent.KeyCode>=0 then begin
+    fJustKeyDown[KeyEvent.KeyCode and $ffff]:=false;
+   end;}
+  end;
+  else begin
+  end;
+ end;
+ KeyEvent.KeyShortcut:=GetKeyShortcut(KeyEvent.KeyCode,KeyEvent.ScanCode,KeyEvent.KeyModifiers);
+ result:=assigned(pvApplication) and pvApplication.KeyEvent(KeyEvent);
+ if (not result) and assigned(fProcessor) then begin
+  result:=fProcessor.KeyEvent(KeyEvent);
+ end;
+end;
+
+function TpvApplicationInput.FeedKeyEvent(const aKeyEvent:TpvApplicationInputKeyEvent):boolean;
+begin
+ // During a replay the keyboard is kept out before anything is noted of it: what is held is the replay's alone
+ if InputReplayActive and not InputReplayInjecting then begin
+  result:=false;
+  exit;
+ end;
+ result:=DispatchKeyEvent(aKeyEvent);
+end;
+
+procedure TpvApplicationInput.ReleaseHeldKeys;
+var Index:TpvSizeInt;
+    KeyCode,ScanCode:TpvInt32;
+    Found:boolean;
+    KeyEvent:TpvApplicationInputKeyEvent;
+begin
+ repeat
+  Found:=false;
+  KeyCode:=-1;
+  ScanCode:=-1;
+  fCriticalSection.Acquire;
+  try
+   for Index:=0 to fCountKeyPresses-1 do begin
+    if fKeyPresses[Index].Held then begin
+     KeyCode:=fKeyPresses[Index].KeyCode;
+     ScanCode:=fKeyPresses[Index].ScanCode;
+     Found:=true;
+     break;
+    end;
+   end;
+  finally
+   fCriticalSection.Release;
+  end;
+  if Found then begin
+   // The release as the key would have sent it, without modifiers (they are let go of as well)
+   KeyEvent:=TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,KeyCode,ScanCode,[],nil);
+   KeyEvent.Cancelled:=true;
+   DispatchKeyEvent(KeyEvent);
+   //DispatchKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,KeyCode,ScanCode,[],nil));
+  end;
+ until not Found;
+end;
+
+procedure TpvApplicationInput.QueueEvent(const aEvent:TpvApplicationEvent);
+begin
+ fCriticalSection.Acquire;
+ try
+  AddEvent(aEvent);
+ finally
+  fCriticalSection.Release;
+ end;
+end;
+
+procedure TpvApplicationInput.ProcessQueuedEvents;
+begin
+ fCriticalSection.Acquire;
+ try
+  ProcessEvents;
+ finally
+  fCriticalSection.Release;
+ end;
+end;
+
+procedure TpvApplicationInput.KeyboardFocusLost;
+begin
+ // Nothing says when the keys held were let go of while another window had the keyboard, so they are let go of now;
+ // a release coming after it finds no press any more and reaches nothing. A replay holds its keys by its own record.
+ // And the application is told, also where no key was held any more: SDL sends the releases ahead of the loss of the
+ // focus, as ordinary ones (see ProcessEvents for those it can tell), so what a release would set off is to be called
+ // off here as well. Recorded, so that a replay tells it the same way.
+ if not InputReplayActive then begin
+  ReleaseHeldKeys;
+  pvInputRecordKeyboardFocusLost;
+  if assigned(fOnKeyboardFocusLost) then begin
+   fOnKeyboardFocusLost;
+  end;
+ end;
+end;
+
+function TpvApplicationInput.IsInputWindow(const aWindowID:TpvUInt32):boolean;
+begin
+ result:=(fInputWindowID=0) or (aWindowID=fInputWindowID);
+end;
+
+function TpvApplicationInput.GetKeyModifierName(const aModifier:TpvApplicationInputKeyModifier):TpvUTF8String;
+begin
+ result:=fKeyModifierNames[aModifier];
+end;
+
+procedure TpvApplicationInput.SetKeyModifierName(const aModifier:TpvApplicationInputKeyModifier;const aName:TpvUTF8String);
+begin
+ fKeyModifierNames[aModifier]:=aName;
+end;
+
+function TpvApplicationInput.GetKeyModifiersName(const aKeyModifiers:TpvApplicationInputKeyModifiers;const aSeparator:TpvUTF8String):TpvUTF8String;
+const Order:array[0..3] of TpvApplicationInputKeyModifier=
+       (
+        TpvApplicationInputKeyModifier.CTRL,
+        TpvApplicationInputKeyModifier.ALT,
+        TpvApplicationInputKeyModifier.SHIFT,
+        TpvApplicationInputKeyModifier.META
+       );
+var Index:TpvSizeInt;
+begin
+ result:='';
+ for Index:=0 to length(Order)-1 do begin
+  if Order[Index] in aKeyModifiers then begin
+   result:=result+fKeyModifierNames[Order[Index]]+aSeparator;
+  end;
+ end;
+end;
+
+function TpvApplicationInput.GetKeyShortcutName(const aShortcut:TpvApplicationInputKeyShortcut;const aWithReference:boolean):TpvUTF8String;
+var Name,Reference:TpvUTF8String;
+begin
+ result:='';
+ if not assigned(aShortcut) then begin
+  exit;
+ end;
+ // A shortcut which answers to any modifiers says nothing about them
+ if not aShortcut.fAnyKeyModifiers then begin
+  result:=GetKeyModifiersName(aShortcut.fKey.KeyModifiers*pvApplicationInputKeyModifierKeyShortcutMask);
+ end;
+ // A shortcut bound by position has no key code to name, and naming its position by the reference layout would
+ // print a letter which is not on that key. Ask the platform what the player's layout puts there instead.
+ if aShortcut.fKey.KeyCode>=0 then begin
+  result:=result+TpvUTF8String(GetKeyName(aShortcut.fKey.KeyCode));
+ end else begin
+  Name:=TpvUTF8String(GetPhysicalKeyName(aShortcut.fKey.ScanCode));
+  result:=result+Name;
+  if aWithReference then begin
+   Reference:=TpvUTF8String(GetKeyName(aShortcut.fKey.ScanCode));
+   // Without regard to case: the reference names are held in lower case for the letters while a layout prints
+   // them in upper case, and "A <a>" would be noise rather than help.
+   if (length(Reference)>0) and
+      (PUCUUTF8LowerCase(Name)<>PUCUUTF8LowerCase(Reference)) then begin
+    result:=result+' <'+Reference+'>';
+   end;
+  end;
+ end;
 end;
 
 function TpvApplicationInput.AddKeyShortcut(const aKeyCode:TpvInt32;
@@ -7975,13 +9434,15 @@ procedure TpvApplicationInput.DetachKeyFromAllActions(const aKeyCode,aScanCode:T
 var Shortcut:TpvApplicationInputKeyShortcut;
 begin
  if aKeyCode>=0 then begin
-  Shortcut:=GetKeyShortcut(aKeyCode,-1,[]);
+  Shortcut:=FindKeyShortcut(aKeyCode,-1,[]);
+  //Shortcut:=GetKeyShortcut(aKeyCode,-1,[]);
   if assigned(Shortcut) then begin
    RemoveKeyShortcut(Shortcut);
   end;
  end;
  if aScanCode>0 then begin
-  Shortcut:=GetKeyShortcut(-1,aScanCode,[]);
+  Shortcut:=FindKeyShortcut(-1,aScanCode,[]);
+  //Shortcut:=GetKeyShortcut(-1,aScanCode,[]);
   if assigned(Shortcut) then begin
    RemoveKeyShortcut(Shortcut);
   end;
@@ -10407,12 +11868,13 @@ end;
 
 procedure TpvApplicationInput.ProcessEvents;
 {$if defined(PasVulkanUseSDL2) and not defined(PasVulkanHeadless)}
-var Index,PointerID,KeyCode,ScanCode,Position:TpvInt32;
+var Index,PointerID,KeyCode,ScanCode,Position,OtherIndex:TpvInt32;
     KeyModifiers:TpvApplicationInputKeyModifiers;
     Event:PpvApplicationEvent;
-    SDLEvent:PSDL_Event;
+    SDLEvent,OtherEvent:PSDL_Event;
     OK:boolean;
     KeyShortcut:TpvApplicationInputKeyShortcut;
+    KeyEvent:TpvApplicationInputKeyEvent;
 begin
  fCriticalSection.Acquire;
  try
@@ -10444,17 +11906,62 @@ begin
        Event^.StringData:='';
       end;
      end;
+     SDL_WINDOWEVENT:begin
+      // In the order of the key events around it, see KeyboardFocusLost; only that of the window the keys come from
+      if (SDLEvent^.window.event=SDL_WINDOWEVENT_FOCUS_LOST) and IsInputWindow(SDLEvent^.window.windowID) then begin
+      //if SDLEvent^.window.event=SDL_WINDOWEVENT_FOCUS_LOST then begin
+       KeyboardFocusLost;
+      end;
+     end;
      SDL_KEYDOWN,SDL_KEYUP,SDL_KEYTYPED:begin
+      // Only the keys of the window they are taken from (see InputWindowID)
+      if not IsInputWindow(SDLEvent^.key.windowID) then begin
+       continue;
+      end;
       KeyCode:=TranslateSDLKeyCode(SDLEvent^.key.keysym.sym,SDLEvent^.key.keysym.scancode);
       ScanCode:=TranslateSDLScanCode(SDLEvent^.key.keysym.sym,SDLEvent^.key.keysym.scancode);
       KeyModifiers:=TranslateSDLKeyModifier(SDLEvent^.key.keysym.modifier);
-      KeyShortcut:=GetKeyShortCut(KeyCode,ScanCode,KeyModifiers);
+      // Taken in as every key event is, see FeedKeyEvent
+      case SDLEvent^.type_ of
+       SDL_KEYDOWN:begin
+        FeedKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,KeyCode,ScanCode,KeyModifiers,nil));
+       end;
+       SDL_KEYUP:begin
+        // SDL lets go of the keys held when the window loses the keyboard by ordinary releases, right ahead of the
+        // loss of the focus: a release followed, with nothing between but more such releases, by the loss of the focus
+        // of its window at the same time is one of them, and no letting go (see TpvApplicationInputKeyEvent.Cancelled)
+        KeyEvent:=TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,KeyCode,ScanCode,KeyModifiers,nil);
+        OtherIndex:=Index+1;
+        while OtherIndex<fEventCount do begin
+         OtherEvent:=@fEvents[OtherIndex].SDLEvent;
+         if (OtherEvent^.type_=SDL_KEYUP) and
+            (OtherEvent^.key.windowID=SDLEvent^.key.windowID) and
+            (OtherEvent^.key.timeStamp=SDLEvent^.key.timeStamp) then begin
+          inc(OtherIndex);
+         end else begin
+          KeyEvent.Cancelled:=(OtherEvent^.type_=SDL_WINDOWEVENT) and
+                              (OtherEvent^.window.event=SDL_WINDOWEVENT_FOCUS_LOST) and
+                              (OtherEvent^.window.windowID=SDLEvent^.key.windowID) and
+                              IsInputWindow(OtherEvent^.window.windowID) and
+                              (OtherEvent^.window.timeStamp=SDLEvent^.key.timeStamp);
+          break;
+         end;
+        end;
+        FeedKeyEvent(KeyEvent);
+        //FeedKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,KeyCode,ScanCode,KeyModifiers,nil));
+       end;
+       SDL_KEYTYPED:begin
+        FeedKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Typed,KeyCode,ScanCode,KeyModifiers,nil));
+       end;
+      end;
+      {KeyShortcut:=GetKeyShortCut(KeyCode,ScanCode,KeyModifiers);
       case SDLEvent^.type_ of
        SDL_KEYDOWN:begin
         fKeyDown[KeyCode and $ffff]:=true;
         if ScanCode>0 then begin
          fScanCodeDown[ScanCode and $ffff]:=true;
         end;
+        NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,KeyCode,ScanCode,KeyModifiers,KeyShortcut));
         inc(fKeyDownCount);
         fJustKeyDown[KeyCode and $ffff]:=true;
         if (not pvApplication.KeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,KeyCode,ScanCode,KeyModifiers,KeyShortcut))) and assigned(fProcessor) then begin
@@ -10466,6 +11973,7 @@ begin
         if ScanCode>0 then begin
          fScanCodeDown[ScanCode and $ffff]:=false;
         end;
+        NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,KeyCode,ScanCode,KeyModifiers,KeyShortcut));
         if fKeyDownCount>0 then begin
          dec(fKeyDownCount);
         end;
@@ -10479,9 +11987,13 @@ begin
          fProcessor.KeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Typed,KeyCode,ScanCode,KeyModifiers,KeyShortcut));
         end;
        end;
-      end;
+      end;}
      end;
      SDL_TEXTINPUT:begin
+      // Only the text of the window the keys are taken from
+      if not IsInputWindow(SDLEvent^.tedit.windowID) then begin
+       continue;
+      end;
       KeyModifiers:=[];
       Position:=0;
       while Position<length(SDLEvent^.tedit.text) do begin
@@ -10691,19 +12203,38 @@ begin
        Event^.NativeEvent.StringValue:='';
       end;
      end;
+     TpvApplicationNativeEventKind.FocusLost:begin
+      // In the order of the key events around it, see KeyboardFocusLost
+      KeyboardFocusLost;
+     end;
      TpvApplicationNativeEventKind.KeyDown,
      TpvApplicationNativeEventKind.KeyUp,
      TpvApplicationNativeEventKind.KeyTyped:begin
       KeyCode:=NativeEvent^.KeyCode;
       ScanCode:=NativeEvent^.ScanCode;
       KeyModifiers:=NativeEvent^.KeyModifiers;
-      KeyShortcut:=GetKeyShortCut(KeyCode,ScanCode,KeyModifiers);
+      // Taken in as every key event is, see FeedKeyEvent
+      case NativeEvent^.Kind of
+       TpvApplicationNativeEventKind.KeyDown:begin
+        FeedKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,KeyCode,ScanCode,KeyModifiers,nil));
+       end;
+       TpvApplicationNativeEventKind.KeyUp:begin
+        FeedKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,KeyCode,ScanCode,KeyModifiers,nil));
+       end;
+       TpvApplicationNativeEventKind.KeyTyped:begin
+        FeedKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Typed,KeyCode,ScanCode,KeyModifiers,nil));
+       end;
+       else begin
+       end;
+      end;
+      {KeyShortcut:=GetKeyShortCut(KeyCode,ScanCode,KeyModifiers);
       case NativeEvent^.Kind of
        TpvApplicationNativeEventKind.KeyDown:begin
         fKeyDown[KeyCode and $ffff]:=true;
         if ScanCode>0 then begin
          fScanCodeDown[ScanCode and $ffff]:=true;
         end;
+        NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,KeyCode,ScanCode,KeyModifiers,KeyShortcut));
         inc(fKeyDownCount);
         fJustKeyDown[KeyCode and $ffff]:=true;
         if (not pvApplication.KeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Down,KeyCode,ScanCode,KeyModifiers,KeyShortcut))) and assigned(fProcessor) then begin
@@ -10715,6 +12246,7 @@ begin
         if ScanCode>0 then begin
          fScanCodeDown[ScanCode and $ffff]:=false;
         end;
+        NoteKeyEvent(TpvApplicationInputKeyEvent.Create(TpvApplicationInputKeyEventType.Up,KeyCode,ScanCode,KeyModifiers,KeyShortcut));
         if fKeyDownCount>0 then begin
          dec(fKeyDownCount);
         end;
@@ -10730,7 +12262,7 @@ begin
        end;
        else begin
        end;
-      end;
+      end;}
      end;
      TpvApplicationNativeEventKind.UnicodeCharTyped:begin
       KeyModifiers:=[];
@@ -21297,6 +22829,16 @@ begin
         fWindowMinimizedOrHidden:=false;
         fHasLastTime:=false;
        end;
+       SDL_WINDOWEVENT_FOCUS_LOST:begin
+        // The keys held are let go of with the other key events (see TpvApplicationInput.KeyboardFocusLost), and the
+        // repeat of the last one pressed ends; only where the window the keys come from lost the focus
+        if fInput.IsInputWindow(fEvent.SDLEvent.window.windowID) then begin
+         fLastPressedKeyEvent.SDLEvent.type_:=0;
+         fInput.AddEvent(fEvent);
+        end;
+        {fLastPressedKeyEvent.SDLEvent.type_:=0;
+        fInput.AddEvent(fEvent);}
+       end;
       end;
      end;
      SDL_JOYDEVICEADDED:begin
@@ -21358,22 +22900,29 @@ begin
      SDL_CONTROLLERDEVICEREMAPPED:begin
      end;
      SDL_KEYDOWN:begin
-      OK:=true;
-      case fEvent.SDLEvent.key.keysym.sym of
-       SDLK_F4:begin
-        if fTerminationWithAltF4 and ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
-         OK:=false;
-         if fEvent.SDLEvent.key.repeat_=0 then begin
-          Terminate;
+      // Only the keys of the window they are taken from (see TpvApplicationInput.InputWindowID), before the special
+      // keys and the repeat
+      OK:=fInput.IsInputWindow(fEvent.SDLEvent.key.windowID);
+      //OK:=true;
+      if OK then begin
+       case fEvent.SDLEvent.key.keysym.sym of
+        SDLK_F4:begin
+         if fTerminationWithAltF4 and ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
+          OK:=false;
+          if fEvent.SDLEvent.key.repeat_=0 then begin
+           Terminate;
+          end;
          end;
         end;
-       end;
-       SDLK_RETURN:begin
-        if ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
-         if fEvent.SDLEvent.key.repeat_=0 then begin
-          OK:=false;
-          fFullScreen:=not fFullScreen;
+        SDLK_RETURN:begin
+         if ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
+          if fEvent.SDLEvent.key.repeat_=0 then begin
+           OK:=false;
+           fFullScreen:=not fFullScreen;
+          end;
          end;
+        end;
+        else begin
         end;
        end;
       end;
@@ -21394,16 +22943,22 @@ begin
       end;
      end;
      SDL_KEYUP:begin
-      OK:=true;
-      case fEvent.SDLEvent.key.keysym.sym of
-       SDLK_F4:begin
-        if fTerminationWithAltF4 and ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
-         OK:=false;
+      // Only the keys of the window they are taken from, see SDL_KEYDOWN
+      OK:=fInput.IsInputWindow(fEvent.SDLEvent.key.windowID);
+      //OK:=true;
+      if OK then begin
+       case fEvent.SDLEvent.key.keysym.sym of
+        SDLK_F4:begin
+         if fTerminationWithAltF4 and ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
+          OK:=false;
+         end;
         end;
-       end;
-       SDLK_RETURN:begin
-        if ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
-         OK:=false;
+        SDLK_RETURN:begin
+         if ((fEvent.SDLEvent.key.keysym.modifier and ((KMOD_LALT or KMOD_RALT) or (KMOD_LMETA or KMOD_RMETA)))<>0) then begin
+          OK:=false;
+         end;
+        end;
+        else begin
         end;
        end;
       end;
@@ -21415,7 +22970,11 @@ begin
       end;
      end;
      SDL_TEXTINPUT:begin
-      fInput.AddEvent(fEvent);
+      // Only the text of the window the keys are taken from
+      if fInput.IsInputWindow(fEvent.SDLEvent.tedit.windowID) then begin
+       fInput.AddEvent(fEvent);
+      end;
+      //fInput.AddEvent(fEvent);
      end;
      SDL_MOUSEMOTION:begin
       fInput.AddEvent(fEvent);
@@ -21685,6 +23244,12 @@ begin
       fInput.AddEvent(fEvent);
      end;
      TpvApplicationNativeEventKind.DropFile:Begin
+      fInput.AddEvent(fEvent);
+     end;
+     TpvApplicationNativeEventKind.FocusLost:begin
+      // The keys held are let go of with the other key events (see TpvApplicationInput.KeyboardFocusLost), and the
+      // repeat of the last one pressed ends
+      fLastPressedKeyEvent.NativeEvent.Kind:=TpvApplicationNativeEventKind.None;
       fInput.AddEvent(fEvent);
      end;
      else begin
@@ -22687,7 +24252,9 @@ var Index,FileNameLength,DroppedFileCount,CountInputs,OtherIndex:TpvSizeInt;
    end;
   end;
 
-  case VirtualKey of
+  // The same translation GetPositionKeyCode names positions by
+  NativeEvent.KeyCode:=TpvApplicationInput.Win32VirtualKeyToKeyCode(VirtualKey);
+  (*case VirtualKey of
    VK_F1:begin
     NativeEvent.KeyCode:=KEYCODE_F1;
    end;
@@ -22883,7 +24450,7 @@ var Index,FileNameLength,DroppedFileCount,CountInputs,OtherIndex:TpvSizeInt;
    else begin
     NativeEvent.KeyCode:=KEYCODE_UNKNOWN;
    end;
-  end;
+  end;*)
 
   ScanCode:=ScanCode and not $80;
 
@@ -23275,7 +24842,10 @@ begin
    fNativeEventQueue.Enqueue(NativeEvent);
   end;
   WM_INPUTLANGCHANGE:begin
-
+   // The layout the positions are named by from now on (see TpvApplicationInput.GetPositionKeyCode)
+   if assigned(fInput) then begin
+    fInput.fWin32KeyboardLayout:=HKL(aLParam);
+   end;
   end;
   $109{WM_UNICHAR}:begin
    if aWParam=$ffff{UNICODE_NOCHAR} then begin
@@ -23478,6 +25048,9 @@ begin
   end;
   WM_KILLFOCUS:begin
    fWin32HasFocus:=false;
+   // The keys held are let go of in the order of the key events, see TpvApplicationInput.KeyboardFocusLost
+   NativeEvent.Kind:=TpvApplicationNativeEventKind.FocusLost;
+   fNativeEventQueue.Enqueue(NativeEvent);
   end;
   else begin
   end;
@@ -23984,6 +25557,8 @@ begin
    break;
   until false;
 {$ifend}
+  // The window the keys come from, see TpvApplicationInput.InputWindowID
+  fInput.InputWindowID:=SDL_GetWindowID(fSurfaceWindow);
 {$elseif defined(Windows) and not defined(PasVulkanHeadless)}
 
   if (WindowsVersionMajor>=10) and assigned(SetProcessDpiAwarenessContext) then begin // >= Windows 10
@@ -24366,6 +25941,7 @@ begin
    if assigned(fSurfaceWindow) then begin
     SDL_DestroyWindow(fSurfaceWindow);
     fSurfaceWindow:=nil;
+    fInput.InputWindowID:=0;
    end;
 {$elseif defined(Windows) and not defined(PasVulkanHeadless)}
 

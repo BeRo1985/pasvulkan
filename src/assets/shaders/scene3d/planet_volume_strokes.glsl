@@ -24,6 +24,9 @@
 #define VOLUME_STROKE_FLAG_CEILING 2u
 #define VOLUME_STROKE_FLAG_DEEP 4u
 #define VOLUME_STROKE_FLAG_RESTART 8u
+#define VOLUME_STROKE_FLAG_STAMPS 16u
+
+#define VOLUME_STROKE_MAXIMUM_WAY 8
 
 #define VOLUME_FORM_DOME 1
 #define VOLUME_FORM_CUBE 2
@@ -65,8 +68,9 @@ struct VolumeStroke {
   vec4 formSize;                // xyz the size of an earth form
   vec4 centerReach;             // xyz the center of the hull, w its reach
   uvec4 kindFlagsMaskShape;     // the kind, the flags, the mask bits, the brush shape (zero for round)
-  uvec4 strokeFormSteps;        // the stroke id, the form, its steps, unused
+  uvec4 strokeFormSteps;        // the stroke id, the form, its steps, the count of places of the way
   vec4 smoothBlur;              // the smoothing: reach in columns, reach in levels, sigma in columns, sigma in levels
+  vec4 way[VOLUME_STROKE_MAXIMUM_WAY]; // xyz the places of the way between the previous and the current position
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VolumeStrokes {
@@ -99,6 +103,80 @@ float volumeRaySegmentDistance(const in vec3 d, const in vec3 a, const in vec3 b
   float t = (lengthSquared < 1e-20) ? 0.0 : clamp(-dot(aLateral, segment) / lengthSquared, 0.0, 1.0);
   closest = a + ((b - a) * t);
   return length(aLateral + (segment * t));
+}
+
+// The way of a stroke, the twin of WayCount, WayPlace, WayPieces, WayPiece, WayRayDistance, WayClosest and WayAlong of
+// TpvScene3DPlanetVolumeStrokes: its places in order (the previous position, the way, the current position), its
+// pieces (a capsule from a place to the next, or a stamp at each place), the distance of the way from the line along
+// the unit direction d with the point of the nearest piece nearest to it (the first of equally near ones), the point of
+// the way nearest to p, and the least and the most of its places along d
+int volumeWayCount(const in VolumeStroke stroke){
+  return int(min(stroke.strokeFormSteps.w, uint(VOLUME_STROKE_MAXIMUM_WAY))) + 2;
+}
+
+vec3 volumeWayPlace(const in VolumeStroke stroke, const in int index){
+  int count = volumeWayCount(stroke);
+  if(index <= 0){
+    return stroke.previousInner.xyz;
+  }else if(index >= (count - 1)){
+    return stroke.positionRadius.xyz;
+  }else{
+    return stroke.way[index - 1].xyz;
+  }
+}
+
+int volumeWayPieces(const in VolumeStroke stroke){
+  return ((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_STAMPS) != 0u) ? volumeWayCount(stroke) : (volumeWayCount(stroke) - 1);
+}
+
+void volumeWayPiece(const in VolumeStroke stroke, const in int index, out vec3 from, out vec3 to){
+  from = volumeWayPlace(stroke, index);
+  to = ((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_STAMPS) != 0u) ? from : volumeWayPlace(stroke, index + 1);
+}
+
+float volumeWayRayDistance(const in VolumeStroke stroke, const in vec3 d, out vec3 closest){
+  vec3 from, to, pieceClosest;
+  volumeWayPiece(stroke, 0, from, to);
+  float result = volumeRaySegmentDistance(d, from, to, closest);
+  int pieces = volumeWayPieces(stroke);
+  for(int index = 1; index < pieces; index++){
+    volumeWayPiece(stroke, index, from, to);
+    float pieceDistance = volumeRaySegmentDistance(d, from, to, pieceClosest);
+    if(pieceDistance < result){
+      result = pieceDistance;
+      closest = pieceClosest;
+    }
+  }
+  return result;
+}
+
+vec3 volumeWayClosest(const in VolumeStroke stroke, const in vec3 p){
+  vec3 from, to;
+  volumeWayPiece(stroke, 0, from, to);
+  vec3 result = volumeClosestOnSegment(p, from, to);
+  float nearest = dot(p - result, p - result);
+  int pieces = volumeWayPieces(stroke);
+  for(int index = 1; index < pieces; index++){
+    volumeWayPiece(stroke, index, from, to);
+    vec3 pieceClosest = volumeClosestOnSegment(p, from, to);
+    float pieceDistance = dot(p - pieceClosest, p - pieceClosest);
+    if(pieceDistance < nearest){
+      nearest = pieceDistance;
+      result = pieceClosest;
+    }
+  }
+  return result;
+}
+
+void volumeWayAlong(const in VolumeStroke stroke, const in vec3 d, out float low, out float high){
+  low = dot(stroke.previousInner.xyz, d);
+  high = low;
+  int count = volumeWayCount(stroke);
+  for(int index = 1; index < count; index++){
+    float along = dot(volumeWayPlace(stroke, index), d);
+    low = min(low, along);
+    high = max(high, along);
+  }
 }
 
 // The round falloff at a distance from the capsule
@@ -163,7 +241,24 @@ float volumeShapeWeightAt(const in VolumeStroke stroke, const in vec3 offset){
 // The weight of the brush shape swept along the capsule: the largest weight of the shape placed along the capsule at
 // steps of a sixteenth of its radius
 float volumeShapeWeight(const in VolumeStroke stroke, const in vec3 position){
-  // The count of steps with a hundredth of a step of slack, the same as the CPU reference gets in double precision
+  // Along each piece of the way, the largest of all: the count of steps with a hundredth of a step of slack, the same
+  // as the CPU reference gets in double precision
+  float result = 0.0;
+  int pieces = volumeWayPieces(stroke);
+  for(int piece = 0; piece < pieces; piece++){
+    vec3 from, to;
+    volumeWayPiece(stroke, piece, from, to);
+    vec3 segment = to - from;
+    int steps = max(0, int(ceil((length(segment) / (stroke.positionRadius.w * (1.0 / 16.0))) - 0.01)));
+    if(steps > 0){
+      for(int step = 0; step <= steps; step++){
+        result = max(result, volumeShapeWeightAt(stroke, position - (from + (segment * (float(step) / float(steps))))));
+      }
+    }else{
+      result = max(result, volumeShapeWeightAt(stroke, position - to));
+    }
+  }
+  /*
   vec3 segment = stroke.positionRadius.xyz - stroke.previousInner.xyz;
   int steps = max(0, int(ceil((length(segment) / (stroke.positionRadius.w * (1.0 / 16.0))) - 0.01)));
   float result = 0.0;
@@ -174,6 +269,7 @@ float volumeShapeWeight(const in VolumeStroke stroke, const in vec3 position){
   }else{
     result = volumeShapeWeightAt(stroke, position - stroke.positionRadius.xyz);
   }
+  */
   return result;
 }
 

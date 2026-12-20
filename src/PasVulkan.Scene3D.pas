@@ -37619,6 +37619,9 @@ begin
 
  MarkAsLoaded;
 
+ // Which shaders this scene runs with
+ LogScene3DShaderPackage;
+
  // The passed configuration object is owned by the caller and only read here; when none is given, a temporary default one is used and freed again at the end of this constructor
  if assigned(aConfiguration) then begin
   Configuration:=aConfiguration;
