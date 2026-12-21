@@ -25891,7 +25891,9 @@ begin
  Stroke.AxisX:=TpvVector4.InlineableCreate(aStroke.AxisX.x,aStroke.AxisX.y,aStroke.AxisX.z,0.0);
  Stroke.AxisY:=TpvVector4.InlineableCreate(aStroke.AxisY.x,aStroke.AxisY.y,aStroke.AxisY.z,0.0);
  Stroke.AxisZ:=TpvVector4.InlineableCreate(aStroke.AxisZ.x,aStroke.AxisZ.y,aStroke.AxisZ.z,0.0);
- Stroke.FormSize:=TpvVector4.InlineableCreate(aStroke.FormSize.x,aStroke.FormSize.y,aStroke.FormSize.z,0.0);
+ // The discrete counts come from the same layout as the field, before rounding the dimensions to single precision.
+ //Stroke.FormSize:=TpvVector4.InlineableCreate(aStroke.FormSize.x,aStroke.FormSize.y,aStroke.FormSize.z,0.0);
+ Stroke.FormSize:=TpvVector4.InlineableCreate(aStroke.FormSize.x,aStroke.FormSize.y,aStroke.FormSize.z,aPlan.Layout.StepsPerTurn);
  Stroke.CenterReach:=TpvVector4.InlineableCreate(aPlan.HullCenter.x,aPlan.HullCenter.y,aPlan.HullCenter.z,aPlan.HullReach);
  Stroke.KindFlagsMaskShape[0]:=TpvUInt32(Ord(aStroke.Kind));
  Stroke.KindFlagsMaskShape[1]:=aStroke.Flags;
@@ -25899,7 +25901,8 @@ begin
  Stroke.KindFlagsMaskShape[3]:=TpvUInt32(Max(aStroke.Shape,0));
  Stroke.StrokeFormSteps[0]:=aStroke.StrokeID;
  Stroke.StrokeFormSteps[1]:=TpvUInt32(Ord(aStroke.Form));
- Stroke.StrokeFormSteps[2]:=TpvUInt32(Max(aStroke.FormSteps,0));
+ //Stroke.StrokeFormSteps[2]:=TpvUInt32(Max(aStroke.FormSteps,0));
+ Stroke.StrokeFormSteps[2]:=TpvUInt32(aPlan.Layout.Count);
  Stroke.SmoothBlur:=TpvVector4.InlineableCreate(aPlan.SmoothBlur.x,aPlan.SmoothBlur.y,aPlan.SmoothBlur.z,aPlan.SmoothBlur.w);
  // The way, as many places as it has
  Stroke.StrokeFormSteps[3]:=TpvUInt32(TpvScene3DPlanetVolumeStrokes.WayCount(aStroke)-2);

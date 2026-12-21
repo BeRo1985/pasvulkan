@@ -1270,6 +1270,7 @@ begin
  try
 
   // Fixed parameters of the meshing, whatever the graphics use
+  Mesher.PhysicsSurface:=true;
   Mesher.SharpFeatures:=TpvScene3DPlanetVolumeMesher.DefaultSharpFeatures;
   Mesher.CrossingInterpolation:=TpvScene3DPlanetVolumeMesher.DefaultCrossingInterpolation;
   Mesher.FoldSampling:=TpvScene3DPlanetVolumeMesher.DefaultFoldSampling;

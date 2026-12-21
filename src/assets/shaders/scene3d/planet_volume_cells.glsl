@@ -1192,6 +1192,12 @@ void meshComputeCellVertices(const in MeshCell cell, const in int joinedFace, co
       }
     }
     solution = clamp(solution, vec3(0.0), vec3(1.0));
+    // Keep neighboring collision vertices off their shared face, as in ComputeCellVertices.
+    // The mirrored cells at a fold still have to meet.
+    if(((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u) && (!cell.square.physical)){
+      const float physicsInset = 1.0 / 1024.0;
+      solution = clamp(solution, vec3(physicsInset), vec3(1.0 - physicsInset));
+    }
 
     // The spread of the gradients at the crossings in planet-local space: the smallest cosine between two of them
     float spread = 1.0;

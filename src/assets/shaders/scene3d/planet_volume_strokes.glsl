@@ -65,10 +65,10 @@ struct VolumeStroke {
   vec4 axisX;                   // the x axis of an earth form
   vec4 axisY;                   // the y axis (up) of an earth form
   vec4 axisZ;                   // the z axis of an earth form
-  vec4 formSize;                // xyz the size of an earth form
+  vec4 formSize;                // xyz the size of an earth form, w the resolved steps per spiral turn
   vec4 centerReach;             // xyz the center of the hull, w its reach
   uvec4 kindFlagsMaskShape;     // the kind, the flags, the mask bits, the brush shape (zero for round)
-  uvec4 strokeFormSteps;        // the stroke id, the form, its steps, the count of places of the way
+  uvec4 strokeFormSteps;        // the stroke id, the form, its resolved count, the count of places of the way
   vec4 smoothBlur;              // the smoothing: reach in columns, reach in levels, sigma in columns, sigma in levels
   vec4 way[VOLUME_STROKE_MAXIMUM_WAY]; // xyz the places of the way between the previous and the current position
 };
@@ -279,7 +279,8 @@ float volumeFormTowerRadius(const in vec3 size, const in float body, const in fl
 }
 
 // The signed distance into an earth form at a place in its own frame, positive inside
-float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size, const in int steps){
+// Resolve the discrete layout before converting the dimensions to floats. Zero merlons means body only.
+float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size, const in int steps, const in int stepsPerTurn){
   float side = size.x - max(abs(p.x), abs(p.z));
   float result;
   switch(form){
@@ -300,7 +301,8 @@ float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size,
       break;
     }
     case VOLUME_FORM_STAIRS:{
-      int count = max(steps, 1);
+      //int count = max(steps, 1);
+      int count = steps;
       float run = (size.x * 2.0) / float(count);
       float rise = (size.y - VOLUME_FORM_STAIRS_FOOT) / float(count);
       float x = p.x + size.x;
@@ -317,6 +319,7 @@ float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size,
       float top = size.x * VOLUME_FORM_TOWER_TOP;
       float ring = min(max(top * 0.35, 0.25), min(1.0, top * 0.5));
       float battlement = min(max(ring * 1.2, 0.3), 0.7);
+      /*
       float body;
       int count;
       if((size.y < (battlement + VOLUME_FORM_FOOT + 0.3)) || (top < 0.3)){
@@ -332,6 +335,9 @@ float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size,
         }
         count = clamp(count, 3, VOLUME_FORM_MAXIMUM_PIECES - VOLUME_FORM_TOWER_SLICES);
       }
+      */
+      int count = steps;
+      float body = (count == 0) ? size.y : (size.y - battlement);
       float radius = length(p.xz);
       top = volumeFormTowerRadius(size, body, body);
       result = min(volumeFormTowerRadius(size, body, p.y) - radius, min(p.y, body - p.y));
@@ -354,6 +360,7 @@ float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size,
     }
     case VOLUME_FORM_WALL:{
       float battlement = min(max(size.z * 2.4, 0.3), 0.7);
+      /*
       float body, width;
       int count;
       if(size.y < (battlement + VOLUME_FORM_FOOT + 0.3)){
@@ -370,8 +377,12 @@ float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size,
         count = clamp(count, 1, min(VOLUME_FORM_MAXIMUM_PIECES - 1, max(1, int(floor((((2.0 * size.x) / 0.3) + 1.0) * 0.5)))));
         width = (2.0 * size.x) / float((2 * count) - 1);
       }
+      */
+      int count = steps;
+      float body = (count == 0) ? size.y : (size.y - battlement);
       result = min(min(size.x - abs(p.x), size.z - abs(p.z)), min(p.y, body - p.y));
       if(count > 0){
+        float width = (2.0 * size.x) / float((2 * count) - 1);
         int index = clamp(int(round((((p.x + size.x) / width) - 0.5) * 0.5)), 0, count - 1);
         float x = p.x - ((-size.x) + (width * (float(2 * index) + 0.5)));
         float merlon = min(min((width * 0.5) - abs(x), size.z - abs(p.z)), min(p.y, size.y - p.y));
@@ -382,11 +393,13 @@ float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size,
     case VOLUME_FORM_SPIRAL:{
       float height = max(size.y - VOLUME_FORM_FOOT, 0.3);
       float column = min(max(size.x * 0.18, 0.25), 0.6);
-      int count = (steps > 0) ? steps : int(round(height / 0.3));
-      count = clamp(count, 3, VOLUME_FORM_MAXIMUM_PIECES - 1);
+      //int count = (steps > 0) ? steps : int(round(height / 0.3));
+      //count = clamp(count, 3, VOLUME_FORM_MAXIMUM_PIECES - 1);
+      int count = steps;
       float rise = height / float(count);
-      float middle = (column + size.x) * 0.5;
-      float segment = VOLUME_TWO_PI / float(max(8, int(round((VOLUME_TWO_PI * middle) / 0.55))));
+      //float middle = (column + size.x) * 0.5;
+      //float segment = VOLUME_TWO_PI / float(max(8, int(round((VOLUME_TWO_PI * middle) / 0.55))));
+      float segment = VOLUME_TWO_PI / float(stepsPerTurn);
       float slab = min(max(rise * 1.5, 0.4), 0.6);
       float radius = length(p.xz);
       result = min(column - radius, min(p.y, size.y - p.y));
@@ -397,7 +410,8 @@ float volumeFormDistance(const in int form, const in vec3 p, const in vec3 size,
       int index = int(floor(angle / segment));
       float local = angle - (float(index) * segment);
       float stepWidth = (min(local, segment - local) * max(radius, 0.1)) + 0.03;
-      int turn = int(round(VOLUME_TWO_PI / segment));
+      //int turn = int(round(VOLUME_TWO_PI / segment));
+      int turn = stepsPerTurn;
       while(index < count){
         float top = VOLUME_FORM_FOOT + (float(index + 1) * rise);
         result = max(result, min(min(min(size.x - radius, radius - (column - 0.1)), stepWidth), min(p.y - max(top - slab, 0.0), top - p.y)));

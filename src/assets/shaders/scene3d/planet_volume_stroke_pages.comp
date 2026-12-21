@@ -107,7 +107,8 @@ float carveFillShapeDistance(const in vec3 direction, const in int level, const 
     result = volumeFormDistance(int(stroke.strokeFormSteps.y),
                                 vec3(dot(offset, stroke.axisX.xyz), dot(offset, stroke.axisY.xyz), dot(offset, stroke.axisZ.xyz)),
                                 stroke.formSize.xyz,
-                                int(stroke.strokeFormSteps.z));
+                                int(stroke.strokeFormSteps.z),
+                                int(stroke.formSize.w));
   }else{
     result = stroke.positionRadius.w - length(position - volumeWayClosest(stroke, position));
     //result = stroke.positionRadius.w - length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
@@ -163,6 +164,14 @@ ivec3 carveFillSample(const in ivec3 s, const in ivec3 before){
   ivec3 after = before;
   if(build){
     after.y = max(before.y, volumeEncodeSample(min(value, band)));
+    // A coarse host height cannot exclude a form. Only the actual ground at a pristine sample can do so,
+    // when the encoded fill lies beyond the entire blend of the smooth maximum.
+    if((kind == VOLUME_STROKE_FORM) && (before.x == VOLUME_SAMPLE_NEVER) && (before.y == VOLUME_SAMPLE_NEVER) && (before.z == 0)){
+      float plain = clamp(volumeLevelRadius(s.z) - volumeComposeHeight(uTextureHeightMap, s), -VOLUME_GROUND_RANGE, VOLUME_GROUND_RANGE);
+      if(volumeDecodeSample(after.y) <= (-plain - VOLUME_BLEND)){
+        return before;
+      }
+    }
   }else{
     after.x = max(before.x, volumeEncodeSample(min(value, band)));
     int erase = volumeEncodeSample(max(-value, -band));

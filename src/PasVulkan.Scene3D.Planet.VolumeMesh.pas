@@ -478,6 +478,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        fBlockY:TpvInt32;
        fBlockZ:TpvInt32;
        fSharpFeatures:Boolean;
+       fPhysicsSurface:Boolean;
        fCrossingInterpolation:TCrossingInterpolation;
        fFoldSampling:TFoldSampling;
        fSurfaceProjection:Boolean;
@@ -599,6 +600,8 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        // Whether a vertex is the point of least error (dual contouring, sharp edges and corners) or the mean of the
        // crossings (surface nets); for comparisons, on by default
        property SharpFeatures:Boolean read fSharpFeatures write fSharpFeatures;
+       // Keep vertices of adjacent collision cells distinct at sharp edges.
+       property PhysicsSurface:Boolean read fPhysicsSurface write fPhysicsSurface;
        // The interpolation of the crossings, linear by default: within its band the field is an exact distance, which
        // is linear between two samples on the same side of a kink; a cubic only adds the error of its neighbors (the
        // other two for comparisons)
@@ -867,6 +870,7 @@ begin
  fBlockTable:=TKeyTable.Create;
  fMeshletTable:=TKeyTable.Create;
  fSharpFeatures:=DefaultSharpFeatures;
+ fPhysicsSurface:=false;
  fCrossingInterpolation:=DefaultCrossingInterpolation;
  fFoldSampling:=DefaultFoldSampling;
  fSurfaceProjection:=DefaultSurfaceProjection;
@@ -1215,6 +1219,7 @@ end;
 procedure TpvScene3DPlanetVolumeMesher.AssignParameters(const aFrom:TpvScene3DPlanetVolumeMesher);
 begin
  fSharpFeatures:=aFrom.fSharpFeatures;
+ fPhysicsSurface:=aFrom.fPhysicsSurface;
  fCrossingInterpolation:=aFrom.fCrossingInterpolation;
  fFoldSampling:=aFrom.fFoldSampling;
  fSurfaceProjection:=aFrom.fSurfaceProjection;
@@ -3316,6 +3321,7 @@ end;
 // of least quadratic error over the crossings of its edges and the gradients there, in the cell coordinates, bounded
 // to the cell
 procedure TpvScene3DPlanetVolumeMesher.ComputeCellVertices(const aCell:PCell);
+const PhysicsInset=Double(1.0/1024.0);
 type TEdgeVectors=array[0..CellEdges-1] of TpvVector3D;
 var Groups:TCellEdgeGroups;
     Points,Normals,WorldNormals:TEdgeVectors;
@@ -3502,6 +3508,14 @@ begin
   Solution:=TpvVector3D.Create(Min(Max(Solution.x,0.0),1.0),
                                Min(Max(Solution.y,0.0),1.0),
                                Min(Max(Solution.z,0.0),1.0));
+  // Two minimizers clamped to the same face can coincide to within a few floating point
+  // units. Keep each inside its own collision cell, so both meshes retain the triangle
+  // between them. The mirrored cells of a fold must continue to meet exactly.
+  if fPhysicsSurface and not aCell^.Square.Physical then begin
+   Solution:=TpvVector3D.Create(Min(Max(Solution.x,PhysicsInset),1.0-PhysicsInset),
+                                Min(Max(Solution.y,PhysicsInset),1.0-PhysicsInset),
+                                Min(Max(Solution.z,PhysicsInset),1.0-PhysicsInset));
+  end;
 
   // The spread of the gradients at the crossings in planet-local space (a cell is not as high as it is wide, which
   // would spread them in its own coordinates): the smallest cosine between two of them

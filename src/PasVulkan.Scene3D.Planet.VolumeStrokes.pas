@@ -226,6 +226,20 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
              FormStairsFoot=0.5;
              FormMaximumPieces=48;
              FormTowerSlices=6;
+             // Straight stairs have no ring or column and are not subject to the limit on those forms.
+             FormMaximumStraightSteps=60;
+
+       type TFormLayout=record
+             Count:TpvInt32;
+             StepsPerTurn:TpvInt32;
+             Body,Ring,Width,Column,Run,Rise,Slab,Segment:TpvDouble;
+            end;
+            TFormPiece=record
+             Foot,Half:TpvVector3D;
+             Yaw:TpvDouble;
+             Cylinder:Boolean;
+            end;
+            TFormPieces=array[0..FormMaximumStraightSteps-1] of TFormPiece;
 
        // How far in meters the ground of the GPU may lie from that of the CPU, which knows it only approximately:
        // a carve or fill stroke works on an untouched column of the height map where it changes the field within it
@@ -313,6 +327,7 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
              ShapeReach:TpvDouble;
              HullCenter:TpvVector3D;
              HullReach:TpvDouble;
+             Layout:TFormLayout;
             end;
 
             { TColumnTable }
@@ -339,6 +354,7 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        fData:TpvScene3DPlanetVolumeData;
        fOnShape:TpvScene3DPlanetVolumeShapeEvent;
        fOnMask:TpvScene3DPlanetVolumeMaskEvent;
+       fOnCreationHeight:TpvScene3DPlanetVolumeData.TColumnHeightEvent;
        fCountShapes:TpvInt32;
        // The pages changed by the stroke running now, each once, with a table of them by their keys
        fChangedKeys:TPageKeys;
@@ -371,6 +387,7 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        function CollectColumns(const aCenter:TpvVector3D;const aOuter:TpvDouble):TColumns;
        procedure MaskAt(const aStroke:TpvScene3DPlanetVolumeStroke;const aColumnX,aColumnY:TpvInt32;out aDistance,aCoverage:TpvDouble);
        function ColumnUntouched(const aColumnX,aColumnY,aFirstLevel,aLastLevel:TpvInt32):Boolean;
+       class function FormDistanceWithLayout(const aForm:TpvScene3DPlanetVolumeForm;const aPlace,aSize:TpvVector3D;const aLayout:TFormLayout):TpvDouble; static;
        procedure WriteSample(const aStroke:TpvScene3DPlanetVolumeStroke;const aColumnX,aColumnY,aLevel:TpvInt32;const aBefore,aAfter:TpvScene3DPlanetVolumeData.TSample);
        procedure ApplyCarveFill(const aStroke:TpvScene3DPlanetVolumeStroke);
        procedure ApplyMelt(const aStroke:TpvScene3DPlanetVolumeStroke);
@@ -411,6 +428,8 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        // cursor that shows it.
        class function StableShapeFrame(const aCenter,aNormal:TpvVector3D;const aRotation:TpvDouble):TFrame; static;
        class procedure FormBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aRadius:TpvDouble); static;
+       class function FormLayout(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32):TFormLayout; static;
+       class function FormPieces(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32;out aPieces:TFormPieces):TpvInt32; static;
        class function FormDistance(const aForm:TpvScene3DPlanetVolumeForm;const aPlace,aSize:TpvVector3D;const aSteps:TpvInt32):TpvDouble; static;
        function ShapeWeightAt(const aStroke:TpvScene3DPlanetVolumeStroke;const aFrame:TFrame;const aOffset:TpvVector3D):TpvDouble;
        function ShapeWeight(const aStroke:TpvScene3DPlanetVolumeStroke;const aFrame:TFrame;const aPosition:TpvVector3D):TpvDouble;
@@ -424,6 +443,8 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        property Data:TpvScene3DPlanetVolumeData read fData;
        property OnShape:TpvScene3DPlanetVolumeShapeEvent read fOnShape write fOnShape;
        property OnMask:TpvScene3DPlanetVolumeMaskEvent read fOnMask write fOnMask;
+       // Optional ground estimate used only to select untouched columns, independent of the heights stored in pages.
+       property OnCreationHeight:TpvScene3DPlanetVolumeData.TColumnHeightEvent read fOnCreationHeight write fOnCreationHeight;
        property CountShapes:TpvInt32 read fCountShapes write fCountShapes;
      end;
 
@@ -528,6 +549,7 @@ begin
  fData:=aData;
  fOnShape:=nil;
  fOnMask:=nil;
+ fOnCreationHeight:=nil;
  fCountShapes:=0;
  fChangedKeys:=nil;
  fCountChangedKeys:=0;
@@ -636,6 +658,7 @@ begin
  fPlan.Columns:=nil;
  fPlan.CountColumns:=0;
  fPlan.WallCells:=0;
+ FillChar(fPlan.Layout,SizeOf(TFormLayout),#0);
  fPlan.SmoothBlur:=TpvVector4D.Create(0.0,0.0,0.0,0.0);
  fPlanPageTable.Clear;
 
@@ -1236,6 +1259,7 @@ end;
 // encloses all of it
 class procedure TpvScene3DPlanetVolumeStrokes.FormBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aRadius:TpvDouble);
 var Height,Lift:TpvDouble;
+    Layout:TFormLayout;
 begin
  case aStroke.Form of
   TpvScene3DPlanetVolumeForm.Cube:begin
@@ -1254,6 +1278,12 @@ begin
  end else if TpvInt32(Ord(aStroke.Form))>=TpvInt32(Ord(TpvScene3DPlanetVolumeForm.Block)) then begin
   Lift:=aStroke.FormSize.y*0.5;
   aRadius:=sqrt(sqr(aStroke.FormSize.x)+sqr(Lift)+sqr(aStroke.FormSize.z));
+  if aStroke.Form=TpvScene3DPlanetVolumeForm.Spiral then begin
+   // The minimum column radius and the minimum total rise can exceed the requested dimensions.
+   Layout:=FormLayout(aStroke.Form,aStroke.FormSize,aStroke.FormSteps);
+   Height:=Max(aStroke.FormSize.y,FormFoot+(Layout.Count*Layout.Rise));
+   aRadius:=Max(aRadius,sqrt(sqr(Max(Layout.Column,aStroke.FormSize.x))+sqr(Height-Lift)));
+  end;
  end else begin
   Lift:=0.0;
   aRadius:=aStroke.FormSize.x;
@@ -1261,16 +1291,159 @@ begin
  aCenter:=aStroke.Position+(aStroke.AxisY*Lift);
 end;
 
+// The same subdivisions for the field and the pieces that show it.
+class function TpvScene3DPlanetVolumeStrokes.FormLayout(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32):TFormLayout;
+var Top,Battlement,Height,Middle:TpvDouble;
+begin
+ FillChar(result,SizeOf(TFormLayout),#0);
+ case aForm of
+  TpvScene3DPlanetVolumeForm.Stairs:begin
+   result.Count:=Max(aSteps,1);
+   result.Run:=(aSize.x*2.0)/result.Count;
+   result.Rise:=(aSize.y-FormStairsFoot)/result.Count;
+  end;
+  TpvScene3DPlanetVolumeForm.Tower:begin
+   // The layout: the ring of battlements on top of a narrowing body
+   Top:=aSize.x*FormTowerTop;
+   result.Ring:=Min(Max(Top*Double(0.35),0.25),Min(1.0,Top*0.5));
+   Battlement:=Min(Max(result.Ring*Double(1.2),Double(0.3)),Double(0.7));
+   if (aSize.y<(Battlement+FormFoot+Double(0.3))) or (Top<Double(0.3)) then begin
+    result.Body:=aSize.y;
+    result.Count:=0;
+   end else begin
+    result.Body:=aSize.y-Battlement;
+    if aSteps>0 then begin
+     result.Count:=aSteps;
+    end else begin
+     result.Width:=Min(Max(result.Ring*Double(1.4),Double(0.35)),Double(1.2));
+     result.Count:=Round((pi*2.0*(Top-(result.Ring*0.5)))/(2.0*result.Width));
+    end;
+    result.Count:=Min(Max(result.Count,3),FormMaximumPieces-FormTowerSlices);
+   end;
+  end;
+  TpvScene3DPlanetVolumeForm.Wall:begin
+   // Merlons on alternate pieces along the top, one at either end
+   Battlement:=Min(Max(aSize.z*Double(2.4),Double(0.3)),Double(0.7));
+   if aSize.y<(Battlement+FormFoot+Double(0.3)) then begin
+    result.Body:=aSize.y;
+    result.Width:=0.0;
+    result.Count:=0;
+   end else begin
+    result.Body:=aSize.y-Battlement;
+    if aSteps>0 then begin
+     result.Count:=aSteps;
+    end else begin
+     result.Count:=Round((((2.0*aSize.x)/Min(Max(aSize.z*2.0,0.5),Double(1.2)))+1.0)*0.5);
+    end;
+    result.Count:=Min(Max(result.Count,1),Min(FormMaximumPieces-1,Max(1,Floor((((2.0*aSize.x)/Double(0.3))+1.0)*0.5))));
+    result.Width:=(2.0*aSize.x)/((2*result.Count)-1);
+   end;
+  end;
+  TpvScene3DPlanetVolumeForm.Spiral:begin
+   // The layout: steps winding around a central column, at least eight per turn
+   Height:=Max(aSize.y-FormFoot,Double(0.3));
+   result.Column:=Min(Max(aSize.x*Double(0.18),0.25),Double(0.6));
+   if aSteps>0 then begin
+    result.Count:=aSteps;
+   end else begin
+    result.Count:=Round(Height/Double(0.3));
+   end;
+   result.Count:=Min(Max(result.Count,3),FormMaximumPieces-1);
+   result.Rise:=Height/result.Count;
+   Middle:=(result.Column+aSize.x)*0.5;
+   //result.Segment:=(pi*2.0)/Max(8,Round((pi*2.0*Middle)/Double(0.55)));
+   result.StepsPerTurn:=Max(8,Round((pi*2.0*Middle)/Double(0.55)));
+   result.Segment:=(pi*2.0)/result.StepsPerTurn;
+   result.Slab:=Min(Max(result.Rise*1.5,Double(0.4)),Double(0.6));
+  end;
+ end;
+end;
+
+function FormTowerRadius(const aRadius,aBody,aY:TpvDouble):TpvDouble; inline;
+begin
+ result:=aRadius*(1.0-((1.0-TpvScene3DPlanetVolumeStrokes.FormTowerTop)*Min(Max(aY/Max(aBody,Double(0.1)),0.0),1.0)));
+end;
+
+// The boxes and cylinders in the local frame of the form. A piece starts at its foot and extends
+// by Half.x and Half.z on either side and Half.y upwards. Yaw turns x towards z.
+class function TpvScene3DPlanetVolumeStrokes.FormPieces(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32;out aPieces:TFormPieces):TpvInt32;
+var Layout:TFormLayout;
+    Index:TpvInt32;
+    Angle,Radius,Arc,Slice,Top,Bottom:TpvDouble;
+
+ procedure Piece(const aX,aY,aZ,aHalfX,aHeight,aHalfZ,aYaw:TpvDouble;const aCylinder:Boolean);
+ begin
+  aPieces[result].Foot:=TpvVector3D.Create(aX,aY,aZ);
+  aPieces[result].Half:=TpvVector3D.Create(aHalfX,aHeight,aHalfZ);
+  aPieces[result].Yaw:=aYaw;
+  aPieces[result].Cylinder:=aCylinder;
+  inc(result);
+ end;
+
+begin
+ result:=0;
+ Layout:=FormLayout(aForm,aSize,aSteps);
+ case aForm of
+  TpvScene3DPlanetVolumeForm.Stairs:begin
+   // The whole solid under each tread, including the foot.
+   for Index:=0 to Min(Layout.Count,FormMaximumStraightSteps)-1 do begin
+    Piece((-aSize.x)+((Index+0.5)*Layout.Run),0.0,0.0,Layout.Run*0.5,FormStairsFoot+((Index+1)*Layout.Rise),aSize.z,0.0,false);
+   end;
+  end;
+  TpvScene3DPlanetVolumeForm.Tower:begin
+   Slice:=Layout.Body/FormTowerSlices;
+   for Index:=0 to FormTowerSlices-1 do begin
+    Radius:=FormTowerRadius(aSize.x,Layout.Body,(Index+0.5)*Slice);
+    Piece(0.0,Index*Slice,0.0,Radius,Slice,Radius,0.0,true);
+   end;
+   if Layout.Count>0 then begin
+    Radius:=FormTowerRadius(aSize.x,Layout.Body,Layout.Body)-(Layout.Ring*0.5);
+    Arc:=Min(Layout.Ring,(pi*Radius)/Layout.Count)*0.5;
+    for Index:=0 to Layout.Count-1 do begin
+     Angle:=(Index+0.25)*((2.0*pi)/Layout.Count);
+     Piece(cos(Angle)*Radius,Layout.Body-Double(0.05),sin(Angle)*Radius,Arc,(aSize.y-Layout.Body)+Double(0.05),Arc,0.0,true);
+    end;
+   end;
+  end;
+  TpvScene3DPlanetVolumeForm.Wall:begin
+   Piece(0.0,0.0,0.0,aSize.x,Layout.Body,aSize.z,0.0,false);
+   for Index:=0 to Layout.Count-1 do begin
+    Piece((-aSize.x)+(Layout.Width*((2*Index)+0.5)),Layout.Body-Double(0.05),0.0,
+          Layout.Width*0.5,(aSize.y-Layout.Body)+Double(0.05),aSize.z,0.0,false);
+   end;
+  end;
+  TpvScene3DPlanetVolumeForm.Spiral:begin
+   // A square for the column and one box turned along each wedge.
+   Piece(0.0,0.0,0.0,Layout.Column*Double(0.89),aSize.y,Layout.Column*Double(0.89),0.0,false);
+   Radius:=(Layout.Column+aSize.x)*0.5;
+   if aSize.x>Layout.Column then begin
+    for Index:=0 to Layout.Count-1 do begin
+     Top:=FormFoot+((Index+1)*Layout.Rise);
+     Bottom:=Max(Top-Layout.Slab,0.0);
+     Angle:=(Index+0.5)*Layout.Segment;
+     Piece(cos(Angle)*Radius,Bottom,sin(Angle)*Radius,(aSize.x-Layout.Column)*0.5,Top-Bottom,Layout.Segment*Radius*0.5,Angle,false);
+    end;
+   end;
+  end;
+ end;
+end;
+
 // The signed distance into an earth form at aPlace in its own frame (x along, y up from the foot, z across), positive
 // inside; exact inside, a lower bound outside the corners
 class function TpvScene3DPlanetVolumeStrokes.FormDistance(const aForm:TpvScene3DPlanetVolumeForm;const aPlace,aSize:TpvVector3D;const aSteps:TpvInt32):TpvDouble;
-var Side,Radius,Angle,Segment,Local,Merlon,Top,Ring,Battlement,Body,Width,Run,Rise,x,y,Height,Column,Slab,Middle,StepDistance:TpvDouble;
+begin
+ result:=FormDistanceWithLayout(aForm,aPlace,aSize,FormLayout(aForm,aSize,aSteps));
+end;
+
+class function TpvScene3DPlanetVolumeStrokes.FormDistanceWithLayout(const aForm:TpvScene3DPlanetVolumeForm;const aPlace,aSize:TpvVector3D;const aLayout:TFormLayout):TpvDouble;
+var Side,Radius,Angle,Segment,Local,Merlon,Top,Ring,Body,Width,Run,Rise,x,y,Column,Slab,StepDistance:TpvDouble;
     Count,Index,First,Turn:TpvInt32;
 
  // The radius of the narrowing body of a tower at the height aY
  function TowerRadius(const aY:TpvDouble):TpvDouble;
  begin
-  result:=aSize.x*(1.0-((1.0-FormTowerTop)*Min(Max(aY/Max(Body,Double(0.1)),0.0),1.0)));
+  //result:=aSize.x*(1.0-((1.0-FormTowerTop)*Min(Max(aY/Max(Body,Double(0.1)),0.0),1.0)));
+  result:=FormTowerRadius(aSize.x,Body,aY);
  end;
 
 begin
@@ -1296,9 +1469,15 @@ begin
 
   TpvScene3DPlanetVolumeForm.Stairs:begin
    // Steps rising along x, each layer reaching to the end of the stairs, on a solid foot
+   //Layout:=FormLayout(aForm,aSize,aSteps);
+   Count:=aLayout.Count;
+   Run:=aLayout.Run;
+   Rise:=aLayout.Rise;
+   {
    Count:=Max(aSteps,1);
    Run:=(aSize.x*2.0)/Count;
    Rise:=(aSize.y-FormStairsFoot)/Count;
+   }
    x:=aPlace.x+aSize.x;
    y:=aPlace.y-FormStairsFoot;
    First:=Floor(((x+y)-Rise)/(Run+Rise));
@@ -1310,6 +1489,11 @@ begin
   end;
 
   TpvScene3DPlanetVolumeForm.Tower:begin
+   //Layout:=FormLayout(aForm,aSize,aSteps);
+   Count:=aLayout.Count;
+   Body:=aLayout.Body;
+   Ring:=aLayout.Ring;
+   {
    // The layout: the ring of battlements on top of a narrowing body
    Top:=aSize.x*FormTowerTop;
    Ring:=Min(Max(Top*Double(0.35),0.25),Min(1.0,Top*0.5));
@@ -1327,6 +1511,7 @@ begin
     end;
     Count:=Min(Max(Count,3),FormMaximumPieces-FormTowerSlices);
    end;
+   }
    // The body, its slope gentle enough to take the way across as the distance
    Radius:=sqrt(sqr(aPlace.x)+sqr(aPlace.z));
    Top:=TowerRadius(Body);
@@ -1350,6 +1535,11 @@ begin
   end;
 
   TpvScene3DPlanetVolumeForm.Wall:begin
+   //Layout:=FormLayout(aForm,aSize,aSteps);
+   Count:=aLayout.Count;
+   Body:=aLayout.Body;
+   Width:=aLayout.Width;
+   {
    // The layout: merlons on the even ones of 2*Count-1 equal pieces along the top, both ends merlons
    Battlement:=Min(Max(aSize.z*Double(2.4),Double(0.3)),Double(0.7));
    if aSize.y<(Battlement+FormFoot+Double(0.3)) then begin
@@ -1366,6 +1556,7 @@ begin
     Count:=Min(Max(Count,1),Min(FormMaximumPieces-1,Max(1,Floor((((2.0*aSize.x)/Double(0.3))+1.0)*0.5))));
     Width:=(2.0*aSize.x)/((2*Count)-1);
    end;
+   }
    result:=Min(Min(aSize.x-abs(aPlace.x),aSize.z-abs(aPlace.z)),Min(aPlace.y,Body-aPlace.y));
    if Count>0 then begin
     Index:=Min(Max(Round((((aPlace.x+aSize.x)/Width)-0.5)*0.5),0),Count-1);
@@ -1376,6 +1567,13 @@ begin
   end;
 
   TpvScene3DPlanetVolumeForm.Spiral:begin
+   //Layout:=FormLayout(aForm,aSize,aSteps);
+   Count:=aLayout.Count;
+   Column:=aLayout.Column;
+   Rise:=aLayout.Rise;
+   Slab:=aLayout.Slab;
+   Segment:=aLayout.Segment;
+   {
    // The layout: steps winding around a central column, at least eight per turn
    Height:=Max(aSize.y-FormFoot,Double(0.3));
    Column:=Min(Max(aSize.x*Double(0.18),0.25),Double(0.6));
@@ -1389,6 +1587,7 @@ begin
    Middle:=(Column+aSize.x)*0.5;
    Segment:=(pi*2.0)/Max(8,Round((pi*2.0*Middle)/Double(0.55)));
    Slab:=Min(Max(Rise*1.5,Double(0.4)),Double(0.6));
+   }
    // The column, then the steps over the place, one in each turn
    Radius:=sqrt(sqr(aPlace.x)+sqr(aPlace.z));
    result:=Min(Column-Radius,Min(aPlace.y,aSize.y-aPlace.y));
@@ -1399,7 +1598,8 @@ begin
    Index:=Floor(Angle/Segment);
    Local:=Angle-(Index*Segment);
    StepDistance:=(Min(Local,Segment-Local)*Max(Radius,Double(0.1)))+Double(0.03);
-   Turn:=Round((pi*2.0)/Segment);
+   //Turn:=Round((pi*2.0)/Segment);
+   Turn:=aLayout.StepsPerTurn;
    while Index<Count do begin
     Top:=FormFoot+((Index+1)*Rise);
     result:=Max(result,Min(Min(Min(aSize.x-Radius,Radius-(Column-Double(0.1))),StepDistance),
@@ -1426,6 +1626,7 @@ var Columns:TColumns;
     Reach,Outer,Lateral,Along,Height,Radius,LowRadius,HighRadius,Value,MaskDistance,MaskCoverage,Old,Wanted,Band,Plain,Stored:TpvDouble;
     ColumnX,ColumnY,Level,FirstLevel,LastLevel:TpvInt32;
     Build,Changes:Boolean;
+    Layout:TFormLayout;
     Before,After:TpvScene3DPlanetVolumeData.TSample;
 
  // The signed distance of the stroke shape at the sample of the column at aLevel, positive inside
@@ -1450,7 +1651,8 @@ var Columns:TColumns;
    TpvScene3DPlanetVolumeStrokeKind.Form:begin
     Offset:=Position-aStroke.Position;
     Place:=TpvVector3D.Create(Offset.Dot(aStroke.AxisX),Offset.Dot(aStroke.AxisY),Offset.Dot(aStroke.AxisZ));
-    result:=FormDistance(aStroke.Form,Place,aStroke.FormSize,aStroke.FormSteps);
+    //result:=FormDistance(aStroke.Form,Place,aStroke.FormSize,aStroke.FormSteps);
+    result:=FormDistanceWithLayout(aStroke.Form,Place,aStroke.FormSize,Layout);
    end;
    else begin
     result:=aStroke.Radius-(Position-WayClosest(aStroke,Position)).Length;
@@ -1472,6 +1674,10 @@ begin
    Build:=(aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagBuild)<>0;
   end;
   TpvScene3DPlanetVolumeStrokeKind.Form:begin
+   Layout:=FormLayout(aStroke.Form,aStroke.FormSize,aStroke.FormSteps);
+   if fPlanning then begin
+    fPlan.Layout:=Layout;
+   end;
    FormBounds(aStroke,FormCenter,Reach);
    Center:=FormCenter;
    Build:=true;
@@ -1527,14 +1733,34 @@ begin
 
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
 
+  // The host's interpolated ground cannot bound the height inside a physics square. For a form, list each
+  // page touched by the masked shape band, independent of the ground. The sample pass sees the actual height.
+  if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Form then begin
+   if fPlanning then begin
+    Level:=FirstLevel;
+    while Level<=LastLevel do begin
+     if ShapeDistance(Level)>-Band then begin
+      PlanLevels(ColumnX,ColumnY,Level,Level,false);
+      Level:=(Level or TpvScene3DPlanetVolumeData.PageMask)+1;
+     end else begin
+      inc(Level);
+     end;
+    end;
+    continue;
+   end;
+  end;
   // A column the height map alone decides is only worked on where the stroke changes the field there: where the value
   // of the shape within the band (as stored) reaches over the plain field of the height map less the blend of the
   // composition, below which the smooth maximum leaves the plain field as it is (for a fill the same mirrored), with
   // CreationTolerance for the ground of the GPU, which the CPU only knows approximately. So every sample whose value
   // the stroke changes is written, also those around the surface it makes, from which the normals there are taken
   // (the gradient of the field over the neighbors of a sample)
-  if ColumnUntouched(ColumnX,ColumnY,FirstLevel,LastLevel) then begin
-   Height:=fData.ColumnHeight(ColumnX,ColumnY);
+  if (aStroke.Kind<>TpvScene3DPlanetVolumeStrokeKind.Form) and ColumnUntouched(ColumnX,ColumnY,FirstLevel,LastLevel) then begin
+   if assigned(fOnCreationHeight) then begin
+    Height:=fOnCreationHeight(ColumnX,ColumnY,fData.ColumnResolution);
+   end else begin
+    Height:=fData.ColumnHeight(ColumnX,ColumnY);
+   end;
    Changes:=false;
    for Level:=FirstLevel to LastLevel do begin
     Value:=ShapeDistance(Level);
@@ -1575,6 +1801,16 @@ begin
     After:=Before;
     if Build then begin
      After.Fill:=Max(Before.Fill,TpvScene3DPlanetVolumeData.EncodeSample(Min(Value,Band)));
+     // On pristine ground the fill has no effect only when it cannot reach the blend of the smooth maximum.
+     if (aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Form) and
+        (Before.Carve=TpvScene3DPlanetVolumeData.SampleNever) and
+        (Before.Fill=TpvScene3DPlanetVolumeData.SampleNever) and (Before.Delta=0) then begin
+      Height:=fData.GetComposeHeight(ColumnX,ColumnY,Level);
+      Plain:=Min(Max(fData.LevelRadius(Level)-Height,-TpvScene3DPlanetVolumeData.GroundRange),TpvScene3DPlanetVolumeData.GroundRange);
+      if TpvScene3DPlanetVolumeData.DecodeSample(After.Fill)<=((-Plain)-TpvScene3DPlanetVolumeData.Blend) then begin
+       continue;
+      end;
+     end;
     end else begin
      After.Carve:=Max(Before.Carve,TpvScene3DPlanetVolumeData.EncodeSample(Min(Value,Band)));
      if (Before.Fill<>TpvScene3DPlanetVolumeData.SampleNever) and
