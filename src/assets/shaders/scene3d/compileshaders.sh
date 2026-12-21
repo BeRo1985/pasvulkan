@@ -151,6 +151,16 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 
+# The temporary directory also goes when the script ends early: on an error the ERR trap below ends the whole process
+# group (kill 0), and a run can be ended from outside; TERM and INT exit, so that the EXIT trap runs
+removeTempPathOnExit() {
+  if [ $DELETEAFTERCOMPILE -eq 1 ] && [ -n "${tempPath}" ] && [ -d "${tempPath}" ]; then
+    rm -rf "${tempPath}"
+  fi
+}
+trap removeTempPathOnExit EXIT
+trap 'exit 1' TERM INT
+
 #mkdir -p "${tempPath}"
 #if [ $? -ne 0 ]; then
 #  echo "Failed to create temporary directory"
