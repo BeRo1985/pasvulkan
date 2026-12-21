@@ -15,11 +15,14 @@ layout(set = 0, binding = 0, r32f) uniform image2D uImageGrassMap;
 
 layout(set = 0, binding = 1) uniform sampler2DArray uBrushTextureArray[];
 
+layout(set = 0, binding = 2) uniform usampler2D uMaskMap;
+
 layout(push_constant) uniform PushConstants {
   vec4 positionRadius; // xyz = position, w = radius
   vec4 innerRadiusValueMinMax; // x = inner radius, y = value, z = min, w = max
   uint brushIndex;
   float brushRotation;
+  uint maskBits; // mask map bits which protect the grass from this modification, 0 = none
 } pushConstants;
 
 /* clang-format on */
@@ -27,6 +30,7 @@ layout(push_constant) uniform PushConstants {
 #include "octahedral.glsl"
 #include "octahedralmap.glsl"
 #include "planet_brushes.glsl"
+#include "planet_maskmap.glsl"
 
 void main(){
   
@@ -48,6 +52,10 @@ void main(){
       pushConstants.brushIndex,
       pushConstants.brushRotation
     );
+
+    if((d > 0.0) && (pushConstants.maskBits != 0u)){
+      d *= 1.0 - planetMaskMapCoverage(uMaskMap, vec2(texel) / vec2(texSize), pushConstants.maskBits);
+    }
 
     if(d > 0.0){
 

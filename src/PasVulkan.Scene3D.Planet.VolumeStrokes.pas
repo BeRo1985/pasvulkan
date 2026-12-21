@@ -384,6 +384,10 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        class function Smoothstep(const aValue:TpvDouble):TpvDouble; static; inline;
        class function ClosestOnSegment(const aPoint,aFrom,aTo:TpvVector3D):TpvVector3D; static;
        class function RaySegmentDistance(const aDirection,aFrom,aTo:TpvVector3D;out aClosest:TpvVector3D):TpvDouble; static;
+       // How far around each place of its way a flatten stroke changes the field at most: the reach of its brush (a
+       // shape to the corners of its square), and for the drawn out round body (a plate or deep, at full strength,
+       // upwards) a quarter of a meter beyond it
+       class function FlattenReach(const aStroke:TpvScene3DPlanetVolumeStroke):TpvDouble; static;
        // The way of a stroke (see TpvScene3DPlanetVolumeStroke.Way): its places in order, its pieces (a capsule from a
        // place to the next, or a stamp at each place with FlagStamps), the distance of the way from the line through the
        // planet center along aDirection with the point of the nearest piece nearest to it (the first of equally near
@@ -732,6 +736,22 @@ begin
  end;
  aClosest:=aFrom+((aTo-aFrom)*t);
  result:=(FromLateral+(Segment*t)).Length;
+end;
+
+class function TpvScene3DPlanetVolumeStrokes.FlattenReach(const aStroke:TpvScene3DPlanetVolumeStroke):TpvDouble;
+begin
+ if aStroke.Shape>0 then begin
+  result:=aStroke.Radius*ShapeCornerFactor;
+ end else begin
+  result:=aStroke.Radius;
+ end;
+ // The round body, as ApplyFlatten and the shader of the columns take it
+ if ((aStroke.Plate>0.0) or ((aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagDeep)<>0)) and
+    (aStroke.Shape=0) and
+    (aStroke.Amount>Double(0.99)) and
+    ((aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagCeiling)=0) then begin
+  result:=result+0.25;
+ end;
 end;
 
 class function TpvScene3DPlanetVolumeStrokes.WayCount(const aStroke:TpvScene3DPlanetVolumeStroke):TpvInt32;
@@ -1825,7 +1845,8 @@ var Columns:TColumns;
     PieceFrom,PieceTo,PieceClosest:TpvVector3D;
     PieceIndex:TpvInt32;
     Way,ColumnX,ColumnY,TargetLevel,FloorLevel,Level,KeepIndex,FirstChanged,LastChanged,FirstVisited,LastVisited:TpvInt32;
-    RoundBody,Earth,Fill,Again,Plate,Changed,Any,Ceiling,Deep:Boolean;
+    RoundBody,Earth,Fill,Again,Plate,Changed,Any,Ceiling,Deep,Shielded:Boolean;
+    FreeShare:TpvDouble;
     ColumnKey:TpvInt64;
     Used:TLevelFlags;
     Changes:TLevelValues;
@@ -1891,16 +1912,22 @@ begin
    continue;
   end;
 
-  // The weight across, less where masked
+  // The weight across, less where masked; a column the mask protects wholly is left alone, its field and what the
+  // flattenings keep of it (the plan keeps its pages all the same, as it cannot know the mask as the GPU has it)
   MaskAt(aStroke,ColumnX,ColumnY,MaskDistance,MaskCoverage);
+  FreeShare:=1.0-MaskCoverage;
+  Shielded:=FreeShare<=0.0;
+  if Shielded and not fPlanning then begin
+   continue;
+  end;
   if aStroke.Shape>0 then begin
-   Weight:=ShapeWeight(aStroke,Frame,Direction*Closest.Length)*aStroke.Amount*(1.0-MaskCoverage);
+   Weight:=ShapeWeight(aStroke,Frame,Direction*Closest.Length)*aStroke.Amount*FreeShare;
    // The plan cannot know the shape and the mask as the GPU has them, so it keeps every column
    if (Weight<Double(1e-3)) and not fPlanning then begin
     continue;
    end;
   end else begin
-   Weight:=FalloffWeight(aStroke,Distance)*aStroke.Amount*(1.0-MaskCoverage);
+   Weight:=FalloffWeight(aStroke,Distance)*aStroke.Amount*FreeShare;
   end;
 
   // The target radius on this column: the radius, or where the column meets the plane
@@ -2019,6 +2046,8 @@ begin
     Wanted:=Min(u,Wanted);
     Old:=Min(Max(u,-1.0),1.0);
     Wanted:=Min(Max(Wanted,-1.0),1.0);
+    // At full strength, but no more than the mask leaves free (the distance to the side kept as it is)
+    Wanted:=Old+((Wanted-Old)*FreeShare);
     if abs(Wanted-Old)>Double(0.003) then begin
      Used[Level]:=true;
      Changes[Level]:=Wanted;
@@ -2066,8 +2095,8 @@ begin
   end;
 
   // Written where anything changed noticeably: the composed value through Delta (the column keeps its stroke id
-  // when planned as well, as the GPU keeps it in its table)
-  if Any then begin
+  // when planned as well, as the GPU keeps it in its table); nothing of a column the mask protects wholly
+  if Any and not Shielded then begin
    if (aStroke.StrokeID<>0) and (Plate or Fill) then begin
     if KeepIndex<0 then begin
      KeepIndex:=fCountFlattenColumns;

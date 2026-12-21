@@ -123,16 +123,21 @@ void flattenColumn(const in ivec2 column){
     return;
   }
 
-  // The weight across, less where masked
+  // The weight across, less where masked; a column the mask protects wholly is left alone, its field and what the
+  // flattenings keep of it
   vec2 mask = volumeMaskAt(stroke, column);
+  float freeShare = 1.0 - mask.y;
+  if(freeShare <= 0.0){
+    return;
+  }
   float weight;
   if(stroke.kindFlagsMaskShape.w > 0u){
-    weight = volumeShapeWeight(stroke, direction * length(closest)) * amount * (1.0 - mask.y);
+    weight = volumeShapeWeight(stroke, direction * length(closest)) * amount * freeShare;
     if(weight < 1e-3){
       return;
     }
   }else{
-    weight = volumeFalloffWeight(stroke, distanceToCapsule) * amount * (1.0 - mask.y);
+    weight = volumeFalloffWeight(stroke, distanceToCapsule) * amount * freeShare;
   }
 
   // The target radius on this column
@@ -240,6 +245,8 @@ void flattenColumn(const in ivec2 column){
       wanted = min(u, wanted);
       float old = clamp(u, -1.0, 1.0);
       wanted = clamp(wanted, -1.0, 1.0);
+      // At full strength, but no more than the mask leaves free (the distance to the side kept as it is)
+      wanted = old + ((wanted - old) * freeShare);
       if(abs(wanted - old) > 0.003){
         any = true;
         firstChanged = min(firstChanged, level);
@@ -306,6 +313,7 @@ void flattenColumn(const in ivec2 column){
       wanted = min(u, wanted);
       float old = clamp(u, -1.0, 1.0);
       wanted = clamp(wanted, -1.0, 1.0);
+      wanted = old + ((wanted - old) * freeShare);
       used = abs(wanted - old) > 0.003;
     }else if(((level == targetLevel) || (level == (targetLevel + way))) && (earth || fill || plate)){
       float old = clamp(u, -1.0, 1.0);

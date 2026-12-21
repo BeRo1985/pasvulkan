@@ -328,19 +328,22 @@ type TpvScene3DPlanets=class;
              (
               Stroke,
               Undo,
-              ForgetFlatten
+              ForgetFlatten,
+              ForgetJournal
              );
             // A queued volume operation
             TVolumeOperation=record
              Kind:TVolumeOperationKind;
              Stroke:TpvScene3DPlanetVolumeStroke;
              JournalID:TpvUInt64;
+             Serial:TpvUInt64; // see VolumeOperationSerial
             end;
             PVolumeOperation=^TVolumeOperation;
             TVolumeOperations=array of TVolumeOperation;
             // The queue of volume operations of each in-flight frame, and their counts
             TVolumeOperationQueues=array[0..MaxInFlightFrames-1] of TVolumeOperations;
             TVolumeOperationCounts=array[0..MaxInFlightFrames-1] of TpvSizeInt;
+            TVolumeOperationSerials=array[0..MaxInFlightFrames-1] of TpvUInt64;
             // One mask map overlay as the planet render pass reads it from the planet data.
             TMaskMapOverlayData=packed record
              Bits:TpvUInt32; // layers, 0 = overlay off
@@ -750,6 +753,7 @@ type TpvScene3DPlanets=class;
              Value:TpvFloat;
              BrushIndex:TpvUInt32;
              BrushRotation:TpvFloat;
+             MaskBits:TpvUInt32; // mask map layers which protect the grass from this modification, 0 = none
             end;
             PGrassMapModificationItem=^TGrassMapModificationItem;
             TGrassMapModificationItems=TpvDynamicQueue<TGrassMapModificationItem>;
@@ -1760,6 +1764,7 @@ type TpvScene3DPlanets=class;
                     InnerRadiusValueMinMax:TpvVector4; // x = inner radius, y = value, z = min, w = max
                     BrushIndex:TpvUInt32;
                     BrushRotation:TpvFloat;
+                    MaskBits:TpvUInt32;
                    end;
                    PPushConstants=^TPushConstants;
              private
@@ -6633,6 +6638,10 @@ type TpvScene3DPlanets=class;
        fVolumeOperationLock:TPasMPCriticalSection; // guards the queues of volume operations
        fVolumeOperations:TVolumeOperationQueues; // the queue of each in-flight frame
        fCountVolumeOperations:TVolumeOperationCounts;
+       fVolumeOperationSerial:TpvUInt64; // the serial of the last operation queued, see VolumeOperationSerial
+       fVolumeOperationFirstSerials:TVolumeOperationSerials; // the serial of the first operation in the queue of each in-flight frame
+       fVolumeProcessFirstSerial:TpvUInt64; // the serial of the first operation being processed, 0 while none is
+       fVolumeOperationHoldFrom:TpvUInt64; // a queue holding an operation of this serial or later is not taken over, 0 for none, see VolumeOperationHoldFrom
        fVolumeProcessOperations:TVolumeOperations; // the operations being processed, taken from a queue
        fVolumeQueries:TpvScene3DPlanetVolumeQueries; // the questions about the ground, see BeginVolumeQueries
        fVolumeQueryHeightStamp:TpvUInt64; // raised whenever the CPU side copy of the physics vertices of the height map changed
@@ -6983,8 +6992,20 @@ type TpvScene3DPlanets=class;
        // Takes a journal back on the GPU (each field where it still holds what the journal made of it), in order with
        // the strokes of the same in-flight frame
        procedure EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64);
+       // Lets a journal go without taking anything back (what it noted stays as it is), in order with the strokes of the
+       // same in-flight frame
+       procedure EnqueueVolumeForgetJournal(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64);
        // Forgets what the flattenings kept of their columns, as a new flattening stroke begins
        procedure EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt);
+       // The serial of the last operation queued on the volume (0 before the first), counted over all in-flight frames
+       function VolumeOperationSerial:TpvUInt64;
+       // Whether an operation queued with a serial up to aSerial waits in a queue or is being processed still: a state
+       // of the volume taken over (for a save) is to hold every operation queued before it was asked for, which the
+       // processing of the frames works off in their order
+       function VolumeOperationsPendingUpTo(const aSerial:TpvUInt64):Boolean;
+       // Holds the queue of an in-flight frame back while it holds an operation of the serial given or later (0 for none),
+       // as a frame does that is late: for checks of what waits for the operations
+       procedure SetVolumeOperationHoldFrom(const aSerial:TpvUInt64);
        // The height map the volume and the surface are made of (the smoothed one where the planet smooths), normalized
        // between the radii, read back from the GPU and waited for; for checks
        procedure DownloadVolumeHeightMap(out aHeights:THeightMap);
@@ -7209,7 +7230,9 @@ type TpvScene3DPlanets=class;
        // belongs between two frames and not into the middle of one.
        procedure UploadHeightMapRegion(const aX,aY,aWidth,aHeight:TpvInt32;const aData:pointer);
        procedure EnqueueBlendMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aReplace:Boolean);
-       procedure EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean=false);
+       // The grass map modifications leave the grass alone where any of the mask map layers of aMaskBits covers the
+       // ground (0 for none), as the height map modifications do
+       procedure EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean=false;const aMaskBits:TpvUInt32=0);
        procedure EnqueueGrassAgeMapSet(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aAge:TpvFloat);
        procedure EnqueueGrassAgeMapMow(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aMowAmount:TpvFloat);
        procedure ProcessGrassAgeMapUpdate(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
@@ -19812,6 +19835,12 @@ begin
                                   TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                   [],
                                   0);
+  fDescriptorSetLayout.AddBinding(2,
+                                  TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                  1,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  [],
+                                  0);
   fDescriptorSetLayout.Initialize;
 
   fPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
@@ -19826,6 +19855,7 @@ begin
                                                   1);
   fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),1);
   fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),16);
+  fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1);
   fDescriptorPool.Initialize;
 
   fVulkanDevice.DebugUtils.SetObjectName(fDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TGrassMapModification.fDescriptorPool');
@@ -19849,6 +19879,16 @@ begin
                                       [],
                                       [],
                                       false);
+  fDescriptorSet.WriteToDescriptorSet(2,
+                                      0,
+                                      1,
+                                      TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                      [TVkDescriptorImageInfo.Create(TpvScene3D(fPlanet.fScene3D).GeneralNearestSampler.Handle,
+                                                                     fPlanet.fData.fMaskMapImage.VulkanImageView.Handle,
+                                                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                      [],
+                                      [],
+                                      false);
   fDescriptorSet.Flush;
 
   fPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
@@ -19863,6 +19903,7 @@ begin
   fPushConstants.InnerRadiusValueMinMax:=TpvVector4.Create(0.0,0.0,0.0,0.0);
   fPushConstants.BrushIndex:=0;
   fPushConstants.BrushRotation:=0.0;
+  fPushConstants.MaskBits:=0;
 
  end;
 
@@ -19933,6 +19974,7 @@ begin
  fPushConstants.PositionRadius:=aGrassMapModificationItem.PositionRadius;
  fPushConstants.BrushIndex:=aGrassMapModificationItem.BrushIndex;
  fPushConstants.BrushRotation:=aGrassMapModificationItem.BrushRotation*TwoPI;
+ fPushConstants.MaskBits:=aGrassMapModificationItem.MaskBits;
 
  aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
@@ -53956,7 +53998,11 @@ begin
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fVolumeOperations[InFlightFrameIndex]:=nil;
   fCountVolumeOperations[InFlightFrameIndex]:=0;
+  fVolumeOperationFirstSerials[InFlightFrameIndex]:=0;
  end;
+ fVolumeOperationSerial:=0;
+ fVolumeProcessFirstSerial:=0;
+ fVolumeOperationHoldFrom:=0;
  fVolumeProcessOperations:=nil;
  // The radii follow at every view (they are set below and by a loading); the revision begins at the time of the planet,
  // so that no answer of a planet before it carries a revision of this one
@@ -58794,7 +58840,7 @@ begin
  end;
 end;
 
-procedure TpvScene3DPlanet.EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean);
+procedure TpvScene3DPlanet.EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean;const aMaskBits:TpvUInt32);
 var GrassMapModificationItem:TGrassMapModificationItem;
 begin
  if aInFlightFrameIndex>=0 then begin
@@ -58804,6 +58850,11 @@ begin
    GrassMapModificationItem.Value:=aValue;
    GrassMapModificationItem.BrushIndex:=fData.fSelectedBrush;
    GrassMapModificationItem.BrushRotation:=fData.fBrushRotation;
+   if fMaskMapResolution>0 then begin
+    GrassMapModificationItem.MaskBits:=aMaskBits;
+   end else begin
+    GrassMapModificationItem.MaskBits:=0;
+   end;
    fGrassMapModificationPerInFlightFrameItems[aInFlightFrameIndex].Enqueue(GrassMapModificationItem);
   end;
  end;
@@ -59102,6 +59153,52 @@ begin
  FillChar(result^.Stroke,SizeOf(TpvScene3DPlanetVolumeStroke),#0);
  result^.JournalID:=0;
  fCountVolumeOperations[aInFlightFrameIndex]:=Index+1;
+ inc(fVolumeOperationSerial);
+ result^.Serial:=fVolumeOperationSerial;
+ if Index=0 then begin
+  fVolumeOperationFirstSerials[aInFlightFrameIndex]:=fVolumeOperationSerial;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeOperationSerial:TpvUInt64;
+begin
+ fVolumeOperationLock.Acquire;
+ try
+  result:=fVolumeOperationSerial;
+ finally
+  fVolumeOperationLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.SetVolumeOperationHoldFrom(const aSerial:TpvUInt64);
+begin
+ fVolumeOperationLock.Acquire;
+ try
+  fVolumeOperationHoldFrom:=aSerial;
+ finally
+  fVolumeOperationLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeOperationsPendingUpTo(const aSerial:TpvUInt64):Boolean;
+var InFlightFrameIndex:TpvSizeInt;
+begin
+ result:=false;
+ fVolumeOperationLock.Acquire;
+ try
+  if (fVolumeProcessFirstSerial<>0) and (fVolumeProcessFirstSerial<=aSerial) then begin
+   result:=true;
+  end else begin
+   for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
+    if (fCountVolumeOperations[InFlightFrameIndex]>0) and (fVolumeOperationFirstSerials[InFlightFrameIndex]<=aSerial) then begin
+     result:=true;
+     break;
+    end;
+   end;
+  end;
+ finally
+  fVolumeOperationLock.Release;
+ end;
 end;
 
 // Queues a stroke on the volume for the in-flight frame, creating the volume on its first use
@@ -59125,6 +59222,20 @@ begin
  fVolumeOperationLock.Acquire;
  try
   AddVolumeOperation(aInFlightFrameIndex,TVolumeOperationKind.Undo)^.JournalID:=aJournalID;
+ finally
+  fVolumeOperationLock.Release;
+ end;
+end;
+
+// Queues letting a journal go for the in-flight frame
+procedure TpvScene3DPlanet.EnqueueVolumeForgetJournal(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64);
+begin
+ if not assigned(fVolume) then begin
+  exit;
+ end;
+ fVolumeOperationLock.Acquire;
+ try
+  AddVolumeOperation(aInFlightFrameIndex,TVolumeOperationKind.ForgetJournal)^.JournalID:=aJournalID;
  finally
   fVolumeOperationLock.Release;
  end;
@@ -62672,13 +62783,23 @@ begin
   fVolumeOperationLock.Acquire;
   try
    CountOperations:=fCountVolumeOperations[aInFlightFrameIndex];
-   if length(fVolumeProcessOperations)<=CountOperations then begin
-    SetLength(fVolumeProcessOperations,(CountOperations*2)+16);
+   // A queue held back (see SetVolumeOperationHoldFrom) waits whole for a later frame
+   if (fVolumeOperationHoldFrom<>0) and (CountOperations>0) and
+      (fVolumeOperations[aInFlightFrameIndex][CountOperations-1].Serial>=fVolumeOperationHoldFrom) then begin
+    CountOperations:=0;
+   end else begin
+    if length(fVolumeProcessOperations)<=CountOperations then begin
+     SetLength(fVolumeProcessOperations,(CountOperations*2)+16);
+    end;
+    for Index:=0 to CountOperations-1 do begin
+     fVolumeProcessOperations[Index]:=fVolumeOperations[aInFlightFrameIndex][Index];
+    end;
+    fCountVolumeOperations[aInFlightFrameIndex]:=0;
+    // Pending still until worked off, see VolumeOperationsPendingUpTo
+    if CountOperations>0 then begin
+     fVolumeProcessFirstSerial:=fVolumeOperationFirstSerials[aInFlightFrameIndex];
+    end;
    end;
-   for Index:=0 to CountOperations-1 do begin
-    fVolumeProcessOperations[Index]:=fVolumeOperations[aInFlightFrameIndex][Index];
-   end;
-   fCountVolumeOperations[aInFlightFrameIndex]:=0;
   finally
    fVolumeOperationLock.Release;
   end;
@@ -62751,6 +62872,14 @@ begin
      fVolumeStrokes.ForgetFlattenColumns;
      fVolumeUpdate.AddClearFlattenTable;
     end;
+    TVolumeOperationKind.ForgetJournal:begin
+     // The strokes before it first, so that what they note goes into the journal before it is let go of (a journaled
+     // stroke is always submitted and taken over at once, see above)
+     if fVolumeUpdate.CountBatchStrokes>0 then begin
+      FlushBatch;
+     end;
+     fVolume.ForgetJournal(Operation^.JournalID);
+    end;
    end;
   end;
 
@@ -62770,6 +62899,13 @@ begin
   end;
 
  finally
+  // The operations taken over are worked off (their batches waited for and their readback taken over)
+  fVolumeOperationLock.Acquire;
+  try
+   fVolumeProcessFirstSerial:=0;
+  finally
+   fVolumeOperationLock.Release;
+  end;
   fVolumeLock.Release;
  end;
 end;
