@@ -2186,8 +2186,8 @@ type TpvScene3DPlanets=class;
                    TCellShaderStages=array[0..CountCellPasses-1] of TpvVulkanPipelineShaderStage;
                    TCellPipelines=array[0..CountCellPasses-1] of TpvVulkanComputePipeline;
                    TCellPassOrder=array[0..CountCellPasses-1] of TpvInt32;
-              // The order the passes run in: the gradient normals (14) right after the finish pass (8), whose positions
-              // they read, and before the polygons (9), which split by the normals
+              // The order the passes run in: the normals (14) right after the finish pass (8), whose positions and
+              // normals they read, and before the polygons (9), which split by the normals
               const CellPassOrder:TCellPassOrder=(0,1,2,3,4,5,6,7,8,14,9,10,11,12,13);
               // The measured sections of the meshing passes: the clears, phase 0 and phase 1 of the square pass, and each
               // pass of the cell pass
@@ -23604,7 +23604,7 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,                             
                                     CellBlockTriangles,                               // order: the triangles
                                     CellBlockSubBlocks,                               // meshlets: the sub-blocks
                                     1,                                                // blocks: the block
-                                    CellBlockVertices);                               // gradient normals: the vertices
+                                    CellBlockVertices);                               // normals: the vertices
 var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
     Pass,OrderIndex,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
@@ -24392,7 +24392,8 @@ begin
   for OrderIndex:=0 to CountCellPasses do begin
    if OrderIndex<CountCellPasses then begin
     Pass:=CellPassOrder[OrderIndex];
-    // The gradient normals (not asked for by the physics) and the passes of the meshlets left out
+    // The pass of the normals (the finish pass keeps all normals of the physics mesh, see there) and the passes of
+    // the meshlets left out
     if Pass>=10 then begin
      continue;
     end;
@@ -25305,6 +25306,7 @@ procedure TpvScene3DPlanet.TVolumeUpdate.CreateMeshPasses;
 var Stream:TStream;
     Pass:TpvSizeInt;
     StartTime:TpvHighResolutionTime;
+    CellPipelineFlags:TVkPipelineCreateFlags;
 begin
  if assigned(fSquarePipeline) then begin
   exit;
@@ -25353,9 +25355,20 @@ begin
   fVulkanDevice.DebugUtils.SetObjectName(fCellShaderModules[Pass].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
                                          'TpvScene3DPlanet.TVolumeUpdate.fCellShaderModules['+IntToStr(Pass)+']');
   fCellShaderStages[Pass]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fCellShaderModules[Pass],'main');
+  // On RADV the finish pass (8) and the pass of the normals (14) without the optimizations of the driver: RADV/ACO
+  // (Mesa 26.2.7) miscompiles them otherwise (wrong normals of the samples of a cell, CellNormal, also in the small
+  // pass of their own; vertices of the physics mesh at the middle of the planet; each fixed by ACO_DEBUG=nosched
+  // alone); in the self test their time stays about what the two took with the optimizations (a few milliseconds per
+  // batch). Not limited to one version of Mesa, as long as the first one without the error is not known.
+  if ((Pass=8) or (Pass=14)) and
+     (fVulkanDevice.PhysicalDevice.Vulkan12Properties.driverID=VK_DRIVER_ID_MESA_RADV) then begin
+   CellPipelineFlags:=TVkPipelineCreateFlags(VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT);
+  end else begin
+   CellPipelineFlags:=TVkPipelineCreateFlags(0);
+  end;
   fCellPipelines[Pass]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
                                                         pvApplication.VulkanPipelineCache,
-                                                        TVkPipelineCreateFlags(0),
+                                                        CellPipelineFlags,
                                                         fCellShaderStages[Pass],
                                                         fStrokePipelineLayout,
                                                         nil,

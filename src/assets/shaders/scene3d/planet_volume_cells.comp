@@ -44,9 +44,12 @@
 // 13 (finish): per block its new meshlets in place of its old ones in the block table with the bounds of the block, the
 //   new ones live and the old ones retired (given back by the release pass of a later batch, once no frame can draw
 //   them any more); where anything of the block overflowed, its new meshlets freed and its old ones kept instead.
-// 14 (gradient normals): per vertex its normal as the gradient of the fine field at its position (CellGradientNormals),
-//   dispatched right after the finish pass (8) and before the polygons (9), only where the mesh info asks for it; a
-//   pass of its own, as RADV/ACO miscompiles the finish pass with it.
+// 14 (normals): per vertex that stays at its point in a cell that is not sampled physically (projection weight zero,
+//   as surface nets have them all) its normal, and where the mesh info asks for it every normal as the gradient of
+//   the fine field at its position (CellGradientNormals), dispatched right after the finish pass (8) and before the
+//   polygons (9), not for the physics mesh; a pass of its own, on RADV (as the finish pass) created without the
+//   optimizations of the driver, as RADV/ACO (Mesa 26.2.7) miscompiles either in the finish pass and the first also
+//   in a pass of its own otherwise.
 // 15 (physics): per triangle its positions into the output of the physics mesh (MeshPhysicsOutput), in place of the
 //   passes 10 to 13, for the physics mesh of the volume with a mesh info of its own (the vertices of the surface on
 //   the physics mesh of the surface).
@@ -228,6 +231,11 @@ layout(push_constant) uniform PushConstants {
 // Pass 6 keeps the point of least error in cell coordinates and the projection weight of each vertex in place of the
 // crossings of the edges (which nothing needs any more then), for the self test
 #define CELL_FLAG_KEEP_SOLUTIONS 1u
+
+// The fourth component of a normal the finish pass (8) has worked out, for the pass of the normals (14): one, whose
+// bits as those of a vertex left in place would give a slot far beyond CELL_BLOCK_SLOTS (0x3f80), which the pass of
+// the normals takes as finished (a plain number, no pattern of bits a compiler may change on the way)
+#define CELL_NORMAL_FINISHED 1.0
 
 // Puts a key into the hash table of the block once; its slot, CELL_EMPTY where the table is full
 uint insertCell(const in MeshCellBlock cellBlock, const in uint key){
@@ -1340,13 +1348,24 @@ void main(){
       vec3 position;
       vec3 normal;
       uint projectWeightSteps = (bits >> CELL_PROJECT_WEIGHT_SHIFT) & CELL_PROJECT_WEIGHT_MASK;
-      meshFinishCellVertex(cell, stored.xyz, projectWeightSteps, forNormal, position, normal);      if(forNormal){
-        cellBlock.vertices[vectorIndex] = vec4(normal, 0.0);
+      if(forNormal && (projectWeightSteps == 0u) && (!cell.physical) && ((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) == 0u)){
+        // The normal of a vertex that stays at its point in a cell that is not sampled physically (CellNormal: the
+        // samples of the cell) is left to the pass of the normals (14), which finds the point and its bits still in
+        // place: with it here RADV/ACO (Mesa 26.2.7) miscompiles this pass for the render mesh (wrong normals of these
+        // vertices, which surface nets have everywhere; fixed by ACO_DEBUG=nosched alone); the physics mesh, which
+        // runs without the pass of the normals, keeps them here
       }else{
-        if((pushConstants.flags & CELL_FLAG_KEEP_SOLUTIONS) != 0u){
-          cellBlock.edges[vertexIndex] = vec4(stored.xyz, float(projectWeightSteps) * (1.0 / CELL_PROJECT_WEIGHT_STEPS));
+        meshFinishCellVertex(cell, stored.xyz, projectWeightSteps, forNormal, position, normal);
+        if(forNormal){
+          // Marked as finished for the pass of the normals (14), which sets the fourth component back to zero (zero
+          // right away for the physics mesh, which runs without it)
+          cellBlock.vertices[vectorIndex] = vec4(normal, ((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u) ? 0.0 : CELL_NORMAL_FINISHED);
+        }else{
+          if((pushConstants.flags & CELL_FLAG_KEEP_SOLUTIONS) != 0u){
+            cellBlock.edges[vertexIndex] = vec4(stored.xyz, float(projectWeightSteps) * (1.0 / CELL_PROJECT_WEIGHT_STEPS));
+          }
+          cellBlock.vertices[vectorIndex] = vec4(position, uintBitsToFloat(bits & 0xfu));
         }
-        cellBlock.vertices[vectorIndex] = vec4(position, uintBitsToFloat(bits & 0xfu));
       }
     }
 
@@ -1632,15 +1651,32 @@ void main(){
 
 #elif CELL_PASS == 14
 
-    // The normal of a vertex as the gradient of the fine field at its final position (CellGradientNormals), in place
-    // of what the finish pass left, where it does not vanish; dispatched right after the finish pass (whose positions
-    // it reads) and before the polygons (which split by the normals), only where the mesh info asks for it
+    // The normals of the vertices, dispatched right after the finish pass (8, whose positions and normals it reads)
+    // and before the polygons (9, which split by the normals), for the render mesh (the physics mesh keeps all its
+    // normals in the finish pass and runs without this one): the normal of a vertex that stays at its point in a cell
+    // that is not sampled physically (projection weight zero, left in place by the finish pass with its point and its
+    // bits), as the finish pass would work it out (meshFinishCellVertex: the normal of the samples of the cell,
+    // CellNormal); then, where the mesh info asks for it, the gradient of the fine field at its final position
+    // (CellGradientNormals) in place of it, where that does not vanish; the fourth component zero afterwards
     uint countVertices = min(cellBlock.countVertices, CELL_BLOCK_VERTICES);
-    if((cellBlock.overflow == 0u) && (item < countVertices) && ((mesh.flags & MESH_FLAG_CELL_GRADIENT_NORMALS) != 0u)){
-      vec3 normal = meshCellGradientNormal(cellBlock.vertices[item * 2u].xyz);
-      if(dot(normal, normal) > 0.0){
-        cellBlock.vertices[(item * 2u) + 1u] = vec4(normal, 0.0);
+    if((cellBlock.overflow == 0u) && (item < countVertices)){
+      vec4 stored = cellBlock.vertices[(item * 2u) + 1u];
+      uint bits = floatBitsToUint(stored.w);
+      vec3 normal = stored.xyz;
+      if((bits >> 16u) < CELL_BLOCK_SLOTS){
+        // Left in place (a finished normal has CELL_NORMAL_FINISHED there): of a cell that is not sampled physically,
+        // as meshFinishCellVertex works it out there (CellNormal)
+        uint slot;
+        MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
+        normal = cellNormalOfSamples(cell, stored.xyz);
       }
+      if((mesh.flags & MESH_FLAG_CELL_GRADIENT_NORMALS) != 0u){
+        vec3 gradientNormal = meshCellGradientNormal(cellBlock.vertices[item * 2u].xyz);
+        if(dot(gradientNormal, gradientNormal) > 0.0){
+          normal = gradientNormal;
+        }
+      }
+      cellBlock.vertices[(item * 2u) + 1u] = vec4(normal, 0.0);
     }
 
 #elif CELL_PASS == 15
