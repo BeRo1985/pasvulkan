@@ -148,6 +148,10 @@ type { TpvScene3DPlanetVolumeQueries }
             end;
             PInterval=^TInterval;
             TIntervals=array of TInterval;
+            // The intervals of many columns at once (see GetIntervalsOfDirections)
+            TIntervalLists=array of TIntervals;
+            TDirections=array of TpvVector3D;
+            TIntervalCounts=array of TpvSizeInt;
 
             // A storey of a column: the radius of its floor and of its ceiling, open where its air reaches the top
             // radius of the volume (its ceiling is then the top radius)
@@ -185,6 +189,13 @@ type { TpvScene3DPlanetVolumeQueries }
             end;
             PEditedEntry=^TEditedEntry;
             TEditedEntries=array of TEditedEntry;
+
+            // A bit per column of the page, in the same order as the samples of one level.
+            TColumnChange=record
+             PageX,PageY:TpvInt32;
+             Mask:TpvUInt64;
+            end;
+            TColumnChanges=array of TColumnChange;
 
             TCornerHeights=array[0..3] of TpvDouble;
             TCornerFlags=array[0..3] of Boolean;
@@ -225,7 +236,16 @@ type { TpvScene3DPlanetVolumeQueries }
        fColumnHeightMap:TpvDouble;
        fColumnValues:TLevelValues;
        fColumnStamps:TLevelStamps;
+       fColumnChanges:TColumnChanges;
+       fCountColumnChanges:TpvSizeInt;
+       fAllColumnsChanged:Boolean;
        fColumnStamp:TpvUInt32;
+       // The page layers of the open column of the volume whose four corner columns are all untouched (their values
+       // the plain ground of the height map), and the lowest and highest ground height of the four corners: the walks
+       // along the column pass such a layer at once where the plain ground cannot change sign in it
+       fColumnLayerPlain:array of Boolean;
+       fColumnPlainMinimum:TpvDouble;
+       fColumnPlainMaximum:TpvDouble;
        function SampleValue(const aColumnX,aColumnY,aLevel:TpvInt32;var aHeight:TpvDouble;var aHeightKnown:Boolean):TpvDouble;
        function PlainValue(const aRadius,aHeight:TpvDouble):TpvDouble;
        function PageEditedColumns(const aPageX,aPageY,aPageZ:TpvInt32):TpvUInt64;
@@ -248,6 +268,10 @@ type { TpvScene3DPlanetVolumeQueries }
        destructor Destroy; override;
        procedure Synchronize(const aVolume:TpvScene3DPlanetVolumeData;const aLoadPending:Boolean;const aStamp:TpvUInt64);
        procedure NoteChange;
+       // One consumer, under the volume lock. A false return requests a full rescan.
+       procedure NoteColumnChanges(const aPageX,aPageY:TpvInt32;const aMask:TpvUInt64);
+       procedure ComparePageColumns(const aPageX,aPageY:TpvInt32;const aBefore,aAfter:TpvScene3DPlanetVolumeData.TPage);
+       function TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
        procedure SeedRevision(const aSeed:TpvUInt64);
        procedure SetRadii(const aBottomRadius,aTopRadius:TpvDouble);
        function BeginView:Boolean;
@@ -257,6 +281,10 @@ type { TpvScene3DPlanetVolumeQueries }
        function FieldAt(const aPosition:TpvVector3D;out aValue:TpvDouble):Boolean;
        function GetVolumeValue(const aPosition:TpvVector3D;out aValue:TpvDouble):Boolean;
        function GetIntervals(const aDirection:TpvVector3D;out aIntervals:TIntervals):TpvSizeInt;
+       function ColumnFromVolume(const aDirection:TpvVector3D):Boolean;
+       procedure GetIntervalsOfDirections(const aDirections:TDirections;const aCount:TpvSizeInt;var aLists:TIntervalLists;
+                                          var aCounts:TIntervalCounts);
+       function HasVolumeInRegion(const aU0,aV0,aU1,aV1:TpvDouble):Boolean;
        function GetFloorRadius(const aDirection:TpvVector3D;const aStartRadius:TpvDouble;out aRadius:TpvDouble):Boolean;
        function GetCeilingRadius(const aDirection:TpvVector3D;const aStartRadius:TpvDouble;out aRadius:TpvDouble):Boolean;
        function GetStoreys(const aDirection:TpvVector3D;out aStoreys:TStoreys):TpvSizeInt;
@@ -472,6 +500,57 @@ begin
  if assigned(fMesher) then begin
   fMesher.ClearCaches;
  end;
+end;
+
+// Keep the changes until the reader has a consistent view. Bound the queue even when no reader is attached.
+procedure TpvScene3DPlanetVolumeQueries.NoteColumnChanges(const aPageX,aPageY:TpvInt32;const aMask:TpvUInt64);
+const MaximumChanges=65536;
+begin
+ if (aMask=0) or fAllColumnsChanged then begin
+  exit;
+ end;
+ if fCountColumnChanges>=MaximumChanges then begin
+  fAllColumnsChanged:=true;
+  fCountColumnChanges:=0;
+  exit;
+ end;
+ if fCountColumnChanges>=length(fColumnChanges) then begin
+  SetLength(fColumnChanges,Min((fCountColumnChanges*2)+16,MaximumChanges));
+ end;
+ fColumnChanges[fCountColumnChanges].PageX:=aPageX;
+ fColumnChanges[fCountColumnChanges].PageY:=aPageY;
+ fColumnChanges[fCountColumnChanges].Mask:=aMask;
+ inc(fCountColumnChanges);
+end;
+
+// Only the scalar field affects the intervals. Normals and material changes on neighboring pages
+// are common after a stroke and must not extend the affected area.
+procedure TpvScene3DPlanetVolumeQueries.ComparePageColumns(const aPageX,aPageY:TpvInt32;const aBefore,aAfter:TpvScene3DPlanetVolumeData.TPage);
+var Mask:TpvUInt64;
+    Index:TpvInt32;
+begin
+ Mask:=0;
+ for Index:=0 to TpvScene3DPlanetVolumeData.PageColumns-1 do begin
+  if aBefore.Heights[Index]<>aAfter.Heights[Index] then begin
+   Mask:=Mask or (TpvUInt64(1) shl Index);
+  end;
+ end;
+ for Index:=0 to TpvScene3DPlanetVolumeData.PageSamples-1 do begin
+  if (aBefore.Carve[Index]<>aAfter.Carve[Index]) or
+     (aBefore.Fill[Index]<>aAfter.Fill[Index]) or
+     (aBefore.Delta[Index]<>aAfter.Delta[Index]) then begin
+   Mask:=Mask or (TpvUInt64(1) shl (Index and (TpvScene3DPlanetVolumeData.PageColumns-1)));
+  end;
+ end;
+ NoteColumnChanges(aPageX,aPageY,Mask);
+end;
+
+function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
+begin
+ result:=not fAllColumnsChanged;
+ aChanges:=Copy(fColumnChanges,0,fCountColumnChanges);
+ fAllColumnsChanged:=false;
+ fCountColumnChanges:=0;
 end;
 
 // Lets the revision go on from at least aSeed, so that the revisions of an owner made after another one (a planet
@@ -813,7 +892,7 @@ end;
 // Opens the column of a direction for the walks along it: from the volume where a page of it lies in or next to the
 // page column, else from the height map; false where it has no values
 function TpvScene3DPlanetVolumeQueries.OpenColumn(const aDirection:TpvVector3D):Boolean;
-var Level:TpvInt32;
+var Level,Layer,Corner,ColumnX,ColumnY:TpvInt32;
     W:TpvDouble;
     Direction:TpvVector3D;
 begin
@@ -830,6 +909,33 @@ begin
   fColumnHeightKnown[1]:=false;
   fColumnHeightKnown[2]:=false;
   fColumnHeightKnown[3]:=false;
+  // The plain page layers of the four corners and their ground heights (see fColumnLayerPlain)
+  if length(fColumnLayerPlain)<>fVolume.PageLayers then begin
+   SetLength(fColumnLayerPlain,fVolume.PageLayers);
+  end;
+  for Layer:=0 to fVolume.PageLayers-1 do begin
+   fColumnLayerPlain[Layer]:=fColumnValid;
+  end;
+  fColumnPlainMinimum:=fTopRadius;
+  fColumnPlainMaximum:=fBottomRadius;
+  if fColumnValid then begin
+   for Corner:=0 to 3 do begin
+    ColumnX:=TpvInt32(fColumnCorners[Corner] mod TpvUInt32(fVolume.ColumnResolution));
+    ColumnY:=TpvInt32(fColumnCorners[Corner] div TpvUInt32(fVolume.ColumnResolution));
+    fColumnHeights[Corner]:=fVolume.ColumnHeight(ColumnX,ColumnY);
+    fColumnHeightKnown[Corner]:=true;
+    fColumnPlainMinimum:=Min(fColumnPlainMinimum,fColumnHeights[Corner]);
+    fColumnPlainMaximum:=Max(fColumnPlainMaximum,fColumnHeights[Corner]);
+    for Layer:=0 to fVolume.PageLayers-1 do begin
+     if fColumnLayerPlain[Layer] and
+        ((fVolume.GetEntry(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,
+                           ColumnY shr TpvScene3DPlanetVolumeData.PageShift,
+                           Layer) and TpvScene3DPlanetVolumeData.EntryPageMask)<>TpvScene3DPlanetVolumeData.EntryUntouched) then begin
+      fColumnLayerPlain[Layer]:=false;
+     end;
+    end;
+   end;
+  end;
   inc(fColumnStamp);
   if fColumnStamp=0 then begin
    FillChar(fColumnStamps[0],length(fColumnStamps)*SizeOf(TpvUInt32),#0);
@@ -895,7 +1001,7 @@ end;
 function TpvScene3DPlanetVolumeQueries.ColumnNextCrossing(const aRadius:TpvDouble;const aUp:Boolean;
                                                           out aCrossing:TpvDouble):Boolean;
 var Radius,Value,NextRadius,NextValue:TpvDouble;
-    Level:TpvInt32;
+    Level,Layer,LastLevel,FirstLevel:TpvInt32;
 begin
  result:=false;
  aCrossing:=aRadius;
@@ -918,6 +1024,21 @@ begin
  if aUp then begin
   Level:=Min(Max(Floor((Radius-fBottomRadius)/fVolume.LevelHeight)+1,1),fVolume.CountLevels-1);
   while Level<fVolume.CountLevels do begin
+   // A plain page layer (see fColumnLayerPlain) whose levels from here on all have the sign of the value so far: no
+   // crossing in it, on from its last level (exactly: every level of it in the air over the highest ground of the
+   // corners, or all of it in the earth under the lowest one, where the values are the plain ground)
+   Layer:=Level shr TpvScene3DPlanetVolumeData.PageShift;
+   if (Layer<length(fColumnLayerPlain)) and fColumnLayerPlain[Layer] then begin
+    LastLevel:=Min(((Layer+1) shl TpvScene3DPlanetVolumeData.PageShift)-1,fVolume.CountLevels-1);
+    if (LastLevel>Level) and
+       (((Value>0.0) and (fVolume.LevelRadius(Level)>=fColumnPlainMaximum)) or
+        ((Value<=0.0) and (fVolume.LevelRadius(LastLevel)<=(fColumnPlainMinimum-(2.0*TpvScene3DPlanetVolumeData.MinimumValue))))) then begin
+     Radius:=fVolume.LevelRadius(LastLevel);
+     Value:=ColumnLevelValue(LastLevel);
+     Level:=LastLevel+1;
+     continue;
+    end;
+   end;
    NextRadius:=fVolume.LevelRadius(Level);
    if NextRadius>Radius then begin
     NextValue:=ColumnLevelValue(Level);
@@ -934,6 +1055,19 @@ begin
  end else begin
   Level:=Min(Max(Ceil((Radius-fBottomRadius)/fVolume.LevelHeight)-1,0),fVolume.CountLevels-2);
   while Level>=0 do begin
+   // As upwards, from here down to the first level of the plain page layer
+   Layer:=Level shr TpvScene3DPlanetVolumeData.PageShift;
+   if (Layer<length(fColumnLayerPlain)) and fColumnLayerPlain[Layer] then begin
+    FirstLevel:=Max(Layer shl TpvScene3DPlanetVolumeData.PageShift,1);
+    if (FirstLevel<Level) and
+       (((Value>0.0) and (fVolume.LevelRadius(FirstLevel)>=fColumnPlainMaximum)) or
+        ((Value<=0.0) and (fVolume.LevelRadius(Level)<=(fColumnPlainMinimum-(2.0*TpvScene3DPlanetVolumeData.MinimumValue))))) then begin
+     Radius:=fVolume.LevelRadius(FirstLevel);
+     Value:=ColumnLevelValue(FirstLevel);
+     Level:=FirstLevel-1;
+     continue;
+    end;
+   end;
    NextRadius:=fVolume.LevelRadius(Level);
    if NextRadius<Radius then begin
     NextValue:=ColumnLevelValue(Level);
@@ -993,6 +1127,62 @@ begin
   Air:=not Air;
  end;
  SetLength(aIntervals,result);
+end;
+
+// Whether the column of a direction is answered from the volume (a page of it lies in or next to its page column); false
+// where it is the plain ground of the height map, whose intervals are its earth up to the height map and the air over it
+function TpvScene3DPlanetVolumeQueries.ColumnFromVolume(const aDirection:TpvVector3D):Boolean;
+begin
+ result:=(aDirection.SquaredLength>1e-24) and NearVolumeColumn(aDirection.Normalize);
+end;
+
+// The intervals of the columns of the first aCount directions, all from the same view and each exactly as GetIntervals
+// gives it; the lists (and their counts) of the arrays given are reused where they are long enough
+procedure TpvScene3DPlanetVolumeQueries.GetIntervalsOfDirections(const aDirections:TDirections;const aCount:TpvSizeInt;
+                                                                 var aLists:TIntervalLists;var aCounts:TIntervalCounts);
+var Index:TpvSizeInt;
+begin
+ if length(aLists)<aCount then begin
+  SetLength(aLists,aCount);
+ end;
+ if length(aCounts)<aCount then begin
+  SetLength(aCounts,aCount);
+ end;
+ for Index:=0 to aCount-1 do begin
+  aCounts[Index]:=GetIntervals(aDirections[Index],aLists[Index]);
+ end;
+end;
+
+// Whether a column of the volume is edited (see PageEditedColumns) in the region of the map between both unsigned
+// octahedral coordinates (u, v in [0, 1]) or within a page around it, across the folds of the map: false where every
+// column of the region and of the page around it has the plain ground of the height map
+function TpvScene3DPlanetVolumeQueries.HasVolumeInRegion(const aU0,aV0,aU1,aV1:TpvDouble):Boolean;
+var PageX0,PageY0,PageX1,PageY1,PageX,PageY,WrappedX,WrappedY,WrappedPageX,WrappedPageY:TpvInt32;
+begin
+ result:=false;
+ if not GetHasVolume then begin
+  exit;
+ end;
+ PageX0:=PageOfColumn(Floor(Min(aU0,aU1)*fVolume.ColumnResolution))-1;
+ PageX1:=PageOfColumn(Floor(Max(aU0,aU1)*fVolume.ColumnResolution))+1;
+ PageY0:=PageOfColumn(Floor(Min(aV0,aV1)*fVolume.ColumnResolution))-1;
+ PageY1:=PageOfColumn(Floor(Max(aV0,aV1)*fVolume.ColumnResolution))+1;
+ for PageY:=PageY0 to PageY1 do begin
+  for PageX:=PageX0 to PageX1 do begin
+   // Any column of a page folds into the same page across the edges of the map
+   TpvScene3DPlanetVolumeData.WrapColumn(PageX*TpvScene3DPlanetVolumeData.PageSize,
+                                         PageY*TpvScene3DPlanetVolumeData.PageSize,
+                                         fVolume.ColumnResolution,WrappedX,WrappedY);
+   WrappedPageX:=WrappedX shr TpvScene3DPlanetVolumeData.PageShift;
+   WrappedPageY:=WrappedY shr TpvScene3DPlanetVolumeData.PageShift;
+   // Really edited columns only (see PageEditedColumns), so that a region an undo took back to the plain ground has
+   // no volume any more
+   if PageColumnEditedColumns(WrappedPageX,WrappedPageY)<>0 then begin
+    result:=true;
+    exit;
+   end;
+  end;
+ end;
 end;
 
 // The floor of the column of a direction from a start radius: in the air the top of the earth below it, in the earth
