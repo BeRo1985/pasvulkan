@@ -1,0 +1,243 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+#extension GL_GOOGLE_include_directive : enable
+
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_topology.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "planet_water_storeys_topology_pool.glsl"
+
+// Building and discarding a revision each use their own passes. All pops
+// finish before any push, including on reserve failure. The persistent free
+// stacks can therefore be indexed by a single atomic counter per class.
+void wtInitialize(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  uint width = s.w[1];
+  uint pitch = (width + 63u) >> 6u;
+  uint countTiles = pitch * pitch;
+  uint groups = min(ws.countTexels, ws.reserved << 6u);
+  if(i == 0u){
+    dir.w[0] = ws.reserved;
+    dir.w[1] = 0u;
+    dir.w[2] = countTiles;
+    dir.w[3] = groups;
+    s.w[36] = ws.auxiliary.x;
+    s.w[37] = ws.auxiliary.y;
+    s.w[38] = prev.w[2];
+    s.w[39] = prev.w[3];
+    for(uint word = 40u; word <= 47u; word++){
+      s.w[word] = 0u;
+    }
+    for(uint word = 4u; word <= 9u; word++){
+      s.w[word] = 0u;
+    }
+    uint fault = 0u;
+    if((width < 2u) || (width > 65535u) || (s.w[30] == 0u) || (ws.scratchWords < wtNew(s.w[11]))){
+      fault |= 1u;
+    }
+    if(((prev.w[4] > 0u) && (width != prev.w[1])) || ((prev.w[0] & 65535u) != 0u) || (prev.w[47] == 3u)){
+      fault |= 128u;
+    }
+    if(ws.countTexels != 0u){
+      if(ws.poolWords < 20u){
+        fault |= 64u;
+      }else{
+        WSBuffer pool = WSBuffer(ws.pool);
+        if((pool.w[19] > ws.poolWords) || (pool.w[18] > ((ws.poolWords - pool.w[19]) >> 1u))){
+          fault |= 64u;
+        }
+        for(uint c = 0u; c < 6u; c++){
+          uint base = pool.w[12u + c];
+          if((base > ws.poolWords) || (pool.w[6u + c] > (ws.poolWords - base))){
+            fault |= 64u;
+          }
+        }
+      }
+    }
+    s.w[0] = fault;
+  }else if((i >= 4u) && (i < (4u + countTiles + (ws.reserved << 8u)))){
+    dir.w[i] = 0u;
+  }
+}
+
+void wtRegisterTile(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  uint tile = wtTile(s.w[wsTexel(s, i)], s.w[1]);
+  if(atomicCompSwap(dir.w[tile], 0u, wtNone) == 0u){
+    uint slot = atomicAdd(s.w[46], 1u);
+    if(slot >= dir.w[0]){
+      atomicOr(s.w[0], 16u);
+    }else{
+      atomicExchange(dir.w[tile], slot + 1u);
+    }
+  }
+}
+
+void wtRegisterGroup(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  uint t = wsTexel(s, i);
+  uint key = s.w[t];
+  uint head = wtHeader(dir, key, s.w[1]);
+  uint flags = atomicAdd(dir.w[head + 1u], 256u);
+  if((flags >> 8u) == 0u){
+    uint groupID = atomicAdd(dir.w[1], 1u);
+    dir.w[wtGroupKey(dir, groupID)] = key;
+  }
+  if((s.w[t + 8u] & 2u) != 0u){
+    atomicOr(dir.w[head + 1u], 2u);
+  }
+  atomicAdd(dir.w[head + 2u], s.w[t + 2u]);
+  atomicAdd(dir.w[head + 3u], s.w[t + 10u]);
+}
+
+// A removed texel is absent from the new geometry but can still invalidate
+// the edge list of its unchanged neighbor, including across a fold.
+void wtMarkGroups(uint i){
+  WSBuffer marks = WSBuffer(ws.marks);
+  if((marks.w[i] & 1u) != 0u){
+    WSBuffer s = WSBuffer(ws.state);
+    WSBuffer keys = WSBuffer(ws.texels);
+    WSBuffer dir = WSBuffer(ws.auxiliary);
+    uint key = keys.w[i];
+    for(uint side = 0u; side <= 4u; side++){
+      uint other = (side == 4u) ? key : wtNeighbor(key, side, s.w[1]);
+      uint head = wtHeader(dir, other, s.w[1]);
+      if(head != 0u){
+        atomicOr(dir.w[head + 1u], 1u);
+      }
+    }
+  }
+}
+
+void wtReserve(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  WSBuffer pool = WSBuffer(ws.pool);
+  uint key = dir.w[wtGroupKey(dir, i)];
+  uint head = wtHeader(dir, key, s.w[1]);
+  uint flags = dir.w[head + 1u];
+  uint storeys = dir.w[head + 2u];
+  uint edges = dir.w[head + 3u];
+  if(((flags & 1u) == 0u) && ((prev.w[36] | prev.w[37]) != 0u)){
+    WSBuffer oldDir = WSBuffer(uvec2(prev.w[36], prev.w[37]));
+    uint oldHead = wtHeader(oldDir, key, s.w[1]);
+    if((oldHead != 0u) && (oldDir.w[oldHead] != 0u) &&
+       ((oldDir.w[oldHead + 1u] >> 8u) == (flags >> 8u)) &&
+       (oldDir.w[oldHead + 2u] == storeys) && (oldDir.w[oldHead + 3u] == edges)){
+      uint slot = oldDir.w[oldHead];
+      WSBuffer block = WSBuffer(wtAddress(slot));
+      atomicAdd(block.w[0], 1u);
+      dir.w[head] = slot;
+      dir.w[head + 1u] = flags | (oldDir.w[oldHead + 1u] & 28u);
+      return;
+    }
+  }
+
+  // Four words for the revision and the allocator, two offsets per column,
+  // then the two counts and local geometry records of each present column.
+  uint words = 132u + ((flags >> 8u) * 2u) + (storeys * 2u) + (edges * 5u);
+  uint c = 0u;
+  while((c < 5u) && (words > (256u << c))){
+    c++;
+  }
+  uint count = (words + 8190u) / 8191u;
+  atomicAdd(s.w[40u + c], count);
+  uint base = atomicAdd(pool.w[c], count);
+  if((base + count) > pool.w[6u + c]){
+    atomicAdd(pool.w[c], 0u - count);
+    atomicOr(s.w[0], 32u);
+    return;
+  }
+  uint stack = pool.w[12u + c] + base;
+  if(c == 5u){
+    for(uint j = 0u; j < count; j++){
+      WSBuffer part = WSBuffer(wtAddress(pool.w[stack + j]));
+      part.w[8191] = ((j + 1u) < count) ? pool.w[stack + j + 1u] : 0u;
+    }
+  }
+  uint slot = pool.w[stack];
+  WSBuffer block = WSBuffer(wtAddress(slot));
+  block.w[0] = 1u;
+  block.w[1] = s.w[2];
+  block.w[2] = s.w[3];
+  block.w[3] = 132u;
+  for(uint j = 4u; j < 132u; j++){
+    block.w[j] = 0u;
+  }
+  dir.w[head] = slot;
+  dir.w[head + 1u] = flags | 1u | (c << 2u);
+}
+
+void wtRelease(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  WSBuffer pool = WSBuffer(ws.pool);
+  uint key = dir.w[wtGroupKey(dir, i)];
+  uint head = wtHeader(dir, key, s.w[1]);
+  uint slot = dir.w[head];
+  if(slot != 0u){
+    uint c = (dir.w[head + 1u] >> 2u) & 7u;
+    WSBuffer block = WSBuffer(wtAddress(slot));
+    if(atomicAdd(block.w[0], wtNone) == 1u){
+      while(slot != 0u){
+        WSBuffer part = WSBuffer(wtAddress(slot));
+        uint nextSlot = 0u;
+        if(c == 5u){
+          nextSlot = part.w[8191];
+        }
+        uint top = atomicAdd(pool.w[c], wtNone) - 1u;
+        pool.w[pool.w[12u + c] + top] = slot;
+        slot = nextSlot;
+      }
+    }
+    dir.w[head] = 0u;
+  }
+}
+
+void main(){
+  uint i = wtIndex();
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  if(ws.phase == 0u){
+    wtInitialize(i);
+  }else if(ws.phase == 6u){
+    if(wtReady() && (i < s.w[4])){
+      wtRegisterTile(i);
+    }
+  }else if(ws.phase == 7u){
+    if((s.w[0] == 0u) && (i < s.w[4])){
+      wtRegisterGroup(i);
+    }
+  }else if(ws.phase == 8u){
+    if((s.w[0] == 0u) && (i < ws.countTexels)){
+      wtMarkGroups(i);
+    }
+  }else if(ws.phase == 9u){
+    if(i < dir.w[1]){
+      wtReserve(i);
+    }
+  }else if((ws.phase == 17u) || (ws.phase == 33u) || (ws.phase == 35u)){
+    bool releaseBlocks = (ws.phase == 35u) ? ((s.w[47] == 1u) || (s.w[47] == 2u)) :
+                         ((s.w[0] != 0u) && ((ws.phase == 17u) || (s.w[47] == 1u)));
+    if(releaseBlocks && (i < dir.w[1])){
+      wtRelease(i);
+    }
+  }else if(i == 0u){
+    if(ws.phase == 18u){
+      s.w[47] = (s.w[0] == 0u) ? 1u : 0u;
+    }else if(ws.phase == 34u){
+      s.w[47] = (s.w[0] == 0u) ? 2u : 0u;
+    }else if(ws.phase == 36u){
+      s.w[47] = 3u;
+    }
+  }
+}

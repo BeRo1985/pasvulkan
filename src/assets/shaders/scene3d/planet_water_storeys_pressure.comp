@@ -1,0 +1,301 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_step_api.glsl"
+#include "planet_water_storeys_pressure_api.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#include "planet_water_storeys_pressure_spectrum.glsl"
+
+// Two smoothing steps on each of at most 23 finer levels. The last level
+// has one full cycle, at most 1024 steps. No floating point coefficients.
+shared uint wpBases[24];
+shared uvec2 wpWeights[48 + 1024];
+
+void wpCoefficients(WSBuffer t, uint first, uint levels){
+  if(WP_LANE == 0u){
+    uint base = first;
+    for(uint k = 0u; k < levels; k++){
+      wpBases[k] = base;
+      base += 24u * t.w[base + 17u];
+    }
+  }
+  barrier();
+  if(WP_LANE < levels){
+    uint base = wpBases[WP_LANE];
+    VC1U64 center = wsRead64(t, base + 19u);
+    VC1U64 square = wsRead64(t, base + 21u);
+    VC1U64 q = WP_UNIT;
+    [[dont_unroll]] for(uint k = 0u; k < t.w[base + 23u]; k++){
+      VC1U64 factor = WP_UNIT;
+      if(k != 0u){
+        VC1U64 den = vc1Sub(vc1ShiftLeft(WP_UNIT, 1), wpProduct(square, q, WP_HALF));
+        q = wpRatio(WP_UNIT, den, 0);
+        factor = vc1ShiftLeft(q, 1);
+      }
+      VC1U64 scaled = vc1Add(vc1ShiftLeft(factor, 16), vc1ShiftRight(center, 1));
+      VC1U64 coefficient, remainder;
+      vc1DivMod(scaled, center, coefficient, remainder);
+      VC1U64 momentum = vc1ShiftRight(vc1Add(vc1Sub(factor, WP_UNIT), vc1FromUint(1u << 29u)), 30);
+      wpWeights[2u * WP_LANE + k] = min(uvec2(vc1Lo(momentum), vc1Lo(coefficient)), uvec2(1048576u));
+    }
+  }
+  barrier();
+}
+
+VC1U64 wpClampHead(VC1U64 value){
+  VC1U64 limit = vc1Make(0u, 256u);
+  return vc1LessSigned(value, vc1Negate(limit)) ? vc1Negate(limit) :
+         (vc1LessSigned(limit, value) ? limit : value);
+}
+
+// Fine storage is area / kappa, including its fractional part. Fixed edges
+// do not appear in the pressure graph but their slopes enter the residual.
+VC1U64 wpResidual(WSBuffer s, WSBuffer t, uint node, bool fine, out uint storage){
+  VC1U64 head = wsRead64(t, node + 11u);
+  VC1U64 right = wsRead64(t, node + 9u);
+  VC1U128 total = wpWide(right);
+  storage = 0u;
+  if(fine){
+    uint room = wsStorey(s, t.w[node]);
+    uint area = s.w[wsTexel(s, s.w[room]) + 3u];
+    storage = area / s.w[24];
+    uint rest = area % s.w[24];
+    VC1U64 above = vc1Sub(head, vc1ShiftLeft(vc1FromInt(int(s.w[room + 2u])), 8));
+    total = vc1U128Sub(total, wpWide(vc1MulLow(vc1FromUint(storage), above)));
+    VC1U64 fraction = wpFloor(vc1MulLow(vc1FromUint(rest), above), vc1FromUint(s.w[24]));
+    total = vc1U128Sub(total, wpWide(fraction));
+    for(uint k = 0u; k < s.w[room + 9u]; k++){
+      uint e = s.w[wsAdjacency(s, s.w[room + 8u] + k)];
+      uint edge = wsEdge(s, e);
+      if((s.w[edge + 14u] == 2u) && (t.w[wsStepEdge(e) + 2u] == 0u)){
+        VC1U64 delta = vc1Sub(head, vc1ShiftLeft(wsRead64(s, edge + 16u), 8));
+        total = vc1U128Sub(total, wpWide(vc1MulLow(vc1FromUint(s.w[edge + 5u]), delta)));
+      }
+    }
+  }else{
+    total = vc1U128Sub(total, wpWide(vc1MulLow(wsRead64(t, node + 5u), head)));
+  }
+  for(uint k = 0u; k < t.w[node + 4u]; k++){
+    uint arc = wpArc(t.w[node + 3u] + k);
+    VC1U64 delta = vc1Sub(head, wsRead64(t, t.w[arc] + 11u));
+    total = vc1U128Sub(total, wpWide(vc1MulLow(vc1FromUint(t.w[arc + 1u]), delta)));
+  }
+  return fine ? wpWideValue(total) : total.lo;
+}
+
+// Each addition saturates separately. A same-sign sum can reach exactly
+// 2^63, so compare magnitudes before converting it back to signed.
+VC1U64 wpSaturatingSum(VC1U64 a, VC1U64 b){
+  VC1U64 limit = vc1Make(0u, 0x40000000u);
+  VC1U64 magnitude = wpMinimum(vc1Magnitude(b), limit);
+  b = vc1IsNegative(b) ? vc1Negate(magnitude) : magnitude;
+  if(vc1IsNegative(a) == vc1IsNegative(b)){
+    magnitude = wpMinimum(vc1Add(vc1Magnitude(a), magnitude), limit);
+    return vc1IsNegative(a) ? vc1Negate(magnitude) : magnitude;
+  }
+  return vc1Add(a, b);
+}
+
+// On descent, the final residuals occupy the direction slots of the
+// children. Their increasing local order makes saturation deterministic.
+void wpRestrict(WSBuffer t, uint base){
+  int shift = int(t.w[base + 18u]);
+  for(uint i = WP_LANE; i < t.w[base + 17u]; i += 64u){
+    uint node = base + 24u * i;
+    VC1U64 sum = vc1Zero();
+    for(uint child = t.w[node]; child != WP_INVALID; child = t.w[child + 1u]){
+      sum = wpSaturatingSum(sum, wsRead64(t, child + 13u));
+    }
+    wsWrite64(t, node + 9u, wpRoundShift(sum, shift));
+    wsWrite64(t, node + 11u, vc1Zero());
+  }
+  wpSync();
+}
+
+void wpProlong(WSBuffer t, uint base){
+  for(uint i = WP_LANE; i < t.w[base + 17u]; i += 64u){
+    uint node = base + 24u * i;
+    VC1U64 value = wsRead64(t, node + 11u);
+    VC1U64 correction = wsRead64(t, t.w[node + 2u] + 11u);
+    wsWrite64(t, node + 11u, wpClampHead(vc1Add(value, correction)));
+  }
+  wpSync();
+}
+
+void wpPredict(WSBuffer t, uint base, uint count, bool predict){
+  for(uint i = WP_LANE; i < count; i += 64u){
+    uint node = base + 24u * i;
+    VC1U64 value = wsRead64(t, node + 11u);
+    if(predict){
+      VC1U64 delta = vc1Sub(value, wsRead64(t, node + 15u));
+      VC1U64 extrapolation = wpRoundShift(vc1MulLow(vc1FromUint(3u), delta), 3);
+      wsWrite64(t, node + 11u, wpClampHead(vc1Add(value, extrapolation)));
+    }
+    wsWrite64(t, node + 15u, value);
+  }
+  wpSync();
+}
+
+void wpSaveWork(WSBuffer s, VC1U64 work, uint sweeps, uint iterations){
+  uint old = atomicAdd(s.w[60], vc1Lo(work));
+  atomicAdd(s.w[61], vc1Hi(work) + uint((old + vc1Lo(work)) < old));
+  atomicAdd(s.w[62], sweeps);
+  atomicAdd(s.w[57], iterations);
+}
+
+void main(){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer t = WSBuffer(ws.scratch);
+  uint component = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  if(component >= t.w[15]){
+    return;
+  }
+  uint meta = wpTable(component);
+  if(t.w[meta + 19u] != 0u){
+    return;
+  }
+  bool multigrid = s.w[23] == 1u;
+  uint first = wpNode(t.w[meta + 11u] * 10u);
+  uint count = t.w[meta + 12u];
+  uint levels = t.w[meta + 16u];
+  uint iterations = t.w[meta + 17u];
+  uint previous = iterations;
+  bool predict = t.w[meta + 18u] != 0u;
+  VC1U64 error = iterations == 0u ? vc1Zero() : wsRead64(t, meta + 20u);
+  VC1U64 tolerance = vc1FromUint(t.w[meta + 15u]);
+  VC1U64 work = vc1Zero();
+  uint sweeps = 0u;
+  bool done = false;
+  wpCoefficients(t, first, levels);
+
+  // The initial pass checks the warm start before any smoothing. Later passes
+  // traverse levels 0..last..0 and check the new iterate, also on a retry.
+  uint checkPass = 2u * levels - 1u;
+  // A rounded Chebyshev cycle can alternate between two unsolved states.
+  // After three failed cycles, check a damped Jacobi step before each restart.
+  // Only a full cycle advances the dispatch budget, so a continuation always
+  // starts at a cycle boundary, even when the previous dispatch used damping.
+  bool afterDamping = false;
+  // [[dont_unroll]] for(uint cycle = (iterations == 0u) ? 0u : 1u; cycle <= 16u; cycle++){
+  [[dont_unroll]] for(uint cycle = (iterations == 0u) ? 0u : 1u; cycle <= 16u; ){
+    bool damping = !multigrid && !afterDamping && (cycle != 0u) && (iterations >= 3u * t.w[first + 23u]);
+    if(cycle != 0u){
+      if(iterations >= s.w[31]){
+        if(WP_LANE == 0u){
+          atomicOr(s.w[0], WP_CONVERGENCE_FAULT);
+        }
+        return;
+      }
+      if(multigrid){
+        wpPredict(t, first, count, predict);
+      }
+      // iterations += multigrid ? 1u : t.w[first + 23u];
+      iterations += (multigrid || damping) ? 1u : t.w[first + 23u];
+    }
+
+    VC1U64 maximum = vc1Zero();
+    [[dont_unroll]] for(uint pass = (cycle == 0u) ? checkPass : 0u; pass <= checkPass; pass++){
+      bool checking = pass == checkPass;
+      bool descending = pass + 1u < levels;
+      uint depth = checking ? 0u : min(pass, checkPass - 1u - pass);
+      uint base = wpBases[depth];
+      uint size = t.w[base + 17u];
+      if(!checking && (pass >= levels)){
+        wpProlong(t, base);
+      }
+      // uint steps = checking ? 0u : t.w[base + 23u];
+      uint steps = checking ? 0u : (damping ? 1u : t.w[base + 23u]);
+      uint visits = steps + uint(checking || descending);
+      work = vc1Add(work, vc1MulU32(size, steps));
+      sweeps += steps;
+      [[dont_unroll]] for(uint k = 0u; k < visits; k++){
+        bool smoothing = k < steps;
+        uvec2 weights = smoothing ? wpWeights[2u * depth + k] : uvec2(0u);
+        for(uint i = WP_LANE; i < size; i += 64u){
+          uint node = base + 24u * i;
+          uint storage;
+          VC1U64 residual = wpResidual(s, t, node, depth == 0u, storage);
+          if(checking){
+            VC1U64 localError, remainder;
+            vc1DivMod(vc1Magnitude(residual), vc1FromUint(256u * max(storage, 1u)), localError, remainder);
+            maximum = wpMaximum(maximum, localError);
+          }else if(!smoothing){
+            wsWrite64(t, node + 13u, residual);
+          }else if(damping){
+            // Round residual / (2 * diagonal) once, including negative ties.
+            VC1U64 diagonal = wsRead64(t, node + 7u);
+            wsWrite64(t, node + 13u, wpFloor(vc1Add(residual, diagonal), vc1ShiftLeft(diagonal, 1)));
+          }else{
+            VC1U64 diagonal = wsRead64(t, node + 7u);
+            VC1U64 correction = wpClampHead(wpFloor(vc1Add(residual, vc1ShiftRight(diagonal, 1)), diagonal));
+            VC1U64 direction = vc1MulLow(vc1FromUint(weights.y), correction);
+            if(k > 0u){
+              direction = vc1Add(direction, vc1MulLow(vc1FromUint(weights.x), wsRead64(t, node + 13u)));
+            }
+            wsWrite64(t, node + 13u, wpClampHead(wpRoundShift(direction, 16)));
+          }
+        }
+        wpSync();
+        if(smoothing){
+          for(uint i = WP_LANE; i < size; i += 64u){
+            uint node = base + 24u * i;
+            VC1U64 value = vc1Add(wsRead64(t, node + 11u), wsRead64(t, node + 13u));
+            wsWrite64(t, node + 11u, wpClampHead(value));
+          }
+          wpSync();
+        }
+      }
+      if(descending){
+        wpRestrict(t, wpBases[depth + 1u]);
+      }
+    }
+
+    VC1U64 nextError = wpReduce(maximum, true);
+    if((WP_LANE == 0u) && !vc1Less(vc1FromUint(s.w[32]), nextError)){
+      atomicMax(s.w[55], vc1Lo(nextError));
+    }
+    if(multigrid && predict && vc1Less(error, nextError)){
+      // Count this cycle but undo the prediction and its correction.
+      for(uint k = WP_LANE; k < count; k += 64u){
+        uint node = first + 24u * k;
+        wsWrite64(t, node + 11u, wsRead64(t, node + 15u));
+      }
+      wpSync();
+      predict = false;
+    }else{
+      predict = multigrid && (cycle != 0u) && !vc1Less(error, nextError);
+      error = nextError;
+    }
+    done = !vc1Less(tolerance, error);
+    if(done){
+      break;
+    }
+    afterDamping = damping;
+    if(!damping){
+      cycle++;
+    }
+  }
+
+  if(done){
+    for(uint k = WP_LANE; k < count; k += 64u){
+      uint node = first + 24u * k;
+      wsWrite64(t, wsStepRoom(t.w[node]), wsRead64(t, node + 11u));
+    }
+  }
+  if(WP_LANE == 0u){
+    wpSaveWork(s, work, sweeps, iterations - previous);
+    if(multigrid && ((s.w[54] == 0u) || (iterations != 0u))){
+      atomicMax(s.w[63], levels);
+    }
+    if(done){
+      t.w[meta + 19u] = 1u;
+    }else{
+      t.w[meta + 17u] = iterations;
+      t.w[meta + 18u] = uint(predict);
+      wsWrite64(t, meta + 20u, error);
+      atomicAdd(t.w[16], 1u);
+    }
+  }
+}
