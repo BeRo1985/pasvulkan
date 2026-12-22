@@ -2144,7 +2144,10 @@ type TpvScene3DPlanets=class;
                     PhysicsTriangleWords=16;
                     InitialPhysicsCapacity=65536;
                     MaximumPhysicsCapacity=524288;
-                    PhysicsBlocksPerBatch=PhysicsCellChunkBlocks*8;
+                    // Allow adjacent tiles of one small edit to finish together. Each pass still
+                    // uses one chunk of the same work buffer and the output retains its overflow checks.
+                    //PhysicsBlocksPerBatch=PhysicsCellChunkBlocks*8;
+                    PhysicsBlocksPerBatch=PhysicsCellChunkBlocks*64;
               // The meshlets of the volume in a pool of meshlets of a fixed size (MESH_MESHLET_* of
               // planet_volume_meshlet.glsl): their words (a header of 16 words: block key, counts, next, count of border
               // vertices, bounds and sphere; 128 vertices of 4 words, 128 sources, 256 triangles as three indices of 16
@@ -6967,6 +6970,7 @@ type TpvScene3DPlanets=class;
        function VolumePhysicsTileWaitsForHeights(const aTile:TpvSizeInt):Boolean;
        // The tiles whose collision mesh got a new generation since the last call, also those now without one
        procedure TakeVolumePhysicsChanges(out aTiles:TVolumeWords);
+       function VolumePhysicsSettled:Boolean;
        // Whether builds of the collision mesh of the volume are noted or running (for tests that wait for them)
        function VolumePhysicsBusy:Boolean;
        // The ground height of a column of a volume grid as the GPU makes pages from it (see
@@ -24118,11 +24122,49 @@ var Taken,Index,BlockIndex,Kept:TpvSizeInt;
     SquareY,Resolution,PhysicsSub,Band,MirrorFirst,MirrorLast:TpvInt32;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
 
+ // For interior corners the four squares of SquaresAroundCorner form one rectangle in
+ // union. Keep the general enumeration for folds and for either square of a merged pair.
+ function PlainCorners(const aFirstX,aFirstY,aLastX,aLastY:TpvInt32):Boolean;
+ var Pair,X0,Y0,X1,Y1:TpvInt32;
+ begin
+  result:=false;
+  if (aFirstX<2) or (aFirstY<2) or (aLastX>(Resolution-3)) or (aLastY>(Resolution-3)) then begin
+   exit;
+  end;
+  for Pair:=0 to fPhysicsMesher.CountMergedPairs-1 do begin
+   fPhysicsMesher.GetMergedPair(Pair,X0,Y0,X1,Y1);
+   if ((X0>=(aFirstX-1)) and (X0<=aLastX) and (Y0>=(aFirstY-1)) and (Y0<=aLastY)) or
+      ((X1>=(aFirstX-1)) and (X1<=aLastX) and (Y1>=(aFirstY-1)) and (Y1<=aLastY)) then begin
+    exit;
+   end;
+  end;
+  result:=true;
+ end;
+
  // The corners within a range of the grid (which may reach over the folds)
  procedure AddCorners(const aFirstX,aFirstY,aLastX,aLastY:TpvInt32);
  var CornerX,CornerY:TpvInt32;
+     Required:TpvSizeInt;
  begin
   if (aLastX<aFirstX) or (aLastY<aFirstY) then begin
+   exit;
+  end;
+  if PlainCorners(aFirstX,aFirstY,aLastX,aLastY) then begin
+   Required:=fCountPhysicsSquareKeys+(((aLastX-aFirstX)+2)*((aLastY-aFirstY)+2));
+   if length(fPhysicsSquareKeys)<Required then begin
+    SetLength(fPhysicsSquareKeys,(Required*2)+16);
+   end;
+   for CornerY:=((aFirstY-1)*fPhysicsMesher.Step) div TileColumns to (aLastY*fPhysicsMesher.Step) div TileColumns do begin
+    for CornerX:=((aFirstX-1)*fPhysicsMesher.Step) div TileColumns to (aLastX*fPhysicsMesher.Step) div TileColumns do begin
+     EnsurePhysicsSquareTable((CornerY*fData.TileMapResolution)+CornerX);
+    end;
+   end;
+   for CornerY:=aFirstY-1 to aLastY do begin
+    for CornerX:=aFirstX-1 to aLastX do begin
+     fPhysicsSquareKeys[fCountPhysicsSquareKeys]:=(TpvUInt32(CornerY)*TpvUInt32(Resolution))+TpvUInt32(CornerX);
+     inc(fCountPhysicsSquareKeys);
+    end;
+   end;
    exit;
   end;
   if length(fPhysicsCornerKeys)<(fCountPhysicsCornerKeys+(((aLastX-aFirstX)+1)*((aLastY-aFirstY)+1))) then begin
@@ -25486,6 +25528,8 @@ begin
   AddSquaresOfPage(DirtyPage^.Key);
   AddChangedPage(DirtyPage^.Key);
   if DirtyPage^.WithData then begin
+   // A host edit already replaced its old samples. Include the whole edited page.
+   fPlanet.fVolumeQueries.NoteColumnChanges(PageX,PageY,High(TpvUInt64));
    PageSlot:=DirtyPage^.Entry-TpvScene3DPlanetVolumeData.EntryFirstPage;
    Page:=fData.GetSlotPage(PageSlot)^;
    AddUpload(fPageBlocks[PageSlot div TpvScene3DPlanetVolumeData.SlotsPerBlock],
@@ -26859,7 +26903,7 @@ procedure TpvScene3DPlanet.TVolumeUpdate.FinishReadback;
 var Index:TpvSizeInt;
     PageX,PageY,PageZ:TpvInt32;
     MappedPointer:Pointer;
-    Page:TpvScene3DPlanetVolumeData.PPage;
+    Page,Previous:TpvScene3DPlanetVolumeData.PPage;
     Slot:TpvUInt32;
 begin
  if (fCountReadbackKeys=0) or not assigned(fReadbackBuffer) then begin
@@ -26874,6 +26918,10 @@ begin
   for Index:=0 to fCountReadbackKeys-1 do begin
    fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
    Page:=Pointer(TpvPtrUInt(TpvPtrUInt(MappedPointer)+(TpvPtrUInt(Index)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+   Previous:=fData.FindPage(PageX,PageY,PageZ);
+   if assigned(Previous) then begin
+    fPlanet.fVolumeQueries.ComparePageColumns(PageX,PageY,Previous^,Page^);
+   end;
    if fData.ReplacePageData(PageX,PageY,PageZ,Page^) then begin
     // A page given up loses its snapshot of the press, as its slot is handed out again later
     Slot:=(fData.GetEntry(PageX,PageY,PageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)-TpvScene3DPlanetVolumeData.EntryFirstPage;
@@ -62528,6 +62576,35 @@ var Tiles,Serials:TpvScene3DPlanetVolumePhysicsWords;
     Serial,Revision:TpvUInt64;
     Data:TpvScene3DPlanetVolumePhysicsTileData;
     HasTable,OnGPU:Boolean;
+
+ // The collision builder needs the tile and one page of margin. Empty neighbors of a
+ // changed tile need neither a GPU square pass nor a host copy. Keep old meshes and blocks
+ // in the regular path, including a tile whose last volume page disappeared.
+ function HasPages(const aTile:TpvInt32):Boolean;
+ var OriginX,OriginY,X,Y,Z,PageX,PageY:TpvInt32;
+ begin
+  result:=true;
+  if OnGPU and (aTile<length(fVolumeUpdate.fPhysicsTileBlockCounts)) and
+     (fVolumeUpdate.fPhysicsTileBlockCounts[aTile]>0) then begin
+   exit;
+  end;
+  OriginX:=(aTile mod fTileMapResolution)*fVolume.PagesPerTileAxis;
+  OriginY:=(aTile div fTileMapResolution)*fVolume.PagesPerTileAxis;
+  for Y:=OriginY-1 to OriginY+fVolume.PagesPerTileAxis do begin
+   for X:=OriginX-1 to OriginX+fVolume.PagesPerTileAxis do begin
+    TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fVolume.PagesPerAxis,PageX,PageY);
+    if assigned(fVolume.GetTileTableByIndex(((PageY div fVolume.PagesPerTileAxis)*fTileMapResolution)+(PageX div fVolume.PagesPerTileAxis))) then begin
+     for Z:=0 to fVolume.PageLayers-1 do begin
+      if (fVolume.GetEntry(PageX,PageY,Z) and TpvScene3DPlanetVolumeData.EntryPageMask)<>TpvScene3DPlanetVolumeData.EntryUntouched then begin
+       exit;
+      end;
+     end;
+    end;
+   end;
+  end;
+  result:=false;
+ end;
+
 begin
  if (not assigned(fVolume)) or (not assigned(fVolumePhysicsTiles)) or assigned(fPendingVolumeData) then begin
   exit;
@@ -62617,7 +62694,7 @@ begin
       end;
      end;
     end;
-    if not HasTable then begin
+    if (not HasTable) or (not HasPages(TpvInt32(Tiles[Index]))) then begin
      fVolumePhysicsTiles.Publish(TpvInt32(Tiles[Index]),Serial,Revision,nil,nil);
      continue;
     end;
@@ -62742,6 +62819,11 @@ begin
    aTiles[Index]:=Changes[Index];
   end;
  end;
+end;
+
+function TpvScene3DPlanet.VolumePhysicsSettled:Boolean;
+begin
+ result:=(not assigned(fVolumePhysicsTiles)) or fVolumePhysicsTiles.Settled;
 end;
 
 // Whether builds of the collision mesh of the volume are noted or running
@@ -62910,6 +62992,11 @@ begin
     fVolumePhysicsTiles.Invalidate;
    end;
   end else begin
+   // Hand the freshly read pages to the physics pass in this submission. Later height map
+   // edits still dispatch at the end of the frame. The height stamp rejects stale results.
+   if (CountOperations>0) and (fConfiguration.fVolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU) then begin
+    DispatchVolumePhysics;
+   end;
    // The blocks the batches made pending meshed, a budget of them, without waiting
    ProcessVolumeMeshing;
   end;
