@@ -648,6 +648,9 @@ type // Raised for volume data that cannot be read or does not fit
        procedure SetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample);
        function TrySetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample):Boolean;
        function GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
+       // The ground height a sample of the column is composed with where this side keeps it (its own page, or the basis
+       // of the column for a layer without page); false where it is the height map's (the column not edited)
+       function GetStoredComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32;out aHeight:TpvDouble):Boolean;
        procedure GetComposeMaterial(const aColumnX,aColumnY,aLevel:TpvInt32;out aMaterial:TMaterial);
        function ColumnSourcePage(const aPageX,aPageY:TpvInt32;out aSlot:TpvUInt32):PPage;
        class function ColumnValid(const aPage:PPage;const aIndex:TpvInt32):Boolean; static; inline;
@@ -707,6 +710,7 @@ type // Raised for volume data that cannot be read or does not fit
        function TakeDirtyTiles(out aTiles:TTileIndices):TpvSizeInt;
        procedure AdvanceFrame;
        function HasContent:Boolean;
+       function HasGeometry:Boolean;
        procedure Clear;
        procedure SaveToStream(const aStream:TStream;const aVersion:TpvUInt32=StreamVersionPlain);
        // If the two accompanying maps are still being loaded, defer any legacy uniform
@@ -2469,6 +2473,15 @@ end;
 // A layer can have its own legacy value. Missing layers use the common base.
 // The input map is authoritative only where the whole column is unedited.
 function TpvScene3DPlanetVolumeData.GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
+var ColumnX,ColumnY:TpvInt32;
+begin
+ if not GetStoredComposeHeight(aColumnX,aColumnY,aLevel,result) then begin
+  WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
+  result:=ColumnHeight(ColumnX,ColumnY);
+ end;
+end;
+(*
+function TpvScene3DPlanetVolumeData.GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
 var ColumnX,ColumnY,Level,Index:TpvInt32;
     Page:PPage;
     Block:PColumnBlock;
@@ -2493,6 +2506,37 @@ begin
   result:=Page^.Heights[Index];
  end else begin
   result:=ColumnHeight(ColumnX,ColumnY);
+ end;
+end;
+*)
+
+// A layer can have its own legacy value. Missing layers use the common base (or the first detached base of the column).
+// The input map is authoritative only where the whole column is unedited (false then).
+function TpvScene3DPlanetVolumeData.GetStoredComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32;out aHeight:TpvDouble):Boolean;
+var ColumnX,ColumnY,Level,Index:TpvInt32;
+    Page:PPage;
+    Block:PColumnBlock;
+begin
+ WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
+ Level:=Min(Max(aLevel,0),fCountLevels-1);
+ Index:=((ColumnY and PageMask) shl PageShift)+(ColumnX and PageMask);
+ Page:=FindPage(ColumnX shr PageShift,ColumnY shr PageShift,Level shr PageShift);
+ if not assigned(Page) then begin
+  Block:=ColumnBlock(ColumnX shr PageShift,ColumnY shr PageShift);
+  if assigned(Block) then begin
+   Page:=Block^.First;
+   if (not assigned(Page)) and (length(Block^.Detached)>0) then begin
+    aHeight:=Block^.Detached[0].Heights[Index];
+    result:=true;
+    exit;
+   end;
+  end;
+ end;
+ result:=ColumnValid(Page,Index);
+ if result then begin
+  aHeight:=Page^.Heights[Index];
+ end else begin
+  aHeight:=0.0;
  end;
 end;
 
@@ -4336,10 +4380,17 @@ end;
 
 // Whether there is anything at all: a page, a uniform entry or a journal
 function TpvScene3DPlanetVolumeData.HasContent:Boolean;
+begin
+ result:=(fCountJournals>0) or HasGeometry;
+end;
+
+// Whether there is any ground of its own, which is meshed: a page or a uniform entry (a journal alone is none, its
+// changes were all taken back)
+function TpvScene3DPlanetVolumeData.HasGeometry:Boolean;
 var TileIndex,EntryIndex:TpvSizeInt;
     Table:PTileTable;
 begin
- result:=(fCountPages>0) or (fCountJournals>0);
+ result:=fCountPages>0;
  if not result then begin
   for TileIndex:=0 to length(fTileTables)-1 do begin
    Table:=fTileTables[TileIndex];
