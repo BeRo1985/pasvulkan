@@ -262,6 +262,9 @@ type TpvScene3DPlanets=class;
             TVolumeWaterPublication=record
              Live,LiveMarker,Pending,PendingMarker,DroppedSnapshot:TpvUInt64;
              Prepared,Applying,UnmarkedAfterDrop:Boolean;
+             // The last revision waiting (zero for none), with its marker and whether it is prepared
+             LastPending,LastPendingMarker:TpvUInt64;
+             LastPrepared:Boolean;
              Words:TpvScene3DPlanetWaterWords;
             end;
             {$endif}
@@ -3653,6 +3656,11 @@ type TpvScene3DPlanets=class;
               // The snapshots published and dropped so far (for the self test, see GetSnapshotCounts)
               fCountPublished:TpvInt64;
               fCountDropped:TpvInt64;
+{$ifdef DEBUG}
+              // The numbers of the snapshots published last, in a ring indexed by fCountPublished (for the self test,
+              // see WasPublished)
+              fPublishedHistory:array[0..63] of TpvUInt64;
+{$endif}
               // The render data: the published number (zero for none), the buffers, the pool and its capacity
               fPublishedNumber:TpvUInt64;
               fPublishedQueryRevision:TpvUInt64; // see TSnapshot.QueryRevision
@@ -3827,6 +3835,11 @@ type TpvScene3DPlanets=class;
               procedure TakeRaytracingCounts(const aSlot:TpvSizeInt);
               function PublishedNumberLocked:TpvUInt64;
               procedure GetSnapshotCounts(out aPublished,aDropped:TpvInt64);
+{$ifdef DEBUG}
+              // Whether the snapshot of this number was published: true, false, or unknown where it is older than
+              // the history holds (aKnown false)
+              function WasPublished(const aNumber:TpvUInt64;out aKnown:Boolean):Boolean;
+{$endif}
               function WaterPublished:TpvUInt64;
               // The snapshots ready to be published (for the self test)
               function CountReadySnapshots:TpvSizeInt;
@@ -7068,6 +7081,12 @@ type TpvScene3DPlanets=class;
        // The last confirmed column set belongs to the graph and survives a restart of the volume updater.
        fWaterGraphColumns:TpvScene3DPlanetWaterColumns;
        fWaterGraphRetry:Boolean;
+{$ifdef DEBUG}
+       // For the self test: the next confirmation of a water revision fails once, and with it the GPU side is to be made
+       // anew before the columns are extracted again (see SetVolumeWaterConfirmFault)
+       fWaterConfirmFault:Boolean;
+       fWaterConfirmFaultRebuild:Boolean;
+{$endif}
        fWaterGraphClearMarker:TpvUInt64;
        fVolumePhysicsModeLogged:Boolean; // whether the fall back from the GPU to the CPU for the collision mesh was logged
        fVolumePhysicsFallback:TVolumeStamps; // builds of the physics pass whose output overflowed, made on the CPU instead: tile, serial and revision per build, see HandVolumePhysicsToCPU
@@ -7554,6 +7573,11 @@ type TpvScene3DPlanets=class;
        function CountVolumeMeshletFaultRebuilds:TpvInt64;
        procedure GetVolumeSnapshotCounts(out aPublished,aDropped:TpvInt64);
        function VolumePublishedNumber:TpvUInt64;
+{$ifdef DEBUG}
+       // Whether the snapshot of the volume of this number was ever published (drawn); aKnown false where it is older
+       // than the publications remembered
+       function VolumeSnapshotWasPublished(const aNumber:TpvUInt64;out aKnown:Boolean):Boolean;
+{$endif}
        procedure SetVolumeDispatchGroupLimit(const aLimit:TpvInt64);
        // For the self test: the batches of the volume given up so far, whether a smoothing has to begin a new press,
        // the end of the operations and gestures of the volume as at a new world (see EndVolumeGeneration), and the
@@ -7741,6 +7765,14 @@ type TpvScene3DPlanets=class;
        {$ifdef DEBUG}
        // Inject the pool overflow bit once on the final mesh batch of an unpublished topology change.
        procedure SetVolumeWaterOverflowTest(const aEnabled:Boolean);
+       // The next confirmation of a water revision of a volume batch fails once, as if its submission failed (the batch
+       // itself is taken over; the columns are extracted anew, see TVolumeUpdate.FinishBatch); with aRebuild the GPU
+       // side is made anew before that (a new volume updater with a new planner of the columns)
+       procedure SetVolumeWaterConfirmFault(const aRebuild:Boolean);
+       // Whether the failure armed by SetVolumeWaterConfirmFault has not happened yet
+       function VolumeWaterConfirmFaultArmed:Boolean;
+       // Whether the confirmation of a water revision failed and its columns wait to be extracted anew
+       function VolumeWaterRetryPending:Boolean;
        function GetVolumeWaterPublication(out aStatus:TVolumeWaterPublication;const aDownload:Boolean=false):Boolean;
        {$endif}
        // A view of the queries of the volume for one set of answers (one gesture, one frame of a cursor), taken on the
@@ -26782,6 +26814,19 @@ begin
  end;
  Mirror:=nil;
  try
+{$ifdef DEBUG}
+  // A failure the self test injects once, before anything of the revision is confirmed
+  if fPlanet.fWaterConfirmFault then begin
+   fPlanet.fWaterConfirmFault:=false;
+   if fPlanet.fWaterConfirmFaultRebuild then begin
+    // The GPU side made anew before the next batch (as after a batch whose execution is not known), so that a new
+    // updater plans the columns again
+    fPlanet.fWaterConfirmFaultRebuild:=false;
+    fPlanet.fVolumeUpdateRebuild:=true;
+   end;
+   raise EpvScene3DPlanetWaterStoreys.Create('Water revision confirmation failure injected');
+  end;
+{$endif}
   if fWaterCPU then begin
    // Only the explicit CPU option downloads the matching ground. The ordinary
    // height mirror can precede this batch and may lack its smoothing.
@@ -32708,6 +32753,34 @@ begin
  end;
 end;
 
+{$ifdef DEBUG}
+function TpvScene3DPlanet.TVolumeRender.WasPublished(const aNumber:TpvUInt64;out aKnown:Boolean):Boolean;
+var Index,Count:TpvInt64;
+    Oldest:TpvUInt64;
+begin
+ fLock.Acquire;
+ try
+  result:=false;
+  Count:=Min(fCountPublished,TpvInt64(length(fPublishedHistory)));
+  // The snapshots are published in the order of their numbers, so the oldest in the history bounds what it knows
+  if Count=0 then begin
+   aKnown:=(fCountPublished=0) or (aNumber>fPublishedNumber);
+   exit;
+  end;
+  Oldest:=fPublishedHistory[(fCountPublished-Count) and (length(fPublishedHistory)-1)];
+  aKnown:=(aNumber>=Oldest) or (fCountPublished<=TpvInt64(length(fPublishedHistory)));
+  for Index:=fCountPublished-Count to fCountPublished-1 do begin
+   if fPublishedHistory[Index and (length(fPublishedHistory)-1)]=aNumber then begin
+    result:=true;
+    exit;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+{$endif}
+
 // A slot, whose buffers stay as they are while it is written (only AcquireSnapshot changes them, for a slot nothing
 // uses)
 function TpvScene3DPlanet.TVolumeRender.Snapshot(const aSlot:TpvSizeInt):PSnapshot;
@@ -33029,6 +33102,9 @@ begin
    fPool:=Snapshot^.Pool;
    fCapacity:=Snapshot^.Capacity;
    fPublishedNumber:=Snapshot^.Number;
+{$ifdef DEBUG}
+   fPublishedHistory[fCountPublished and (length(fPublishedHistory)-1)]:=fPublishedNumber;
+{$endif}
    inc(fCountPublished);
    WaterMarker:=fPublishedNumber shl 1;
    fPublishedQueryRevision:=Snapshot^.QueryRevision;
@@ -64075,6 +64151,18 @@ begin
  fVolumeRender.GetSnapshotCounts(aPublished,aDropped);
 end;
 
+{$ifdef DEBUG}
+function TpvScene3DPlanet.VolumeSnapshotWasPublished(const aNumber:TpvUInt64;out aKnown:Boolean):Boolean;
+begin
+ if assigned(fVolumeRender) then begin
+  result:=fVolumeRender.WasPublished(aNumber,aKnown);
+ end else begin
+  result:=false;
+  aKnown:=false;
+ end;
+end;
+{$endif}
+
 // The number of the render data of the volume published last (for the self test)
 function TpvScene3DPlanet.VolumePublishedNumber:TpvUInt64;
 begin
@@ -67299,6 +67387,37 @@ begin
 end;
 
 {$ifdef DEBUG}
+procedure TpvScene3DPlanet.SetVolumeWaterConfirmFault(const aRebuild:Boolean);
+begin
+ fVolumeLock.Acquire;
+ try
+  fWaterConfirmFault:=true;
+  fWaterConfirmFaultRebuild:=aRebuild;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeWaterConfirmFaultArmed:Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=fWaterConfirmFault;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeWaterRetryPending:Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=fWaterGraphRetry;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
 procedure TpvScene3DPlanet.SetVolumeWaterOverflowTest(const aEnabled:Boolean);
 begin
  fVolumeLock.Acquire;
@@ -67335,6 +67454,15 @@ begin
     aStatus.PendingMarker:=Pending.Publication;
     aStatus.Prepared:=Pending.Prepared;
     aStatus.Applying:=Pending.Applying;
+   end;
+   aStatus.LastPending:=0;
+   aStatus.LastPendingMarker:=0;
+   aStatus.LastPrepared:=false;
+   while assigned(Pending) do begin
+    aStatus.LastPending:=Pending.Number;
+    aStatus.LastPendingMarker:=Pending.Publication;
+    aStatus.LastPrepared:=Pending.Prepared;
+    Pending:=Pending.Next;
    end;
    if aDownload then begin
     result:=fWaterGraph.DownloadLive(aStatus.Words,true);
