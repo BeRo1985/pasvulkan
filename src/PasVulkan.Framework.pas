@@ -9447,6 +9447,19 @@ begin
    InstanceCreateInfo.ppEnabledExtensionNames:=@fRawEnabledExtensionNameStrings[0];
   end;
   InstanceCreateInfo.pApplicationInfo:=@fApplicationInfo;
+  // The DebugPrintf path in the 1.4.341 validation layer can revisit a retired command buffer
+  // in gpuav::QueueSubState::PostSubmit after its sub-states have been destroyed. Keep the
+  // layer and synchronization validation enabled. Check the layer's specVersion, not the driver.
+  if fShaderPrintfDebugging and (fEnabledLayerNames.IndexOf('VK_LAYER_KHRONOS_validation')>=0) then begin
+   for i:=0 to length(fAvailableLayers)-1 do begin
+    if (fAvailableLayers[i].LayerName='VK_LAYER_KHRONOS_validation') and
+       (fAvailableLayers[i].SpecVersion=TpvUInt32(VK_MAKE_VERSION(1,4,341))) then begin
+     fShaderPrintfDebugging:=false;
+     VulkanDebugLn('VK_LAYER_KHRONOS_validation 1.4.341: skipping shader DebugPrintf due to a crash in PostSubmit.');
+     break;
+    end;
+   end;
+  end;
   if fShaderPrintfDebugging or fSynchronizationValidation then begin
    FillChar(ValidationFeatures,SizeOf(TVkValidationFeaturesEXT),#0);
    ValidationFeatures.sType:=VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
@@ -23095,6 +23108,35 @@ begin
                     0,nil);
 end;
 
+// Only for synchronous submissions after Submit returned successfully. The caller may
+// destroy the fence and the command pool as soon as this routine returns or raises.
+procedure WaitForSubmittedFenceAndReset(const aFence:TpvVulkanFence);
+var WaitResult,Status:TVkResult;
+begin
+ try
+  repeat
+   WaitResult:=aFence.WaitFor;
+  until WaitResult<>VK_TIMEOUT;
+  VulkanCheckResult(WaitResult);
+ except
+  on e:EpvVulkanResultException do begin
+   if (e.ResultCode=VK_ERROR_OUT_OF_HOST_MEMORY) or (e.ResultCode=VK_ERROR_OUT_OF_DEVICE_MEMORY) then begin
+    // A failed wait does not retire the submission. Check this fence alone, without
+    // holding a queue lock or waiting for unrelated work submitted in the meantime.
+    repeat
+     Status:=aFence.GetStatus;
+     if Status=VK_NOT_READY then begin
+      Sleep(1);
+     end;
+    until Status<>VK_NOT_READY;
+    VulkanCheckResult(Status);
+   end;
+   raise;
+  end;
+ end;
+ aFence.Reset;
+end;
+
 procedure TpvVulkanCommandBuffer.Execute(const aQueue:TpvVulkanQueue;const aWaitDstStageFlags:TVkPipelineStageFlags;const aWaitSemaphore:TpvVulkanSemaphore=nil;const aSignalSemaphore:TpvVulkanSemaphore=nil;const aFence:TpvVulkanFence=nil;const aDoWaitAndResetFence:boolean=true);
 var SubmitInfo:TVkSubmitInfo;
 begin
@@ -23130,8 +23172,7 @@ begin
    aQueue.Submit(1,@SubmitInfo,aFence);
 
    if aDoWaitAndResetFence then begin
-    aFence.WaitFor;
-    aFence.Reset;
+    WaitForSubmittedFenceAndReset(aFence);
    end;
 
   end else begin
@@ -23248,8 +23289,7 @@ begin
    fQueue.Submit(fCountSubmitInfos,@fSubmitInfos[0],aFence);
 
    if aDoWaitAndResetFence then begin
-    aFence.WaitFor;
-    aFence.Reset;
+    WaitForSubmittedFenceAndReset(aFence);
    end;
 
   end else begin
