@@ -27,8 +27,155 @@ const uint WS_CHECK = 9u;
 const uint WS_SETUP = 10u;
 const uint WS_FINISH = 11u;
 
-uint wsWideCount(WSBuffer s){
+// The phases of the rebuild of the lists, see RecordStep. The sweeps take the indirect
+// command WS_LIST_SWEEP and the scans and the publication WS_LIST_CONTROL.
+const uint WS_LIST_MARK_ROOMS = 35u;
+const uint WS_LIST_EXPAND = 36u;
+const uint WS_LIST_COUNT_ROOMS = 37u;
+const uint WS_LIST_SCAN_ROOMS = 38u;
+const uint WS_LIST_WRITE_ROOMS = 39u;
+const uint WS_LIST_COUNT_EDGES = 40u;
+const uint WS_LIST_SCAN_EDGES = 41u;
+const uint WS_LIST_WRITE_EDGES = 42u;
+const uint WS_LIST_PUBLISH = 43u;
+
+// The setup and the rebuild of the lists sweep every storey and edge.
+uint wsWideFullCount(WSBuffer s){
   return min(4096u, (max(s.w[5], s.w[6]) + 63u) >> 6u);
+}
+
+// The sweeps of a round visit only the lists.
+uint wsWideCount(WSBuffer s){
+  //return min(4096u, (max(s.w[5], s.w[6]) + 63u) >> 6u);
+  WSBuffer t = WSBuffer(ws.scratch);
+  return min(4096u, (max(t.w[WS_LIST_ROOMS], t.w[WS_LIST_EDGES]) + 63u) >> 6u);
+}
+
+void wsWideClearLists(WSBuffer s, WSBuffer t){
+  uint words = wsListBitWords();
+  for(uint i = wsWideIndex(); i < words; i += wsWideStride()){
+    t.w[wsActiveBits() + i] = 0u;
+    t.w[wsLiveBits() + i] = 0u;
+  }
+}
+
+// A storey is quiet when it holds no water, has no pressure, warmth or displacement,
+// a positive clearance and only quiet edges: no memory, no transfer, a free kind and
+// a lip at or above both floors. A quiet storey with only quiet neighbors keeps every
+// word of its state and of its edges in this tick, since a dry storey cannot pass on
+// water in the tick it receives it and only a pressure change starts a new round.
+// The live set holds the active storeys, their neighbors, the roots of their basins,
+// where the candidates of the active set meet, and storey zero with the cursor of the
+// receipts. It only grows within a tick, also when a storey becomes pressurized.
+// The setup of the edges and of the roots marks the active storeys of the first round.
+// A later round adds the live storeys which have become pressurized meanwhile, since
+// no state of a storey or an edge changes outside the live set before the tick ends.
+//void wsWideMarkRooms(WSBuffer s, WSBuffer t){
+//  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+//    uint r = wsStepRoom(i);
+//    if(t.w[r + 5u] == WS_NONE){
+//      continue;
+//    }
+//    uint room = wsStorey(s, i);
+//    if((t.w[r + 2u] != 0u) || ((s.w[room + 3u] | s.w[room + 4u] | s.w[room + 5u]) != 0u) ||
+//       ((s.w[room + 2u] != WS_OPEN) && (int(s.w[room + 2u]) <= int(s.w[room + 1u])))){
+//      wsSetBit(t, wsActiveBits(), i);
+//      wsSetBit(t, wsLiveBits(), i);
+//    }
+//  }
+//  if((gl_GlobalInvocationID.x == 0u) && (s.w[5] != 0u)){
+//    wsSetBit(t, wsLiveBits(), 0u);
+//  }
+//}
+void wsWideMarkRooms(WSBuffer s, WSBuffer t){
+  if(s.w[49] > 1u){
+    for(uint p = wsWideIndex(); p < t.w[WS_LIST_ROOMS]; p += wsWideStride()){
+      uint i = wsListRoom(t, p);
+      if(t.w[wsStepRoom(i) + 2u] != 0u){
+        wsActivate(t, i);
+      }
+    }
+  }
+}
+
+// Every neighbor through an open edge shares the basin and so its root.
+void wsWideExpand(WSBuffer s, WSBuffer t){
+  if((gl_GlobalInvocationID.x == 0u) && (s.w[5] != 0u)){
+    wsSetBit(t, wsLiveBits(), 0u);
+  }
+  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+    if(!wsBit(t, wsActiveBits(), i)){
+      continue;
+    }
+    wsSetBit(t, wsLiveBits(), t.w[wsStepRoom(i) + 10u]);
+    uint room = wsStorey(s, i);
+    uint first = s.w[room + 8u];
+    uint end = first + s.w[room + 9u];
+    for(uint k = first; k < end; k++){
+      uint id = s.w[wsAdjacency(s, k)];
+      if(wsStepWall(t, wsStepEdge(id))){
+        continue;
+      }
+      uint edge = wsEdge(s, id);
+      wsSetBit(t, wsLiveBits(), (s.w[edge] == i) ? s.w[edge + 1u] : s.w[edge]);
+    }
+  }
+}
+
+bool wsLiveEdge(WSBuffer s, WSBuffer t, uint i){
+  uint edge = wsEdge(s, i);
+  return !wsStepWall(t, wsStepEdge(i)) && wsBit(t, wsLiveBits(), s.w[edge]) && wsBit(t, wsLiveBits(), s.w[edge + 1u]);
+}
+
+// Both lists keep the ascending order, so that the pressure rows, the falls and the
+// cyclic order of the receipts stay those of the complete arrays.
+uint wsWideListRooms(WSBuffer s, WSBuffer t, bool write){
+  uint lane = gl_LocalInvocationIndex;
+  uint words = wsListBitWords();
+  uint begin = wsWideBegin(words, lane);
+  uint end = wsWideBegin(words, lane + 1u);
+  uint count = 0u;
+  for(uint i = begin; i < end; i++){
+    count += uint(bitCount(t.w[wsLiveBits() + i]));
+  }
+  uint total;
+  uint index = wsOffsets(count, total);
+  if(write){
+    index += t.w[wsWidePartial()];
+    for(uint i = begin; i < end; i++){
+      uint bits = t.w[wsLiveBits() + i];
+      while(bits != 0u){
+        t.w[wsListRoomOffset() + index] = (i << 5u) + uint(findLSB(bits));
+        index++;
+        bits &= bits - 1u;
+      }
+    }
+  }
+  return total;
+}
+
+uint wsWideListEdges(WSBuffer s, WSBuffer t, bool write){
+  uint lane = gl_LocalInvocationIndex;
+  uint begin = wsWideBegin(s.w[6], lane);
+  uint end = wsWideBegin(s.w[6], lane + 1u);
+  uint count = 0u;
+  for(uint i = begin; i < end; i++){
+    if(wsLiveEdge(s, t, i)){
+      count++;
+    }
+  }
+  uint total;
+  uint index = wsOffsets(count, total);
+  if(write){
+    index += t.w[wsWidePartial()];
+    for(uint i = begin; i < end; i++){
+      if(wsLiveEdge(s, t, i)){
+        t.w[wsListEdgeOffset() + index] = i;
+        index++;
+      }
+    }
+  }
+  return total;
 }
 
 void wsWideCommand(WSBuffer t, uint offset, uint count){
@@ -45,9 +192,11 @@ void wsWideVote(WSBuffer t, uint bits){
 
 // Scan in the same contiguous order as the local scans. The output
 // offsets are independent of subgroup size and workgroup scheduling.
-uint wsWideScan(WSBuffer s, WSBuffer t){
+//uint wsWideScan(WSBuffer s, WSBuffer t){
+//  uint lane = gl_LocalInvocationIndex;
+//  uint count = wsWideCount(s);
+uint wsWideScanCount(WSBuffer t, uint count){
   uint lane = gl_LocalInvocationIndex;
-  uint count = wsWideCount(s);
   uint first = wsBegin(count, lane);
   uint end = wsBegin(count, lane + 1u);
   uint base = wsPressureOffset();
@@ -63,6 +212,10 @@ uint wsWideScan(WSBuffer s, WSBuffer t){
     offset += value;
   }
   return total;
+}
+
+uint wsWideScan(WSBuffer s, WSBuffer t){
+  return wsWideScanCount(t, wsWideCount(s));
 }
 
 VC1U64 wsWideMaximum(WSBuffer s, WSBuffer t){
@@ -88,8 +241,17 @@ void wsWideControl(WSBuffer s, WSBuffer t){
   uint alternate = 0u;
   if(ws.phase == 0u){
     wsWideCommand(t, 25u, (stage == WS_SETUP) ? 1u : 0u);
-    next = (stage == WS_SETUP) ? groups : 0u;
+    //next = (stage == WS_SETUP) ? groups : 0u;
+    next = (stage == WS_SETUP) ? wsWideFullCount(s) : 0u;
+    // A continuation of a tick keeps the lists of its round.
+    if(stage == WS_SETUP){
+      t.w[WS_LIST_ROOMS] = 0u;
+      t.w[WS_LIST_EDGES] = 0u;
+    }
+    wsWideCommand(t, WS_LIST_SWEEP, 0u);
+    wsWideCommand(t, WS_LIST_CONTROL, 0u);
   }else if(ws.phase == 4u){
+    bool rebuild = false;
     if(stage == WS_SETUP){
       stage = WS_ROUND;
     }
@@ -101,9 +263,13 @@ void wsWideControl(WSBuffer s, WSBuffer t){
       }else{
         s.w[50] = 0u;
         s.w[54] = 0u;
-        next = groups;
+        //next = groups;
+        // The rebuild of the lists starts the sweeps of the round, see WS_LIST_PUBLISH.
+        rebuild = true;
       }
     }
+    wsWideCommand(t, WS_LIST_SWEEP, rebuild ? wsWideFullCount(s) : 0u);
+    wsWideCommand(t, WS_LIST_CONTROL, rebuild ? 1u : 0u);
   }else if(ws.phase == 9u){
     if((stage == WS_ROUND) || (stage == WS_PASS)){
       uint pass = s.w[50] + 1u;
@@ -191,7 +357,11 @@ void main(){
   WSBuffer t = WSBuffer(ws.scratch);
   uint lane = gl_LocalInvocationIndex;
   switch(ws.phase){
-    case 1u: wsWideSetupRooms(s, t); break;
+    //case 1u: wsWideSetupRooms(s, t); break;
+    case 1u:
+      wsWideSetupRooms(s, t);
+      wsWideClearLists(s, t);
+      break;
     case 2u: wsWideSetupEdges(s, t); break;
     case 3u: wsWideSetupRoots(s, t); break;
     case 5u: wsWideHeads(s, t); break;
@@ -255,6 +425,7 @@ void main(){
       if(s.w[48] == WS_FINISH){
         uint total = wsWideScan(s, t);
         if(lane == 0u){
+          atomicMax(t.w[WS_FALLS_REPORT], total);
           if(total > s.w[15]){
             s.w[0] |= 1u << 23u;
           }else{
@@ -264,6 +435,33 @@ void main(){
       }
       break;
     case 32u: wsWideFalls(s, t); break;
+    case WS_LIST_MARK_ROOMS: wsWideMarkRooms(s, t); break;
+    case WS_LIST_EXPAND: wsWideExpand(s, t); break;
+    case WS_LIST_COUNT_ROOMS:
+    case WS_LIST_COUNT_EDGES:{
+      uint total = (ws.phase == WS_LIST_COUNT_ROOMS) ? wsWideListRooms(s, t, false) : wsWideListEdges(s, t, false);
+      if(lane == 0u){
+        t.w[wsWidePartial()] = total;
+      }
+      break;
+    }
+    case WS_LIST_SCAN_ROOMS:
+    case WS_LIST_SCAN_EDGES:{
+      uint total = wsWideScanCount(t, wsWideFullCount(s));
+      if(lane == 0u){
+        t.w[(ws.phase == WS_LIST_SCAN_ROOMS) ? WS_LIST_ROOMS : WS_LIST_EDGES] = total;
+      }
+      break;
+    }
+    case WS_LIST_WRITE_ROOMS: wsWideListRooms(s, t, true); break;
+    case WS_LIST_WRITE_EDGES: wsWideListEdges(s, t, true); break;
+    case WS_LIST_PUBLISH:
+      if(lane == 0u){
+        wsWideCommand(t, 22u, wsWideCount(s));
+        wsWideCommand(t, WS_LIST_SWEEP, 0u);
+        wsWideCommand(t, WS_LIST_CONTROL, 0u);
+      }
+      break;
     default:
       if(lane == 0u){
         wsWideControl(s, t);

@@ -73,7 +73,8 @@ void main(){
     if(lane < min(ws.scratchWords, 15u)){
       t.w[lane] = 0u;
     }
-    if((lane < 2u) && (ws.scratchWords > (WS_PRESSURE_REPORT + 1u))){
+    //if((lane < 2u) && (ws.scratchWords > (WS_PRESSURE_REPORT + 1u))){
+    if((lane < 3u) && (ws.scratchWords > (WS_PRESSURE_REPORT + 2u))){
       t.w[WS_PRESSURE_REPORT + lane] = 0u;
     }
     if(lane == 0u){
@@ -83,6 +84,7 @@ void main(){
       // and the partial results of the wide sweeps always have their room.
       if((ws.scratchWords < 64u) || (s.w[5] > ((ws.scratchWords - 64u) / 16u)) ||
          (s.w[6] > (((ws.scratchWords - 64u) / 16u) - s.w[5])) ||
+         (ws.scratchWords < wsPressureOffset()) ||
          ((ws.scratchWords - wsPressureOffset()) < WS_PRESSURE_MINIMUM_WORDS)){
         atomicOr(s.w[0], 1u << 16u);
       }
@@ -103,8 +105,15 @@ void main(){
     if(wsStepCoupled() && hasSources){
       sleeping = wsSleeping(s);
     }
+    //if((lane == 0u) && hasSources){
+    //  wsSources(s, sleeping);
+    //}
+    bool sorted = false;
+    if(hasSources && !sleeping){
+      sorted = wsSorted(s);
+    }
     if((lane == 0u) && hasSources){
-      wsSources(s, sleeping);
+      wsSources(s, sleeping, sorted);
     }
     if(wsStepCoupled()){
       if(lane == 0u){

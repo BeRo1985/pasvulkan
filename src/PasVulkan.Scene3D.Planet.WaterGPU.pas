@@ -156,6 +156,7 @@ type // A provisional set of intervals and its own working set. Queue submission
        fInitialPressureRows:TpvUInt32;
        fExactPressureGrowth:Boolean;
        fPressureRestarts:TpvUInt32;
+       fInitialFalls:TpvUInt32;
        {$ifdef DEBUG}
        fRejectTestSubmit:Boolean;
        {$endif}
@@ -199,7 +200,9 @@ type // A provisional set of intervals and its own working set. Queue submission
        procedure BeginFrame(const aPublished:TpvUInt64;const aRestoring:Boolean=false);
        //function BeginSimulation(out aWaiting:Boolean):TRevision;
        function BeginSimulation(out aWaiting:Boolean;const aSync:Boolean=false):TRevision;
-       procedure GrowLive(const aBound,aPumps:TpvUInt32);
+       //procedure GrowLive(const aBound,aPumps:TpvUInt32);
+       procedure GrowLive(const aBound,aPumps:TpvUInt32;const aFalls:TpvUInt32=0);
+       function FallLimit(const aPrior:TRevision;const aEdges:TpvUInt32):TpvUInt32;
        procedure RetireDry;
        procedure RecordAdoption(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision);
        procedure RecordCommit(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision);
@@ -218,6 +221,10 @@ type // A provisional set of intervals and its own working set. Queue submission
        // Defaults for new instances, for an application which tests the growth from a small start.
        class var DefaultInitialPressureRows:TpvUInt32;
        class var DefaultExactPressureGrowth:Boolean;
+       // Falls a live revision starts with, at most one per edge. More are added on demand
+       // from the largest number a tick asked for, see GrowLive and WS_FALLS_REPORT.
+       class var DefaultInitialFalls:TpvUInt32;
+       property InitialFalls:TpvUInt32 read fInitialFalls write fInitialFalls;
        property InitialPressureRows:TpvUInt32 read fInitialPressureRows write fInitialPressureRows;
        property ExactPressureGrowth:Boolean read fExactPressureGrowth write fExactPressureGrowth;
        property PressureRestarts:TpvUInt32 read fPressureRestarts;
@@ -371,6 +378,11 @@ begin
  end;
  fExactPressureGrowth:=DefaultExactPressureGrowth;
  fPressureRestarts:=0;
+ if DefaultInitialFalls>0 then begin
+  fInitialFalls:=DefaultInitialFalls;
+ end else begin
+  fInitialFalls:=4096;
+ end;
  if fNative and ((not assigned(fDevice.EnabledFeatures)) or (fDevice.EnabledFeatures^.shaderInt64=VK_FALSE)) then begin
   raise EpvScene3DPlanetWaterStoreys.Create('Device has no native 64 bit arithmetic for water');
  end;
@@ -963,7 +975,8 @@ end;
 
 // Grow a live reservoir on its own queue. All offsets are in words. The
 // pressure solve can be partway through a tick, so preserve both images.
-procedure TpvScene3DPlanetWaterGPU.GrowLive(const aBound,aPumps:TpvUInt32);
+//procedure TpvScene3DPlanetWaterGPU.GrowLive(const aBound,aPumps:TpvUInt32);
+procedure TpvScene3DPlanetWaterGPU.GrowLive(const aBound,aPumps,aFalls:TpvUInt32);
 var Prior,Replacement:TRevision;
     Limits:TState.TLimits;
 
@@ -1003,7 +1016,9 @@ begin
  if fRecording or not Idle or not assigned(fLive) or fLive.Adopt then begin
   exit;
  end;
- if (fLive.Layout.Header[13]>=aBound) and (fLive.Layout.Header[14]>=aPumps) then begin
+ //if (fLive.Layout.Header[13]>=aBound) and (fLive.Layout.Header[14]>=aPumps) then begin
+ if (fLive.Layout.Header[13]>=aBound) and (fLive.Layout.Header[14]>=aPumps) and
+    (fLive.Layout.Header[15]>=Min(aFalls,fLive.Layout.Header[12])) then begin
   exit;
  end;
  Limits.Texels:=fLive.Layout.Header[10];
@@ -1011,7 +1026,8 @@ begin
  Limits.Edges:=fLive.Layout.Header[12];
  Limits.BoundAmounts:=Max(aBound,fLive.Layout.Header[13]);
  Limits.Pumps:=Max(aPumps,fLive.Layout.Header[14]);
- Limits.Falls:=fLive.Layout.Header[15];
+ //Limits.Falls:=fLive.Layout.Header[15];
+ Limits.Falls:=Max(Min(aFalls,fLive.Layout.Header[12]),fLive.Layout.Header[15]);
  Prior:=TRevision.Create;
  try
   Replacement:=TRevision.Create;
@@ -1046,6 +1062,17 @@ begin
  finally
   FreeAndNil(Prior);
  end;
+end;
+
+// The falls of a new live revision: the capacity its predecessor has grown to, at least the
+// initial one, and never more than one per edge.
+function TpvScene3DPlanetWaterGPU.FallLimit(const aPrior:TRevision;const aEdges:TpvUInt32):TpvUInt32;
+begin
+ result:=fInitialFalls;
+ if assigned(aPrior) then begin
+  result:=Max(result,aPrior.Layout.Header[15]);
+ end;
+ result:=Min(result,aEdges);
 end;
 
 // A frame slot can report the last pump empty while newer simulations
@@ -1112,6 +1139,9 @@ begin
  for Index:=10 to 15 do begin
   Count:=Max(Count,aRevision.Layout.Header[Index]);
  end;
+ // The copy strides over the words of each array, so that a bound capacity of millions of
+ // entries does not dispatch as many invocations; the first 64 still copy the header.
+ Count:=Min(Count,TpvUInt32(262144));
  Barrier(aCommand);
  Dispatch(aCommand,TShader.Commit,P,1,Count);
 end;
@@ -1270,9 +1300,24 @@ var P:TPush;
     16,19,20:begin
      Dispatch(aCommand,TShader.Wide,P,aPhase,28,aRevision.Scratch);
     end;
+    35,36,37,39,40,42:begin
+     Dispatch(aCommand,TShader.Wide,P,aPhase,37,aRevision.Scratch);
+    end;
+    38,41,43:begin
+     Dispatch(aCommand,TShader.Wide,P,aPhase,40,aRevision.Scratch);
+    end;
     else begin
      Dispatch(aCommand,TShader.Wide,P,aPhase,25,aRevision.Scratch);
     end;
+   end;
+  end;
+  // A new round rebuilds the lists of the live storeys and edges, which the
+  // sweeps of the round visit. Otherwise the indirect commands are empty.
+  procedure RunLists;
+  var ListPhase:TpvUInt32;
+  begin
+   for ListPhase:=35 to 43 do begin
+    RunPhase(ListPhase);
    end;
   end;
  begin
@@ -1284,13 +1329,25 @@ var P:TPush;
   end else begin
    Dispatch(aCommand,TShader.Wide,P,34,1);
   end;
+  //for Phase:=4 to 33 do begin
+  // RunPhase(Phase);
+  //end;
   for Phase:=4 to 33 do begin
    RunPhase(Phase);
+   if Phase=4 then begin
+    RunLists;
+   end;
   end;
   // An active set change or a new full room always starts a pressure
   // solve. Reach that boundary within the same chunk as the local path.
+  //for Phase:=4 to 11 do begin
+  // RunPhase(Phase);
+  //end;
   for Phase:=4 to 11 do begin
    RunPhase(Phase);
+   if Phase=4 then begin
+    RunLists;
+   end;
   end;
  end;
 begin
@@ -1313,7 +1370,11 @@ begin
  if aRevision.PressureRows=0 then begin
   aRevision.PressureRows:=PressureRowLimit(aRevision);
  end;
+ // The lists of the live storeys and edges with two bit sets over the storeys follow the
+ // step workspace, see wsListRoomOffset.
  Words:=64+(TpvUInt64(16)*(TpvUInt64(aRevision.Layout.Header[11])+aRevision.Layout.Header[12]))+
+        (TpvUInt64(aRevision.Layout.Header[11])+aRevision.Layout.Header[12])+
+        (TpvUInt64(2)*((TpvUInt64(aRevision.Layout.Header[11])+31) shr 5))+
         Max(TpvUInt64(MinimumPressureWords),TpvUInt64(PressureRowWords)*aRevision.PressureRows);
  // The step shaders read the last word as their solve rows, see wsPressureRows. Only the
  // topology passes use it for the tile capacity.
@@ -1378,12 +1439,17 @@ begin
   RecordStatus(aCommand,aRevision);
  end;
  // The demand of the pressure workspace for GrowPressure, see WS_PRESSURE_REPORT
+ // and of the falls for GrowLive, see WS_FALLS_REPORT
+ //if not assigned(aRevision.PressureReport) then begin
+ // aRevision.PressureReport:=Buffer(2,'Pressure report',true);
+ //end;
  if not assigned(aRevision.PressureReport) then begin
-  aRevision.PressureReport:=Buffer(2,'Pressure report',true);
+  aRevision.PressureReport:=Buffer(3,'Pressure report',true);
  end;
  Region.srcOffset:=32*SizeOf(TpvUInt32);
  Region.dstOffset:=0;
- Region.size:=2*SizeOf(TpvUInt32);
+ //Region.size:=2*SizeOf(TpvUInt32);
+ Region.size:=3*SizeOf(TpvUInt32);
  aCommand.CmdCopyBuffer(aRevision.Scratch.Handle,aRevision.PressureReport.Handle,1,@Region);
  Barrier(aCommand);
 end;
@@ -2115,13 +2181,48 @@ var Words:TWords;
    end;
   end;
 
-  procedure CheckLargeStep(const aPressure:Boolean);
+  //procedure CheckLargeStep(const aPressure:Boolean);
+  // With aQuiet the field holds as many dry pairs far from the wet ones, which the wide
+  // sweeps leave out of their lists of live storeys and edges. With aRound (and aPressure)
+  // it holds rows of three storeys apart from them: a flooded one under pressure beside two
+  // dry low ones. The first dry storey fills up and turns pressurized within the tick, so
+  // that a new round rebuilds the lists with the second one, the neighbor of the first.
+  procedure CheckLargeStep(const aPressure,aQuiet:Boolean;const aRound:Boolean=false);
   const Pairs=194;
+        Rows=16;
   var Field:TWater;
-      Left,Right:TWater.TLayer;
+      Left,Right,Shallow:TWater.TLayer;
+      Filled:Boolean;
+      RoundLists:TpvUInt32;
       Input,Local,Parallel,Paused:TWords;
       Items:array[0..1] of TRevision;
       I,J,TX,TY,Source,Target:TpvInt32;
+      Lists:TWords;
+
+   // The scratch header of the wide variant with the lengths of its lists in words 35 and 36
+   procedure ReadLists;
+   var Host:TpvVulkanBuffer;
+       Command:TpvVulkanCommandBuffer;
+       Region:TVkBufferCopy;
+   begin
+    Host:=Buffer(64,'Water sweep lists',true);
+    try
+     Command:=BeginCommands;
+     try
+      Region.srcOffset:=0;
+      Region.dstOffset:=0;
+      Region.size:=64*SizeOf(TpvUInt32);
+      Command.CmdCopyBuffer(Items[1].Scratch.Handle,Host.Handle,1,@Region);
+      Barrier(Command);
+      Wait(Submit(Command));
+     finally
+      FreeAndNil(Command);
+     end;
+     Read(Host,Lists);
+    finally
+     FreeAndNil(Host);
+    end;
+   end;
 
    procedure CompareChunk(const aCount:TpvUInt32);
    var Command:TpvVulkanCommandBuffer;
@@ -2140,8 +2241,12 @@ var Words:TWords;
      end;
      for WordIndex:=0 to length(Local)-1 do begin
       if Local[WordIndex]<>Parallel[WordIndex] then begin
-       raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water sweep word %d: %.8x expected %.8x',
-                                                    [WordIndex,Parallel[WordIndex],Local[WordIndex]]);
+       //raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water sweep word %d: %.8x expected %.8x',
+       //                                             [WordIndex,Parallel[WordIndex],Local[WordIndex]]);
+       ReadLists;
+       raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water sweep word %d: %.8x expected %.8x (lists of %d storeys and %d edges of %d and %d, chunk %d)',
+                                                    [WordIndex,Parallel[WordIndex],Local[WordIndex],Lists[35],Lists[36],
+                                                     Local[5],Local[6],aCount]);
       end;
      end;
     finally
@@ -2169,8 +2274,29 @@ var Words:TWords;
      TY:=4+((I div 32)*2);
      Field.MarkTexel(TX,TY,[Left],1);
      Field.MarkTexel(TX+1,TY,[Right],1);
+     if aQuiet then begin
+      Field.MarkTexel(TX,TY+64,[Left],1);
+      Field.MarkTexel(TX+1,TY+64,[Right],1);
+     end;
+    end;
+    if aRound then begin
+     Shallow.Bottom:=0;
+     Shallow.Ceiling:=64;
+     for I:=0 to Rows-1 do begin
+      TX:=4+(I*6);
+      Field.MarkTexel(TX,100,[Left],1);
+      Field.MarkTexel(TX+1,100,[Shallow],1);
+      Field.MarkTexel(TX+2,100,[Shallow],1);
+     end;
     end;
     Field.ApplyTopology;
+    if aRound then begin
+     for I:=0 to Rows-1 do begin
+      Source:=Field.StoreyOf(4+(I*6),100,0);
+      Field.SetAmount(Source,200000);
+      Field.SetPressurized(Source,true);
+     end;
+    end;
     for I:=0 to Pairs-1 do begin
      TX:=4+((I mod 32)*3);
      TY:=4+((I div 32)*2);
@@ -2207,6 +2333,16 @@ var Words:TWords;
     if Local[48]<>(1+Ord(aPressure)) then begin
      raise EpvScene3DPlanetWaterStoreys.CreateFmt('Missing water continuation at stage %d',[Local[48]]);
     end;
+    // The lists of the first round
+    ReadLists;
+    RoundLists:=Lists[35];
+    if aQuiet then begin
+     // The dry pairs and their edges stay out of the lists (all but storey zero and its edge)
+     if ((Lists[35]+(Pairs-1))>Local[5]) or ((Lists[36]+(Pairs-1))>Local[6]) or (Lists[35]=0) or (Lists[36]=0) then begin
+      raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water sweep lists of %d storeys and %d edges of %d and %d',
+                                                   [Lists[35],Lists[36],Local[5],Local[6]]);
+     end;
+    end;
     Paused:=Copy(Local,0,length(Local));
     CompareChunk(0);
     if not CompareMem(@Paused[0],@Local[0],length(Local)*SizeOf(TpvUInt32)) then begin
@@ -2221,6 +2357,38 @@ var Words:TWords;
     end;
     Field.Step;
     TState.Compare(Field,Parallel,false);
+    if aRound then begin
+     // The tick took a second round, whose lists hold the second dry storey of each row in
+     // addition. It receives no water in this tick, since the first one had none to pass on.
+     ReadLists;
+     Filled:=true;
+     for I:=0 to Rows-1 do begin
+      Target:=Field.StoreyOf(4+(I*6)+2,100,0);
+      if Field.Storeys[Target].Amount<>0 then begin
+       Filled:=false;
+      end;
+     end;
+     if (Local[49]<2) or (Lists[35]<(RoundLists+Rows)) or not Filled then begin
+      raise EpvScene3DPlanetWaterStoreys.CreateFmt('No water sweep round within the tick (%d rounds, lists of %d storeys after %d, dry beyond: %s)',
+                                                   [Local[49],Lists[35],RoundLists,BoolToStr(Filled,true)]);
+     end;
+    end;
+    if aQuiet then begin
+     // Further ticks of one chunk each, which resume the tick in progress like the game
+     // does, against the local sweeps after every chunk and the CPU twin after every tick
+     for I:=1 to 3 do begin
+      J:=0;
+      repeat
+       CompareChunk(1);
+       inc(J);
+      until (Local[48]=4) or (J>=64);
+      if Local[48]<>4 then begin
+       raise EpvScene3DPlanetWaterStoreys.CreateFmt('Incomplete water sweep at stage %d in tick %d',[Local[48],I+1]);
+      end;
+      Field.Step;
+      TState.Compare(Field,Parallel,false);
+     end;
+    end;
    finally
     FreeAndNil(Items[1]);
     FreeAndNil(Items[0]);
@@ -2447,8 +2615,13 @@ var Words:TWords;
    CheckBoundaryTransfer(false);
    CheckBoundaryTransfer(true);
    CheckPressureContinuation;
-   CheckLargeStep(false);
-   CheckLargeStep(true);
+   //CheckLargeStep(false);
+   //CheckLargeStep(true);
+   CheckLargeStep(false,false);
+   CheckLargeStep(true,false);
+   CheckLargeStep(false,true);
+   CheckLargeStep(true,true);
+   CheckLargeStep(true,false,true);
   finally
    FreeAndNil(Water);
   end;

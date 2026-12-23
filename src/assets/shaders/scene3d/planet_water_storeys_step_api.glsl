@@ -30,11 +30,44 @@ bool wsStepAwake(WSBuffer s, uint texel){
   return !wsStepCoupled() || ((s.w[texel + 8u] & 128u) != 0u);
 }
 
-uint wsPressureOffset(){
+//uint wsPressureOffset(){
+//  return 64u + 16u * (WSBuffer(ws.state).w[5] + WSBuffer(ws.state).w[6]);
+//}
+
+// The wide sweeps of a round visit only the live storeys and the edges between two of
+// them, in ascending order (see wsWideMarkRooms). The lists follow the step workspace:
+// the storeys, the edges, then two bit sets over the storeys, the active and the live
+// ones. The scratch header holds both lengths and two indirect commands of the rebuild.
+const uint WS_LIST_ROOMS = 35u;
+const uint WS_LIST_EDGES = 36u;
+const uint WS_LIST_SWEEP = 37u;
+const uint WS_LIST_CONTROL = 40u;
+
+uint wsListRoomOffset(){
   return 64u + 16u * (WSBuffer(ws.state).w[5] + WSBuffer(ws.state).w[6]);
 }
 
-// The pressure workspace follows the step workspace and holds a number of solve rows
+uint wsListEdgeOffset(){
+  return wsListRoomOffset() + WSBuffer(ws.state).w[5];
+}
+
+uint wsListBitWords(){
+  return (WSBuffer(ws.state).w[5] + 31u) >> 5u;
+}
+
+uint wsActiveBits(){
+  return wsListEdgeOffset() + WSBuffer(ws.state).w[6];
+}
+
+uint wsLiveBits(){
+  return wsActiveBits() + wsListBitWords();
+}
+
+uint wsPressureOffset(){
+  return wsLiveBits() + wsListBitWords();
+}
+
+// The pressure workspace follows the lists and holds a number of solve rows
 // which the host chooses and grows on demand. The step dispatches carry that number in
 // the last word of the push constants, which only the topology passes use otherwise.
 // Each row brings room for eight arcs, so a row takes 24 + 240 + 8 * (48 + 1) = 656
@@ -46,6 +79,9 @@ const uint WS_PRESSURE_MINIMUM_WORDS = 8194u;
 // Two words of the scratch header with the largest rows and arcs a tick asked for,
 // reset when a tick starts and copied to the host after the step (see RecordStep).
 const uint WS_PRESSURE_REPORT = 32u;
+// The third word holds the largest number of falls a tick asked for. The host grows the
+// capacity of the falls from it, see TpvScene3DPlanetWaterGPU.GrowLive.
+const uint WS_FALLS_REPORT = 34u;
 
 uint wsPressureRows(){
   uint offset = wsPressureOffset();

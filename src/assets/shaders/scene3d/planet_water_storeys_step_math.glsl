@@ -59,6 +59,28 @@ uint wsWideBegin(uint n, uint lane){
          wsBegin(width + uint(gl_WorkGroupID.x < extra), lane);
 }
 
+// The live storeys and edges of the round in ascending order, see wsWideMarkRooms.
+uint wsListRoom(WSBuffer t, uint p){
+  return t.w[wsListRoomOffset() + p];
+}
+
+uint wsListEdge(WSBuffer t, uint p){
+  return t.w[wsListEdgeOffset() + p];
+}
+
+bool wsBit(WSBuffer t, uint base, uint i){
+  return (t.w[base + (i >> 5u)] & (1u << (i & 31u))) != 0u;
+}
+
+void wsSetBit(WSBuffer t, uint base, uint i){
+  atomicOr(t.w[base + (i >> 5u)], 1u << (i & 31u));
+}
+
+void wsActivate(WSBuffer t, uint i){
+  wsSetBit(t, wsActiveBits(), i);
+  wsSetBit(t, wsLiveBits(), i);
+}
+
 // Partial sums and maxima reuse the pressure workspace only between
 // solves. No pressure level is live when those sweeps are selected.
 uint wsWidePartial(){

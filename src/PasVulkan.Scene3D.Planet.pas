@@ -4736,6 +4736,10 @@ type TpvScene3DPlanets=class;
               fSampleFrames:TpvUInt32;
               fStoreysStatusGeneration:array[0..MaxInFlightFrames-1] of TpvUInt64;
               fStoreysGeneration:TpvUInt64;
+              // Pressure chunks recorded per step of the water in caves: all of them while the last
+              // reported tick had pressure rows or was unfinished, otherwise one. A tick which needs more
+              // resumes in the next frame, so that the number changes only when a tick completes.
+              fStepChunks:TpvUInt32;
               fStepsSinceSettleCheck:TPasMPInt32; // Simulation steps run since the settle check of PrepareSimulation last counted them
               fTimeAccumulator:TpvDouble;
               fLastTimeAccumulator:TpvDouble;
@@ -6809,6 +6813,9 @@ type TpvScene3DPlanets=class;
        fWaterGraphClearMarker:TpvUInt64;
        fWaterReserveTopology:TpvUInt64;
        fWaterReserveBound,fWaterReservePumps:TpvUInt32;
+       fWaterReserveFallsTopology:TpvUInt64;
+       fWaterReserveFalls:TpvUInt32;
+       fWaterFallsRestart:Boolean;
        function EnsureWaterSyncCapacity(const aTopology:TpvUInt64;const aBound,aPumps:TpvUInt32):Boolean;
        procedure PrepareWaterCapacity;
       private
@@ -26094,7 +26101,8 @@ begin
  if fPlanet.fWaterGraph.Coupled then begin
   Limits.Pumps:=Max(Limits.Pumps,TpvUInt32(TWaterSimulation.TWaterDrivers.MaxPumps));
  end;
- Limits.Falls:=Limits.Edges;
+ //Limits.Falls:=Limits.Edges;
+ Limits.Falls:=fPlanet.fWaterGraph.FallLimit(Prior,Limits.Edges);
  //fWaterRevision:=fPlanet.fWaterGraph.Allocate(Prior,fWaterTexels,fWaterMarks,Limits,
  //                                             TpvScene3DPlanetWaterStoreys.UnitsPerBound(fData.LevelHeight),Tiles,false);
  fPlanet.fWaterGraph.ReserveState(Prior,fWaterRevision,Limits,fWaterCPU);
@@ -35194,6 +35202,7 @@ begin
  fGPUTimingMaximum:=0.0;
  fStepsThisFrame:=0;
  fStepsSinceSettleCheck:=0;
+ fStepChunks:=8;
 
  fFlowReadbackTimeAccumulator:=0.0;
 
@@ -35432,11 +35441,22 @@ begin
    // raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water step fault %.8x, topology %d, stage %d, pass %d',
    //                                              [Status[0],Status[2],Status[48],Status[50]]);
    //end;
+   // A completed tick without pressure rows needs no pressure chunk. Give the next steps one,
+   // in case of receipts or a new pressure solve, which then resumes with all chunks.
+   if (Status[0]=0) and (Status[48]=4) and (Status[53]=0) and
+      (fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration) then begin
+    fStepChunks:=1;
+   end else begin
+    fStepChunks:=8;
+   end;
    // A tick which did not fit into the pressure workspace is no error: the workspace grows and
    // the tick is repeated from the committed state, see TpvScene3DPlanetWaterGPU.GrowPressure.
    // Reports of frames recorded before that repetition are stale. Without a fault the reported
    // demand lets the workspace grow ahead, so that a repetition stays the exception.
-   if (Status[0]=0) or (Status[0]=TpvUInt32($01000000)) then begin
+   // The same holds for a tick with more falls than the live revision holds, see
+   // TpvScene3DPlanet.PrepareWaterCapacity, which also grows ahead of the demand.
+   //if (Status[0]=0) or (Status[0]=TpvUInt32($01000000)) then begin
+   if (Status[0] and not TpvUInt32($01800000))=0 then begin
     if fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration then begin
      fPlanet.fVolumeLock.Acquire;
      try
@@ -35446,15 +35466,34 @@ begin
        // The report of the latest recorded step of this revision. After a fault it keeps the
        // demand which did not fit, since no later step of that tick starts anew.
        TpvScene3DPlanetWaterGPU.Read(fPlanet.fWaterGraph.Live.PressureReport,PressureReport);
+       if (length(PressureReport)>=3) and
+          (((Status[0] and TpvUInt32($00800000))<>0) or
+           ((TpvUInt64(PressureReport[2])*4)>(TpvUInt64(fPlanet.fWaterGraph.Live.Layout.Header[15])*3))) and
+          (fPlanet.fWaterGraph.Live.Layout.Header[15]<fPlanet.fWaterGraph.Live.Layout.Header[12]) then begin
+        fPlanet.fWaterReserveFallsTopology:=fPlanet.fWaterGraph.Live.Number;
+        fPlanet.fWaterReserveFalls:=Max(fPlanet.fWaterReserveFalls,
+                                        TpvUInt32(Min(Max(TpvUInt64(PressureReport[2])+(PressureReport[2] shr 1),
+                                                          TpvUInt64(fPlanet.fWaterGraph.Live.Layout.Header[15])*2),
+                                                      TpvUInt64(fPlanet.fWaterGraph.Live.Layout.Header[12]))));
+        if (Status[0] and TpvUInt32($00800000))<>0 then begin
+         fPlanet.fWaterFallsRestart:=true;
+        end;
+       end;
+       //if (length(PressureReport)>=2) and
+       //   fPlanet.fWaterGraph.GrowPressure(fPlanet.fWaterGraph.Live,PressureReport[0],PressureReport[1],Status[0]<>0) then begin
        if (length(PressureReport)>=2) and
-          fPlanet.fWaterGraph.GrowPressure(fPlanet.fWaterGraph.Live,PressureReport[0],PressureReport[1],Status[0]<>0) then begin
+          fPlanet.fWaterGraph.GrowPressure(fPlanet.fWaterGraph.Live,PressureReport[0],PressureReport[1],
+                                           (Status[0] and TpvUInt32($01000000))<>0) then begin
         fPlanet.fWaterGraph.Live.Restart:=true;
         inc(fStoreysGeneration);
         pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
                           'Water pressure workspace grown to '+IntToStr(fPlanet.fWaterGraph.Live.PressureRows)+
                           ' rows for '+IntToStr(PressureReport[0])+' rows and '+IntToStr(PressureReport[1])+' arcs'+
-                          BoolToStr(Status[0]<>0,', repeating the tick which did not fit',', ahead of demand'));
-       end else if Status[0]<>0 then begin
+                          //BoolToStr(Status[0]<>0,', repeating the tick which did not fit',', ahead of demand'));
+                          BoolToStr((Status[0] and TpvUInt32($01000000))<>0,', repeating the tick which did not fit',
+                                    ', ahead of demand'));
+       //end else if Status[0]<>0 then begin
+       end else if (Status[0] and TpvUInt32($01000000))<>0 then begin
         raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water step fault %.8x, topology %d, stage %d, pass %d',
                                                      [Status[0],Status[2],Status[48],Status[50]]);
        end;
@@ -37335,7 +37374,8 @@ begin
    CoupleStoreys(aCommandBuffer,Storeys,1,SourceBufferIndex);
    WaterMark(Timer,aCommandBuffer);
    //fPlanet.fWaterGraph.RecordStep(aCommandBuffer,Storeys,true,8);
-   fPlanet.fWaterGraph.RecordStep(aCommandBuffer,Storeys,true,8,Timer);
+   //fPlanet.fWaterGraph.RecordStep(aCommandBuffer,Storeys,true,8,Timer);
+   fPlanet.fWaterGraph.RecordStep(aCommandBuffer,Storeys,true,fStepChunks,Timer);
    WaterMark(Timer,aCommandBuffer,TpvWaterPass.Pumps);
    CoupleStoreys(aCommandBuffer,Storeys,4,SourceBufferIndex);
    WaterMark(Timer,aCommandBuffer,TpvWaterPass.ExportDepth);
@@ -63690,7 +63730,34 @@ begin
 end;
 
 procedure TpvScene3DPlanet.PrepareWaterCapacity;
+var Falls:TpvUInt32;
 begin
+ // More falls than the live revision holds, see TWaterSimulation.PrepareSimulation. A tick
+ // which did not fit is repeated from the committed state once the capacity has grown.
+ if (fWaterReserveFalls<>0) and not (assigned(fPendingWaterData) or assigned(fPendingVolumeData)) then begin
+  if (not assigned(fWaterGraph)) or (not assigned(fWaterGraph.Live)) or
+     (fWaterGraph.Live.Number<>fWaterReserveFallsTopology) then begin
+   fWaterReserveFalls:=0;
+   fWaterFallsRestart:=false;
+  end else if fWaterGraph.Idle and not fWaterGraph.Live.Adopt then begin
+   Falls:=fWaterGraph.Live.Layout.Header[15];
+   fWaterGraph.GrowLive(0,0,fWaterReserveFalls);
+   if fWaterGraph.Live.Layout.Header[15]>Falls then begin
+    pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.PrepareWaterCapacity',
+                      'Water falls grown from '+IntToStr(Falls)+' to '+IntToStr(fWaterGraph.Live.Layout.Header[15])+
+                      BoolToStr(fWaterFallsRestart,', repeating the tick which did not fit',', ahead of demand'));
+    if fWaterFallsRestart and assigned(fWaterSimulation) then begin
+     fWaterGraph.Live.Restart:=true;
+     inc(fWaterSimulation.fStoreysGeneration);
+    end;
+    fWaterReserveFalls:=0;
+    fWaterFallsRestart:=false;
+   end else if fWaterGraph.Live.Layout.Header[15]>=Min(fWaterReserveFalls,fWaterGraph.Live.Layout.Header[12]) then begin
+    fWaterReserveFalls:=0;
+    fWaterFallsRestart:=false;
+   end;
+  end;
+ end;
  if (fWaterReservePumps=0) or assigned(fPendingWaterData) or assigned(fPendingVolumeData) then begin
   exit;
  end;

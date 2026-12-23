@@ -42,7 +42,9 @@ bool wsActiveSet(WSBuffer s, WSBuffer t){
   uint pass = s.w[50];
   bool added = false;
 #ifdef WS_WIDE
-  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_EDGES]; p += wsWideStride()){
+    uint i = wsListEdge(t, p);
 #else
   for(uint i = lane; i < s.w[6]; i += WS_WIDTH){
 #endif
@@ -91,7 +93,9 @@ bool wsActiveSet(WSBuffer s, WSBuffer t){
 }
 
 void wsWidePropose(WSBuffer s, WSBuffer t){
-  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_EDGES]; p += wsWideStride()){
+    uint i = wsListEdge(t, p);
 #else
   wsSync();
   if(pass < 64u){
@@ -109,7 +113,9 @@ void wsWidePropose(WSBuffer s, WSBuffer t){
 
 bool wsWideSelect(WSBuffer s, WSBuffer t){
   bool added = false;
-  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_ROOMS]; p += wsWideStride()){
+    uint i = wsListRoom(t, p);
 #else
     }
     wsSync();
@@ -147,7 +153,9 @@ bool wsRefine(WSBuffer s, WSBuffer t){
   bool outside = false;
   bool added = false;
 #ifdef WS_WIDE
-  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_ROOMS]; p += wsWideStride()){
+    uint i = wsListRoom(t, p);
 #else
   for(uint i = lane; i < s.w[5]; i += WS_WIDTH){
 #endif
@@ -202,7 +210,9 @@ bool wsRefine(WSBuffer s, WSBuffer t){
 // any remaining correction once, even when both ends have requested it.
 bool wsWideCorrect(WSBuffer s, WSBuffer t){
   bool added = false;
-  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_EDGES]; p += wsWideStride()){
+    uint i = wsListEdge(t, p);
 #else
   wsSync();
   if(wsAny(outside)){
@@ -249,7 +259,9 @@ bool wsWideCorrect(WSBuffer s, WSBuffer t){
 bool wsCrossed(WSBuffer s, WSBuffer t){
   bool crossed = false;
 #ifdef WS_WIDE
-  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_ROOMS]; p += wsWideStride()){
+    uint i = wsListRoom(t, p);
 #else
   for(uint i = gl_LocalInvocationIndex; i < s.w[5]; i += WS_WIDTH){
 #endif

@@ -2,7 +2,20 @@
 #define PLANET_WATER_STOREYS_STEP_START_GLSL
 
 // The live directory is sorted. An explicit state may also be in the insertion order of its texels.
-uint wsFindTexel(WSBuffer s, uint key){
+// All lanes check the order, so that a key absent from a sorted directory needs no linear search.
+bool wsSorted(WSBuffer s){
+  bool unordered = false;
+  for(uint i = gl_LocalInvocationIndex + 1u; i < s.w[4]; i += WS_WIDTH){
+    if(s.w[wsTexel(s, i - 1u)] >= s.w[wsTexel(s, i)]){
+      unordered = true;
+      break;
+    }
+  }
+  return !wsAny(unordered);
+}
+
+//uint wsFindTexel(WSBuffer s, uint key){
+uint wsFindTexel(WSBuffer s, uint key, bool sorted){
   uint left = 0u;
   uint right = s.w[4];
   while(left < right){
@@ -18,7 +31,8 @@ uint wsFindTexel(WSBuffer s, uint key){
       right = middle;
     }
   }
-  for(uint i = 0u; i < s.w[4]; i++){
+  //for(uint i = 0u; i < s.w[4]; i++){
+  for(uint i = 0u; (!sorted) && (i < s.w[4]); i++){
     uint slot = wsTexel(s, i);
     if(s.w[slot] == key){
       return slot;
@@ -27,8 +41,10 @@ uint wsFindTexel(WSBuffer s, uint key){
   return WS_NONE;
 }
 
-uint wsFindRoom(WSBuffer s, uint key, int bottom, int ceiling){
-  uint slot = wsFindTexel(s, key);
+//uint wsFindRoom(WSBuffer s, uint key, int bottom, int ceiling){
+//  uint slot = wsFindTexel(s, key);
+uint wsFindRoom(WSBuffer s, uint key, int bottom, int ceiling, bool sorted){
+  uint slot = wsFindTexel(s, key, sorted);
   uint best = 0u;
   uint target = WS_NONE;
   // A sleeping destination keeps its water in the pump or the bound entry.
@@ -64,7 +80,8 @@ VC1U64 wsDeliver(WSBuffer s, uint room, VC1U64 supply){
 // Pumps may share a source or feed the next intake. Release uses swap-removal and the resulting
 // order also determines which of several bound amounts fills a room first.
 //void wsSources(WSBuffer s){
-void wsSources(WSBuffer s, bool sleeping){
+//void wsSources(WSBuffer s, bool sleeping){
+void wsSources(WSBuffer s, bool sleeping, bool sorted){
   // No room can supply or accept water while asleep. Still remove empty entries
   // in the usual order, without looking up potentially absent destinations.
   uint pumps = sleeping ? 0u : s.w[8];
@@ -77,12 +94,12 @@ void wsSources(WSBuffer s, bool sleeping){
     VC1U64 supply = wsRead64(s, pump + 7u);
     if(!vc1IsZero(supply)){
       int height = int(s.w[pump + 4u]);
-      uint outlet = wsFindRoom(s, s.w[pump + 3u], height, int(uint(height) + 1u));
+      uint outlet = wsFindRoom(s, s.w[pump + 3u], height, int(uint(height) + 1u), sorted);
       supply = wsDeliver(s, outlet, supply);
     }
     if(vc1IsZero(supply)){
       int height = int(s.w[pump + 2u]);
-      uint intake = wsFindRoom(s, s.w[pump + 1u], height, int(uint(height) + 1u));
+      uint intake = wsFindRoom(s, s.w[pump + 1u], height, int(uint(height) + 1u), sorted);
       if(intake != WS_NONE){
         VC1U64 available = wsRead64(s, intake + 3u);
         supply = wsUMin(wsRead64(s, pump + 5u), available);
@@ -96,7 +113,8 @@ void wsSources(WSBuffer s, bool sleeping){
   while(i < count){
     uint entry = wsBound(s, i);
     //uint target = wsFindRoom(s, s.w[entry], int(s.w[entry + 1u]), int(s.w[entry + 2u]));
-    uint target = sleeping ? WS_NONE : wsFindRoom(s, s.w[entry], int(s.w[entry + 1u]), int(s.w[entry + 2u]));
+    //uint target = sleeping ? WS_NONE : wsFindRoom(s, s.w[entry], int(s.w[entry + 1u]), int(s.w[entry + 2u]));
+    uint target = sleeping ? WS_NONE : wsFindRoom(s, s.w[entry], int(s.w[entry + 1u]), int(s.w[entry + 2u]), sorted);
     VC1U64 left = wsDeliver(s, target, wsRead64(s, entry + 3u));
     if(vc1IsZero(left)){
       uint last = wsBound(s, --count);
@@ -175,6 +193,14 @@ void wsClearFlows(WSBuffer s, uint edge){
 }
 
 void wsCloseEdge(WSBuffer s, uint edge){
+  // Most walls are closed already. Leave their words alone instead of writing them again.
+  uint used = s.w[edge + 15u] | s.w[edge + 16u] | s.w[edge + 17u];
+  for(uint k = 6u; k < 14u; k++){
+    used |= s.w[edge + k];
+  }
+  if((used == 0u) && (s.w[edge + 14u] == WS_CLOSED)){
+    return;
+  }
   wsClearFlows(s, edge);
   s.w[edge + 14u] = WS_CLOSED;
   s.w[edge + 15u] = 0u;
@@ -187,8 +213,16 @@ void wsIdleEdge(WSBuffer s, uint edge, bool wallsOnly){
     uint tb = wsTexel(s, s.w[wsStorey(s, s.w[edge + 1u])]);
     if(wsStepAwake(s, ta) && wsStepAwake(s, tb) && ((s.w[ta + 8u] & s.w[tb + 8u] & 2u) == 0u)){
       // The free branch preserves the old mixed-edge reference words.
-      wsClearFlows(s, edge);
-      s.w[edge + 14u] = WS_FREE;
+      //wsClearFlows(s, edge);
+      //s.w[edge + 14u] = WS_FREE;
+      uint used = s.w[edge + 14u];
+      for(uint k = 6u; k < 14u; k++){
+        used |= s.w[edge + k];
+      }
+      if(used != 0u){
+        wsClearFlows(s, edge);
+        s.w[edge + 14u] = WS_FREE;
+      }
       return;
     }
   }
@@ -266,6 +300,12 @@ void wsWideSetupEdges(WSBuffer s, WSBuffer t){
     uint b = s.w[edge + 1u];
     uint e = wsStepEdge(i);
     t.w[e + 3u] = 0u;
+#ifdef WS_WIDE
+    // A later round of a coupled tick keeps the free wishes of the first round. An edge
+    // which joins the live list only then had two quiet storeys, whose wishes are zero.
+    wsWrite64(t, e + 8u, vc1Zero());
+    wsWrite64(t, e + 10u, vc1Zero());
+#endif
     if(wsStepCoupled()){
       uint ta = wsTexel(s, s.w[wsStorey(s, a)]);
       uint tb = wsTexel(s, s.w[wsStorey(s, b)]);
@@ -285,6 +325,22 @@ void wsWideSetupEdges(WSBuffer s, WSBuffer t){
         continue;
       }
     }
+#ifdef WS_WIDE
+    // An edge with memory, a transfer, a kind other than free or a lip below a floor
+    // activates both storeys for the lists of the first round (see wsWideMarkRooms).
+    {
+      int lip = int(s.w[edge + 3u]);
+      bool busy = (s.w[edge + 14u] != WS_FREE) || (lip < int(s.w[wsStorey(s, a) + 1u])) ||
+                  (lip < int(s.w[wsStorey(s, b) + 1u]));
+      for(uint k = 6u; k < 14u; k++){
+        busy = busy || (s.w[edge + k] != 0u);
+      }
+      if(busy){
+        wsActivate(t, a);
+        wsActivate(t, b);
+      }
+    }
+#endif
     for(;;){
       a = wsBasin(t, a);
       b = wsBasin(t, b);
@@ -328,6 +384,14 @@ void wsWideSetupRoots(WSBuffer s, WSBuffer t){
     }
     t.w[r + 2u] = flags & 1u;
     t.w[r + 5u] = flags & 1u;
+#ifdef WS_WIDE
+    // Water, pressure, warmth, displacement or no clearance activate a storey for the
+    // lists of the first round (see wsWideMarkRooms).
+    if(((flags | s.w[room + 3u] | s.w[room + 4u]) != 0u) ||
+       ((s.w[room + 2u] != WS_OPEN) && (int(s.w[room + 2u]) <= int(s.w[room + 1u])))){
+      wsActivate(t, i);
+    }
+#endif
   }
 #ifndef WS_WIDE
   wsSync();
@@ -337,8 +401,10 @@ void wsWideSetupRoots(WSBuffer s, WSBuffer t){
 #ifdef WS_WIDE
 void wsWideHeads(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
-  uint begin = wsWideBegin(s.w[5], lane);
-  uint end = wsWideBegin(s.w[5], lane + 1u);
+  //uint begin = wsWideBegin(s.w[5], lane);
+  //uint end = wsWideBegin(s.w[5], lane + 1u);
+  uint begin = wsWideBegin(t.w[WS_LIST_ROOMS], lane);
+  uint end = wsWideBegin(t.w[WS_LIST_ROOMS], lane + 1u);
 #else
 void wsRoundStart(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
@@ -346,7 +412,13 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
   uint end = wsBegin(s.w[5], lane + 1u);
 #endif
   uint count = 0u;
-  for(uint i = begin; i < end; i++){
+  //for(uint i = begin; i < end; i++){
+  for(uint p = begin; p < end; p++){
+#ifdef WS_WIDE
+    uint i = wsListRoom(t, p);
+#else
+    uint i = p;
+#endif
     uint r = wsStepRoom(i);
     uint room = wsStorey(s, i);
     VC1U64 column = wsColumn(wsRead64(s, room + 3u), wsArea(s, room));
@@ -380,11 +452,13 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
 // the lane offset so pressure rows retain the original storey order.
 void wsWideRows(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
-  uint begin = wsWideBegin(s.w[5], lane);
-  uint end = wsWideBegin(s.w[5], lane + 1u);
+  //uint begin = wsWideBegin(s.w[5], lane);
+  //uint end = wsWideBegin(s.w[5], lane + 1u);
+  uint begin = wsWideBegin(t.w[WS_LIST_ROOMS], lane);
+  uint end = wsWideBegin(t.w[WS_LIST_ROOMS], lane + 1u);
   uint count = 0u;
-  for(uint i = begin; i < end; i++){
-    if(t.w[wsStepRoom(i) + 2u] != 0u){
+  for(uint p = begin; p < end; p++){
+    if(t.w[wsStepRoom(wsListRoom(t, p)) + 2u] != 0u){
       count++;
     }
   }
@@ -400,7 +474,13 @@ void wsWideRows(WSBuffer s, WSBuffer t){
     s.w[54] = 0u;
   }
 #endif
-  for(uint i = begin; i < end; i++){
+  //for(uint i = begin; i < end; i++){
+  for(uint p = begin; p < end; p++){
+#ifdef WS_WIDE
+    uint i = wsListRoom(t, p);
+#else
+    uint i = p;
+#endif
     uint r = wsStepRoom(i);
     if(t.w[r + 2u] != 0u){
       t.w[r + 4u] = row;
@@ -412,7 +492,9 @@ void wsWideRows(WSBuffer s, WSBuffer t){
 }
 
 void wsWideRoundEdges(WSBuffer s, WSBuffer t){
-  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_EDGES]; p += wsWideStride()){
+    uint i = wsListEdge(t, p);
 #else
   wsSync();
   for(uint i = lane; i < s.w[6]; i += WS_WIDTH){
@@ -465,7 +547,9 @@ void wsWideRoundEdges(WSBuffer s, WSBuffer t){
 bool wsBranches(WSBuffer s, WSBuffer t){
   bool changed = false;
 #ifdef WS_WIDE
-  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_EDGES]; p += wsWideStride()){
+    uint i = wsListEdge(t, p);
 #else
   for(uint i = gl_LocalInvocationIndex; i < s.w[6]; i += WS_WIDTH){
 #endif

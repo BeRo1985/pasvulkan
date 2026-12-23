@@ -53,6 +53,43 @@ void main(){
         dst.w[i] = src.w[i];
       }
     }
+    // Copy the same words word by word, so that neighboring lanes touch neighboring
+    // words of each array: the dynamic words of the texels, storeys and edges, and
+    // all words of the bound amounts, pumps and falls.
+    uint threads = (gl_NumWorkGroups.x * gl_NumWorkGroups.y) << 6u;
+    uint words = src.w[4] * 12u;
+    for(uint w = i; w < words; w += threads){
+      uint k = w % 12u;
+      if(((k >= 3u) && (k <= 8u)) || (k == 11u)){
+        dst.w[src.w[16] + w] = src.w[src.w[16] + w];
+      }
+    }
+    words = src.w[5] * 10u;
+    for(uint w = i; w < words; w += threads){
+      uint k = w % 10u;
+      if((k >= 3u) && (k < 8u)){
+        dst.w[src.w[17] + w] = src.w[src.w[17] + w];
+      }
+    }
+    words = src.w[6] * 18u;
+    for(uint w = i; w < words; w += threads){
+      if((w % 18u) >= 5u){
+        dst.w[src.w[18] + w] = src.w[src.w[18] + w];
+      }
+    }
+    words = src.w[7] * 5u;
+    for(uint w = i; w < words; w += threads){
+      dst.w[src.w[19] + w] = src.w[src.w[19] + w];
+    }
+    words = src.w[8] * 9u;
+    for(uint w = i; w < words; w += threads){
+      dst.w[src.w[20] + w] = src.w[src.w[20] + w];
+    }
+    words = src.w[9] * 7u;
+    for(uint w = i; w < words; w += threads){
+      dst.w[src.w[21] + w] = src.w[src.w[21] + w];
+    }
+    /*
     if(i < src.w[4]){
       uint base = wsTexel(src, i);
       // The metric can change between ticks. Publish the exact area used
@@ -94,5 +131,6 @@ void main(){
         dst.w[base + k] = src.w[base + k];
       }
     }
+    */
   }
 }

@@ -5,7 +5,9 @@
 // the new level and the last round's pressure classification of every neighbor.
 #ifdef WS_WIDE
 void wsWideFinishAmounts(WSBuffer s, WSBuffer t){
-  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_ROOMS]; p += wsWideStride()){
+    uint i = wsListRoom(t, p);
 #else
 void wsFinishRooms(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
@@ -30,7 +32,9 @@ void wsFinishRooms(WSBuffer s, WSBuffer t){
 }
 
 void wsWideFinishPressure(WSBuffer s, WSBuffer t){
-  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  //for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+  for(uint p = wsWideIndex(); p < t.w[WS_LIST_ROOMS]; p += wsWideStride()){
+    uint i = wsListRoom(t, p);
 #else
   wsSync();
   for(uint i = lane; i < s.w[5]; i += WS_WIDTH){
@@ -94,8 +98,10 @@ void wsWideFinishPressure(WSBuffer s, WSBuffer t){
 #ifdef WS_WIDE
 void wsWideFinishEdges(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
-  uint begin = wsWideBegin(s.w[6], lane);
-  uint end = wsWideBegin(s.w[6], lane + 1u);
+  //uint begin = wsWideBegin(s.w[6], lane);
+  //uint end = wsWideBegin(s.w[6], lane + 1u);
+  uint begin = wsWideBegin(t.w[WS_LIST_EDGES], lane);
+  uint end = wsWideBegin(t.w[WS_LIST_EDGES], lane + 1u);
 #else
 void wsFinishEdges(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
@@ -103,7 +109,13 @@ void wsFinishEdges(WSBuffer s, WSBuffer t){
   uint end = wsBegin(s.w[6], lane + 1u);
 #endif
   uint count = 0u;
-  for(uint i = begin; i < end; i++){
+  //for(uint i = begin; i < end; i++){
+  for(uint p = begin; p < end; p++){
+#ifdef WS_WIDE
+    uint i = wsListEdge(t, p);
+#else
+    uint i = p;
+#endif
     uint edge = wsEdge(s, i);
     uint kind = s.w[edge + 14u];
     VC1U64 moved = wsTransfer(s, edge);
@@ -144,11 +156,13 @@ void wsFinishEdges(WSBuffer s, WSBuffer t){
 // Recover the lane offsets from the saved flags, including lanes with no edges.
 void wsWideFalls(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
-  uint begin = wsWideBegin(s.w[6], lane);
-  uint end = wsWideBegin(s.w[6], lane + 1u);
+  //uint begin = wsWideBegin(s.w[6], lane);
+  //uint end = wsWideBegin(s.w[6], lane + 1u);
+  uint begin = wsWideBegin(t.w[WS_LIST_EDGES], lane);
+  uint end = wsWideBegin(t.w[WS_LIST_EDGES], lane + 1u);
   uint count = 0u;
-  for(uint i = begin; i < end; i++){
-    count += t.w[wsStepEdge(i) + 13u];
+  for(uint p = begin; p < end; p++){
+    count += t.w[wsStepEdge(wsListEdge(t, p)) + 13u];
   }
   uint total;
   uint index = t.w[wsWidePartial()] + wsOffsets(count, total);
@@ -156,6 +170,9 @@ void wsWideFalls(WSBuffer s, WSBuffer t){
 #else
   uint index = wsOffsets(count, total);
   if(lane == 0u){
+    if(ws.scratchWords > WS_FALLS_REPORT){
+      atomicMax(t.w[WS_FALLS_REPORT], total);
+    }
     if(total > s.w[15]){
       atomicOr(s.w[0], 1u << 23u);
     }else{
@@ -164,7 +181,13 @@ void wsWideFalls(WSBuffer s, WSBuffer t){
   }
   if(total <= s.w[15]){
 #endif
-    for(uint i = begin; i < end; i++){
+    //for(uint i = begin; i < end; i++){
+    for(uint p = begin; p < end; p++){
+#ifdef WS_WIDE
+      uint i = wsListEdge(t, p);
+#else
+      uint i = p;
+#endif
       uint drop = t.w[wsStepEdge(i) + 12u];
       if(t.w[wsStepEdge(i) + 13u] != 0u){
         uint edge = wsEdge(s, i);
