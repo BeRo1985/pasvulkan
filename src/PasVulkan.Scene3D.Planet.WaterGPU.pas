@@ -763,6 +763,21 @@ end;
 
 function TpvScene3DPlanetWaterGPU.Completed:TpvUInt64;
 begin
+{$ifndef PasVulkanNoThreadSafeQueue}
+ // With DebugPrintf, querying a completed timeline can start retiring
+ // timestamps in the validation layer. A concurrent submit on the same
+ // queue can then take the queue and command buffer locks in reverse
+ // order. Serialize only the native query, never a wait or emulation.
+ if fTimeline.NativeTimelineSemaphore and fDevice.Instance.ShaderPrintfDebugging then begin
+  fQueue.Lock.Acquire;
+  try
+   result:=fTimeline.GetCounterValue;
+  finally
+   fQueue.Lock.Release;
+  end;
+  exit;
+ end;
+{$endif}
  result:=fTimeline.GetCounterValue;
 end;
 
