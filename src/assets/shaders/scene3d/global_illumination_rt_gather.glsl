@@ -218,6 +218,8 @@ vec3 giPlanetAlbedo(const in PlanetData planetData, const in uint planetIndex, c
 #endif
 }
 
+#include "planet_water_interior_material.glsl"
+
 GIGatherSurface giGatherClosestHit(const in vec3 origin, const in vec3 direction, const in float tMin, const in float tMax, const in uint cullMask){
 
   GIGatherSurface s;
@@ -359,6 +361,18 @@ GIGatherSurface giGatherClosestHit(const in vec3 origin, const in vec3 direction
 
       break;
 
+    }
+
+    case 5u:{
+      PlanetData planetData = uRaytracingData.referencedPlanetDataArray.planetData[geometryItem.objectIndex];
+      s.position = origin + (direction * s.hitDistance);
+      s.normal = raytracingWaterNormal(geometryItem, uint(primitiveID), rayQueryGetIntersectionObjectToWorldEXT(rayQuery, true), direction);
+      s.albedo = waterGIAlbedo(planetData.waterBaseColorIORs, planetData.waterAbsorptionDeepColor);
+      // Rays leaving a pool are valid front-side hits as well. A probe
+      // below the waterline must not be relocated as if buried in rock.
+      s.doubleSided = true;
+      s.backface = false;
+      break;
     }
 
     case 2u:

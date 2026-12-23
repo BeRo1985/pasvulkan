@@ -14,8 +14,46 @@ uint wsStepEdge(uint i){
   return 64u + 16u * WSBuffer(ws.state).w[5] + 14u * i;
 }
 
+// Edge scratch word 3 also holds the active set's relaxation flag (0 or 1).
+// A wall is fixed for the whole tick, even if a pressure branch changes.
+const uint WS_STEP_WALL = 2u;
+
+bool wsStepWall(WSBuffer t, uint e){
+  return t.w[e + 3u] == WS_STEP_WALL;
+}
+
+bool wsStepCoupled(){
+  return (ws.flags & 0x80000000u) != 0u;
+}
+
+bool wsStepAwake(WSBuffer s, uint texel){
+  return !wsStepCoupled() || ((s.w[texel + 8u] & 128u) != 0u);
+}
+
 uint wsPressureOffset(){
   return 64u + 16u * (WSBuffer(ws.state).w[5] + WSBuffer(ws.state).w[6]);
+}
+
+// The pressure workspace follows the step workspace and holds a number of solve rows
+// which the host chooses and grows on demand. The step dispatches carry that number in
+// the last word of the push constants, which only the topology passes use otherwise.
+// Each row brings room for eight arcs, so a row takes 24 + 240 + 8 * (48 + 1) = 656
+// words (see the pressure layout). The workspace has at least WS_PRESSURE_MINIMUM_WORDS
+// for the partial results of the wide sweeps stored at the same offset.
+const uint WS_PRESSURE_ROW_WORDS = 656u;
+const uint WS_PRESSURE_ARCS_PER_ROW = 8u;
+const uint WS_PRESSURE_MINIMUM_WORDS = 8194u;
+// Two words of the scratch header with the largest rows and arcs a tick asked for,
+// reset when a tick starts and copied to the host after the step (see RecordStep).
+const uint WS_PRESSURE_REPORT = 32u;
+
+uint wsPressureRows(){
+  uint offset = wsPressureOffset();
+  return (ws.scratchWords > offset) ? min(ws.reserved, (ws.scratchWords - offset) / WS_PRESSURE_ROW_WORDS) : 0u;
+}
+
+uint wsPressureArcs(){
+  return WS_PRESSURE_ARCS_PER_ROW * wsPressureRows();
 }
 
 #endif

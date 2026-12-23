@@ -29,6 +29,9 @@ void wpBuildRow(WSBuffer s, WSBuffer t, uint j){
     uint edge = wsEdge(s, e);
     bool sideA = s.w[edge] == i;
     uint aux = wsStepEdge(e);
+    if(wsStepWall(t, aux)){
+      continue;
+    }
     VC1U64 term = vc1ShiftLeft(wsRead64(t, aux), 24);
     total = vc1U128Add(total, wpWide(sideA ? vc1Negate(term) : term));
     if(t.w[aux + 2u] != 0u){
@@ -141,6 +144,14 @@ void wpPack(WSBuffer s, WSBuffer t){
     wpStop(s, t);
     return;
   }
+  // The host grows the workspace from the largest demand of a tick, including
+  // the one which did not fit. The tick is then repeated from the committed state.
+  atomicMax(t.w[WS_PRESSURE_REPORT + 1u], arcs);
+  if(arcs > wsPressureArcs()){
+    atomicOr(s.w[0], WP_SIZE_FAULT);
+    wpStop(s, t);
+    return;
+  }
   t.w[15] = count;
   t.w[16] = 0u;
   t.w[3] = 0u;
@@ -153,8 +164,14 @@ void main(){
   WSBuffer s = WSBuffer(ws.state);
   WSBuffer t = WSBuffer(ws.scratch);
   uint n = s.w[53];
-  if((ws.scratchWords < 64u) || (s.w[5] > ((ws.scratchWords - 64u) / 280u)) ||
-     (s.w[6] > ((ws.scratchWords - 64u - 280u * s.w[5]) / 114u))){
+  //if((ws.scratchWords < 64u) || (s.w[5] > ((ws.scratchWords - 64u) / 280u)) ||
+  //   (s.w[6] > ((ws.scratchWords - 64u - 280u * s.w[5]) / 114u))){
+  // The demand of rows is reported before the check, so that the host can grow
+  // the workspace for the repetition of a tick which did not fit.
+  if(WP_LANE == 0u){
+    atomicMax(t.w[WS_PRESSURE_REPORT], n);
+  }
+  if(n > wsPressureRows()){
     if(WP_LANE == 0u){
       atomicOr(s.w[0], WP_SIZE_FAULT);
       wpStop(s, t);
@@ -179,10 +196,25 @@ void main(){
     }
     return;
   }
-  for(uint e = WP_LANE; e < s.w[6]; e += 64u){
-    uint edge = wsEdge(s, e);
-    if((s.w[edge + 14u] == 1u) && (t.w[wsStepEdge(e) + 2u] == 0u)){
-      wpConnect(t, t.w[wsStepRoom(s.w[edge]) + 4u], t.w[wsStepRoom(s.w[edge + 1u]) + 4u]);
+  // Every pressure pipe has two pressure rows. Visit it at its first
+  // endpoint, so a small pressure component never scans the free lake.
+  //for(uint e = WP_LANE; e < s.w[6]; e += 64u){
+  //  uint edge = wsEdge(s, e);
+  //  if((s.w[edge + 14u] == 1u) && (t.w[wsStepEdge(e) + 2u] == 0u)){
+  //    wpConnect(t, t.w[wsStepRoom(s.w[edge]) + 4u], t.w[wsStepRoom(s.w[edge + 1u]) + 4u]);
+  //  }
+  //}
+  for(uint j = WP_LANE; j < n; j += 64u){
+    uint i = t.w[wsStepSolve(j)];
+    uint room = wsStorey(s, i);
+    uint first = s.w[room + 8u];
+    uint end = first + s.w[room + 9u];
+    for(uint k = first; k < end; k++){
+      uint e = s.w[wsAdjacency(s, k)];
+      uint edge = wsEdge(s, e);
+      if((s.w[edge] == i) && (s.w[edge + 14u] == 1u) && (t.w[wsStepEdge(e) + 2u] == 0u)){
+        wpConnect(t, j, t.w[wsStepRoom(s.w[edge + 1u]) + 4u]);
+      }
     }
   }
   wpSync();

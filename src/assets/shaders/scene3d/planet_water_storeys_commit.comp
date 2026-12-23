@@ -1,0 +1,98 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+#extension GL_GOOGLE_include_directive : enable
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_topology.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main(){
+  WSBuffer src = WSBuffer(ws.state);
+  WSBuffer dst = WSBuffer(ws.previous);
+  uint i = wtIndex();
+  if(ws.phase == 2u){
+    // Capacities and pressure decisions are made before surface adoption.
+    // Use the very same baked sample and fixed-point conversion as wcMetric.
+    if(i < src.w[4]){
+      uint t = wsTexel(src, i);
+      float area = uintBitsToFloat(WSBuffer(ws.extraction).w[src.w[t] * 5u]);
+      src.w[t + 3u] = uint(max(1.0, roundEven(area * 65536.0)));
+    }
+  }else if(ws.phase == 0u){
+    if(i == 0u){
+      src.w[40] = dst.w[40];
+      src.w[41] = dst.w[41];
+    }
+    // Retain which of the new columns need their surface input. This also
+    // works for geometry supplied by a host mirror without a tile directory.
+    if(i < src.w[4]){
+      uint t = wsTexel(src, i);
+      uint old = wtFindTexel(dst, src.w[t]);
+      bool surface = (old == wtNone) || ((dst.w[wsTexel(dst, old) + 8u] & 2u) != 0u);
+      src.w[t + 8u] = (src.w[t + 8u] & 3u) | (surface ? 128u : 0u);
+      if(surface && ((ws.extraction.x | ws.extraction.y) != 0u)){
+        uint radius = WSBuffer(ws.extraction).w[i];
+        if(radius != 0u){
+          src.w[t + 8u] |= 64u;
+          src.w[t + 11u] = radius;
+        }
+      }
+    }
+  }else if((src.w[0] == 0u) && (src.w[48] == 4u)){
+    // A pressure solve may continue in another submission. Publish only
+    // complete ticks. Keep the directory, layout and geometry immutable.
+    if(i == 0u){
+      uint next = dst.w[40] + 1u;
+      dst.w[40] = next;
+      dst.w[41] += uint(next == 0u);
+    }
+    if(i < 64u){
+      if(((i >= 7u) && (i <= 9u)) || (i >= 48u)){
+        dst.w[i] = src.w[i];
+      }
+    }
+    if(i < src.w[4]){
+      uint base = wsTexel(src, i);
+      // The metric can change between ticks. Publish the exact area used
+      // for these amounts with the conductances and the visible depth.
+      //dst.w[base + 8u] = src.w[base + 8u];
+      for(uint k = 3u; k <= 8u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+      dst.w[base + 11u] = src.w[base + 11u];
+    }
+    if(i < src.w[5]){
+      uint base = wsStorey(src, i);
+      for(uint k = 3u; k < 8u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[6]){
+      uint base = wsEdge(src, i);
+      //for(uint k = 6u; k < 18u; k++){
+      for(uint k = 5u; k < 18u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[7]){
+      uint base = wsBound(src, i);
+      for(uint k = 0u; k < 5u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[8]){
+      uint base = wsPump(src, i);
+      for(uint k = 0u; k < 9u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[9]){
+      uint base = wsFall(src, i);
+      for(uint k = 0u; k < 7u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+  }
+}

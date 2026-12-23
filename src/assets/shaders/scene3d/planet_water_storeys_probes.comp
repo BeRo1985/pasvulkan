@@ -1,0 +1,165 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#define USE_BUFFER_REFERENCE
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform ProbePush {
+  uvec2 storeysInfo;
+  uvec2 rows;
+  uint waterHeightMapResolution;
+  uint frameIndex;
+  float bottomRadius;
+  float cellSize;
+  float deltaTime;
+  uint count;
+  uvec2 topology;
+} pushConstants;
+
+#include "planet_water_simulation_storeys.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ProbeRows {
+  uint w[];
+};
+
+// A primed siphon under suction is still filled to the roof.
+bool probeFull(WaterStoreysState s, uint texel, uint room){
+  if(s.w[room + 2u] == 0x7fffffffu){
+    return false;
+  }
+  if((s.w[room + 5u] & 1u) != 0u){
+    return true;
+  }
+  uint hi, lo;
+  umulExtended(s.w[room + 2u] - s.w[room + 1u], s.w[texel + 3u], hi, lo);
+  uint upper = s.w[room + 4u];
+  uint lower = s.w[room + 3u];
+  uint scaled = (upper << 16u) | (lower >> 16u);
+  return ((upper >> 16u) != 0u) || (scaled > hi) || ((scaled == hi) && ((lower << 16u) >= lo));
+}
+
+float probeDepth(WaterStoreysState s, uint texel, uint room){
+  return probeFull(s, texel, room) ? (float(s.w[room + 2u] - s.w[room + 1u]) / 1048576.0) : waterStoreysColumn(texel, room);
+}
+
+vec3 probeDirection(ivec2 p, int width){
+  ivec2 q = wrapOctahedralTexelCoordinates(p, ivec2(width));
+  return normalize(octPlanetUnsignedDecode((vec2(q) + vec2(0.5)) / float(width)));
+}
+
+vec3 probeAxis(ivec2 p, ivec2 offset, int width){
+  vec3 axis = probeDirection(p + offset, width) - probeDirection(p - offset, width);
+  float span = length(axis);
+  return (span > 1e-12) ? axis / span : vec3(0.0);
+}
+
+// Interpolate the signed, actually transferred amounts on the opposite
+// faces of this room. The two endpoints see opposite local signs.
+vec3 probeVelocity(WaterStoreysState s, uint texel, uint index, uint room, ivec2 p, float depth){
+  if((depth <= 0.0) || (pushConstants.deltaTime <= 0.0)){
+    return vec3(0.0);
+  }
+  uint first = s.w[22] + s.w[room + 8u];
+  uint end = first + s.w[room + 9u];
+  vec4 amount = vec4(0.0);
+  for(uint j = first; j < end; j++){
+    uint edge = s.w[18] + (s.w[j] * 18u);
+    uint side = waterStoreysSide(s, edge, index);
+    float moved = waterStoreysAmount(s, edge + 10u) - waterStoreysAmount(s, edge + 12u);
+    amount[side] += (s.w[edge] == index) ? moved : -moved;
+  }
+  vec2 net = (amount.xy - amount.zw) * 0.5;
+  float area = float(s.w[texel + 3u]) / 65536.0;
+  float speed = pushConstants.cellSize / (area * depth * pushConstants.deltaTime);
+  return (probeAxis(p, ivec2(1, 0), int(s.w[1])) * net.x +
+          probeAxis(p, ivec2(0, 1), int(s.w[1])) * net.y) * speed;
+}
+
+void main(){
+  uint i = gl_GlobalInvocationID.x;
+  if(i >= pushConstants.count){
+    return;
+  }
+  WaterStoreysState state = WaterStoreysState(pushConstants.storeysInfo);
+  ProbeRows rows = ProbeRows(pushConstants.rows);
+  // A row consists of a key, flags, ordinal, interval, depth, velocity,
+  // both revision numbers and two reserved words.
+  uint row = i * 16u;
+  uint key = rows.w[row];
+  int height = int(rows.w[row + 1u]);
+  bool habitat = (rows.w[row + 2u] & 16u) != 0u;
+  bool ordinal = (rows.w[row + 2u] & 32u) != 0u;
+  rows.w[row + 2u] = 0u;
+  uint width = state.w[1];
+  if((state.w[0] != 0u) || (width != pushConstants.waterHeightMapResolution) ||
+     (width == 0u) ||
+     any(notEqual(pushConstants.topology, uvec2(state.w[2], state.w[3])))){
+    return;
+  }
+  if(ordinal){
+    if(!habitat || (state.w[4] == 0u)){
+      return;
+    }
+    key = state.w[state.w[16] + ((key % state.w[4]) * 12u)];
+    rows.w[row] = key;
+  }
+  if((key / width) >= width){
+    return;
+  }
+  rows.w[row + 10u] = state.w[2];
+  rows.w[row + 11u] = state.w[3];
+  rows.w[row + 12u] = state.w[40];
+  rows.w[row + 13u] = state.w[41];
+  uvec2 p = uvec2(key % width, key / width);
+  uint texel = waterStoreysTexel(p);
+  if(!waterStoreysVolume(waterStoreysFlags(texel))){
+    rows.w[row + 2u] = habitat ? 0u : 1u;
+    return;
+  }
+  uint first = state.w[texel + 1u];
+  uint count = state.w[texel + 2u];
+  if((first > state.w[5]) || (count > state.w[5] - first) || (state.w[texel + 3u] == 0u)){
+    return;
+  }
+  uint chosen = 0xffffffffu;
+  float depth = 0.0;
+  for(uint j = 0u; j < count; j++){
+    uint room = state.w[17] + (first + j) * 10u;
+    int low = int(state.w[room + 1u]);
+    int high = int(state.w[room + 2u]);
+    if(habitat){
+      if(high == 0x7fffffff){
+        break;
+      }
+      float wet = probeDepth(state, texel, room);
+      if(wet > depth){
+        depth = wet;
+        chosen = j;
+      }
+    }else if(height < low){
+      break;
+    }else if(height < high){
+      chosen = j;
+      depth = probeDepth(state, texel, room);
+      break;
+    }
+  }
+  rows.w[row + 3u] = chosen;
+  if(chosen == 0xffffffffu){
+    rows.w[row + 2u] = habitat ? 0u : 7u;
+    return;
+  }
+  uint index = first + chosen;
+  uint room = state.w[17] + index * 10u;
+  rows.w[row + 4u] = state.w[room + 1u];
+  rows.w[row + 5u] = state.w[room + 2u];
+  rows.w[row + 6u] = floatBitsToUint(depth);
+  vec3 velocity = probeVelocity(state, texel, index, room, ivec2(p), depth);
+  rows.w[row + 7u] = floatBitsToUint(velocity.x);
+  rows.w[row + 8u] = floatBitsToUint(velocity.y);
+  rows.w[row + 9u] = floatBitsToUint(velocity.z);
+  rows.w[row + 2u] = 3u | (probeFull(state, texel, room) ? 8u : 0u) | (habitat ? 16u : 0u);
+}

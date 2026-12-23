@@ -222,7 +222,9 @@ void main(){
   vec3 sphereNormal = planetPosition / groundHeight;
 
   // Query the water surface radius at this point on the sphere.
-  float waterHeight = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+  //float waterHeight = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+  bool volume;
+  float waterHeight = waterReceiverSurface(planetPosition, sphereNormal, volume);
 #ifdef DEBUG
   if((viewLocalIndex == 0) && all(equal(px, imageExtent / 2))){
     debugPrintfEXT("caustics: groundHeight=%f waterHeight=%f\n", groundHeight, waterHeight);
@@ -234,7 +236,8 @@ void main(){
   // The water lies on the surface of the height map: a point well under that surface (in a hole or a cave the volume
   // of the planet dug, which only the volume shows) is not in that water, even where a column of water stands on the
   // surface above it
-  if(groundHeight < (getTerrainRadius(octPlanetUnsignedEncode(sphereNormal)) - PLANET_WATER_CAUSTICS_UNDER_GROUND)){
+  //if(groundHeight < (getTerrainRadius(octPlanetUnsignedEncode(sphereNormal)) - PLANET_WATER_CAUSTICS_UNDER_GROUND)){
+  if(!volume && (groundHeight < (getTerrainRadius(octPlanetUnsignedEncode(sphereNormal)) - PLANET_WATER_CAUSTICS_UNDER_GROUND))){
     discard;
   }
   float waterDepth = waterHeight - groundHeight;
@@ -265,6 +268,12 @@ void main(){
         transparencyViewPosition /= transparencyViewPosition.w;
         vec3 transparencyPlanetPosition = (planetInverseModelMatrix * vec4((inverseViewMatrix * transparencyViewPosition).xyz, 1.0)).xyz;
         keep = length(transparencyPlanetPosition) < waterHeight;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+        WaterInteriorSample transparentWater = wiSample(transparencyPlanetPosition, planetBottomRadius);
+        if((transparentWater.flags & wiVolume) != 0u){
+          keep = (transparentWater.flags & wiSubmerged) != 0u;
+        }
+#endif
       }
       if(keep){
         keptSampleMask |= 1 << sampleIndex;

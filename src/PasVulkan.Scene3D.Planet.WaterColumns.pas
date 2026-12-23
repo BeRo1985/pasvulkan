@@ -59,9 +59,9 @@ unit PasVulkan.Scene3D.Planet.WaterColumns;
  {$endif}
 {$endif}
 
-// The sparse domain of water over a changing volume. This plan uses only
-// the presence of page entries. The device extracts the actual intervals
-// and openings from the field after the strokes of the batch.
+// The sparse domain of water over a changing volume. Page entries bound
+// the extraction. Its counts can then narrow the storage bounds without
+// reading back the intervals or deciding any opening on the CPU.
 interface
 
 uses PasVulkan.Types,
@@ -73,14 +73,21 @@ type TpvScene3DPlanetWaterColumns=class
        type TVolume=TpvScene3DPlanetVolumeData;
             TWords=TpvScene3DPlanetWaterWords;
             TLayers=array[0..3] of TpvUInt64;
+            TColumnCounts=array of TpvUInt16;
             // Each profile of a coarse group samples the same page columns
             // except at the last x, last y, or both. Keep their masks apart.
             TGroup=record
              Key:TpvUInt32;
              Present,Dirty:TpvUInt64;
-             Layers:array[0..3] of TLayers;
+             //Layers:array[0..3] of TLayers;
              Limits:array[0..3] of TpvUInt32;
+             Closed:TpvUInt32;
              Changed:Boolean;
+             // After ListTexels the layer masks are no longer needed.
+             // A volume has at most 256 pages of eight levels per column.
+             case Boolean of
+              false:(Layers:array[0..3] of TLayers);
+              true:(Counts:array[0..63] of TpvUInt16);
             end;
             PGroup=^TGroup;
             TGroups=array of TGroup;
@@ -95,7 +102,10 @@ type TpvScene3DPlanetWaterColumns=class
        fData:TVolume;
        fResolution,fScale,fPitch:TpvInt32;
        fRebuild,fPrepared:Boolean;
+       fReleaseToSurface:Boolean;
+       fRetireSurface:Boolean;
        fPages,fTexels,fNextPages,fNextTexels,fDirty:TWords;
+       fCounts,fNextCounts:TColumnCounts;
        fCountDirty:TpvSizeInt;
        fLimits,fConfirmedLimits:TLimits;
        fDirectory,fOrder:TWords;
@@ -122,11 +132,15 @@ type TpvScene3DPlanetWaterColumns=class
        procedure MarkHeightTile(const aTileIndex:TpvInt32);
        procedure Rebuild;
        function Prepare(out aTexels,aMarks:TpvScene3DPlanetWaterWords;out aTiles,aGroups,aCapacity:TpvUInt32):Boolean;
+       procedure Refine(const aMarks,aCounts:TpvScene3DPlanetWaterWords;out aCapacity:TpvUInt32);
        procedure Confirm;
        procedure Reject;
        function BlockCapacity(const aClass:TpvInt32):TpvUInt32;
        function ChangedBlockCapacity(const aClass:TpvInt32):TpvUInt32;
        property EdgeCapacity:TpvUInt32 read GetEdgeCapacity;
+       property ReleaseToSurface:Boolean read fReleaseToSurface write fReleaseToSurface;
+       property RetireSurface:Boolean read fRetireSurface;
+       property ConfirmedTexels:TpvScene3DPlanetWaterWords read fTexels;
      end;
 
 implementation
@@ -390,7 +404,7 @@ begin
 end;
 
 procedure TpvScene3DPlanetWaterColumns.BuildGroups;
-var Index,Count:TpvSizeInt;
+var Index,Count,Current:TpvSizeInt;
     Axis,Stride,X,Y,Z,Tile,Entry:TpvInt32;
     Table:TVolume.PTileTable;
     Layers:TLayers;
@@ -419,7 +433,26 @@ begin
   end;
  end;
  SetLength(fNextPages,Count);
- if (not fRebuild) and (Count>0) then begin
+ // Previously managed columns need the actual surface bed for their
+ // last transfer. Only real pages enter fNextPages. Drop the extra ring
+ // in the same publication, after returning its amounts to the map.
+ fRetireSurface:=false;
+ if fReleaseToSurface and (length(fPages)>0) then begin
+  FillChar(Layers,SizeOf(Layers),#0);
+  Current:=0;
+  for Index:=0 to length(fPages)-1 do begin
+   while (Current<Count) and (fNextPages[Current]<fPages[Index]) do begin
+    inc(Current);
+   end;
+   if (Current>=Count) or (fNextPages[Current]<>fPages[Index]) then begin
+    Project(fPages[Index],Layers,false);
+    // When the whole domain disappears the final empty transfer owns it.
+    fRetireSurface:=Count>0;
+   end;
+  end;
+ end;
+ //if (not fRebuild) and (Count>0) then begin
+ if (not fRebuild) and (fCountGroups>0) then begin
   FillChar(Layers,SizeOf(Layers),#0);
   for Index:=0 to length(fDirty)-1 do begin
    Project(fDirty[Index],Layers,true);
@@ -517,13 +550,14 @@ end;
 function TpvScene3DPlanetWaterColumns.Merge(out aTexels,aMarks:TWords;out aCapacity:TpvUInt32):Boolean;
 var I,J,Count,Index:TpvSizeInt;
     Key,Flag,Slot:TpvUInt32;
-    X,Y:TpvInt32;
+    X,Y,Local:TpvInt32;
     Capacity:TpvUInt64;
     Group:PGroup;
 begin
  result:=false;
  SetLength(aTexels,length(fTexels)+length(fNextTexels));
  SetLength(aMarks,length(aTexels)*2);
+ SetLength(fNextCounts,length(fNextTexels));
  Count:=0;
  Capacity:=0;
  I:=0;
@@ -533,8 +567,7 @@ begin
    Key:=fTexels[I];
    Flag:=3;
    inc(I);
-   // Extraction still visits the removed texel. With no contributing
-   // volume page left, its bare height profile has one air run.
+   // The conservative union also covers an unmasked extraction.
    inc(Capacity);
   end else begin
    Key:=fNextTexels[J];
@@ -542,9 +575,18 @@ begin
    Y:=Key div TpvUInt32(fResolution);
    Slot:=FindGroup(X,Y);
    Group:=@fGroups[Slot-1];
-   inc(Capacity,Group^.Limits[ColumnKind(X,Y)]);
+   Local:=((Y and 7) shl 3) or (X and 7);
+   Group^.Counts[Local]:=Group^.Limits[ColumnKind(X,Y)];
+   //inc(Capacity,Group^.Limits[ColumnKind(X,Y)]);
+   inc(Capacity,Group^.Counts[Local]);
+   // Zero means that this column has no confirmed extraction count.
+   fNextCounts[J]:=0;
    if (I<length(fTexels)) and (fTexels[I]=Key) then begin
-    Flag:=Ord(fRebuild or ((Group^.Dirty and (TpvUInt64(1) shl (((Y and 7) shl 3) or (X and 7))))<>0));
+    //Flag:=Ord(fRebuild or ((Group^.Dirty and (TpvUInt64(1) shl (((Y and 7) shl 3) or (X and 7))))<>0));
+    Flag:=Ord(fRebuild or ((Group^.Dirty and (TpvUInt64(1) shl Local))<>0));
+    if Flag=0 then begin
+     fNextCounts[J]:=fCounts[I];
+    end;
     inc(I);
    end else begin
     Flag:=1;
@@ -601,7 +643,8 @@ begin
    X:=BaseX+(Local and 7);
    Y:=BaseY+(Local shr 3);
    Key:=(TpvUInt32(Y)*TpvUInt32(fResolution))+TpvUInt32(X);
-   Limit:=Group^.Limits[ColumnKind(X,Y)];
+   //Limit:=Group^.Limits[ColumnKind(X,Y)];
+   Limit:=Group^.Counts[Local];
    inc(Columns);
    inc(Storeys,Limit);
    for Side:=0 to 3 do begin
@@ -630,7 +673,8 @@ begin
      Other:=@fGroups[Slot-1];
      if (Other^.Present and (TpvUInt64(1) shl (((OtherY and 7) shl 3) or (OtherX and 7))))<>0 then begin
       inc(Sides);
-      inc(Edges,(Limit+Other^.Limits[ColumnKind(OtherX,OtherY)])-1);
+      //inc(Edges,(Limit+Other^.Limits[ColumnKind(OtherX,OtherY)])-1);
+      inc(Edges,(Limit+Other^.Counts[((OtherY and 7) shl 3) or (OtherX and 7)])-1);
      end;
     end;
    end;
@@ -638,7 +682,8 @@ begin
   inc(Total,Edges);
   // Four header words and 64 pairs of offsets, two counts per column,
   // two words per storey and five per edge, as in the group allocator.
-  Minimum:=132+(4*Columns)+(5*Sides);
+  //Minimum:=132+(4*Columns)+(5*Sides);
+  Minimum:=132+(4*Columns)+(2*Group^.Closed)+(5*Sides);
   Maximum:=132+(2*Columns)+(2*Storeys)+(5*Edges);
   for SizeClass:=0 to 5 do begin
    if ((SizeClass=0) or (Maximum>(128 shl SizeClass))) and
@@ -680,7 +725,8 @@ begin
  aTiles:=0;
  aGroups:=0;
  aCapacity:=0;
- if fPrepared or ((not fRebuild) and (fCountDirty=0)) then begin
+ //if fPrepared or ((not fRebuild) and (fCountDirty=0)) then begin
+ if fPrepared or ((not fRebuild) and (fCountDirty=0) and not fRetireSurface) then begin
   exit;
  end;
  try
@@ -692,10 +738,12 @@ begin
    Estimate;
    aTiles:=fCountTiles;
    aGroups:=fCountGroups;
+   fOrder:=nil;
    fPrepared:=true;
   end else begin
    fNextPages:=nil;
    fNextTexels:=nil;
+   fNextCounts:=nil;
    aTexels:=nil;
    aMarks:=nil;
    aCapacity:=0;
@@ -704,8 +752,65 @@ begin
   fDirty:=nil;
   fCountDirty:=0;
  finally
-  FreePlan;
+  //FreePlan;
+  if not fPrepared then begin
+   FreePlan;
+  end;
  end;
+end;
+
+// Counts follow the merged key list. A masked device extraction supplies
+// only changed columns. A complete mirror may also supply the unchanged
+// counts. Keep the compact list in confirmed key order in either case.
+procedure TpvScene3DPlanetWaterColumns.Refine(const aMarks,aCounts:TpvScene3DPlanetWaterWords;out aCapacity:TpvUInt32);
+var I,J:TpvSizeInt;
+    Key,Flag,Count:TpvUInt32;
+    X,Y,Local:TpvInt32;
+    Capacity:TpvUInt64;
+    Group:PGroup;
+begin
+ if (not fPrepared) or ((TpvUInt64(length(aCounts))*2)<>TpvUInt64(length(aMarks))) then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('Missing or inconsistent water extraction counts');
+ end;
+ for I:=0 to fCountGroups-1 do begin
+  fGroups[I].Closed:=0;
+ end;
+ Capacity:=0;
+ J:=0;
+ for I:=0 to length(aCounts)-1 do begin
+  Flag:=aMarks[I];
+  if Flag=3 then begin
+   continue;
+  end;
+  if (Flag>1) or (J>=length(fNextTexels)) then begin
+   raise EpvScene3DPlanetWaterStoreys.Create('Invalid water extraction marks');
+  end;
+  Key:=fNextTexels[J];
+  X:=Key mod TpvUInt32(fResolution);
+  Y:=Key div TpvUInt32(fResolution);
+  Local:=((Y and 7) shl 3) or (X and 7);
+  Group:=@fGroups[FindGroup(X,Y)-1];
+  Count:=aCounts[I] and $7fffffff;
+  if (Count>TpvUInt32(fData.CountLevels div 2)) or ((Count=0) and (Flag=1)) then begin
+   raise EpvScene3DPlanetWaterStoreys.Create('Invalid water column storey count');
+  end;
+  if Count=0 then begin
+   Count:=fNextCounts[J];
+  end;
+  if Count>0 then begin
+   fNextCounts[J]:=Count;
+   Group^.Counts[Local]:=Count;
+   inc(Group^.Closed,Count-1);
+  end;
+  // An unchanged column confirmed without Refine retains its page bound.
+  inc(Capacity,Group^.Counts[Local]);
+  inc(J);
+ end;
+ if (J<>length(fNextTexels)) or (Capacity>High(TpvUInt32)) then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('Invalid water extraction size');
+ end;
+ Estimate;
+ aCapacity:=TpvUInt32(Capacity);
 end;
 
 procedure TpvScene3DPlanetWaterColumns.Confirm;
@@ -713,19 +818,25 @@ begin
  if fPrepared then begin
   fPages:=fNextPages;
   fTexels:=fNextTexels;
+  fCounts:=fNextCounts;
   fNextPages:=nil;
   fNextTexels:=nil;
+  fNextCounts:=nil;
   fConfirmedLimits:=fLimits;
   fPrepared:=false;
+  FreePlan;
  end;
 end;
 
 procedure TpvScene3DPlanetWaterColumns.Reject;
 begin
+ fRetireSurface:=false;
  fNextPages:=nil;
  fNextTexels:=nil;
+ fNextCounts:=nil;
  fPrepared:=false;
  fLimits:=fConfirmedLimits;
+ FreePlan;
  Rebuild;
 end;
 

@@ -11,6 +11,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer WSB
   uint w[];
 };
 
+#ifndef WS_EXTERNAL_PUSH
 layout(push_constant) uniform WSPush {
   uvec2 state;
   uvec2 previous;
@@ -29,6 +30,7 @@ layout(push_constant) uniform WSPush {
   uint flags;
   uint reserved;
 } ws;
+#endif
 
 // Header in words (see TpvScene3DPlanetWaterState):
 // 0 fault bits, 1 map width, 2..3 revision, 4..9 counts, 10..15 capacities,

@@ -82,7 +82,9 @@ float planetTopRadius = planetData.bottomRadiusTopRadiusHeightMapScale.y;
 mat4 planetModelMatrix = planetData.modelMatrix;
 mat4 planetInverseModelMatrix = inverse(planetModelMatrix);
 
+#define WATER_GRID_SURFACE
 #include "planet_water.glsl"
+#undef WATER_GRID_SURFACE
 
 // Per water render pass descriptor set
 
@@ -97,7 +99,8 @@ void main(){
 
   vec3 cameraPosition = inverseViewMatrix[3].xyz;
 
-  uint node = waterGridNodes.nodes[gl_InstanceIndex];
+  //uint node = waterGridNodes.nodes[gl_InstanceIndex];
+  uint node = waterGridRead(uint(gl_InstanceIndex));
 
   uint vertexIndex = uint(gl_VertexIndex);
   uvec2 gridPoint = uvec2(vertexIndex % (WATER_GRID_SIZE + 1u), vertexIndex / (WATER_GRID_SIZE + 1u));
@@ -129,6 +132,11 @@ void main(){
   outBlock.runSpeed = drawData.y;
   outBlock.pointNormal = getWaterPointNormal(gridVertex.uv, int(gridVertex.cellStep));
   outBlock.underWater = (waterGridState.underWater != 0u) ? 1.0 : 0.0;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  if(wiHasGeometry()){
+    outBlock.underWater = float((wiCameraFlags(viewIndex) & wiSubmerged) != 0u);
+  }
+#endif
   outBlock.meshletID = ((pushConstants.flags & (1u << 3u)) != 0u) ? ((uint(gl_InstanceIndex) * 2654435761u) | 0x80000000u) : 0u; // Debug colours per node
 
   gl_Position = viewProjectionMatrix * vec4(position, 1.0);

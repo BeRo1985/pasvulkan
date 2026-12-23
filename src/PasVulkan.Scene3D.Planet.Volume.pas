@@ -497,6 +497,7 @@ type // Raised for volume data that cannot be read or does not fit
        function TakeDirtyTiles(out aTiles:TTileIndices):TpvSizeInt;
        procedure AdvanceFrame;
        function HasContent:Boolean;
+       function HasTerrain:Boolean;
        procedure Clear;
        procedure SaveToStream(const aStream:TStream);
        procedure LoadFromStream(const aStream:TStream);
@@ -2052,6 +2053,9 @@ function TpvScene3DPlanetVolumeData.UndoJournal(const aID:TpvUInt64):TpvSizeInt;
 type TChangedKeys=array of TpvUInt32;
 var Journal:PJournal;
     Index,PageX,PageY,PageZ,ColumnX,ColumnY,Level,KeyIndex:TpvInt32;
+    OffsetX,OffsetY,OffsetZ,X,Y,Z:TpvInt32;
+    PageEntry:TpvUInt32;
+    Updated:array of Boolean;
     Entry:PJournalEntry;
     Current,Restored:TSample;
     ChangedKeys:TChangedKeys;
@@ -2105,9 +2109,30 @@ begin
  end;
 
  // The normals of the pages changed, and of their neighbors, whose border values changed with them
+ // All sample writes precede this pass. A page reads only values, so its
+ // first visit already computes the final normals. Deduplicate after
+ // wrapping to retain the first-visit order of the dirty page list.
+ if CountChangedKeys>0 then begin
+  SetLength(Updated,fPagePool.fCountSlots);
+ end;
  for KeyIndex:=0 to CountChangedKeys-1 do begin
   KeyToPage(ChangedKeys[KeyIndex],PageX,PageY,PageZ);
-  UpdatePageNormalsAround(PageX,PageY,PageZ);
+  //UpdatePageNormalsAround(PageX,PageY,PageZ);
+  for OffsetZ:=-1 to 1 do begin
+   Z:=PageZ+OffsetZ;
+   for OffsetY:=-1 to 1 do begin
+    for OffsetX:=-1 to 1 do begin
+     WrapColumn((PageX+OffsetX) shl PageShift,(PageY+OffsetY) shl PageShift,fColumnResolution,ColumnX,ColumnY);
+     X:=ColumnX shr PageShift;
+     Y:=ColumnY shr PageShift;
+     PageEntry:=GetEntry(X,Y,Z) and EntryPageMask;
+     if (PageEntry>=EntryFirstPage) and not Updated[PageEntry-EntryFirstPage] then begin
+      Updated[PageEntry-EntryFirstPage]:=true;
+      UpdatePageNormals(X,Y,Z);
+     end;
+    end;
+   end;
+  end;
  end;
 
  ForgetJournal(aID);
@@ -2263,10 +2288,17 @@ end;
 
 // Whether there is anything at all: a page, a uniform entry or a journal
 function TpvScene3DPlanetVolumeData.HasContent:Boolean;
+begin
+ result:=(fCountJournals>0) or HasTerrain;
+end;
+
+// A journal alone has no columns to extract or mesh.
+function TpvScene3DPlanetVolumeData.HasTerrain:Boolean;
 var TileIndex,EntryIndex:TpvSizeInt;
     Table:PTileTable;
 begin
- result:=(fCountPages>0) or (fCountJournals>0);
+ //result:=(fCountPages>0) or (fCountJournals>0);
+ result:=fCountPages>0;
  if not result then begin
   for TileIndex:=0 to length(fTileTables)-1 do begin
    Table:=fTileTables[TileIndex];

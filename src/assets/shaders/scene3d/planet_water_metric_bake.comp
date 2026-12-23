@@ -31,6 +31,9 @@ layout(local_size_x = WORKGROUP_SIZE, local_size_y = WORKGROUP_SIZE, local_size_
 
 layout(push_constant) uniform PushConstants {
   uint waterHeightMapResolution; // The resolution of the water height map (metric field has the same resolution and addressing)
+#ifdef WATER_AREA_ONLY
+  uint firstRow;
+#endif
 } pushConstants;
 
 // The metric field is a flat float array with a stride of five values per texel, addressed exactly like the
@@ -58,7 +61,12 @@ vec3 cellDirection(ivec2 position){
 
 void main(){
 
+#ifdef WATER_AREA_ONLY
+  // Only the output buffer is tiled. The metric uses the complete map.
+  const ivec2 position = ivec2(gl_GlobalInvocationID.xy + uvec2(0u, pushConstants.firstRow));
+#else
   const ivec2 position = ivec2(gl_GlobalInvocationID.xy);
+#endif
 
   if(any(greaterThanEqual(position, ivec2(int(pushConstants.waterHeightMapResolution))))){
     return;
@@ -121,11 +129,15 @@ void main(){
   const float nominalCellArea = (4.0 * PI) / float(resolution * resolution);
   const float areaScale = max(epsilon, cellArea / max(epsilon, nominalCellArea));
 
+#ifdef WATER_AREA_ONLY
+  outWaterMetricMap.values[gl_GlobalInvocationID.y * pushConstants.waterHeightMapResolution + gl_GlobalInvocationID.x] = areaScale;
+#else
   const uint base = getIndex(position) * 5u;
   outWaterMetricMap.values[base + 0u] = areaScale;
   outWaterMetricMap.values[base + 1u] = conductance.x;
   outWaterMetricMap.values[base + 2u] = conductance.y;
   outWaterMetricMap.values[base + 3u] = conductance.z;
   outWaterMetricMap.values[base + 4u] = conductance.w;
+#endif
 
 }

@@ -70,7 +70,8 @@ uses PasVulkan.Types,
 // The caller keeps both stable until the extraction has finished.
 function BuildWaterMirror(const aData:TpvScene3DPlanetVolumeData;const aResolution:TpvInt32;
                           const aTexels,aMarks:TpvScene3DPlanetWaterWords;
-                          const aGround:TpvScene3DPlanetWaterStoreysExtraction.TGroundHeightEvent):TpvScene3DPlanetWaterWords;
+                          const aGround:TpvScene3DPlanetWaterStoreysExtraction.TGroundHeightEvent;
+                          const aParameters:TpvScene3DPlanetWaterStoreys.PParameters=nil):TpvScene3DPlanetWaterWords;
 
 implementation
 
@@ -78,7 +79,8 @@ uses SysUtils;
 
 function BuildWaterMirror(const aData:TpvScene3DPlanetVolumeData;const aResolution:TpvInt32;
                           const aTexels,aMarks:TpvScene3DPlanetWaterWords;
-                          const aGround:TpvScene3DPlanetWaterStoreysExtraction.TGroundHeightEvent):TpvScene3DPlanetWaterWords;
+                          const aGround:TpvScene3DPlanetWaterStoreysExtraction.TGroundHeightEvent;
+                          const aParameters:TpvScene3DPlanetWaterStoreys.PParameters):TpvScene3DPlanetWaterWords;
 type TWater=TpvScene3DPlanetWaterStoreys;
      TState=TpvScene3DPlanetWaterState;
 var Water:TWater;
@@ -98,6 +100,9 @@ begin
  end;
  Water:=TWater.Create(aResolution);
  try
+  if assigned(aParameters) then begin
+   Water.Parameters:=aParameters^;
+  end;
   Extraction:=TpvScene3DPlanetWaterStoreysExtraction.Create(aData,aResolution);
   try
    Extraction.OnGroundHeight:=aGround;

@@ -1,0 +1,10 @@
+       fWaterSyncRequest,fWaterSyncReady:Boolean;
+       fWaterSyncGeneration,fWaterSyncPendingGeneration,fWaterSyncTick:TpvUInt64;
+       fWaterSyncAccepted,fWaterSyncSerial:TpvUInt64;
+       fWaterSyncRecords,fWaterSyncPending:TpvScene3DPlanetWaterWords;
+       fWaterSyncAddress:TVkDeviceAddress;
+       fWaterSyncBound,fWaterSyncPumps,fWaterSyncPendingBound,fWaterSyncPendingPumps:TpvScene3DPlanetWaterWords;
+       fWaterSyncReplace:Boolean;
+       fWaterSyncPendingReceipt,fWaterSyncSubmittedReceipt,fWaterSyncReceipt,fWaterSyncReceiptGeneration:TpvUInt64;
+       //function QueueWaterSyncData(const aTopology:TpvUInt64;const aRecords,aBound,aPumps:TpvScene3DPlanetWaterWords;const aReplace:Boolean):Boolean;
+       function QueueWaterSyncData(const aTopology:TpvUInt64;const aRecords,aBound,aPumps:TpvScene3DPlanetWaterWords;const aReplace:Boolean;const aReceipt:TpvUInt64):Boolean;

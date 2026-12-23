@@ -41,6 +41,31 @@ uint wsBegin(uint n, uint lane){
   return (n >> 6u) * lane + min(n & 63u, lane);
 }
 
+#ifdef WS_WIDE
+// Separate dispatches own the room and edge sweeps. Pressure rows and
+// falls use contiguous ranges so the scan keeps the global input order.
+uint wsWideIndex(){
+  return gl_GlobalInvocationID.x;
+}
+
+uint wsWideStride(){
+  return gl_NumWorkGroups.x * WS_WIDTH;
+}
+
+uint wsWideBegin(uint n, uint lane){
+  uint width = n / gl_NumWorkGroups.x;
+  uint extra = n % gl_NumWorkGroups.x;
+  return gl_WorkGroupID.x * width + min(gl_WorkGroupID.x, extra) +
+         wsBegin(width + uint(gl_WorkGroupID.x < extra), lane);
+}
+
+// Partial sums and maxima reuse the pressure workspace only between
+// solves. No pressure level is live when those sweeps are selected.
+uint wsWidePartial(){
+  return wsPressureOffset() + 2u * gl_WorkGroupID.x;
+}
+#endif
+
 uint wsOffsets(uint count, out uint total){
   uint lane = gl_LocalInvocationIndex;
   wsPrefix[lane + 1u] = count;

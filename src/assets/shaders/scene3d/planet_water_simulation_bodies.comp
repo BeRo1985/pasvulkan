@@ -28,15 +28,35 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in; // WATER_BODIE
 /* clang-format on */
 
 // Water level at a unit direction as a radius in metres, or 0 where there are less than 5 mm of water
-float getWaterLevelAt(const in vec3 direction){
+//float getWaterLevelAt(const in vec3 direction){
+float getWaterLevelAt(const in vec3 direction, const in float radius){
   const int resolution = int(pushConstants.waterHeightMapResolution);
   const ivec2 texel = clamp(ivec2(octPlanetUnsignedEncode(direction) * float(resolution)), ivec2(0), ivec2(resolution - 1));
   const uint index = (uint(texel.y) * uint(resolution)) + uint(texel.x);
+  uint slot = waterStoreysTexel(uvec2(texel));
+  //if(waterStoreysVolume(waterStoreysFlags(waterStoreysTexel(uvec2(texel))))){
+  if(waterStoreysVolume(waterStoreysFlags(slot))){
+    //return 0.0;
+    uint room = waterStoreysRoom(slot, radius);
+    if(room == 0u){
+      return 0.0;
+    }
+    float depth = waterStoreysColumn(slot, room);
+    return (depth > 0.005) ? (waterStoreysBottom(room) + depth) : 0.0;
+  }
   const float column = inWaterHeightMap.values[index];
+  if(((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u) &&
+     (radius < readWaterSimulationTerrainRadius(texel, index))){
+    return 0.0;
+  }
   return (column > 0.005) ? (readWaterSimulationTerrainRadius(texel, index) + column) : 0.0;
 }
 
 void main(){
+
+  if(waterStoreysPaused(false)){
+    return;
+  }
 
   const uint bodyIndex = gl_LocalInvocationIndex;
   if(bodyIndex >= min(pushConstants.countBodies, uint(WATER_BODIES_MAX))){
@@ -59,9 +79,11 @@ void main(){
   vec3 tangent = cross(normal, vec3(0.31, 0.83, 0.46));
   tangent = (dot(tangent, tangent) > 1e-8) ? normalize(tangent) : normalize(cross(normal, vec3(0.0, 0.0, 1.0)));
   const vec3 side = normalize(normal + (tangent * ((positionRadius.w * waterBodies.header.w) / bodyDistance)));
-  float level = getWaterLevelAt(side);
+  //float level = getWaterLevelAt(side);
+  float level = getWaterLevelAt(side, bodyDistance);
   if(level <= 0.0){
-    level = getWaterLevelAt(normal);
+    //level = getWaterLevelAt(normal);
+    level = getWaterLevelAt(normal, bodyDistance);
   }
 
   // In the water means: its lowest point lies below the level. A body that fades out counts as gone already.

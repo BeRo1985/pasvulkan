@@ -318,7 +318,10 @@ void main(){
 
   // Too many computed tiles for the cell arrays: no levelling in this frame. The APPLY stage still copies the cells
   // of all computed tiles into the other buffer, which becomes the current one in any case.
-  const bool levelling = waterTileLists.values[WATER_TILE_LIST_COMPUTE] <= maxLevelTiles();
+  // An unfinished solve already holds the available balance of its smooth
+  // neighbours. Keep that input fixed, including across a surface map swap.
+  //const bool levelling = waterTileLists.values[WATER_TILE_LIST_COMPUTE] <= maxLevelTiles();
+  const bool levelling = !waterStoreysPaused(true) && (waterTileLists.values[WATER_TILE_LIST_COMPUTE] <= maxLevelTiles());
   if((!levelling) && (stage != WATER_LEVEL_STAGE_APPLY)){
     return;
   }
@@ -382,12 +385,17 @@ void main(){
         waterLevelling.values[tilePositionOffset() + tileIndex] = listPosition;
       }
       bool member = false;
+      uint sides = 0u;
       float level = 0.0;
       if(inBounds){
         const float column = inWaterHeightMap.values[index];
         if(column > levelHeaderFloat(WATER_LEVEL_HEADER_FILM)){
           const float passedOn = (dot(levelOutFlow(position), vec4(1.0)) * pushConstants.deltaTime) / pushConstants.pipeLengthSquared;
-          member = (passedOn <= (levelHeaderFloat(WATER_LEVEL_HEADER_RUNNING) * column)) && !levelNearWaterBody(position);
+          // A volume keeps its own level. With no label the apply stage copies the derived column unchanged.
+          const uint flags = waterStoreysFlags(waterStoreysTexel(uvec2(position)));
+          sides = waterStoreysSides(flags);
+          //member = (passedOn <= (levelHeaderFloat(WATER_LEVEL_HEADER_RUNNING) * column)) && !levelNearWaterBody(position);
+          member = !waterStoreysVolume(flags) && (passedOn <= (levelHeaderFloat(WATER_LEVEL_HEADER_RUNNING) * column)) && !levelNearWaterBody(position);
           level = levelGround(position, index) + column;
         }
       }
@@ -398,10 +406,12 @@ void main(){
       // The pieces within the block, from the neighbours to the right and below
       if(member){
         const float steep = levelHeaderFloat(WATER_LEVEL_HEADER_STEEP);
-        if((gl_LocalInvocationID.x < 15u) && (sharedParents[localIndex + 1u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 1u]) < steep)){
+        //if((gl_LocalInvocationID.x < 15u) && (sharedParents[localIndex + 1u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 1u]) < steep)){
+        if(((sides & 1u) == 0u) && (gl_LocalInvocationID.x < 15u) && (sharedParents[localIndex + 1u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 1u]) < steep)){
           sharedUnite(localIndex, localIndex + 1u);
         }
-        if((gl_LocalInvocationID.y < 15u) && (sharedParents[localIndex + 16u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 16u]) < steep)){
+        //if((gl_LocalInvocationID.y < 15u) && (sharedParents[localIndex + 16u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 16u]) < steep)){
+        if(((sides & 2u) == 0u) && (gl_LocalInvocationID.y < 15u) && (sharedParents[localIndex + 16u] != WATER_LEVEL_INVALID) && (abs(level - sharedLevels[localIndex + 16u]) < steep)){
           sharedUnite(localIndex, localIndex + 16u);
         }
       }
@@ -430,9 +440,11 @@ void main(){
       if(inBounds && (rightEdge || lowerEdge || mapEdge) && (waterLevelling.values[parentsOffset() + label] != WATER_LEVEL_INVALID)){
         const float level = levelGround(position, index) + inWaterHeightMap.values[index];
         const float steep = levelHeaderFloat(WATER_LEVEL_HEADER_STEEP);
+        const uint sides = waterStoreysSides(waterStoreysFlags(waterStoreysTexel(uvec2(position))));
         const ivec2 offsets[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(-1, 0), ivec2(0, -1));
         [[unroll]] for(int direction = 0; direction < 4; direction++){
-          if(mapEdge || ((direction == 0) && rightEdge) || ((direction == 1) && lowerEdge)){
+          //if(mapEdge || ((direction == 0) && rightEdge) || ((direction == 1) && lowerEdge)){
+          if(((sides & (1u << direction)) == 0u) && (mapEdge || ((direction == 0) && rightEdge) || ((direction == 1) && lowerEdge))){
             const ivec2 neighbour = wrapOctahedralTexelCoordinates(position + offsets[direction], ivec2(resolution));
             const uint neighbourListPosition = levelTileListPosition((uint(neighbour.y >> WATER_TILE_SHIFT) * pushConstants.tileResolution) + uint(neighbour.x >> WATER_TILE_SHIFT));
             if(neighbourListPosition != WATER_LEVEL_INVALID){

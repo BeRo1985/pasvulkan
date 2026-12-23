@@ -29,16 +29,61 @@ void main(){
   WSBuffer t = WSBuffer(ws.scratch);
   uint lane = gl_LocalInvocationIndex;
   uint stage;
+  if(ws.phase == 2u){
+    uint edge = ((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * WS_WIDTH) + lane;
+    if(edge < s.w[6]){
+      wsIdleEdge(s, wsEdge(s, edge), t.w[20] != 0u);
+    }
+    return;
+  }
+  if(ws.phase == 3u){
+    if((s.w[48] == 0u) && (s.w[0] == 0u)){
+      // Vote on both conditions independently. A group with a dry managed
+      // room and another with a wet surface loan still need a full solve.
+      uint first = ((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * WS_WIDTH) + lane;
+      uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y * WS_WIDTH;
+      bool dry = wsDry(s, first, stride);
+      bool smoothOnly = wsSurfaceOnly(s, first, stride);
+      if((lane == 0u) && !(dry && smoothOnly)){
+        atomicOr(t.w[21], (dry ? 0u : 1u) | (smoothOnly ? 0u : 2u));
+      }
+    }
+    return;
+  }
   if(ws.phase == 0u){
+    if(wsStepCoupled()){
+      // Only the idle dispatch lives in words 17..20. Cancel any previous
+      // dispatch even on a continuation, leaving the pressure commands intact.
+      if((lane == 0u) && (ws.scratchWords >= 21u)){
+        t.w[17] = 0u;
+        t.w[18] = 0u;
+        t.w[19] = 0u;
+      }
+      // Keep the command and its private scratch intact until the last dispatch of this tick.
+      // All lanes must read the old stage before lane zero may reset the header.
+      uint previous = s.w[48];
+      wsSync();
+      if((previous != 0u) && (previous != WS_DONE)){
+        return;
+      }
+    }
     if(lane < 16u){
       s.w[48u + lane] = 0u;
     }
     if(lane < min(ws.scratchWords, 15u)){
       t.w[lane] = 0u;
     }
+    if((lane < 2u) && (ws.scratchWords > (WS_PRESSURE_REPORT + 1u))){
+      t.w[WS_PRESSURE_REPORT + lane] = 0u;
+    }
     if(lane == 0u){
-      if((ws.scratchWords < 64u) || (s.w[5] > (ws.scratchWords - 64u) / 280u) ||
-         (s.w[6] > (ws.scratchWords - 64u - 280u * s.w[5]) / 114u)){
+      //if((ws.scratchWords < 64u) || (s.w[5] > (ws.scratchWords - 64u) / 280u) ||
+      //   (s.w[6] > (ws.scratchWords - 64u - 280u * s.w[5]) / 114u)){
+      // The step workspace is always complete. The pressure rows grow on demand,
+      // and the partial results of the wide sweeps always have their room.
+      if((ws.scratchWords < 64u) || (s.w[5] > ((ws.scratchWords - 64u) / 16u)) ||
+         (s.w[6] > (((ws.scratchWords - 64u) / 16u) - s.w[5])) ||
+         ((ws.scratchWords - wsPressureOffset()) < WS_PRESSURE_MINIMUM_WORDS)){
         atomicOr(s.w[0], 1u << 16u);
       }
     }
@@ -48,6 +93,78 @@ void main(){
     if(initialFaults != 0u){
       if(lane == 0u){
         s.w[48] = WS_ERROR;
+      }
+      return;
+    }
+    bool sleeping = false;
+    //if(wsStepCoupled()){
+    bool hasSources = (s.w[7] | s.w[8]) != 0u;
+    barrier();
+    if(wsStepCoupled() && hasSources){
+      sleeping = wsSleeping(s);
+    }
+    if((lane == 0u) && hasSources){
+      wsSources(s, sleeping);
+    }
+    if(wsStepCoupled()){
+      if(lane == 0u){
+        t.w[21] = 0u;
+      }
+      return;
+    }
+  }
+  if((ws.phase == 0u) || (ws.phase == 4u)){
+    bool idle = false;
+    bool wallsOnly = false;
+    if(ws.phase == 4u){
+      uint previous = s.w[48];
+      wsSync();
+      if(previous != 0u){
+        return;
+      }
+      uint votes = t.w[21];
+      idle = votes != 3u;
+      wallsOnly = (votes & 2u) == 0u;
+    }
+    //bool idle = sleeping;
+    //bool wallsOnly = sleeping;
+    //if(wsStepCoupled() && !sleeping){
+    //  wsSync();
+    //  idle = wsDry(s);
+    //  if(!idle){
+    //    wallsOnly = wsSurfaceOnly(s);
+    //    idle = wallsOnly;
+    //  }
+    //}
+    if(idle){
+      // Rooms keep every bit, but edges must forget old impulses before
+      // export or a later wake. No pressure dispatch is needed.
+      //for(uint i = lane; i < s.w[6]; i += WS_WIDTH){
+      //  wsIdleEdge(s, wsEdge(s, i), wallsOnly);
+      //}
+      //wsSync();
+      if(lane == 0u){
+        // The export reads the updated edges after a separate dispatch.
+        // Its size comes from the actual edge count, including zero.
+        uint groups = (s.w[6] + (WS_WIDTH - 1u)) / WS_WIDTH;
+        uint rows = max(1u, (groups + 65534u) / 65535u);
+        t.w[17] = (groups + rows - 1u) / rows;
+        t.w[18] = rows;
+        t.w[19] = 1u;
+        t.w[20] = wallsOnly ? 1u : 0u;
+        s.w[9] = 0u;
+        s.w[49] = 1u;
+        s.w[50] = 1u;
+        s.w[51] = 1u;
+        s.w[48] = WS_DONE;
+      }
+      return;
+    }
+    // Large graphs continue with separate dispatches for each global
+    // barrier. The small and uncoupled cases use the local barriers.
+    if((ws.flags & 0x40000000u) != 0u){
+      if(lane == 0u){
+        s.w[48] = 10u;
       }
       return;
     }

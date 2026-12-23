@@ -42,6 +42,9 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_GOOGLE_include_directive : enable
 
+#define USE_BUFFER_REFERENCE
+#include "bufferreference_definitions.glsl"
+
 #ifdef USE_FP16
 // 16-bit floats, matching the storage type the simulation writes the flow buffer with on devices with 16-bit storage support
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
@@ -76,7 +79,14 @@ layout(push_constant) uniform PushConstants {
   uint flowLiveMode; // Where the flows of the flow buffer are current: 0 = nowhere (the simulation sleeps), 1 = everywhere, 2 = in the computed tiles
   float flowStepTime; // Simulation step over the squared pipe length: outflow times this is the column a cell gives away per step
   float flowSpeedScale; // Cell edge length over the squared pipe length: a net flow times this over the column is the speed of the water
+  uint frameIndex; // Reserved for the shared simulation helpers, zero in this pass
+  uvec2 storeysInfo; // Published water geometry and transfers, or zero for surface water alone
+  uvec2 heightSource; // The simulation's height buffer on a separate compute queue
 } pushConstants;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WaterBakeGround {
+  float heights[];
+};
 
 layout(set = 0, binding = 0) uniform sampler2D uTextureHeightMap;
 layout(set = 0, binding = 1) uniform sampler2D uTextureWaterMap;
@@ -129,6 +139,10 @@ float getColumnAt(ivec2 texel){
 }
 
 float getTerrainRadiusAt(ivec2 texel){
+  if((pushConstants.heightSource.x | pushConstants.heightSource.y) != 0u){
+    uint index = uint(texel.y) * pushConstants.resolution + uint(texel.x);
+    return mix(pushConstants.bottomRadius, pushConstants.topRadius, WaterBakeGround(pushConstants.heightSource).heights[index]);
+  }
   return mix(pushConstants.bottomRadius, pushConstants.topRadius, texelFetch(uTextureHeightMap, texel, 0).x);
 }
 
@@ -139,6 +153,8 @@ uint getFlowMapIndex(ivec2 position){
   position = (((position + ivec2(int(pushConstants.waterHeightMapBorder))) % ivec2(resolutionWithBorder)) + ivec2(resolutionWithBorder)) % ivec2(resolutionWithBorder);
   return uint((position.y * resolutionWithBorder) + position.x);
 }
+
+#include "planet_water_level_storeys.glsl"
 
 // Whether a thin film runs, as water coming down a slope or the top of a fall does: it gives away more than a fifth
 // of its water per simulation step. Only where the water is being computed, since frozen water keeps its last flows,
@@ -156,21 +172,25 @@ bool areFlowsCurrent(const in ivec2 texel){
   return true;
 }
 
-bool isFilmRunning(const in ivec2 texel, const in float column){
+//bool isFilmRunning(const in ivec2 texel, const in float column){
+bool isFilmRunning(const in ivec2 texel, const in float column, const in uint slot){
   if(!areFlowsCurrent(texel)){
     return false;
   }
-  const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
+  //const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
+  const vec4 outFlow = (slot == 0u) ? vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]) : waterLevelOutflow(texel, slot);
   return (dot(outFlow, vec4(1.0)) * pushConstants.flowStepTime) > (0.2 * column);
 }
 
 // The speed of the water of a texel in metres per second, from its net flow, over a column of at least 4 mm so that a
 // thin film does not get an absurd speed. Zero where the flows are not current, for the same reason as above.
-float getRunSpeed(const in ivec2 texel, const in float column){
+//float getRunSpeed(const in ivec2 texel, const in float column){
+float getRunSpeed(const in ivec2 texel, const in float column, const in uint slot){
   if(!areFlowsCurrent(texel)){
     return 0.0;
   }
-  const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
+  //const vec4 outFlow = vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]);
+  const vec4 outFlow = (slot == 0u) ? vec4(inWaterFlowMap.values[getFlowMapIndex(texel)]) : waterLevelOutflow(texel, slot);
   return (length(vec2(outFlow.x - outFlow.z, outFlow.y - outFlow.w)) * pushConstants.flowSpeedScale) / max(column, 0.004);
 }
 
@@ -185,6 +205,7 @@ float getRunSpeed(const in ivec2 texel, const in float column){
 // per invocation, or serially by one invocation, the check costs about as much as the bake it is meant to save.
 
 shared bool sharedWorkGroupNeedsBake;
+shared bool sharedWaterLevelNearStoreys;
 
 bool workGroupNeedsBake(const in ivec2 workGroup){
   const uint localIndex = gl_LocalInvocationIndex;
@@ -236,6 +257,16 @@ void main(){
     return;
   }
 
+  bool nearStoreys = (pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u;
+  if(nearStoreys){
+    if(gl_LocalInvocationIndex == 0u){
+      sharedWaterLevelNearStoreys = waterLevelNearStoreys(workGroup * WORKGROUP_SIZE, max(1, pushConstants.levelStep));
+    }
+    memoryBarrierShared();
+    barrier();
+    nearStoreys = sharedWaterLevelNearStoreys;
+  }
+
   const ivec2 texel = (workGroup * WORKGROUP_SIZE) + ivec2(gl_LocalInvocationID.xy);
 
   const ivec2 texSize = ivec2(int(pushConstants.resolution));
@@ -243,6 +274,8 @@ void main(){
   if(any(greaterThanEqual(texel, texSize))){
     return;
   }
+
+  const uint center = nearStoreys ? waterStoreysTexel(uvec2(texel)) : 0u;
 
   // The surface from the level of the wet neighbours, as getWaterTexelSurfaceRadius in planet_water.glsl computes it
   // inline: a wet texel shows its own level, a dry texel beside water the mean level of its wet neighbours but never
@@ -260,13 +293,15 @@ void main(){
   // stored here. The second value is the speed of the running water of the texel, for the same decision.
   if(pushConstants.neighbourLevel != 0u){
     const float centerColumn = texelFetch(uTextureWaterMap, texel, 0).x;
-    const float ground = getTerrainRadiusAt(texel);
+    //const float ground = getTerrainRadiusAt(texel);
+    const float ground = getTerrainRadiusAt(texel, center);
     float surface;
     float drawnColumn;
     if(centerColumn > 0.005){
       surface = ground + centerColumn;
       drawnColumn = centerColumn;
-    }else if((centerColumn > 1e-7) && isFilmRunning(texel, centerColumn)){
+    //}else if((centerColumn > 1e-7) && isFilmRunning(texel, centerColumn)){
+    }else if((centerColumn > 1e-7) && isFilmRunning(texel, centerColumn, center)){
       // A running film where it is. Whether it is drawn at all the fragment shader decides, so that its point never
       // jumps between the film and the level beside it.
       surface = ground + centerColumn;
@@ -278,7 +313,12 @@ void main(){
         const ivec2 neighbourTexel = wrapOctahedralTexelCoordinates(texel + waterLevelStencilOffsets[index], texSize);
         const float neighbourColumn = texelFetch(uTextureWaterMap, neighbourTexel, 0).x;
         if(neighbourColumn > 0.005){
-          levelSum += getTerrainRadiusAt(neighbourTexel) + neighbourColumn;
+          uint neighbor = 0u;
+          if(nearStoreys && !waterLevelConnected(texel, center, waterLevelStencilOffsets[index], 1, neighbor)){
+            continue;
+          }
+          //levelSum += getTerrainRadiusAt(neighbourTexel) + neighbourColumn;
+          levelSum += getTerrainRadiusAt(neighbourTexel, neighbor) + neighbourColumn;
           levelCount += 1.0;
         }
       }
@@ -295,7 +335,8 @@ void main(){
       }
     }
     imageStore(uImageWaterLevelMap, texel, vec4(surface, 0.0, 0.0, 0.0));
-    imageStore(uImageWaterDrawMap, texel, vec4(drawnColumn, getRunSpeed(texel, centerColumn), 0.0, 0.0));
+    //imageStore(uImageWaterDrawMap, texel, vec4(drawnColumn, getRunSpeed(texel, centerColumn), 0.0, 0.0));
+    imageStore(uImageWaterDrawMap, texel, vec4(drawnColumn, getRunSpeed(texel, centerColumn, center), 0.0, 0.0));
     return;
   }
 
@@ -309,7 +350,8 @@ void main(){
 
   // The centre only contributes while it is wet, which is what the inline path does too.
   if(centerColumn > 1e-7){
-    surfaceSum += getTerrainRadiusAt(texel) + centerColumn;
+    //surfaceSum += getTerrainRadiusAt(texel) + centerColumn;
+    surfaceSum += getTerrainRadiusAt(texel, center) + centerColumn;
     surfaceCount += 1.0;
   }
 
@@ -317,7 +359,12 @@ void main(){
     const ivec2 neighbourTexel = wrapOctahedralTexelCoordinates(texel + (waterLevelStencilOffsets[index] * pushConstants.levelStep), texSize);
     const float neighbourColumn = getColumnAt(neighbourTexel);
     if(neighbourColumn > 1e-7){
-      surfaceSum += getTerrainRadiusAt(neighbourTexel) + neighbourColumn;
+      uint neighbor = 0u;
+      if(nearStoreys && !waterLevelConnected(texel, center, waterLevelStencilOffsets[index], pushConstants.levelStep, neighbor)){
+        continue;
+      }
+      //surfaceSum += getTerrainRadiusAt(neighbourTexel) + neighbourColumn;
+      surfaceSum += getTerrainRadiusAt(neighbourTexel, neighbor) + neighbourColumn;
       surfaceCount += 1.0;
     }
   }
@@ -329,6 +376,13 @@ void main(){
   // The stencil spacing makes that halo several texels wide, comfortably more than the footprint needs.
   // Only where nothing within the whole stencil is wet does a zero go in, and no bicubic footprint that is
   // anywhere near water can reach those.
-  imageStore(uImageWaterLevelMap, texel, vec4((surfaceCount > 0.0) ? (surfaceSum / surfaceCount) : 0.0, 0.0, 0.0, 0.0));
+  // An isolated dry point over a volume has no connected halo to borrow.
+  // Keep the open floor as a finite support value. The drawing mask stays dry.
+  //imageStore(uImageWaterLevelMap, texel, vec4((surfaceCount > 0.0) ? (surfaceSum / surfaceCount) : 0.0, 0.0, 0.0, 0.0));
+  float surface = (surfaceCount > 0.0) ? (surfaceSum / surfaceCount) : 0.0;
+  if((surfaceCount == 0.0) && (center != 0u) && waterStoreysVolume(waterStoreysFlags(center))){
+    surface = getTerrainRadiusAt(texel, center);
+  }
+  imageStore(uImageWaterLevelMap, texel, vec4(surface, 0.0, 0.0, 0.0));
 
 }

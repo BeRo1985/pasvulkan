@@ -1,0 +1,393 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#define READONLY_WATERFLOW
+#define WATER_STOREYS_COUPLE
+#define WS_EXTERNAL_PUSH
+#include "planet_water_simulation.glsl"
+#include "planet_water_storeys.glsl"
+
+const float wcUnits = 1048576.0;
+const float wcOne = 65536.0;
+const uint wcPressureOrFall = 64u;
+// Before the first mask pass this bit means that the previous column belonged to the surface.
+const uint wcAwake = 128u;
+
+VC1U64 wcDivide(VC1U64 value, uint divisor){
+  if(vc1Hi(value) == 0u){
+    return vc1FromUint(vc1Lo(value) / divisor);
+  }
+  VC1U64 quotient, remainder;
+  vc1DivMod(value, vc1FromUint(divisor), quotient, remainder);
+  return quotient;
+}
+
+// Multiply the two significands exactly. In particular, rounding a float product up
+// across an integer boundary must not let an outlet spend an extra unit of water.
+VC1U64 wcAmount(float depth, float area, bool nearest){
+  if((depth <= 0.0) || (area <= 0.0)){
+    return vc1Zero();
+  }
+  uint d = floatBitsToUint(depth);
+  uint a = floatBitsToUint(area);
+  int shift = 280 - int(d >> 23u) - int(a >> 23u); // 2 * (127 + 23) - 20
+  VC1U64 product = vc1MulU32((d & 0x7fffffu) | 0x800000u, (a & 0x7fffffu) | 0x800000u);
+  if(shift <= 0){
+    return vc1ShiftLeft(product, -shift);
+  }
+  if(nearest && (shift < 64)){
+    product = vc1Add(product, vc1ShiftLeft(vc1FromUint(1u), shift - 1));
+  }
+  return vc1ShiftRight(product, shift);
+}
+
+float wcDepth(VC1U64 amount, float area){
+  VC1U64 magnitude = vc1Magnitude(amount);
+  float units = float(vc1Hi(magnitude)) * 4294967296.0 + float(vc1Lo(magnitude));
+  return (vc1IsNegative(amount) ? -units : units) / (wcUnits * area);
+}
+
+float wcMapArea(uint key){
+  return (pushConstants.metricCompensationEnabled != 0u) ? waterMetricMap.values[key * 5u] : 1.0;
+}
+
+#include "planet_water_storeys_drivers.glsl"
+
+// The graph uses fixed point areas and conductances. A metric change affects
+// the height of a fixed amount, never the number of units already in a room.
+void wcMetric(WSBuffer s, uint t, ivec2 p, bool initialize){
+  uint area = 65536u;
+  uvec4 factors = uvec4(65536u);
+  if(pushConstants.metricCompensationEnabled != 0u){
+    WaterMetric metric = getWaterMetric(p);
+    area = uint(max(1.0, roundEven(metric.areaScale * wcOne)));
+    factors = uvec4(max(vec4(1.0), roundEven(metric.conductance * wcOne)));
+  }
+  bool changed = initialize || (area != s.w[t + 3u]);
+  s.w[t + 3u] = area;
+  for(uint side = 0u; side < 4u; side++){
+    changed = changed || (factors[side] != s.w[t + 4u + side]);
+    s.w[t + 4u + side] = factors[side];
+  }
+  if(changed){
+    uint first = s.w[t + 9u];
+    uint end = first + s.w[t + 10u];
+    for(uint i = first; i < end; i++){
+      uint edge = wsEdge(s, i);
+      uint opening = s.w[edge + 4u] - s.w[edge + 3u];
+      uint base = s.w[25];
+      if(opening < s.w[30]){
+        base = vc1Lo(wcDivide(vc1MulU32(base, opening), s.w[30]));
+      }
+      s.w[edge + 5u] = vc1Lo(vc1ShiftRight(vc1MulU32(base, factors[s.w[edge + 2u]]), 16));
+    }
+  }
+}
+
+// Read the neighbors themselves, including across a fold. A wall with no
+// opening also belongs to the graph, so the edge list alone is insufficient.
+void wcMask(WSBuffer s, uint t, ivec2 p){
+  const ivec2 offsets[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(-1, 0), ivec2(0, -1));
+  uint flags = atomicOr(s.w[t + 8u], 0u) & 3u;
+  uint sides = 15u;
+  if(!waterStoreysVolume(flags)){
+    sides = 0u;
+    for(uint side = 0u; side < 4u; side++){
+      ivec2 q = wrapOctahedralTexelCoordinates(p + offsets[side], ivec2(pushConstants.waterHeightMapResolution));
+      uint other = waterStoreysTexel(uvec2(q));
+      if((other != 0u) && waterStoreysVolume(atomicOr(s.w[other + 8u], 0u))){
+        sides |= 1u << side;
+      }
+    }
+  }
+  bool awake = (pushConstants.tileMode == 0u) || waterTileComputedAt(p);
+  atomicExchange(s.w[t + 8u], flags | (sides << 2u) | (awake ? wcAwake : 0u));
+  wcMetric(s, t, p, false);
+}
+
+float wcRain(uvec2 p){
+  uint offset = ((p.y >> pushConstants.precipitationAtmosphereMapShift) * pushConstants.precipitationAtmosphereMapResolution) +
+                (p.x >> pushConstants.precipitationAtmosphereMapShift);
+  float rain = clamp(precipitationAtmosphereMap.values[offset], 0.0, 1.0) * pushConstants.rainIntensity * pushConstants.deltaTime;
+  if(rain > 0.0){
+    vec3 direction = octPlanetUnsignedDecode((vec2(p) + vec2(0.5)) / vec2(pushConstants.waterHeightMapResolution));
+    rain *= clamp(pcgNoise(vec4(direction * pushConstants.scale, float(pushConstants.frameIndex) * pushConstants.timeScale)), 0.0, 1.0);
+  }
+  return rain;
+}
+
+// A smooth endpoint lends the solver only the unspent part of its column.
+// Inflows of the current surface pass are not available for a second transfer.
+void wcBeforeStep(WSBuffer s, uint t, uint top, uint key, ivec2 p){
+  uint flags = s.w[t + 8u];
+  if(((flags & wcAwake) == 0u) || (pushConstants.frameIndex == 0u)){
+    return;
+  }
+  float depth = inWaterHeightMap.values[key];
+  if(!waterStoreysVolume(flags)){
+    vec4 flow = vec4(waterFlowMap.values[getFlowMapIndex(p)]);
+    float area = wcMapArea(key);
+    precise float spent = (dot(flow, vec4(1.0)) * pushConstants.deltaTime) / (pushConstants.pipeLengthSquared * area);
+    precise float left = max(0.0, depth - spent);
+    // The open surface has no pressure warm start. Keep its temporary loan here until
+    // the final booking, including across a tick resumed by a later command buffer.
+    //wsWrite64(s, top + 3u, wcAmount(left, area, false));
+    VC1U64 loan = wcAmount(left, area, false);
+    wsWrite64(s, top + 3u, loan);
+    wsWrite64(s, top + 6u, loan);
+  }else{
+    // Apply just the brush difference and this step's weather to the open
+    // storey. Never round-trip the existing integer balance through the map.
+    float previous = uintBitsToFloat(s.w[t + 11u]);
+    float evaporation = clamp(pushConstants.evaporation * exp(-(depth * pushConstants.evaporationHeightCoefficient)) *
+                              pushConstants.deltaTime, 0.0, 1.0);
+    float change = (depth - previous) + (wcRain(uvec2(p)) - depth * evaporation);
+    if(change != 0.0){
+      VC1U64 amount = wsRead64(s, top + 3u);
+      VC1U64 delta = wcAmount(abs(change), float(s.w[t + 3u]) / wcOne, true);
+      amount = (change > 0.0) ? vc1Add(amount, delta) : (vc1Less(amount, delta) ? vc1Zero() : vc1Sub(amount, delta));
+      wsWrite64(s, top + 3u, amount);
+    }
+  }
+  wcStoreyDrivers(s, t, p);
+}
+
+// The solver compacts falls in ascending edge order. Both endpoints must
+// see the same event, even if the net change of one column is zero.
+bool wcFalling(WSBuffer s, uint edge){
+  uint low = 0u;
+  uint high = s.w[9];
+  while(low < high){
+    uint mid = low + ((high - low) >> 1u);
+    uint current = s.w[wsFall(s, mid)];
+    if(current < edge){
+      low = mid + 1u;
+    }else if(current > edge){
+      high = mid;
+    }else{
+      return true;
+    }
+  }
+  return false;
+}
+
+void wcPublish(uint key, float depth){
+  inWaterHeightMap.values[key] = _float(depth);
+  outWaterHeightMap.values[key] = _float(depth);
+}
+
+// Accumulate the booked integer transfers once per endpoint. In particular
+// the surface receives a signed delta, not the solver's rounded temporary depth.
+void wcAfterStep(WSBuffer s, uint t, uint top, uint key){
+  uint flags = s.w[t + 8u];
+  bool volume = waterStoreysVolume(flags);
+  float area = volume ? (float(s.w[t + 3u]) / wcOne) : wcMapArea(key);
+  VC1U64 total = vc1Zero();
+  float movement = 0.0;
+  float weight = max(pushConstants.tileFlowActivity, pushConstants.flowActivity);
+  uint first = s.w[t + 1u];
+  uint end = first + s.w[t + 2u];
+  for(uint i = first; i < end; i++){
+    uint room = wsStorey(s, i);
+    VC1U64 net = vc1Zero();
+    uint start = s.w[room + 8u];
+    uint stop = start + s.w[room + 9u];
+    for(uint j = start; j < stop; j++){
+      uint index = s.w[wsAdjacency(s, j)];
+      uint edge = wsEdge(s, index);
+      VC1U64 transfer = vc1Sub(wsRead64(s, edge + 10u), wsRead64(s, edge + 12u));
+      if(!vc1IsZero(transfer)){
+        net = (s.w[edge] == i) ? vc1Sub(net, transfer) : vc1Add(net, transfer);
+        movement = max(movement, abs(wcDepth(transfer, area)) * weight);
+        if(((flags & wcPressureOrFall) == 0u) && wcFalling(s, index)){
+          flags |= wcPressureOrFall;
+        }
+      }
+    }
+    movement = max(movement, abs(wcDepth(net, area)));
+    if(!volume){
+      // Include releases of bound amounts as well as the booked edge transfers.
+      //total = vc1Add(total, net);
+      total = vc1Add(total, wsRead64(s, room + 3u));
+      wsWrite64(s, room + 3u, vc1Zero());
+    }
+  }
+  float value;
+  if(volume){
+    value = wcDepth(wsRead64(s, top + 3u), area);
+    movement = max(movement, abs(value - uintBitsToFloat(s.w[t + 11u])));
+    wcPublish(key, value);
+  }else{
+    if((flags & wcAwake) != 0u){
+      total = vc1Sub(total, wsRead64(s, top + 6u));
+      wsWrite64(s, top + 6u, vc1Zero());
+    }
+    value = wcDepth(total, area);
+    movement = max(movement, abs(value));
+  }
+  s.w[t + 11u] = floatBitsToUint(value);
+  s.w[t + 8u] = (flags & 255u) | (floatBitsToUint(movement) & 0xffffff00u);
+}
+
+// Convert a formerly smooth water column. Each new air interval gets its
+// share of the actual wet section. Displaced water and rounding remainders
+// follow the greatest overlap with the original open air interval.
+void wcImport(WSBuffer s, uint t, uint top, uint key, ivec2 p, float depth){
+  uint area = s.w[t + 3u];
+  VC1U64 amount = wcAmount(depth, wcMapArea(key), true);
+  if(vc1IsZero(amount)){
+    return;
+  }
+  // During adoption bit 6 marks an explicitly supplied bed. The saved
+  // column starts there even when a rock ceiling covers it on this grid.
+  bool imported = (s.w[t + 8u] & 64u) != 0u;
+  float floorRadius = imported ? uintBitsToFloat(s.w[t + 11u]) : readWaterSimulationTerrainRadius(p, key);
+  int bottom = int(roundEven((floorRadius - pushConstants.bottomRadius) * wcUnits));
+  VC1U64 height = (area == 65536u) ? amount : wcDivide(vc1ShiftLeft(amount, 16), area);
+  uint wet = vc1Lo(height);
+  int wetTop = int(uint(bottom) + min(wet, 0x7fffffffu - uint(bottom)));
+  uint target = top;
+  uint best = 0u;
+  uint closest = 0xffffffffu;
+  VC1U64 remainder = amount;
+  uint first = s.w[t + 1u];
+  uint end = first + s.w[t + 2u];
+  for(uint i = first; i < end; i++){
+    uint room = wsStorey(s, i);
+    int low = max(bottom, int(s.w[room + 1u]));
+    int ceiling = int(s.w[room + 2u]);
+    if(imported && (best == 0u)){
+      uint distanceToBed = (ceiling < bottom) ? uint(bottom) - uint(ceiling) : uint(low) - uint(bottom);
+      if(distanceToBed < closest){
+        closest = distanceToBed;
+        target = room;
+      }
+    }
+    if(ceiling > low){
+      uint overlap = imported ? uint(max(low, min(wetTop, ceiling))) - uint(low) : uint(ceiling) - uint(low);
+      if(overlap > best){
+        best = overlap;
+        target = room;
+      }
+      int high = min(wetTop, ceiling);
+      if(high > low){
+        uint lengthWet = uint(high) - uint(low);
+        VC1U64 given = (lengthWet == wet) ? amount : wcDivide(vc1MulLow(amount, vc1FromUint(lengthWet)), wet);
+        wsWrite64(s, room + 3u, vc1Add(wsRead64(s, room + 3u), given));
+        remainder = vc1Sub(remainder, given);
+      }
+    }
+  }
+  if(!vc1IsZero(remainder)){
+    wsWrite64(s, target + 3u, vc1Add(wsRead64(s, target + 3u), remainder));
+  }
+}
+
+// This pass runs once for each applied topology, before the next mask pass.
+// The transfer has already moved any graph-owned amounts into the new rooms.
+void wcAdopt(WSBuffer s, uint t, uint top, uint key, ivec2 p){
+  wcMetric(s, t, p, true);
+  uint flags = s.w[t + 8u];
+  bool fromMap = (flags & wcAwake) != 0u;
+  float depth = 0.0;
+  if(fromMap){
+    depth = (pushConstants.frameIndex == 0u) ? pushConstants.initialWaterLevel : inWaterHeightMap.values[key];
+  }
+  if(waterStoreysVolume(flags)){
+    if(fromMap && (depth > 0.0)){
+      wcImport(s, t, top, key, p, depth);
+    }
+    depth = wcDepth(wsRead64(s, top + 3u), float(s.w[t + 3u]) / wcOne);
+    s.w[t + 11u] = floatBitsToUint(depth);
+    wcPublish(key, depth);
+  }else{
+    VC1U64 amount = vc1Zero();
+    uint first = s.w[t + 1u];
+    uint end = first + s.w[t + 2u];
+    for(uint i = first; i < end; i++){
+      uint room = wsStorey(s, i);
+      amount = vc1Add(amount, wsRead64(s, room + 3u));
+      wsWrite64(s, room + 3u, vc1Zero());
+    }
+    if(!fromMap || !vc1IsZero(amount)){
+      wcPublish(key, depth + wcDepth(amount, wcMapArea(key)));
+    }
+    s.w[t + 11u] = 0u;
+  }
+  s.w[t + 8u] = flags & 3u;
+}
+
+// Only this difference was supplied by the brush. Keep the fractional
+// balance that could not be represented in the surface map.
+void wcEdit(WSBuffer s, uint t, uint top, uint key){
+  if(!waterStoreysVolume(s.w[t + 8u])){
+    return;
+  }
+  float change = float(inWaterHeightMap.values[key]) - uintBitsToFloat(s.w[t + 11u]);
+  if(change != 0.0){
+    float area = float(s.w[t + 3u]) / wcOne;
+    VC1U64 amount = wsRead64(s, top + 3u);
+    VC1U64 delta = wcAmount(abs(change), area, true);
+    amount = (change > 0.0) ? vc1Add(amount, delta) : (vc1Less(amount, delta) ? vc1Zero() : vc1Sub(amount, delta));
+    wsWrite64(s, top + 3u, amount);
+    float depth = wcDepth(amount, area);
+    s.w[t + 11u] = floatBitsToUint(depth);
+    wcPublish(key, depth);
+  }
+}
+
+void main(){
+  if((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) == 0u){
+    return;
+  }
+  WSBuffer s = WSBuffer(pushConstants.storeysInfo);
+  if((pushConstants.levelStage == 0u) && all(equal(gl_WorkGroupID, uvec3(0u))) &&
+     (pushConstants.frameIndex != 0u) && (s.w[0] == 0u) &&
+     ((s.w[48] == 0u) || (s.w[48] == 4u))){
+    // Sample the legacy pump half at the start of the tick, even if its
+    // completion and the actual pump dispatch fall in another frame.
+    wcReservePumps(s);
+  }
+  if(pushConstants.levelStage == 4u){
+    // Exactly one workgroup, including when a pump in transit is the only water state.
+    if(all(equal(gl_WorkGroupID, uvec3(0u))) && (pushConstants.frameIndex != 0u) &&
+       (s.w[0] == 0u) && (s.w[48] == 4u)){
+      wcPumps(s);
+    }
+    return;
+  }
+  uint i = gl_GlobalInvocationID.x + (gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u);
+  if((i >= s.w[4]) || (s.w[0] != 0u)){
+    return;
+  }
+  // A continuation resumes the same tick. Its surface inputs have already
+  // been charged, and its transfers remain provisional until completion.
+  uint step = s.w[48];
+  if(((pushConstants.levelStage <= 1u) && (step != 0u) && (step != 4u)) ||
+     ((pushConstants.levelStage == 2u) && (step != 4u))){
+    return;
+  }
+  uint t = wsTexel(s, i);
+  uint key = s.w[t];
+  ivec2 p = ivec2(key % s.w[1], key / s.w[1]);
+  uint top = wsStorey(s, s.w[t + 1u] + s.w[t + 2u] - 1u);
+  switch(pushConstants.levelStage){
+    case 0u: wcMask(s, t, p); break;
+    case 1u: wcBeforeStep(s, t, top, key, p); break;
+    case 2u: wcAfterStep(s, t, top, key); break;
+    case 3u: wcAdopt(s, t, top, key, p); break;
+    case 5u: wcEdit(s, t, top, key); break;
+  }
+}

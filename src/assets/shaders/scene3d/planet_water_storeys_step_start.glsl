@@ -31,7 +31,9 @@ uint wsFindRoom(WSBuffer s, uint key, int bottom, int ceiling){
   uint slot = wsFindTexel(s, key);
   uint best = 0u;
   uint target = WS_NONE;
-  if(slot != WS_NONE){
+  // A sleeping destination keeps its water in the pump or the bound entry.
+  //if(slot != WS_NONE){
+  if((slot != WS_NONE) && wsStepAwake(s, slot)){
     uint first = s.w[slot + 1u];
     uint end = first + s.w[slot + 2u];
     for(uint i = first; i < end; i++){
@@ -61,8 +63,13 @@ VC1U64 wsDeliver(WSBuffer s, uint room, VC1U64 supply){
 
 // Pumps may share a source or feed the next intake. Release uses swap-removal and the resulting
 // order also determines which of several bound amounts fills a room first.
-void wsSources(WSBuffer s){
-  for(uint i = 0u; i < s.w[8]; i++){
+//void wsSources(WSBuffer s){
+void wsSources(WSBuffer s, bool sleeping){
+  // No room can supply or accept water while asleep. Still remove empty entries
+  // in the usual order, without looking up potentially absent destinations.
+  uint pumps = sleeping ? 0u : s.w[8];
+  //for(uint i = 0u; i < s.w[8]; i++){
+  for(uint i = 0u; i < pumps; i++){
     uint pump = wsPump(s, i);
     if(s.w[pump] == 0u){
       continue;
@@ -88,7 +95,8 @@ void wsSources(WSBuffer s){
   uint i = 0u;
   while(i < count){
     uint entry = wsBound(s, i);
-    uint target = wsFindRoom(s, s.w[entry], int(s.w[entry + 1u]), int(s.w[entry + 2u]));
+    //uint target = wsFindRoom(s, s.w[entry], int(s.w[entry + 1u]), int(s.w[entry + 2u]));
+    uint target = sleeping ? WS_NONE : wsFindRoom(s, s.w[entry], int(s.w[entry + 1u]), int(s.w[entry + 2u]));
     VC1U64 left = wsDeliver(s, target, wsRead64(s, entry + 3u));
     if(vc1IsZero(left)){
       uint last = wsBound(s, --count);
@@ -103,26 +111,129 @@ void wsSources(WSBuffer s){
   s.w[7] = count;
 }
 
+// Use this tick's mask, including all smooth endpoints, even on the first tick
+// after adoption. A single newly computed tile can accept water again.
+bool wsSleeping(WSBuffer s){
+  bool awake = false;
+  for(uint i = gl_LocalInvocationIndex; i < s.w[4]; i += WS_WIDTH){
+    if(wsStepAwake(s, wsTexel(s, i))){
+      awake = true;
+      break;
+    }
+  }
+  return !wsAny(awake);
+}
+
+// Called only after imports, the pump and bound deliveries have become visible.
+// A dry free surface rests at its bottom, at or below every lip. Neither the old
+// flow nor the wheel can drive it. Do not elide pressure transitions or drivers.
+//bool wsDry(WSBuffer s){
+bool wsDry(WSBuffer s, uint first, uint stride){
+  bool busy = false;
+  //for(uint i = gl_LocalInvocationIndex; i < s.w[5]; i += WS_WIDTH){
+  for(uint i = first; i < s.w[5]; i += stride){
+    uint room = wsStorey(s, i);
+    if((((s.w[room + 3u] | s.w[room + 4u] | s.w[room + 5u]) != 0u) ||
+        (int(s.w[room + 2u]) <= int(s.w[room + 1u]))) && wsStepAwake(s, wsTexel(s, s.w[room]))){
+      busy = true;
+      break;
+    }
+  }
+  return !wsAny(busy);
+}
+
+// Even a sleeping volume may have awake rim tiles with nonzero surface loans.
+// No edge between two smooth columns is part of this solver. Preserve the loan
+// and its reference verbatim, falling back for any capacity or driver work.
+//bool wsSurfaceOnly(WSBuffer s){
+bool wsSurfaceOnly(WSBuffer s, uint first, uint stride){
+  bool busy = false;
+  //for(uint i = gl_LocalInvocationIndex; i < s.w[4]; i += WS_WIDTH){
+  for(uint i = first; i < s.w[4]; i += stride){
+    uint texel = wsTexel(s, i);
+    if(wsStepAwake(s, texel)){
+      if(((s.w[texel + 8u] & 2u) == 0u) || (s.w[texel + 2u] != 1u)){
+        busy = true;
+        break;
+      }
+      uint room = wsStorey(s, s.w[texel + 1u]);
+      if((s.w[room + 2u] != WS_OPEN) || (s.w[room + 5u] != 0u) ||
+         vc1Less(wsCapacity(s, room), wsRead64(s, room + 3u))){
+        busy = true;
+        break;
+      }
+    }
+  }
+  return !wsAny(busy);
+}
+
+void wsClearFlows(WSBuffer s, uint edge){
+  wsWrite64(s, edge + 6u, vc1Zero());
+  wsWrite64(s, edge + 8u, vc1Zero());
+  wsWrite64(s, edge + 10u, vc1Zero());
+  wsWrite64(s, edge + 12u, vc1Zero());
+}
+
+void wsCloseEdge(WSBuffer s, uint edge){
+  wsClearFlows(s, edge);
+  s.w[edge + 14u] = WS_CLOSED;
+  s.w[edge + 15u] = 0u;
+  wsWrite64(s, edge + 16u, vc1Zero());
+}
+
+void wsIdleEdge(WSBuffer s, uint edge, bool wallsOnly){
+  if(!wallsOnly){
+    uint ta = wsTexel(s, s.w[wsStorey(s, s.w[edge])]);
+    uint tb = wsTexel(s, s.w[wsStorey(s, s.w[edge + 1u])]);
+    if(wsStepAwake(s, ta) && wsStepAwake(s, tb) && ((s.w[ta + 8u] & s.w[tb + 8u] & 2u) == 0u)){
+      // The free branch preserves the old mixed-edge reference words.
+      wsClearFlows(s, edge);
+      s.w[edge + 14u] = WS_FREE;
+      return;
+    }
+  }
+  wsCloseEdge(s, edge);
+}
+
 uint wsBasin(WSBuffer t, uint i){
   for(;;){
     uint parent = atomicOr(t.w[wsStepRoom(i) + 10u], 0u);
     if(parent == i){
       return i;
     }
+#ifdef WS_WIDE
+    // Both links can change while another group joins the same basin.
+    // A shorter path must never replace a link to a smaller ancestor.
+    uint ancestor = atomicOr(t.w[wsStepRoom(parent) + 10u], 0u);
+    if(ancestor == parent){
+      return parent;
+    }
+    atomicMin(t.w[wsStepRoom(i) + 10u], ancestor);
+    i = ancestor;
+#else
     i = parent;
+#endif
   }
 }
 
 // The smallest storey of each basin names it. Parents only decrease. A losing merge
 // follows the new parent and never waits on the lane that won.
+#ifdef WS_WIDE
+void wsWideSetupRooms(WSBuffer s, WSBuffer t){
+  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+#else
 void wsSetup(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
-  if(lane == 0u){
-    wsSources(s);
-  }
+  //if(lane == 0u){
+  //  wsSources(s);
+  //}
   for(uint i = lane; i < s.w[5]; i += WS_WIDTH){
+#endif
     uint room = wsStorey(s, i);
     t.w[wsStepRoom(i) + 10u] = i;
+    // Reserve the impossible previous pressure flag for a sleeping room. Cache the tile state
+    // before any storey in this texel can signal a pressure change in the same word.
+    t.w[wsStepRoom(i) + 5u] = wsStepAwake(s, wsTexel(s, s.w[room])) ? 0u : WS_NONE;
     uint first = s.w[room + 8u];
     uint count = s.w[room + 9u];
     uint order = wsLipOrder(s, first);
@@ -141,11 +252,39 @@ void wsSetup(WSBuffer s, WSBuffer t){
       t.w[order + pos] = e;
     }
   }
+#ifdef WS_WIDE
+}
+
+void wsWideSetupEdges(WSBuffer s, WSBuffer t){
+  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+#else
   wsSync();
   for(uint i = lane; i < s.w[6]; i += WS_WIDTH){
+#endif
     uint edge = wsEdge(s, i);
     uint a = s.w[edge];
     uint b = s.w[edge + 1u];
+    uint e = wsStepEdge(i);
+    t.w[e + 3u] = 0u;
+    if(wsStepCoupled()){
+      uint ta = wsTexel(s, s.w[wsStorey(s, a)]);
+      uint tb = wsTexel(s, s.w[wsStorey(s, b)]);
+      // The surface pass already handles a pair of smooth columns. Neither such a pair
+      // nor a wall at either end connects two basins or retains any previous impulse.
+      if((t.w[wsStepRoom(a) + 5u] == WS_NONE) || (t.w[wsStepRoom(b) + 5u] == WS_NONE) ||
+         ((s.w[ta + 8u] & s.w[tb + 8u] & 2u) != 0u)){
+        t.w[e + 3u] = WS_STEP_WALL;
+        //wsWrite64(s, edge + 6u, vc1Zero());
+        //wsWrite64(s, edge + 8u, vc1Zero());
+        //wsWrite64(s, edge + 10u, vc1Zero());
+        //wsWrite64(s, edge + 12u, vc1Zero());
+        //s.w[edge + 14u] = WS_CLOSED;
+        //s.w[edge + 15u] = 0u;
+        //wsWrite64(s, edge + 16u, vc1Zero());
+        wsCloseEdge(s, edge);
+        continue;
+      }
+    }
     for(;;){
       a = wsBasin(t, a);
       b = wsBasin(t, b);
@@ -158,30 +297,54 @@ void wsSetup(WSBuffer s, WSBuffer t){
       }
     }
   }
+#ifdef WS_WIDE
+}
+
+void wsWideSetupRoots(WSBuffer s, WSBuffer t){
+  for(uint i = wsWideIndex(); i < s.w[5]; i += wsWideStride()){
+#else
   wsSync();
   for(uint i = lane; i < s.w[5]; i += WS_WIDTH){
+#endif
     uint room = wsStorey(s, i);
     uint r = wsStepRoom(i);
     uint root = wsBasin(t, i);
     atomicExchange(t.w[r + 10u], root);
+    if(t.w[r + 5u] == WS_NONE){
+      t.w[r + 2u] = 0u;
+      continue;
+    }
     uint flags = s.w[room + 5u];
     if(((flags & 1u) == 0u) && (s.w[room + 2u] != WS_OPEN)){
       VC1U64 column = wsColumn(wsRead64(s, room + 3u), wsArea(s, room));
       if(!vc1Less(column, wsClearance(s, room))){
-        flags = 1u;
+        //flags = 1u;
+        flags = (flags & ~3u) | 1u;
+        if(wsStepCoupled()){
+          atomicOr(s.w[wsTexel(s, s.w[room]) + 8u], 64u);
+        }
         s.w[room + 5u] = flags;
       }
     }
     t.w[r + 2u] = flags & 1u;
     t.w[r + 5u] = flags & 1u;
   }
+#ifndef WS_WIDE
   wsSync();
+#endif
 }
 
+#ifdef WS_WIDE
+void wsWideHeads(WSBuffer s, WSBuffer t){
+  uint lane = gl_LocalInvocationIndex;
+  uint begin = wsWideBegin(s.w[5], lane);
+  uint end = wsWideBegin(s.w[5], lane + 1u);
+#else
 void wsRoundStart(WSBuffer s, WSBuffer t){
   uint lane = gl_LocalInvocationIndex;
   uint begin = wsBegin(s.w[5], lane);
   uint end = wsBegin(s.w[5], lane + 1u);
+#endif
   uint count = 0u;
   for(uint i = begin; i < end; i++){
     uint r = wsStepRoom(i);
@@ -189,6 +352,10 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
     VC1U64 column = wsColumn(wsRead64(s, room + 3u), wsArea(s, room));
     bool underPressure = t.w[r + 2u] != 0u;
     VC1U64 head = wsHead(s, room, column, underPressure);
+    if(wsStepCoupled() && !underPressure){
+      // Displacing a free surface changes only its driving head, never its inventory.
+      head = vc1Add(head, vc1FromUint(s.w[room + 5u] >> 2u));
+    }
     wsWrite64(t, r + 6u, head);
     t.w[r + 3u] = 0u;
     t.w[r + 4u] = WS_NONE;
@@ -204,6 +371,26 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
   uint total;
   uint row = wsOffsets(count, total);
   if(lane == 0u){
+#ifdef WS_WIDE
+    t.w[wsWidePartial()] = total;
+  }
+}
+
+// Each group owns a contiguous range. Add the exclusive group offset to
+// the lane offset so pressure rows retain the original storey order.
+void wsWideRows(WSBuffer s, WSBuffer t){
+  uint lane = gl_LocalInvocationIndex;
+  uint begin = wsWideBegin(s.w[5], lane);
+  uint end = wsWideBegin(s.w[5], lane + 1u);
+  uint count = 0u;
+  for(uint i = begin; i < end; i++){
+    if(t.w[wsStepRoom(i) + 2u] != 0u){
+      count++;
+    }
+  }
+  uint total;
+  uint row = t.w[wsWidePartial()] + wsOffsets(count, total);
+#else
     s.w[49]++;
     if(s.w[49] > s.w[5] + 1u){
       atomicOr(s.w[0], 1u << 17u);
@@ -212,6 +399,7 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
     s.w[53] = total;
     s.w[54] = 0u;
   }
+#endif
   for(uint i = begin; i < end; i++){
     uint r = wsStepRoom(i);
     if(t.w[r + 2u] != 0u){
@@ -220,8 +408,15 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
       row++;
     }
   }
+#ifdef WS_WIDE
+}
+
+void wsWideRoundEdges(WSBuffer s, WSBuffer t){
+  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+#else
   wsSync();
   for(uint i = lane; i < s.w[6]; i += WS_WIDTH){
+#endif
     uint edge = wsEdge(s, i);
     uint a = wsStepRoom(s.w[edge]);
     uint b = wsStepRoom(s.w[edge + 1u]);
@@ -230,9 +425,18 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
     uint e = wsStepEdge(i);
     wsWrite64(t, e, vc1Zero());
     t.w[e + 2u] = 0u;
+    if(wsStepWall(t, e)){
+      continue;
+    }
     t.w[e + 3u] = 0u;
     wsWrite64(t, e + 4u, vc1Zero());
     if(!pa && !pb){
+      // During this tick a free endpoint can only become pressurized. If both are still
+      // free their original wishes (including any wheel impulse) have not changed.
+      if(wsStepCoupled() && (s.w[49] > 1u)){
+        continue;
+      }
+      bool wheel = wsStepCoupled() && (s.w[edge + 14u] == 0x80000000u);
       s.w[edge + 14u] = WS_FREE;
       VC1U64 ha = wsRead64(t, a + 6u);
       VC1U64 hb = wsRead64(t, b + 6u);
@@ -240,20 +444,35 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
       uint g = s.w[edge + 5u];
       wsWrite64(t, e + 8u, wsFlow(s, ha, hb, lip, g, wsRead64(s, edge + 6u)));
       wsWrite64(t, e + 10u, wsFlow(s, hb, ha, lip, g, wsRead64(s, edge + 8u)));
+      if(wheel){
+        if(vc1LessSigned(lip, ha)){
+          wsWrite64(t, e + 8u, vc1Add(wsRead64(t, e + 8u), wsRead64(s, edge + 10u)));
+        }
+        if(vc1LessSigned(lip, hb)){
+          wsWrite64(t, e + 10u, vc1Add(wsRead64(t, e + 10u), wsRead64(s, edge + 12u)));
+        }
+      }
     }else{
       s.w[edge + 14u] = (pa && pb) ? WS_PRESSURE : WS_CLOSED;
     }
   }
+#ifndef WS_WIDE
   wsSync();
+#endif
 }
 
 // Re-evaluate the mixed edges, including previously constrained ones.
 bool wsBranches(WSBuffer s, WSBuffer t){
   bool changed = false;
+#ifdef WS_WIDE
+  for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
+#else
   for(uint i = gl_LocalInvocationIndex; i < s.w[6]; i += WS_WIDTH){
+#endif
     uint edge = wsEdge(s, i);
     uint old = s.w[edge + 14u];
-    if((old == WS_FREE) || (old == WS_PRESSURE)){
+    //if((old == WS_FREE) || (old == WS_PRESSURE)){
+    if((old == WS_FREE) || (old == WS_PRESSURE) || wsStepWall(t, wsStepEdge(i))){
       continue;
     }
     uint a = wsStepRoom(s.w[edge]);

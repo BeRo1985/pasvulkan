@@ -1,0 +1,273 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#define WS_WIDE
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_step_api.glsl"
+#include "planet_water_storeys_step_math.glsl"
+#include "planet_water_storeys_step_start.glsl"
+#include "planet_water_storeys_step_limit.glsl"
+#include "planet_water_storeys_step_active.glsl"
+#include "planet_water_storeys_step_finish.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Each sweep has its own dispatch and memory barrier. A single control
+// group combines votes, starts pressure solves and publishes prefixes.
+// The three indirect commands in scratch never alias the pressure commands.
+const uint WS_RECEIPTS = 1u;
+const uint WS_SOLVE = 2u;
+const uint WS_BRANCH = 3u;
+const uint WS_DONE = 4u;
+const uint WS_ERROR = 5u;
+const uint WS_ROUND = 6u;
+const uint WS_PASS = 7u;
+const uint WS_WISHES = 8u;
+const uint WS_CHECK = 9u;
+const uint WS_SETUP = 10u;
+const uint WS_FINISH = 11u;
+
+uint wsWideCount(WSBuffer s){
+  return min(4096u, (max(s.w[5], s.w[6]) + 63u) >> 6u);
+}
+
+void wsWideCommand(WSBuffer t, uint offset, uint count){
+  t.w[offset] = count;
+  t.w[offset + 1u] = 1u;
+  t.w[offset + 2u] = 1u;
+}
+
+void wsWideVote(WSBuffer t, uint bits){
+  if((gl_LocalInvocationIndex == 0u) && (bits != 0u)){
+    atomicOr(t.w[31], bits);
+  }
+}
+
+// Scan in the same contiguous order as the local scans. The output
+// offsets are independent of subgroup size and workgroup scheduling.
+uint wsWideScan(WSBuffer s, WSBuffer t){
+  uint lane = gl_LocalInvocationIndex;
+  uint count = wsWideCount(s);
+  uint first = wsBegin(count, lane);
+  uint end = wsBegin(count, lane + 1u);
+  uint base = wsPressureOffset();
+  uint sum = 0u;
+  for(uint i = first; i < end; i++){
+    sum += t.w[base + 2u * i];
+  }
+  uint total;
+  uint offset = wsOffsets(sum, total);
+  for(uint i = first; i < end; i++){
+    uint value = t.w[base + 2u * i];
+    t.w[base + 2u * i] = offset;
+    offset += value;
+  }
+  return total;
+}
+
+VC1U64 wsWideMaximum(WSBuffer s, WSBuffer t){
+  VC1U64 result = vc1Zero();
+  uint count = wsWideCount(s);
+  uint base = wsPressureOffset();
+  for(uint i = gl_LocalInvocationIndex; i < count; i += WS_WIDTH){
+    VC1U64 next = wsRead64(t, base + 2u * i);
+    if(vc1Less(result, next)){
+      result = next;
+    }
+  }
+  return wsReduce64(result, false);
+}
+
+// Only lane zero enters. An unfinished pressure component keeps its
+// workspace across frames. No global sweep may touch it until completion.
+void wsWideControl(WSBuffer s, WSBuffer t){
+  uint stage = (s.w[0] == 0u) ? s.w[48] : WS_ERROR;
+  uint groups = wsWideCount(s);
+  uint vote = (ws.phase == 0u) ? 0u : t.w[31];
+  uint next = 0u;
+  uint alternate = 0u;
+  if(ws.phase == 0u){
+    wsWideCommand(t, 25u, (stage == WS_SETUP) ? 1u : 0u);
+    next = (stage == WS_SETUP) ? groups : 0u;
+  }else if(ws.phase == 4u){
+    if(stage == WS_SETUP){
+      stage = WS_ROUND;
+    }
+    if(stage == WS_ROUND){
+      s.w[49]++;
+      if(s.w[49] > s.w[5] + 1u){
+        s.w[0] |= 1u << 17u;
+        stage = WS_ERROR;
+      }else{
+        s.w[50] = 0u;
+        s.w[54] = 0u;
+        next = groups;
+      }
+    }
+  }else if(ws.phase == 9u){
+    if((stage == WS_ROUND) || (stage == WS_PASS)){
+      uint pass = s.w[50] + 1u;
+      s.w[50] = pass;
+      s.w[51] = max(s.w[51], pass);
+      s.w[52] = 0u;
+      if(pass > 20064u){
+        s.w[0] |= 1u << 18u;
+        stage = WS_ERROR;
+      }else{
+        stage = WS_BRANCH;
+      }
+    }
+    if((stage == WS_BRANCH) && (s.w[53] != 0u) && (s.w[52] < 8u)){
+      next = groups;
+    }
+  }else if(ws.phase == 11u){
+    if(stage == WS_BRANCH){
+      if((s.w[53] != 0u) && (s.w[52] < 8u) && ((s.w[52] == 0u) || (vote != 0u))){
+        s.w[52]++;
+        stage = WS_SOLVE;
+        wsWideCommand(t, 3u, 1u);
+      }else{
+        stage = WS_WISHES;
+        next = groups;
+      }
+    }
+  }else if(ws.phase == 15u){
+    if(stage == WS_WISHES){
+      stage = (vote != 0u) ? WS_RECEIPTS : WS_CHECK;
+    }
+    alternate = (stage == WS_RECEIPTS) ? 1u : 0u;
+  }else if(ws.phase == 17u){
+    if((stage == WS_CHECK) && (s.w[53] != 0u)){
+      next = groups;
+      alternate = (s.w[50] < 64u) ? groups : 0u;
+    }
+  }else if(ws.phase == 21u){
+    if((stage == WS_CHECK) && (s.w[53] != 0u)){
+      if(vote != 0u){
+        stage = WS_PASS;
+      }else{
+        next = groups;
+      }
+    }
+  }else if(ws.phase == 23u){
+    if((stage == WS_CHECK) && ((vote & 1u) != 0u)){
+      s.w[54] = 1u;
+      next = groups;
+    }
+  }else if(ws.phase == 27u){
+    if(stage == WS_CHECK){
+      if(vote != 0u){
+        stage = WS_ROUND;
+      }else{
+        stage = WS_FINISH;
+        next = groups;
+      }
+    }
+  }else if(ws.phase == 33u){
+    if(stage == WS_FINISH){
+      stage = WS_DONE;
+    }else if(stage == WS_RECEIPTS){
+      wsWideCommand(t, 0u, 1u);
+    }
+  }else if(ws.phase == 34u){
+    // Resume exactly once per pressure or capacity chunk. In particular
+    // the initial sweep of a later frame cannot spend an extra chunk.
+    bool resume = (stage == WS_BRANCH) || (stage == WS_RECEIPTS);
+    wsWideCommand(t, 25u, resume ? 1u : 0u);
+    if(resume){
+      t.w[0] = 0u;
+    }
+  }
+  s.w[48] = stage;
+  wsWideCommand(t, 22u, next);
+  wsWideCommand(t, 28u, alternate);
+  if(ws.phase != 23u){
+    t.w[31] = 0u;
+  }
+}
+
+void main(){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer t = WSBuffer(ws.scratch);
+  uint lane = gl_LocalInvocationIndex;
+  switch(ws.phase){
+    case 1u: wsWideSetupRooms(s, t); break;
+    case 2u: wsWideSetupEdges(s, t); break;
+    case 3u: wsWideSetupRoots(s, t); break;
+    case 5u: wsWideHeads(s, t); break;
+    case 6u:
+      if(s.w[48] == WS_ROUND){
+        uint total = wsWideScan(s, t);
+        if(lane == 0u){
+          s.w[53] = total;
+        }
+      }
+      break;
+    case 7u: wsWideRows(s, t); break;
+    case 8u: wsWideRoundEdges(s, t); break;
+    case 10u: wsWideVote(t, uint(wsBranches(s, t))); break;
+    case 12u: wsWishes(s, t); break;
+    case 13u: wsLips(s, t); break;
+    case 14u: wsWideVote(t, uint(wsBook(s, t))); break;
+    case 16u:
+      if(wsReceipts(s, t)){
+        if(lane == 0u){
+          s.w[48] = WS_CHECK;
+        }
+      }
+      break;
+    case 18u: wsWideVote(t, uint(wsWideCheckEdges(s, t))); break;
+    case 19u: wsWidePropose(s, t); break;
+    case 20u: wsWideVote(t, uint(wsWideSelect(s, t))); break;
+    case 22u: wsWideVote(t, wsWideErrors(s, t)); break;
+    case 24u: wsWideVote(t, uint(wsWideCorrect(s, t)) << 1u); break;
+    case 25u:{
+      VC1U64 maximum = vc1Zero();
+      bool check = (s.w[48] == WS_CHECK);
+      uint vote = t.w[31];
+      if(check && (s.w[53] != 0u) && ((vote & 3u) != 3u)){
+        maximum = wsWideMaximum(s, t);
+      }
+      wsSync();
+      if(lane == 0u){
+        if(check && ((vote & 3u) != 3u) && vc1Less(wsRead64(s, 58u), maximum)){
+          wsWrite64(s, 58u, maximum);
+        }
+        if(check && ((vote & 1u) != 0u)){
+          if((vote & 2u) == 0u){
+            s.w[0] |= 1u << 20u;
+            s.w[48] = WS_ERROR;
+          }else{
+            s.w[48] = WS_PASS;
+          }
+          check = false;
+        }
+        t.w[31] = 0u;
+        wsWideCommand(t, 22u, check ? wsWideCount(s) : 0u);
+      }
+      break;
+    }
+    case 26u: wsWideVote(t, uint(wsCrossed(s, t))); break;
+    case 28u: wsWideFinishAmounts(s, t); break;
+    case 29u: wsWideFinishPressure(s, t); break;
+    case 30u: wsWideFinishEdges(s, t); break;
+    case 31u:
+      if(s.w[48] == WS_FINISH){
+        uint total = wsWideScan(s, t);
+        if(lane == 0u){
+          if(total > s.w[15]){
+            s.w[0] |= 1u << 23u;
+          }else{
+            s.w[9] = total;
+          }
+        }
+      }
+      break;
+    case 32u: wsWideFalls(s, t); break;
+    default:
+      if(lane == 0u){
+        wsWideControl(s, t);
+      }
+      break;
+  }
+}

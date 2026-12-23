@@ -45581,9 +45581,13 @@ var PlanetIndex,PassIndex,CountPlanetAtmospherePrecipitationSimulationToSignalSe
     Planet:TpvScene3DPlanet;
     SubmitInfo:TVkSubmitInfo;
     WaitDstStageFlags:TVkPipelineStageFlags;
-    WaitSemaphoreHandles:array[0..2] of TVkSemaphore; // [2] reserved for the reverse grass-age-map cross-queue sync timeline (approach B)
-    WaitSemaphoreDstStageFlags:array[0..2] of TVkPipelineStageFlags;
-    WaitSemaphoreValues:array[0..2] of TpvUInt64;
+    //WaitSemaphoreHandles:array[0..2] of TVkSemaphore;
+    //WaitSemaphoreDstStageFlags:array[0..2] of TVkPipelineStageFlags;
+    //WaitSemaphoreValues:array[0..2] of TpvUInt64;
+    WaitSemaphoreHandles:array[0..3] of TVkSemaphore;
+    WaitSemaphoreDstStageFlags:array[0..3] of TVkPipelineStageFlags;
+    WaitSemaphoreValues:array[0..3] of TpvUInt64;
+    WaterGIReady:Boolean;
     SignalSemaphoreValues:array[0..2] of TpvUInt64; // [2] reserved for the grass-age-map cross-queue sync timeline (approach B)
     SignalSemaphoreHandles:array[0..2] of TVkSemaphore;
     CountSignalSemaphores:TpvSizeInt;
@@ -46019,6 +46023,30 @@ begin
     TpvScene3DRendererInstance(fRendererInstanceList.RawItems[RendererInstanceIndex]).DispatchDebugMeshletSpheres(CommandBuffer,aInFlightFrameIndex);
    end;
 
+   // The geometry for indirect light is ready at the end of the water
+   // simulation. Its first reader can precede the regular water pass.
+   WaterGIReady:=false;
+   if fEnableWater then begin
+    TpvScene3DPlanets(fPlanets).Lock.AcquireRead;
+    try
+     for PlanetIndex:=0 to TpvScene3DPlanets(fPlanets).Count-1 do begin
+      Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
+      if Planet.Ready and Planet.WaterGIAvailable(aInFlightFrameIndex) then begin
+       WaterGIReady:=true;
+       break;
+      end;
+     end;
+    finally
+     TpvScene3DPlanets(fPlanets).Lock.ReleaseRead;
+    end;
+   end;
+   if WaterGIReady and not fPlanetWaterSimulationUseParallelQueue then begin
+    MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                           TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
+    CommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),0,1,@MemoryBarrier,0,nil,0,nil);
+   end;
+
    if fRaytracingActive then begin
 
     fProcessFrameTimerQueryUpdateRaytracingIndex:=fProcessFrameTimerQueries[aInFlightFrameIndex].Start(fVulkanProcessFrameQueue,CommandBuffer,'Raytracing update');
@@ -46122,6 +46150,20 @@ begin
     WaitSemaphoreHandles[CountWaitSemaphores]:=fSharedBufferTimelineSemaphore.Handle;
     WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     WaitSemaphoreValues[CountWaitSemaphores]:=fSharedBufferTimelineCounter;
+    inc(CountWaitSemaphores);
+   end;
+
+   if WaterGIReady and fPlanetWaterSimulationUseParallelQueue then begin
+    // Wait for this submit's value. The renderer still owns its binary
+    // semaphore for the later acquisition of the simulation images.
+    WaitSemaphoreHandles[CountWaitSemaphores]:=fPlanetWaterSimulationTimelineSemaphore.Handle;
+    WaitSemaphoreValues[CountWaitSemaphores]:=WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores];
+    WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) or
+                                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+    if fRaytracingActive then begin
+     WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=WaitSemaphoreDstStageFlags[CountWaitSemaphores] or
+                                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+    end;
     inc(CountWaitSemaphores);
    end;
 
@@ -48323,6 +48365,9 @@ begin
      PlanetCavesChanged:=true;
     end;
     if Planet.UpdateRaytracingCaves(fRaytracing.InFlightFrameIndex) then begin
+     PlanetCavesChanged:=true;
+    end;
+    if Planet.UpdateWaterRaytracing(fRaytracing.InFlightFrameIndex) then begin
      PlanetCavesChanged:=true;
     end;
     for PlanetTile in Planet.RaytracingTiles do begin

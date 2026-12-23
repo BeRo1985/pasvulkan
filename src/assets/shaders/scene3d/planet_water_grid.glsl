@@ -22,20 +22,72 @@
 
 #define WATER_GRID_SIZE 16u // Cells per node side; must match TpvScene3DPlanet.WaterGridSize
 #define WATER_GRID_ROOT_NODES 8u // Root nodes per side of the map; must match TpvScene3DPlanet.WaterGridRootNodes
-#define WATER_GRID_MAX_NODES 32768u // Capacity of the node list and of each work list; must match TpvScene3DPlanet.WaterGridMaxNodes
+//#define WATER_GRID_MAX_NODES (wiHasGeometry() ? 65536u : 32768u)
+#define WATER_GRID_MAX_NODES waterGridMaxNodes()
 #define WATER_GRID_MORPH_START 0.75 // Share of a level's range where its points begin to glide
 #define WATER_GRID_MORPH_END 0.95 // Share of a level's range where they have glided fully
 
 #ifdef WATER_GRID_WRITABLE
-  #define WATER_GRID_ACCESS
+  #define WATER_GRID_ACCESS coherent
 #else
   #define WATER_GRID_ACCESS readonly
 #endif
+
+uint waterGridMaxNodes(){
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  if(wiHasGeometry()){
+    uint axis = WATER_GRID_ROOT_NODES << pushConstants.gridMaximumDepth;
+    return max(65536u, axis * axis);
+  }
+#endif
+  return 32768u;
+}
 
 // The chosen nodes, followed by the two work lists of the selection
 layout(set = WATER_GRID_SET, binding = WATER_GRID_NODES_BINDING, std430) WATER_GRID_ACCESS buffer WaterGridNodes {
   uint nodes[]; // Depth in bits 24..31, y in bits 12..23, x in bits 0..11
 } waterGridNodes;
+
+// Keep the ordinary descriptor unchanged. Only planets with a second
+// surface can force a complete refinement and need the extra capacity.
+#ifdef PLANET_WATER_INTERIOR_GLSL
+layout(buffer_reference, std430, buffer_reference_align = 4) WATER_GRID_ACCESS buffer WaterGridInterior {
+  uint words[];
+};
+
+uint waterGridListOffset(){
+  uint axis = WATER_GRID_ROOT_NODES << pushConstants.gridMaximumDepth;
+  return wiHeader + 6u * axis * axis + 8u * pushConstants.interiorCapacity;
+}
+
+WaterGridInterior waterGridInteriorLists(){
+#ifdef USE_INT64
+  return WaterGridInterior(packUint2x32(pushConstants.interiorInfo));
+#else
+  return WaterGridInterior(pushConstants.interiorInfo);
+#endif
+}
+#endif
+
+uint waterGridRead(uint index){
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  if(wiHasGeometry()){
+    return waterGridInteriorLists().words[waterGridListOffset() + index];
+  }
+#endif
+  return waterGridNodes.nodes[index];
+}
+
+#ifdef WATER_GRID_WRITABLE
+void waterGridWrite(uint index, uint node){
+  if(wiHasGeometry()){
+    WaterGridInterior lists = waterGridInteriorLists();
+    lists.words[waterGridListOffset() + index] = node;
+  }else{
+    waterGridNodes.nodes[index] = node;
+  }
+}
+#endif
 
 // The indirect arguments of both paths, followed by what the selection measured for the drawing
 layout(set = WATER_GRID_SET, binding = WATER_GRID_STATE_BINDING, std430) WATER_GRID_ACCESS buffer WaterGridState {
@@ -83,6 +135,29 @@ struct WaterGridVertex {
   uint cellStep; // Finest cells, which are texels of the water map, per cell of its level of detail
 };
 
+#ifdef PLANET_WATER_INTERIOR_GLSL
+// A point may stay on its fine lattice only when all parent patches that
+// touch it split. On the outside of that ring the ordinary glide still
+// joins the coarser node, with the same decision on both sides of a fold.
+bool waterGridPinned(uint depth, uvec2 coord, uint shift){
+  if((depth == 0u) || !wiHasGeometry()){
+    return false;
+  }
+  ivec2 first = (ivec2(coord) - 1) >> int(shift + 5u);
+  ivec2 last = ivec2(coord) >> int(shift + 5u);
+  ivec2 size = ivec2(WATER_GRID_ROOT_NODES << (depth - 1u));
+  for(int y = first.y; y <= last.y; y++){
+    for(int x = first.x; x <= last.x; x++){
+      uvec2 parent = uvec2(wrapOctahedralTexelCoordinates(ivec2(x, y), size));
+      if((wiNode(depth - 1u, parent) & wiSplit) == 0u){
+        return false;
+      }
+    }
+  }
+  return true;
+}
+#endif
+
 WaterGridVertex waterGridGetVertex(const in uint node, const in uvec2 gridPoint){
 
   WaterGridVertex vertex;
@@ -105,6 +180,11 @@ WaterGridVertex waterGridGetVertex(const in uint node, const in uvec2 gridPoint)
   float morphStart = range * waterGridState.lodParameters.y;
   float morphEnd = range * waterGridState.lodParameters.z;
   vertex.morph = (depth > 0u) ? clamp((pointDistance - morphStart) / max(morphEnd - morphStart, 1e-6), 0.0, 1.0) : 0.0;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  if((vertex.morph > 0.0) && waterGridPinned(depth, coord, shift)){
+    vertex.morph = 0.0;
+  }
+#endif
 
   uvec2 odd = gridPoint & uvec2(1u);
   bvec2 onFold = bvec2((coord.x == 0u) || (coord.x == totalCells), (coord.y == 0u) || (coord.y == totalCells));
@@ -229,8 +309,13 @@ vec2 waterGridPointSurface(const in vec2 uv, const in float searchRadius, out ve
       float levelSum = 0.0;
       float columnSum = 0.0;
       float levelCount = 0.0;
+#ifdef WATER_COMPACT_STENCIL
+      [[dont_unroll]] for(int sampleY = -2; sampleY <= 2; sampleY++){
+        [[dont_unroll]] for(int sampleX = -2; sampleX <= 2; sampleX++){
+#else
       [[unroll]] for(int sampleY = -2; sampleY <= 2; sampleY++){
         [[unroll]] for(int sampleX = -2; sampleX <= 2; sampleX++){
+#endif
           const ivec2 texel = wrapOctahedralTexelCoordinates(clamp(centerTexel + ivec2(round(vec2(sampleX, sampleY) * sampleSpacing)), ivec2(0), size), size);
           const float sampleColumn = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], texel, 0).x;
           if(sampleColumn > 0.005){ // Wet, as the bake counts it
@@ -250,8 +335,13 @@ vec2 waterGridPointSurface(const in vec2 uv, const in float searchRadius, out ve
       // eight neighbours hold the wet points it takes its level from
       float columnSum = 0.0;
       float columnCount = 0.0;
+#ifdef WATER_COMPACT_STENCIL
+      [[dont_unroll]] for(int sampleY = -1; sampleY <= 1; sampleY++){
+        [[dont_unroll]] for(int sampleX = -1; sampleX <= 1; sampleX++){
+#else
       [[unroll]] for(int sampleY = -1; sampleY <= 1; sampleY++){
         [[unroll]] for(int sampleX = -1; sampleX <= 1; sampleX++){
+#endif
           const ivec2 texel = wrapOctahedralTexelCoordinates(clamp(centerTexel + ivec2(sampleX, sampleY), ivec2(0), size), size);
           const float sampleColumn = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERDRAWMAP], texel, 0).x;
           if(sampleColumn > 0.005){ // Wet, as the bake counts it
@@ -281,6 +371,25 @@ vec2 waterGridPointSurface(const in vec2 uv, const in float searchRadius, out ve
 vec2 waterGridVertexSurface(const in WaterGridVertex vertex, out vec3 sphereNormal, out vec2 drawData){
   sphereNormal = octPlanetUnsignedDecode(vertex.uv);
   const float searchRadius = waterGridSearchRadius(vertex);
+#ifdef WATER_COMPACT_STENCIL
+  // A morph needs both coarse radii. All three positions use exactly
+  // the same search and wave rules, so keep one copy of that stencil.
+  vec2 surface = vec2(0.0);
+  float firstRadius = 0.0;
+  [[dont_unroll]] for(int i = 0; i < (vertex.heightMorph ? 3 : 1); i++){
+    vec2 uv = (i == 0) ? vertex.uv : ((i == 1) ? vertex.neighbourUV0 : vertex.neighbourUV1);
+    vec2 draw;
+    vec2 point = waterGridPointSurface(uv, searchRadius, draw);
+    if(i == 0){
+      surface = point;
+      drawData = draw;
+    }else if(i == 1){
+      firstRadius = point.x;
+    }else{
+      surface.x = mix(surface.x, (firstRadius + point.x) * 0.5, vertex.morph);
+    }
+  }
+#else
   vec2 surface = waterGridPointSurface(vertex.uv, searchRadius, drawData);
   if(vertex.heightMorph){
     vec2 neighbourDrawData;
@@ -288,6 +397,7 @@ vec2 waterGridVertexSurface(const in WaterGridVertex vertex, out vec3 sphereNorm
                           waterGridPointSurface(vertex.neighbourUV1, searchRadius, neighbourDrawData).x) * 0.5;
     surface.x = mix(surface.x, coarseRadius, vertex.morph);
   }
+#endif
   return surface;
 }
 

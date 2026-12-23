@@ -1,6 +1,12 @@
 #ifndef PLANET_WATER_GLSL
 #define PLANET_WATER_GLSL
 
+// One stencil may itself sample several other stencils. Keep their
+// loop bodies shared in the grid, interior and surface shader stages.
+#if defined(WATER_INTERIOR_VERTEX) || defined(TESSELLATION) || defined(WATER_GRID_SURFACE)
+  #define WATER_COMPACT_STENCIL
+#endif
+
 // DEBUG: 1 = disable ALL procedural water height additions (GPU ripples, rain splashes, UV chop waves,
 // Gerstner swell), so the rendered water geometry is purely the simulated/interpolated water height map.
 // For isolating the "jelly wobble on still water" issue. Set back to 0 for normal operation.
@@ -72,6 +78,10 @@
 #include "octahedral.glsl"
 
 #include "octahedralmap.glsl"
+
+#ifdef USE_BUFFER_REFERENCE
+#include "planet_water_interior.glsl"
+#endif
 
 #if 1
 // This solveQuadraticRoots function offers a significant improvement over the old solveQuadraticRoots
@@ -285,7 +295,13 @@ float getWaterRainSplashHeight(vec2 uv, float time){
   float h = 0.0;
 
   // Accumulate contributions from the 3×3 neighbourhood of cells.
+#ifdef WATER_COMPACT_STENCIL
+  [[dont_unroll]]
+#endif
   for(int dy = -1; dy <= 1; dy++){
+#ifdef WATER_COMPACT_STENCIL
+    [[dont_unroll]]
+#endif
     for(int dx = -1; dx <= 1; dx++){
 
       // Hash 1: drop position within cell (jitter, 0..1 range).
@@ -353,11 +369,20 @@ vec2 getWaterRainSplashSlope(vec2 uv, float time){
     return vec2(0.0);
   }
   float eps = max(cellAmp.x * (1.0 / 16.0), 1e-5);
+#ifdef WATER_COMPACT_STENCIL
+  const vec2 offsets[4] = vec2[4](vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0));
+  vec4 heights;
+  [[dont_unroll]] for(int i = 0; i < 4; i++){
+    heights[i] = getWaterRainSplashHeight(wrapOctahedralCoordinates(uv + offsets[i] * eps), time);
+  }
+  return (heights.yw - heights.xz) * (0.5 / eps);
+#else
   float hu0 = getWaterRainSplashHeight(wrapOctahedralCoordinates(uv - vec2(eps, 0.0)), time);
   float hu1 = getWaterRainSplashHeight(wrapOctahedralCoordinates(uv + vec2(eps, 0.0)), time);
   float hv0 = getWaterRainSplashHeight(wrapOctahedralCoordinates(uv - vec2(0.0, eps)), time);
   float hv1 = getWaterRainSplashHeight(wrapOctahedralCoordinates(uv + vec2(0.0, eps)), time);
   return vec2(hu1 - hu0, hv1 - hv0) * (0.5 / eps);
+#endif
 #else
   return vec2(0.0);
 #endif
@@ -393,6 +418,16 @@ float getWaterHeightData(vec3 n){
 }
 
 float getTerrainRadius(vec2 uv){
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  if(wiHasState()){
+    ivec2 size = textureSize(uPlanetTextures[PLANET_TEXTURE_WATERMAP], 0).xy;
+    ivec2 p = wrapOctahedralTexelCoordinates(ivec2(floor(uv * vec2(size))), size);
+    float bottom = 0.0;
+    if(wiOpenBottom(p, planetBottomRadius, bottom)){
+      return bottom;
+    }
+  }
+#endif
   return mix(
            planetBottomRadius,
            planetTopRadius,
@@ -437,15 +472,31 @@ float getWaterTexelSurfaceRadius(ivec2 texel, ivec2 size){
   texel = wrapOctahedralTexelCoordinates(texel, size);
   float column = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], texel, 0).x;
   float ground = mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], texel, 0).x);
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  // There is no shore interpolation across a wall while awaiting a bake.
+  if(wiOpenBottom(texel, planetBottomRadius, ground)){
+    return ground + max(column, 0.0);
+  }
+#endif
   if(column > 0.005){
     return ground + column;
   }
   float levelSum = 0.0;
   float levelCount = 0.0;
+//#ifdef WATER_INTERIOR_VERTEX
+#ifdef WATER_COMPACT_STENCIL
+  [[dont_unroll]]
+#endif
   for(int index = 0; index < 8; index++){
     ivec2 neighbour = wrapOctahedralTexelCoordinates(texel + ivec2(waterLevelStencilOffsets[index]), size);
     float neighbourColumn = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], neighbour, 0).x;
     if(neighbourColumn > 0.005){
+#ifdef PLANET_WATER_INTERIOR_GLSL
+      float neighbourGround = 0.0;
+      if(wiOpenBottom(neighbour, planetBottomRadius, neighbourGround)){
+        continue;
+      }
+#endif
       levelSum += mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], neighbour, 0).x) + neighbourColumn;
       levelCount += 1.0;
     }
@@ -480,7 +531,11 @@ vec2 getWaterDrawData(vec3 sphereNormal, float surfaceColumn){
 vec3 getWaterNormalStencilPoint(ivec2 t, ivec2 size){
   const ivec2 c = clamp(t, ivec2(0), size);
   const ivec2 texel = wrapOctahedralTexelCoordinates(c, size);
-  const float ground = mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], texel, 0).x);
+  //const float ground = mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], texel, 0).x);
+  float ground = mix(planetBottomRadius, planetTopRadius, texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], texel, 0).x);
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  wiOpenBottom(texel, planetBottomRadius, ground);
+#endif
   return octPlanetUnsignedDecode(vec2(c) / vec2(size)) * (ground + max(0.0, texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], texel, 0).x));
 }
 
@@ -520,9 +575,20 @@ float getWaterNeighbourLevelColumn(vec2 uv, float terrainRadius){
   vec2 baseTexel = floor(texelPosition);
   vec2 fraction = texelPosition - baseTexel;
   ivec2 base = ivec2(baseTexel);
+//#ifdef WATER_INTERIOR_VERTEX
+#ifdef WATER_COMPACT_STENCIL
+  // Each inline shore tap can search the sparse volume for all eight
+  // neighbours. Keep one copy of the search inside the sampling loop.
+  vec4 radii;
+  [[dont_unroll]] for(int i = 0; i < 4; i++){
+    radii[i] = getWaterTexelSurfaceRadius(base + ivec2(i & 1, i >> 1), size);
+  }
+  float surface = mix(mix(radii.x, radii.y, fraction.x), mix(radii.z, radii.w, fraction.x), fraction.y);
+#else
   float surface = mix(mix(getWaterTexelSurfaceRadius(base, size), getWaterTexelSurfaceRadius(base + ivec2(1, 0), size), fraction.x),
                       mix(getWaterTexelSurfaceRadius(base + ivec2(0, 1), size), getWaterTexelSurfaceRadius(base + ivec2(1, 1), size), fraction.x),
                       fraction.y);
+#endif
   float column = surface - terrainRadius;
   if(column > 0.0){
     column += getWaterProceduralHeight(uv, column);
@@ -532,9 +598,10 @@ float getWaterNeighbourLevelColumn(vec2 uv, float terrainRadius){
 
 float getWaterLevelledColumn(vec2 uv, float terrainRadius, float rawColumn){
 #ifdef PLANET_DATA_GLSL
-  if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_NEIGHBOUR_LEVEL) != 0u){
-    return getWaterNeighbourLevelColumn(uv, terrainRadius);
-  }
+  // Both callers have already selected the neighbour-level path.
+  //if((planetData.flagsResolutions.x & PLANET_WATER_FLAG_NEIGHBOUR_LEVEL) != 0u){
+  //  return getWaterNeighbourLevelColumn(uv, terrainRadius);
+  //}
   vec4 detail3 = vec4(unpackHalf2x16(planetData.waterDetailParams2.z), unpackHalf2x16(planetData.waterDetailParams2.w));
   float levelAmount = clamp(unpackHalf2x16(planetData.waterDetailParams2.y).y, 0.0, 1.0);
   if((levelAmount <= 0.0) || (rawColumn <= 1e-7)){
@@ -553,9 +620,18 @@ float getWaterLevelledColumn(vec2 uv, float terrainRadius, float rawColumn){
     // See planet_water_level_bake.comp for the derivation and for the two preconditions the Pascal side checks.
     averagedSurface = textureBicubicPlanetOctahedralMap(uPlanetTextures[PLANET_TEXTURE_WATERLEVELMAP], uv).x;
   }else{
+#ifdef PLANET_WATER_INTERIOR_GLSL
+    if(wiStencilTouchesStoreys(uv, levelStep)){
+      return rawColumn;
+    }
+#endif
     vec2 texelStep = vec2(levelStep) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], 0).xy);
     float surfaceSum = rawSurface;
     float surfaceCount = 1.0;
+//#ifdef WATER_INTERIOR_VERTEX
+#ifdef WATER_COMPACT_STENCIL
+    [[dont_unroll]]
+#endif
     for(int index = 0; index < 8; index++){
       vec2 neighbourUV = wrapOctahedralCoordinates(uv + (waterLevelStencilOffsets[index] * texelStep));
       float neighbourColumn = getWaterHeightData(neighbourUV);
@@ -621,11 +697,35 @@ float getSphereHeightEx(vec2 uv){
   return terrainRadius + getWaterLevelledColumn(uv, terrainRadius, h);
 }
 
+// A receiver always belongs to its own air interval. Sampling the column
+// at the top of a roof would project its caustics through solid ground.
+float waterReceiverSurface(vec3 position, vec3 sphereNormal, out bool volume){
+  volume = false;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  WaterInteriorSample water = wiSample(position, planetBottomRadius);
+  volume = (water.flags & wiVolume) != 0u;
+  if(volume){
+    return ((water.flags & wiSubmerged) != 0u) ? water.surface : -1.0;
+  }
+#endif
+  return getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+}
+
 float mapHeight(vec3 p, float h){
   return length(planetCenter - p) - clamp(h, max(0.0, planetBottomRadius - 0.01), planetTopRadius);
 }
 
 float mapEx(vec3 p, int i){
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  WaterInteriorSample water = wiSample(p - planetCenter, planetBottomRadius);
+  if((water.flags & wiVolume) != 0u){
+    if((water.index == wiNone) || (water.depth <= 0.0)){
+      return 1.0;
+    }
+    float distanceToSurface = length(p - planetCenter) - water.surface;
+    return ((water.flags & wiSubmerged) != 0u) ? min(-1e-6, distanceToSurface) : max(1e-6, distanceToSurface);
+  }
+#endif
   return length(planetCenter - p) - clamp(getSphereHeight(normalize(p - planetCenter), i), max(0.0, planetBottomRadius - 0.01), planetTopRadius);
 }
 
