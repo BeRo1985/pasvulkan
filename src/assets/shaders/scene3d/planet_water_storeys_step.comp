@@ -1,0 +1,146 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_step_api.glsl"
+#include "planet_water_storeys_step_math.glsl"
+#include "planet_water_storeys_step_start.glsl"
+#include "planet_water_storeys_step_limit.glsl"
+#include "planet_water_storeys_step_active.glsl"
+#include "planet_water_storeys_step_finish.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Each indirect dispatch resumes one system at the branch or capacity boundary.
+// A pressure solve can span many dispatches. Pumps, releases and the old flows
+// remain the input of this tick until its last round commits.
+const uint WS_RECEIPTS = 1u;
+const uint WS_SOLVE = 2u;
+const uint WS_BRANCH = 3u;
+const uint WS_DONE = 4u;
+const uint WS_ERROR = 5u;
+const uint WS_ROUND = 6u;
+const uint WS_PASS = 7u;
+const uint WS_WISHES = 8u;
+const uint WS_CHECK = 9u;
+
+void main(){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer t = WSBuffer(ws.scratch);
+  uint lane = gl_LocalInvocationIndex;
+  uint stage;
+  if(ws.phase == 0u){
+    if(lane < 16u){
+      s.w[48u + lane] = 0u;
+    }
+    if(lane < min(ws.scratchWords, 15u)){
+      t.w[lane] = 0u;
+    }
+    if(lane == 0u){
+      if((ws.scratchWords < 64u) || (s.w[5] > (ws.scratchWords - 64u) / 280u) ||
+         (s.w[6] > (ws.scratchWords - 64u - 280u * s.w[5]) / 114u)){
+        atomicOr(s.w[0], 1u << 16u);
+      }
+    }
+    wsSync();
+    uint initialFaults = s.w[0];
+    barrier();
+    if(initialFaults != 0u){
+      if(lane == 0u){
+        s.w[48] = WS_ERROR;
+      }
+      return;
+    }
+    wsSetup(s, t);
+    stage = WS_ROUND;
+  }else{
+    stage = s.w[48];
+    if((stage != WS_BRANCH) && (stage != WS_RECEIPTS)){
+      return;
+    }
+    if(lane == 0u){
+      t.w[0] = 0u;
+    }
+    wsSync();
+  }
+
+  [[dont_unroll]] for(;;){
+    if(stage == WS_ROUND){
+      wsRoundStart(s, t);
+      stage = WS_PASS;
+    }else if(stage == WS_PASS){
+      if(lane == 0u){
+        uint pass = s.w[50] + 1u;
+        s.w[50] = pass;
+        s.w[51] = max(s.w[51], pass);
+        s.w[52] = 0u;
+        if(pass > 20064u){
+          atomicOr(s.w[0], 1u << 18u);
+        }
+      }
+      stage = WS_BRANCH;
+    }else if(stage == WS_BRANCH){
+      uint branch = s.w[52];
+      stage = WS_WISHES;
+      if((s.w[53] != 0u) && (branch < 8u)){
+        bool changed = wsBranches(s, t);
+        if((branch == 0u) || changed){
+          if(lane == 0u){
+            s.w[52] = branch + 1u;
+          }
+          stage = WS_SOLVE;
+        }
+      }
+    }else if(stage == WS_WISHES){
+      wsWishes(s, t);
+      wsLips(s, t);
+      if(wsBook(s, t)){
+        stage = WS_RECEIPTS;
+      }else{
+        stage = WS_CHECK;
+      }
+    }else if(stage == WS_RECEIPTS){
+      if(!wsReceipts(s, t)){
+        break;
+      }
+      stage = WS_CHECK;
+    }else if(stage == WS_CHECK){
+      bool changed = false;
+      if(s.w[53] != 0u){
+        changed = wsActiveSet(s, t);
+        if(!changed){
+          changed = wsRefine(s, t);
+        }
+      }
+      if(changed){
+        stage = WS_PASS;
+      }else if(wsCrossed(s, t)){
+        stage = WS_ROUND;
+      }else{
+        wsFinishRooms(s, t);
+        wsFinishEdges(s, t);
+        stage = WS_DONE;
+      }
+    }
+    wsSync();
+    // Every lane must have read the status before the next phase can raise a different fault.
+    uint faults = s.w[0];
+    barrier();
+    if(faults != 0u){
+      stage = WS_ERROR;
+      break;
+    }
+    if((stage == WS_SOLVE) || (stage == WS_DONE)){
+      break;
+    }
+  }
+  if(lane == 0u){
+    s.w[48] = stage;
+    if((stage == WS_SOLVE) || (stage == WS_RECEIPTS)){
+      uint command = (stage == WS_SOLVE) ? 3u : 0u;
+      t.w[command] = 1u;
+      t.w[command + 1u] = 1u;
+      t.w[command + 2u] = 1u;
+    }
+  }
+}

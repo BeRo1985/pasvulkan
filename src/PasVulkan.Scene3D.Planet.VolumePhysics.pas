@@ -288,6 +288,7 @@ type // Words of a bit mask
        function GetTaken(const aTile:TpvInt32;out aData:TpvScene3DPlanetVolumePhysicsTileData):Boolean;
        function CountDirty:TpvInt32;
        function CountRunning:TpvInt32;
+       function Settled:Boolean;
        // Which tiles whose collision mesh is due to be built again wait (keep their mesh as it is): every such tile next
        // to a tile that waits for a mesh of the volume made from the current heights (aWaiting, over the folds), and
        // every such tile next to a waiting one, until none is left, so that two neighbors never stand on two states of
@@ -1699,6 +1700,18 @@ begin
 end;
 
 // How many builds are running
+// A worker can finish between two separate counter reads. Test the queues and the list
+// still awaiting uptake as one state, including the publication of a now empty tile.
+function TpvScene3DPlanetVolumePhysicsTiles.Settled:Boolean;
+begin
+ fLock.Acquire;
+ try
+  result:=(fCountDirty=0) and (fCountRunning=0) and (fCountChanges=0);
+ finally
+  fLock.Release;
+ end;
+end;
+
 function TpvScene3DPlanetVolumePhysicsTiles.CountRunning:TpvInt32;
 begin
  fLock.Acquire;

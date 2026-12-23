@@ -2282,6 +2282,11 @@ begin
   // The lateral distance of the column from the shape: the capsule axis, or the center of the others
   if aStroke.Kind in [TpvScene3DPlanetVolumeStrokeKind.Dig,TpvScene3DPlanetVolumeStrokeKind.Fill] then begin
    Lateral:=WayRayDistance(aStroke,Direction,Closest);
+   // The distance already includes the full path, unlike the bounding sphere used by
+   // CollectColumns. Keep a millimeter for the single precision evaluation on the device.
+   if Lateral>((aStroke.Radius+Band)+0.001) then begin
+    continue;
+   end;
    //Lateral:=RaySegmentDistance(Direction,aStroke.PreviousPosition,aStroke.Position,Closest);
    Along:=Closest.Dot(Direction);
   end else begin
