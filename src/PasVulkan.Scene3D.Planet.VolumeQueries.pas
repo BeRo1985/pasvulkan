@@ -257,7 +257,12 @@ type { TpvScene3DPlanetVolumeQueries }
        fColumnStamps:TLevelStamps;
        fColumnChanges:TColumnChanges;
        fCountColumnChanges:TpvSizeInt;
-       fAllColumnsChanged:Boolean;
+       // The serial of the first column change kept (each change noted has the next serial); every consumer keeps the
+       // serial it read up to (see TakeColumnChanges), so that no consumer takes the changes away from another one
+       fFirstColumnChange:TpvUInt64;
+       // The serial read up to by the consumer of TakeColumnChanges without a serial of its own
+       fDefaultColumnCursor:TpvUInt64;
+//     fAllColumnsChanged:Boolean;
        fColumnStamp:TpvUInt32;
        // The page layers of the open column of the volume whose four corner columns are all untouched (their values
        // the plain ground of the height map), and the lowest and highest ground height of the four corners: the walks
@@ -289,10 +294,16 @@ type { TpvScene3DPlanetVolumeQueries }
        destructor Destroy; override;
        procedure Synchronize(const aVolume:TpvScene3DPlanetVolumeData;const aLoadPending:Boolean;const aStamp:TpvUInt64);
        procedure NoteChange;
-       // One consumer, under the volume lock. A false return requests a full rescan.
+       // Under the volume lock. Any number of consumers, each with the serial it read up to (aCursor, 0 at first): the
+       // changes since then, and the serial up to them; a false return (the changes since then no longer all kept)
+       // requests a full rescan from that consumer.
        procedure NoteColumnChanges(const aPageX,aPageY:TpvInt32;const aMask:TpvUInt64);
        procedure ComparePageColumns(const aPageX,aPageY:TpvInt32;const aBefore,aAfter:TpvScene3DPlanetVolumeData.TPage);
-       function TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
+       function TakeColumnChanges(var aCursor:TpvUInt64;out aChanges:TColumnChanges):Boolean; overload;
+       // The same for a single consumer without a serial of its own
+       function TakeColumnChanges(out aChanges:TColumnChanges):Boolean; overload;
+       // The serial after the last column change noted, for a consumer that starts reading now
+       function ColumnChangeSerial:TpvUInt64;
        procedure SeedRevision(const aSeed:TpvUInt64);
        procedure SetRadii(const aBottomRadius,aTopRadius:TpvDouble);
        function BeginView:Boolean;
@@ -466,6 +477,10 @@ begin
  fNearKey:=High(TpvUInt64);
  fNearRevision:=0;
  fNearResult:=false;
+ fColumnChanges:=nil;
+ fCountColumnChanges:=0;
+ fFirstColumnChange:=0;
+ fDefaultColumnCursor:=0;
  fColumnVolume:=false;
  fColumnValid:=false;
  fColumnValues:=nil;
@@ -531,17 +546,28 @@ begin
  end;
 end;
 
-// Keep the changes until the reader has a consistent view. Bound the queue even when no reader is attached.
+// Keep the changes until the readers have a consistent view. Bound the queue even when no reader is attached: at the
+// bound the older half goes, a reader that had not read it yet rescans all (see TakeColumnChanges).
 procedure TpvScene3DPlanetVolumeQueries.NoteColumnChanges(const aPageX,aPageY:TpvInt32;const aMask:TpvUInt64);
 const MaximumChanges=65536;
+var Dropped:TpvSizeInt;
 begin
- if (aMask=0) or fAllColumnsChanged then begin
+{if (aMask=0) or fAllColumnsChanged then begin
   exit;
  end;
  if fCountColumnChanges>=MaximumChanges then begin
   fAllColumnsChanged:=true;
   fCountColumnChanges:=0;
   exit;
+ end;}
+ if aMask=0 then begin
+  exit;
+ end;
+ if fCountColumnChanges>=MaximumChanges then begin
+  Dropped:=fCountColumnChanges shr 1;
+  Move(fColumnChanges[Dropped],fColumnChanges[0],(fCountColumnChanges-Dropped)*SizeOf(TColumnChange));
+  dec(fCountColumnChanges,Dropped);
+  inc(fFirstColumnChange,Dropped);
  end;
  if fCountColumnChanges>=length(fColumnChanges) then begin
   SetLength(fColumnChanges,Min((fCountColumnChanges*2)+16,MaximumChanges));
@@ -574,12 +600,42 @@ begin
  NoteColumnChanges(aPageX,aPageY,Mask);
 end;
 
-function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
+{function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
 begin
  result:=not fAllColumnsChanged;
  aChanges:=Copy(fColumnChanges,0,fCountColumnChanges);
  fAllColumnsChanged:=false;
  fCountColumnChanges:=0;
+end;}
+
+// The changes a consumer has not read yet (from its serial aCursor on), without taking them from any other consumer;
+// false where some of them are no longer kept (the consumer rescans all), with none of them then
+function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(var aCursor:TpvUInt64;out aChanges:TColumnChanges):Boolean;
+var Last:TpvUInt64;
+begin
+ Last:=fFirstColumnChange+TpvUInt64(fCountColumnChanges);
+ if aCursor<fFirstColumnChange then begin
+  result:=false;
+  aChanges:=nil;
+ end else begin
+  result:=true;
+  if aCursor<Last then begin
+   aChanges:=Copy(fColumnChanges,TpvSizeInt(aCursor-fFirstColumnChange),TpvSizeInt(Last-aCursor));
+  end else begin
+   aChanges:=nil;
+  end;
+ end;
+ aCursor:=Last;
+end;
+
+function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
+begin
+ result:=TakeColumnChanges(fDefaultColumnCursor,aChanges);
+end;
+
+function TpvScene3DPlanetVolumeQueries.ColumnChangeSerial:TpvUInt64;
+begin
+ result:=fFirstColumnChange+TpvUInt64(fCountColumnChanges);
 end;
 
 // Lets the revision go on from at least aSeed, so that the revisions of an owner made after another one (a planet
