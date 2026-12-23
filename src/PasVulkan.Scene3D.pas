@@ -198,6 +198,7 @@ uses {$ifdef Windows}
      PasVulkan.Scene3D.Globals,
      PasVulkan.Scene3D.Renderer.Globals,
      PasVulkan.Scene3D.Meshlets,
+     PasVulkan.Scene3D.PlanetTimeline,
      PasVulkan.SimpleParallelJobExecutor,
      PasVulkan.HierarchicalGenerationArray,
      PasVulkan.ProceduralTexture,
@@ -4933,8 +4934,9 @@ type EpvScene3D=class(Exception);
        fPlanetWaterSimulationSemaphores:TPlanetWaterSimulationSemaphores;
        fPlanetWaterSimulationToSignalSemaphores:TVkSemaphoreArray;
        fPlanetWaterSimulationTimelineSemaphore:TpvVulkanTimelineSemaphore;
-       fPlanetWaterSimulationTimelineCounter:TpvUInt64;
-       fPlanetWaterSimulationTimelineLock:TPasMPSlimReaderWriterLock;
+       //fPlanetWaterSimulationTimelineCounter:TpvUInt64;
+       //fPlanetWaterSimulationTimelineLock:TPasMPSlimReaderWriterLock;
+       fPlanetTimeline:TpvScene3DPlanetTimeline;
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
        // Bidirectional cross-queue sync for the master grass age map (the update
        // queue and the universal queue both write it every frame). Two one-way
@@ -4944,13 +4946,13 @@ type EpvScene3D=class(Exception);
        // the update queue's TransferTo submit waits (orders TransferTo after the
        // previous universal grass-age-map writes).
        fPlanetGrassAgeMapSyncTimelineSemaphore:TpvVulkanTimelineSemaphore;
-       fPlanetGrassAgeMapSyncTimelineCounter:TpvUInt64;
+       //fPlanetGrassAgeMapSyncTimelineCounter:TpvUInt64;
        // Update->Universal: every update-queue submit signals, ProcessFrame waits
        // before its grass-age-map passes (orders the universal grass-age-map
        // writes after the update queue's TransferTo).
        fPlanetGrassAgeMapSyncReverseTimelineSemaphore:TpvVulkanTimelineSemaphore;
-       fPlanetGrassAgeMapSyncReverseTimelineCounter:TpvUInt64;
-       fPlanetGrassAgeMapSyncTimelineLock:TPasMPSlimReaderWriterLock;
+       //fPlanetGrassAgeMapSyncReverseTimelineCounter:TpvUInt64;
+       //fPlanetGrassAgeMapSyncTimelineLock:TPasMPSlimReaderWriterLock;
 {$endif}
        fMeshComputeVulkanDescriptorSet0Layout:TpvVulkanDescriptorSetLayout;
        fMeshComputeVulkanDescriptorSet1Layout:TpvVulkanDescriptorSetLayout;
@@ -5479,6 +5481,10 @@ type EpvScene3D=class(Exception);
                                     const aInFlightFrameIndex:TpvSizeInt);
       private
        procedure ProcessFreeQueue;
+       procedure SubmitPlanetQueue(const aValues:TpvScene3DPlanetTimeline.TValues;const aData:Pointer);
+       procedure SubmitPlanetTimeline(const aPath:TpvScene3DPlanetTimeline.TPath;const aQueue:TpvVulkanQueue;
+                                      const aSubmitInfo:TVkSubmitInfo;const aFence:TpvVulkanFence;
+                                      const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
       private
        procedure UpdateRaytracingRaytracingGroupInstanceNodeUpdateStructuresParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
        procedure UpdateRaytracingRaytracingGroupInstanceNodeUpdateStructuresSimpleParallelForJob(const aData:pointer;const aFromIndex,aToIndex:TPasMPInt32;const aThreadIndex:TPasMPInt32);
@@ -5996,9 +6002,11 @@ type EpvScene3D=class(Exception);
        property PlanetAtmospherePrecipitationSimulationMainThreadSemaphores:TPlanetAtmospherePrecipitationSimulationSemaphores read fPlanetAtmospherePrecipitationSimulationMainThreadSemaphores;
        property PlanetWaterSimulationSemaphores:TPlanetWaterSimulationSemaphores read fPlanetWaterSimulationSemaphores;
        property PlanetWaterSimulationTimelineSemaphore:TpvVulkanTimelineSemaphore read fPlanetWaterSimulationTimelineSemaphore;
-       property PlanetWaterSimulationTimelineCounter:TpvUInt64 read fPlanetWaterSimulationTimelineCounter;
-       property PlanetWaterSimulationTimelineLock:TPasMPSlimReaderWriterLock read fPlanetWaterSimulationTimelineLock;
-       function AcquirePlanetWaterSimulationTimelineSequence(out aWaitValue:TpvUInt64):TpvUInt64;
+       //property PlanetWaterSimulationTimelineCounter:TpvUInt64 read fPlanetWaterSimulationTimelineCounter;
+       //property PlanetWaterSimulationTimelineLock:TPasMPSlimReaderWriterLock read fPlanetWaterSimulationTimelineLock;
+       //function AcquirePlanetWaterSimulationTimelineSequence(out aWaitValue:TpvUInt64):TpvUInt64;
+       procedure SubmitPlanetUpdate(const aQueue:TpvVulkanQueue;const aSubmitInfo:TVkSubmitInfo;const aFence:TpvVulkanFence;
+                                    const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
        procedure AddPlanetUpdateSubmitWaitTicks(const aTicks:TpvInt64);
        function FetchAndResetPlanetUpdateSubmitWaitTicks:TpvInt64;
        procedure AddSharedBufferSemaphoreWaitTicks(const aTicks:TpvInt64);
@@ -6006,10 +6014,10 @@ type EpvScene3D=class(Exception);
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
        property PlanetGrassAgeMapSyncTimelineSemaphore:TpvVulkanTimelineSemaphore read fPlanetGrassAgeMapSyncTimelineSemaphore;
        property PlanetGrassAgeMapSyncReverseTimelineSemaphore:TpvVulkanTimelineSemaphore read fPlanetGrassAgeMapSyncReverseTimelineSemaphore;
-       function AcquirePlanetGrassAgeMapSyncSignalValue:TpvUInt64;            // Universal->Update: ProcessFrame signal
-       function GetPlanetGrassAgeMapSyncWaitValue:TpvUInt64;                  // Universal->Update: update-queue wait
-       function AcquirePlanetGrassAgeMapSyncReverseSignalValue:TpvUInt64;     // Update->Universal: update-queue signal
-       function GetPlanetGrassAgeMapSyncReverseWaitValue:TpvUInt64;           // Update->Universal: ProcessFrame wait
+       //function AcquirePlanetGrassAgeMapSyncSignalValue:TpvUInt64;            // Universal->Update: ProcessFrame signal
+       //function GetPlanetGrassAgeMapSyncWaitValue:TpvUInt64;                  // Universal->Update: update-queue wait
+       //function AcquirePlanetGrassAgeMapSyncReverseSignalValue:TpvUInt64;     // Update->Universal: update-queue signal
+       //function GetPlanetGrassAgeMapSyncReverseWaitValue:TpvUInt64;           // Update->Universal: ProcessFrame wait
 {$endif}
       published
        property MeshComputeVulkanDescriptorSet0Layout:TpvVulkanDescriptorSetLayout read fMeshComputeVulkanDescriptorSet0Layout;
@@ -38576,15 +38584,16 @@ begin
    end;
    fPlanetWaterSimulationToSignalSemaphores:=nil;
    fPlanetWaterSimulationTimelineSemaphore:=nil;
-   fPlanetWaterSimulationTimelineLock:=nil;
-   fPlanetWaterSimulationTimelineCounter:=0;
+   //fPlanetWaterSimulationTimelineLock:=nil;
+   //fPlanetWaterSimulationTimelineCounter:=0;
+   fPlanetTimeline:=nil;
 
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
    fPlanetGrassAgeMapSyncTimelineSemaphore:=nil;
-   fPlanetGrassAgeMapSyncTimelineCounter:=0;
+   //fPlanetGrassAgeMapSyncTimelineCounter:=0;
    fPlanetGrassAgeMapSyncReverseTimelineSemaphore:=nil;
-   fPlanetGrassAgeMapSyncReverseTimelineCounter:=0;
-   fPlanetGrassAgeMapSyncTimelineLock:=nil;
+   //fPlanetGrassAgeMapSyncReverseTimelineCounter:=0;
+   //fPlanetGrassAgeMapSyncTimelineLock:=nil;
 {$endif}
 
    fUseConservativeSkinnedBounds:=false;
@@ -39287,15 +39296,16 @@ begin
   fPlanetWaterSimulationToSignalSemaphores:=nil;
 
   FreeAndNil(fPlanetWaterSimulationTimelineSemaphore);
-  FreeAndNil(fPlanetWaterSimulationTimelineLock);
-  fPlanetWaterSimulationTimelineCounter:=0;
+  //FreeAndNil(fPlanetWaterSimulationTimelineLock);
+  //fPlanetWaterSimulationTimelineCounter:=0;
+  FreeAndNil(fPlanetTimeline);
 
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
   FreeAndNil(fPlanetGrassAgeMapSyncTimelineSemaphore);
   FreeAndNil(fPlanetGrassAgeMapSyncReverseTimelineSemaphore);
-  FreeAndNil(fPlanetGrassAgeMapSyncTimelineLock);
-  fPlanetGrassAgeMapSyncTimelineCounter:=0;
-  fPlanetGrassAgeMapSyncReverseTimelineCounter:=0;
+  //FreeAndNil(fPlanetGrassAgeMapSyncTimelineLock);
+  //fPlanetGrassAgeMapSyncTimelineCounter:=0;
+  //fPlanetGrassAgeMapSyncReverseTimelineCounter:=0;
 {$endif}
 
   FreeAndNil(fPlanetWaterSimulationCommandPool);
@@ -39913,8 +39923,8 @@ begin
 
   end;
 
-  fPlanetWaterSimulationTimelineCounter:=0;
-  fPlanetWaterSimulationTimelineLock:=TPasMPSlimReaderWriterLock.Create;
+  //fPlanetWaterSimulationTimelineCounter:=0;
+  //fPlanetWaterSimulationTimelineLock:=TPasMPSlimReaderWriterLock.Create;
   fPlanetWaterSimulationTimelineSemaphore:=TpvVulkanTimelineSemaphore.Create(fVulkanDevice,0);
   fVulkanDevice.DebugUtils.SetObjectName(fPlanetWaterSimulationTimelineSemaphore.Handle,VK_OBJECT_TYPE_SEMAPHORE,'TpvScene3D.fPlanetWaterSimulationTimelineSemaphore');
 
@@ -39936,8 +39946,8 @@ begin
   fPlanetWaterSimulationToSignalSemaphores:=nil;
 
   fPlanetWaterSimulationTimelineSemaphore:=nil;
-  fPlanetWaterSimulationTimelineLock:=nil;
-  fPlanetWaterSimulationTimelineCounter:=0;
+  //fPlanetWaterSimulationTimelineLock:=nil;
+  //fPlanetWaterSimulationTimelineCounter:=0;
 
  end;
 
@@ -39948,14 +39958,21 @@ begin
  // passes) and the update queue (grass age modifications + TransferTo) whenever
  // planets exist. See PasVulkan.Scene3D.Planet.GrassAgeMapSync.inc.
  if assigned(fVulkanDevice) then begin
-  fPlanetGrassAgeMapSyncTimelineCounter:=0;
-  fPlanetGrassAgeMapSyncReverseTimelineCounter:=0;
-  fPlanetGrassAgeMapSyncTimelineLock:=TPasMPSlimReaderWriterLock.Create;
+  //fPlanetGrassAgeMapSyncTimelineCounter:=0;
+  //fPlanetGrassAgeMapSyncReverseTimelineCounter:=0;
+  //fPlanetGrassAgeMapSyncTimelineLock:=TPasMPSlimReaderWriterLock.Create;
   fPlanetGrassAgeMapSyncTimelineSemaphore:=TpvVulkanTimelineSemaphore.Create(fVulkanDevice,0);
   fVulkanDevice.DebugUtils.SetObjectName(fPlanetGrassAgeMapSyncTimelineSemaphore.Handle,VK_OBJECT_TYPE_SEMAPHORE,'TpvScene3D.fPlanetGrassAgeMapSyncTimelineSemaphore');
   fPlanetGrassAgeMapSyncReverseTimelineSemaphore:=TpvVulkanTimelineSemaphore.Create(fVulkanDevice,0);
   fVulkanDevice.DebugUtils.SetObjectName(fPlanetGrassAgeMapSyncReverseTimelineSemaphore.Handle,VK_OBJECT_TYPE_SEMAPHORE,'TpvScene3D.fPlanetGrassAgeMapSyncReverseTimelineSemaphore');
  end;
+{$endif}
+
+ fPlanetTimeline:=TpvScene3DPlanetTimeline.Create(assigned(fPlanetWaterSimulationTimelineSemaphore),
+{$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
+                                                 assigned(fPlanetGrassAgeMapSyncTimelineSemaphore));
+{$else}
+                                                 false);
 {$endif}
 
  // Initialize atmosphere/precipitation simulation queue settings
@@ -45210,7 +45227,65 @@ begin
  end;
 end;
 
-function TpvScene3D.AcquirePlanetWaterSimulationTimelineSequence(out aWaitValue:TpvUInt64):TpvUInt64;
+type TpvScene3DPlanetSubmit=record
+      Queue:TpvVulkanQueue;
+      SubmitInfo:PVkSubmitInfo;
+      Fence:TpvVulkanFence;
+      WaterWait,WaterSignal,GrassWait,GrassSignal:PpvUInt64;
+     end;
+     PpvScene3DPlanetSubmit=^TpvScene3DPlanetSubmit;
+
+procedure TpvScene3D.SubmitPlanetQueue(const aValues:TpvScene3DPlanetTimeline.TValues;const aData:Pointer);
+var Data:PpvScene3DPlanetSubmit;
+begin
+ Data:=PpvScene3DPlanetSubmit(aData);
+ if assigned(Data^.WaterWait) then begin
+  Data^.WaterWait^:=aValues.WaterWait;
+  Data^.WaterSignal^:=aValues.WaterSignal;
+ end;
+ if assigned(Data^.GrassWait) then begin
+  Data^.GrassWait^:=aValues.GrassWait;
+  Data^.GrassSignal^:=aValues.GrassSignal;
+ end;
+ // Submit raises on failure. Nothing that could fail or wait may follow
+ // this call before the timeline publishes the submitted signal values.
+ Data^.Queue.Submit(1,Data^.SubmitInfo,Data^.Fence);
+end;
+
+procedure TpvScene3D.SubmitPlanetTimeline(const aPath:TpvScene3DPlanetTimeline.TPath;const aQueue:TpvVulkanQueue;
+                                          const aSubmitInfo:TVkSubmitInfo;const aFence:TpvVulkanFence;
+                                          const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
+var Data:TpvScene3DPlanetSubmit;
+    Water,Grass:Boolean;
+begin
+ // A missing signal slot must never result in a published counter.
+ Water:=(aPath<>TpvScene3DPlanetTimeline.TPath.Frame) and assigned(fPlanetWaterSimulationTimelineSemaphore);
+{$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
+ Grass:=(aPath<>TpvScene3DPlanetTimeline.TPath.Water) and assigned(fPlanetGrassAgeMapSyncTimelineSemaphore);
+{$else}
+ Grass:=false;
+{$endif}
+ if (assigned(aWaterWait)<>Water) or (assigned(aWaterSignal)<>Water) or
+    (assigned(aGrassWait)<>Grass) or (assigned(aGrassSignal)<>Grass) then begin
+  raise EpvScene3D.Create('Missing or unexpected planet timeline slot');
+ end;
+ Data.Queue:=aQueue;
+ Data.SubmitInfo:=@aSubmitInfo;
+ Data.Fence:=aFence;
+ Data.WaterWait:=aWaterWait;
+ Data.WaterSignal:=aWaterSignal;
+ Data.GrassWait:=aGrassWait;
+ Data.GrassSignal:=aGrassSignal;
+ fPlanetTimeline.Submit(aPath,SubmitPlanetQueue,@Data);
+end;
+
+procedure TpvScene3D.SubmitPlanetUpdate(const aQueue:TpvVulkanQueue;const aSubmitInfo:TVkSubmitInfo;const aFence:TpvVulkanFence;
+                                        const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
+begin
+ SubmitPlanetTimeline(TpvScene3DPlanetTimeline.TPath.Update,aQueue,aSubmitInfo,aFence,aWaterWait,aWaterSignal,aGrassWait,aGrassSignal);
+end;
+
+(*function TpvScene3D.AcquirePlanetWaterSimulationTimelineSequence(out aWaitValue:TpvUInt64):TpvUInt64;
 begin
  fPlanetWaterSimulationTimelineLock.Acquire;
  try
@@ -45220,7 +45295,7 @@ begin
  finally
   fPlanetWaterSimulationTimelineLock.Release;
  end;
-end;
+end;*)
 
 procedure TpvScene3D.AddPlanetUpdateSubmitWaitTicks(const aTicks:TpvInt64);
 begin
@@ -45243,7 +45318,7 @@ begin
 end;
 
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
-function TpvScene3D.AcquirePlanetGrassAgeMapSyncSignalValue:TpvUInt64;
+(*function TpvScene3D.AcquirePlanetGrassAgeMapSyncSignalValue:TpvUInt64;
 begin
  // Called by ProcessFrame right before the universal-queue submit that signals
  // the grass-age-map timeline. The returned (monotonically increasing) value
@@ -45316,7 +45391,7 @@ begin
    fPlanetGrassAgeMapSyncTimelineLock.Release;
   end;
  end;
-end;
+end;*)
 {$endif}
 
 procedure TpvScene3D.RecordDebugDumps(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
@@ -45515,8 +45590,9 @@ var PlanetIndex,PassIndex,CountPlanetAtmospherePrecipitationSimulationToSignalSe
     DumpEnabled:Boolean;
     WaterSignalSemaphoreValues:array of TpvUInt64;
     WaterTimelineSubmitInfo:TVkTimelineSemaphoreSubmitInfo;
-    WaterTimelineSignalValue:TpvUInt64;
-    WaterTimelineWaitValue:TpvUInt64;
+    //WaterTimelineSignalValue:TpvUInt64;
+    //WaterTimelineWaitValue:TpvUInt64;
+    GrassWait,GrassSignal:PpvUInt64;
     WaterWaitSemaphoreHandles:array[0..1] of TVkSemaphore;
     WaterWaitSemaphoreDstStageFlags:array[0..1] of TVkPipelineStageFlags;
     WaterWaitSemaphoreValues:array[0..1] of TpvUInt64;
@@ -45759,15 +45835,17 @@ begin
     end;
     fPlanetWaterSimulationToSignalSemaphores[CountPlanetWaterSimulationToSignalSemaphores]:=fPlanetWaterSimulationTimelineSemaphore.Handle;
 
-    WaterTimelineSignalValue:=AcquirePlanetWaterSimulationTimelineSequence(WaterTimelineWaitValue);
+    //WaterTimelineSignalValue:=AcquirePlanetWaterSimulationTimelineSequence(WaterTimelineWaitValue);
 
+    // Reserve all slots before entering the shared submit lock. Both water
+    // lists end with the timeline semaphore whose value is filled at submit.
     if length(WaterSignalSemaphoreValues)<(CountPlanetWaterSimulationToSignalSemaphores+1) then begin
      SetLength(WaterSignalSemaphoreValues,(CountPlanetWaterSimulationToSignalSemaphores+1));
     end;
     for Index:=0 to CountPlanetWaterSimulationToSignalSemaphores-1 do begin
      WaterSignalSemaphoreValues[Index]:=0;
     end;
-    WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores]:=WaterTimelineSignalValue;
+    //WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores]:=WaterTimelineSignalValue;
 
     // Build wait list: always wait on timeline (for TransferTo completion), plus atmosphere binary if present
     if fEnableAtmosphere and fPlanetAtmospherePrecipitationSimulationUseParallelQueue then begin
@@ -45776,12 +45854,12 @@ begin
      WaterWaitSemaphoreValues[0]:=0;
      WaterWaitSemaphoreHandles[1]:=fPlanetWaterSimulationTimelineSemaphore.Handle;
      WaterWaitSemaphoreDstStageFlags[1]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
-     WaterWaitSemaphoreValues[1]:=WaterTimelineWaitValue;
+     //WaterWaitSemaphoreValues[1]:=WaterTimelineWaitValue;
      CountWaterWaitSemaphores:=2;
     end else begin
      WaterWaitSemaphoreHandles[0]:=fPlanetWaterSimulationTimelineSemaphore.Handle;
      WaterWaitSemaphoreDstStageFlags[0]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
-     WaterWaitSemaphoreValues[0]:=WaterTimelineWaitValue;
+     //WaterWaitSemaphoreValues[0]:=WaterTimelineWaitValue;
      CountWaterWaitSemaphores:=1;
     end;
 
@@ -45804,7 +45882,10 @@ begin
     SubmitInfo.signalSemaphoreCount:=CountPlanetWaterSimulationToSignalSemaphores+1;
     SubmitInfo.pSignalSemaphores:=@fPlanetWaterSimulationToSignalSemaphores[0];
 
-    fPlanetWaterSimulationQueue.Submit(1,@SubmitInfo,nil);
+    //fPlanetWaterSimulationQueue.Submit(1,@SubmitInfo,nil);
+    SubmitPlanetTimeline(TpvScene3DPlanetTimeline.TPath.Water,fPlanetWaterSimulationQueue,SubmitInfo,nil,
+                         @WaterWaitSemaphoreValues[CountWaterWaitSemaphores-1],
+                         @WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores],nil,nil);
 
    end else if fEnableWater then begin
 
@@ -46044,19 +46125,22 @@ begin
     inc(CountWaitSemaphores);
    end;
 
+   GrassWait:=nil;
+   GrassSignal:=nil;
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
-   // Approach B (reverse direction, update->universal): wait on the latest value
-   // an update-queue submit signalled, so this universal submit's grass-age-map
-   // passes run after the update queue's TransferTo layout transition of the
-   // master grass age map. The value is already drained on the host side, so this
-   // does not stall - it just gives the validator the explicit cross-queue dependency.
+   // The update queue may still be transferring the master grass age map.
+   // Reserve a wait slot even for the first frame. Waiting for zero is valid.
    if assigned(fPlanetGrassAgeMapSyncReverseTimelineSemaphore) then begin
-    WaitSemaphoreValues[CountWaitSemaphores]:=GetPlanetGrassAgeMapSyncReverseWaitValue;
+    (*WaitSemaphoreValues[CountWaitSemaphores]:=GetPlanetGrassAgeMapSyncReverseWaitValue;
     if WaitSemaphoreValues[CountWaitSemaphores]>0 then begin
      WaitSemaphoreHandles[CountWaitSemaphores]:=fPlanetGrassAgeMapSyncReverseTimelineSemaphore.Handle;
      WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
      inc(CountWaitSemaphores);
-    end;
+    end;*)
+    GrassWait:=@WaitSemaphoreValues[CountWaitSemaphores];
+    WaitSemaphoreHandles[CountWaitSemaphores]:=fPlanetGrassAgeMapSyncReverseTimelineSemaphore.Handle;
+    WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
+    inc(CountWaitSemaphores);
    end;
 {$endif}
 
@@ -46065,22 +46149,20 @@ begin
    CountSignalSemaphores:=1;
    DumpEnabled:=(pvScene3DDumpBoundingSpheres or pvScene3DDumpAnimationBuffers) and assigned(pvScene3DDebugDumpManager) and assigned(fDebugDumpReadyTimelineSemaphore);
    if DumpEnabled then begin
-    inc(fDebugDumpReadyCounter);
+    //inc(fDebugDumpReadyCounter);
     SignalSemaphoreHandles[1]:=fDebugDumpReadyTimelineSemaphore.Handle;
-    SignalSemaphoreValues[1]:=fDebugDumpReadyCounter;
-    fDebugDumpReadyInFlightFrameValues[aInFlightFrameIndex]:=fDebugDumpReadyCounter;
+    //SignalSemaphoreValues[1]:=fDebugDumpReadyCounter;
+    //fDebugDumpReadyInFlightFrameValues[aInFlightFrameIndex]:=fDebugDumpReadyCounter;
+    SignalSemaphoreValues[1]:=fDebugDumpReadyCounter+1;
     inc(CountSignalSemaphores);
    end;
 
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
-   // Approach B: signal the grass-age-map cross-queue sync timeline after this
-   // universal-queue submit (which contains the grass-age-map passes). The next
-   // update-queue TransferData host-waits on this value before its TransferTo
-   // layout transition of the master grass age map, resolving the cross-queue
-   // WRITE-RACING-WRITE hazard.
+   // Signal completion of the grass passes for the next update queue submit.
    if assigned(fPlanetGrassAgeMapSyncTimelineSemaphore) then begin
     SignalSemaphoreHandles[CountSignalSemaphores]:=fPlanetGrassAgeMapSyncTimelineSemaphore.Handle;
-    SignalSemaphoreValues[CountSignalSemaphores]:=AcquirePlanetGrassAgeMapSyncSignalValue;
+    //SignalSemaphoreValues[CountSignalSemaphores]:=AcquirePlanetGrassAgeMapSyncSignalValue;
+    GrassSignal:=@SignalSemaphoreValues[CountSignalSemaphores];
     inc(CountSignalSemaphores);
    end;
 {$endif}
@@ -46113,7 +46195,13 @@ begin
    SubmitInfo.signalSemaphoreCount:=CountSignalSemaphores;
    SubmitInfo.pSignalSemaphores:=@SignalSemaphoreHandles[0];
 
-   fVulkanProcessFrameQueue.Submit(1,@SubmitInfo,aWaitFence);
+   //fVulkanProcessFrameQueue.Submit(1,@SubmitInfo,aWaitFence);
+   SubmitPlanetTimeline(TpvScene3DPlanetTimeline.TPath.Frame,fVulkanProcessFrameQueue,SubmitInfo,aWaitFence,
+                        nil,nil,GrassWait,GrassSignal);
+   if DumpEnabled then begin
+    fDebugDumpReadyCounter:=SignalSemaphoreValues[1];
+    fDebugDumpReadyInFlightFrameValues[aInFlightFrameIndex]:=fDebugDumpReadyCounter;
+   end;
 
    aWaitSemaphore:=fVulkanProcessFrameSemaphores[aInFlightFrameIndex];
 

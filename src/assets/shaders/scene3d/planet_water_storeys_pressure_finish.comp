@@ -1,0 +1,29 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_step_api.glsl"
+#include "planet_water_storeys_pressure_api.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main(){
+  if(WP_LANE != 0u){
+    return;
+  }
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer t = WSBuffer(ws.scratch);
+  if(s.w[0] != 0u){
+    wpStop(s, t);
+  }else if(t.w[16] != 0u){
+    // Continue only the unfinished solves, with the same levels and predictor history.
+    t.w[16] = 0u;
+    t.w[6] = 0u;
+  }else{
+    t.w[6] = 0u;
+    t.w[9] = 0u;
+    t.w[12] = 0u;
+    s.w[48] = 3u;
+    wpDispatch(t, 0u, 1u);
+  }
+}

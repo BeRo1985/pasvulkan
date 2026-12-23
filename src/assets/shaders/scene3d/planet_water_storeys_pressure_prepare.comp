@@ -1,0 +1,203 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_step_api.glsl"
+#include "planet_water_storeys_pressure_api.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// The diagonal includes a rounded-up slot storage. Its fractional part is restored
+// when forming the residual. Each row gathers its own terms, including the fixed
+// transfers and corrections of the active set.
+void wpBuildRow(WSBuffer s, WSBuffer t, uint j){
+  uint row = wpTable(j);
+  uint i = t.w[wsStepSolve(j)];
+  uint room = wsStorey(s, i);
+  uint area = s.w[wsTexel(s, s.w[room]) + 3u];
+  if((area == 0u) || (area > 2097152u)){
+    atomicOr(s.w[0], WP_ROW_FAULT);
+    return;
+  }
+  VC1U64 storage = vc1FromUint((area + s.w[24] - 1u) / s.w[24]);
+  VC1U64 coupling = vc1Zero();
+  VC1U64 clearance = vc1Sub(vc1FromInt(int(s.w[room + 2u])), vc1FromInt(int(s.w[room + 1u])));
+  VC1U64 deficit = vc1Sub(vc1ShiftLeft(wsRead64(s, room + 3u), 16), vc1MulLow(vc1FromUint(area), clearance));
+  VC1U128 total = wpWide(vc1ShiftLeft(deficit, 8));
+  for(uint k = 0u; k < s.w[room + 9u]; k++){
+    uint e = s.w[wsAdjacency(s, s.w[room + 8u] + k)];
+    uint edge = wsEdge(s, e);
+    bool sideA = s.w[edge] == i;
+    uint aux = wsStepEdge(e);
+    VC1U64 term = vc1ShiftLeft(wsRead64(t, aux), 24);
+    total = vc1U128Add(total, wpWide(sideA ? vc1Negate(term) : term));
+    if(t.w[aux + 2u] != 0u){
+      continue;
+    }
+    uint kind = s.w[edge + 14u];
+    uint conductance = s.w[edge + 5u];
+    if(kind == 1u){
+      VC1U64 scaled = vc1MulU32(conductance, s.w[28]);
+      if(vc1Less(vc1FromUint(1048576u), scaled)){
+        atomicOr(s.w[0], WP_ROW_FAULT);
+      }
+      coupling = vc1Add(coupling, scaled);
+      term = vc1Sub(wsRead64(s, edge + 6u), wsRead64(s, edge + 8u));
+      term = vc1ShiftLeft(vc1MulLow(term, vc1FromUint(s.w[29])), 8);
+      total = vc1U128Add(total, wpWide(sideA ? vc1Negate(term) : term));
+    }else if((kind == 2u) || (kind == 3u)){
+      if(conductance > 1048576u){
+        atomicOr(s.w[0], WP_ROW_FAULT);
+      }
+      if(kind == 2u){
+        storage = vc1Add(storage, vc1FromUint(conductance));
+      }else{
+        term = vc1Sub(wsRead64(s, edge + 16u), vc1FromInt(int(s.w[edge + 3u])));
+        total = vc1U128Add(total, wpWide(vc1ShiftLeft(vc1MulLow(term, vc1FromUint(conductance)), 8)));
+      }
+    }
+  }
+  VC1U64 right = wpWideValue(total);
+  if(!vc1Equal(right, total.lo) || !vc1Equal(wpWide(right).hi, total.hi)){
+    atomicOr(s.w[0], WP_ROW_FAULT);
+  }
+  t.w[row] = j;
+  wsWrite64(t, row + 5u, storage);
+  wsWrite64(t, row + 7u, vc1Add(storage, coupling));
+  wsWrite64(t, row + 9u, right);
+}
+
+// Hook only to a smaller index, retrying at the old parent if two links were
+// attached simultaneously. The root is always the smallest solve index.
+uint wpRoot(WSBuffer t, uint j){
+  for(;;){
+    uint parent = atomicAdd(t.w[wpTable(j)], 0u);
+    if(parent == j){
+      return j;
+    }
+    j = parent;
+  }
+}
+
+void wpConnect(WSBuffer t, uint a, uint b){
+  for(;;){
+    a = wpRoot(t, a);
+    b = wpRoot(t, b);
+    if(a == b){
+      return;
+    }
+    uint upper = max(a, b);
+    uint lower = min(a, b);
+    uint old = atomicMin(t.w[wpTable(upper)], lower);
+    if(old == upper){
+      return;
+    }
+    a = old;
+    b = lower;
+  }
+}
+
+// Number the components by root and fill each component in ascending solve order.
+// Only this prefix and placement of rows need a common ordering.
+void wpPack(WSBuffer s, WSBuffer t){
+  uint count = 0u;
+  uint n = s.w[53];
+  for(uint j = 0u; j < n; j++){
+    uint row = wpTable(j);
+    uint root = t.w[row];
+    if(root == j){
+      uint meta = wpTable(count);
+      t.w[row + 1u] = count++;
+      t.w[meta + 12u] = 0u;
+      t.w[meta + 14u] = 0u;
+      t.w[meta + 15u] = s.w[32];
+      t.w[meta + 17u] = 0u;
+      t.w[meta + 18u] = 0u;
+      t.w[meta + 19u] = 0u;
+    }else{
+      t.w[row + 1u] = t.w[wpTable(root) + 1u];
+    }
+    uint meta = wpTable(t.w[row + 1u]);
+    uint i = t.w[wsStepSolve(j)];
+    uint degree = s.w[wsStorey(s, i) + 9u];
+    t.w[row + 2u] = t.w[meta + 12u]++;
+    t.w[row + 3u] = t.w[meta + 14u];
+    t.w[meta + 14u] += degree;
+    if((s.w[54] != 0u) && (t.w[wsStepRoom(i) + 3u] != 0u)){
+      t.w[meta + 15u] = s.w[32] / 2u;
+    }
+  }
+  uint start = 0u;
+  uint arcs = 0u;
+  for(uint c = 0u; c < count; c++){
+    uint meta = wpTable(c);
+    t.w[meta + 11u] = start;
+    t.w[meta + 13u] = arcs;
+    start += t.w[meta + 12u];
+    arcs += t.w[meta + 14u];
+  }
+  if(arcs > 2u * s.w[6]){
+    atomicOr(s.w[0], WP_GRAPH_FAULT);
+    wpStop(s, t);
+    return;
+  }
+  t.w[15] = count;
+  t.w[16] = 0u;
+  t.w[3] = 0u;
+  wpDispatch(t, 6u, count);
+  wpDispatch(t, 9u, count);
+  wpDispatch(t, 12u, 1u);
+}
+
+void main(){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer t = WSBuffer(ws.scratch);
+  uint n = s.w[53];
+  if((ws.scratchWords < 64u) || (s.w[5] > ((ws.scratchWords - 64u) / 280u)) ||
+     (s.w[6] > ((ws.scratchWords - 64u - 280u * s.w[5]) / 114u))){
+    if(WP_LANE == 0u){
+      atomicOr(s.w[0], WP_SIZE_FAULT);
+      wpStop(s, t);
+    }
+    return;
+  }
+  if((s.w[48] != 2u) || (n > s.w[5]) || (s.w[23] > 1u) || ((s.w[23] == 1u) && (s.w[35] != 2u)) ||
+     (s.w[24] == 0u) || (s.w[24] > 200u) || (s.w[31] == 0u)){
+    if(WP_LANE == 0u){
+      atomicOr(s.w[0], WP_PARAMETER_FAULT);
+      wpStop(s, t);
+    }
+    return;
+  }
+  for(uint j = WP_LANE; j < n; j += 64u){
+    wpBuildRow(s, t, j);
+  }
+  wpSync();
+  if(s.w[0] != 0u){
+    if(WP_LANE == 0u){
+      wpStop(s, t);
+    }
+    return;
+  }
+  for(uint e = WP_LANE; e < s.w[6]; e += 64u){
+    uint edge = wsEdge(s, e);
+    if((s.w[edge + 14u] == 1u) && (t.w[wsStepEdge(e) + 2u] == 0u)){
+      wpConnect(t, t.w[wsStepRoom(s.w[edge]) + 4u], t.w[wsStepRoom(s.w[edge + 1u]) + 4u]);
+    }
+  }
+  wpSync();
+  for(uint j = WP_LANE; j < n; j += 64u){
+    uint root = wpRoot(t, j);
+    atomicExchange(t.w[wpTable(j)], root);
+  }
+  wpSync();
+  if(WP_LANE == 0u){
+    wpPack(s, t);
+  }
+  wpSync();
+  for(uint j = WP_LANE; j < n; j += 64u){
+    uint row = wpTable(j);
+    uint meta = wpTable(t.w[row + 1u]);
+    t.w[wpTable(t.w[meta + 11u] + t.w[row + 2u]) + 4u] = j;
+  }
+}

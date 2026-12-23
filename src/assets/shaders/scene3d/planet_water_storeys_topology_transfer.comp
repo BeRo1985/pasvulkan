@@ -1,0 +1,383 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+#extension GL_GOOGLE_include_directive : enable
+
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_topology.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// The geometry is already complete. All mutable data comes from the
+// published predecessor, not from a snapshot taken during preparation.
+void wtBeginTransfer(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  if(i == 0u){
+    if((s.w[47] != 1u) || ((prev.w[47] != 0u) && (prev.w[47] != 2u)) ||
+       (s.w[38] != prev.w[2]) || (s.w[39] != prev.w[3]) || (prev.w[0] != 0u)){
+      atomicOr(s.w[0], 128u);
+    }
+    if(ws.scratchWords < wtNew(s.w[11])){
+      atomicOr(s.w[0], 1u);
+    }
+    s.w[8] = prev.w[8];
+    if(s.w[8] > s.w[14]){
+      atomicOr(s.w[0], 512u);
+    }
+  }
+  if((i < 128u) && (i < ws.scratchWords)){
+    // Commands are (x,1,1,count) with x initially zero.
+    tmp.w[i] = uint((i >= 16u) && (i < 84u) && (((i & 3u) == 1u) || ((i & 3u) == 2u)));
+  }
+  if((i < s.w[5]) && (wtNew(i) < ws.scratchWords)){
+    tmp.w[wtNew(i)] = wtNone;
+  }
+}
+
+// Whole-air-space overlap. Iterating upwards and accepting only a strict
+// improvement resolves ties in favor of the bottommost storey.
+uint wtBest(WSBuffer s, uint t, int bottom, int ceiling){
+  uint target = wtNone;
+  uint best = 0u;
+  for(uint j = 0u; j < s.w[t + 2u]; j++){
+    uint index = s.w[t + 1u] + j;
+    uint storey = wsStorey(s, index);
+    int low = max(bottom, int(s.w[storey + 1u]));
+    int high = min(ceiling, int(s.w[storey + 2u]));
+    if(high > low){
+      uint overlap = uint(high) - uint(low);
+      if(overlap > best){
+        best = overlap;
+        target = index;
+      }
+    }
+  }
+  return target;
+}
+
+VC1U64 wtColumnAmount(uint height, uint area){
+  return vc1ShiftRight(vc1MulU32(height, area), 16);
+}
+
+void wtDeposit(uint target, VC1U64 amount, uint source){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint dest = wtNew(target);
+  wtAdd64(s, wsStorey(s, target) + 3u, amount);
+  // A positive wet overlap counts as a source even when the division
+  // gives zero. Any displaced or released amount breaks the identity.
+  if(source == wtMixed){
+    atomicExchange(tmp.w[dest], wtMixed);
+  }else{
+    uint prior = atomicCompSwap(tmp.w[dest], wtNone, source);
+    if((prior != wtNone) && (prior != source)){
+      atomicExchange(tmp.w[dest], wtMixed);
+    }
+  }
+}
+
+VC1U64 wtWetOverlap(uint t, uint source, int bottom, int ceiling, uint area, VC1U64 amount){
+  WSBuffer s = WSBuffer(ws.state);
+  VC1U64 column = (area == 65536u) ? amount : wtDiv(vc1ShiftLeft(amount, 16), area);
+  uint wet = vc1Lo(column);
+  VC1U64 wetAmount = amount;
+  if(uint(ceiling) != wtOpen){
+    uint room = uint(ceiling) - uint(bottom);
+    wet = min(wet, room);
+    VC1U64 capacity = wtColumnAmount(room, area);
+    if(vc1Less(capacity, wetAmount)){
+      wetAmount = capacity;
+    }
+  }
+  VC1U64 remainder = amount;
+  if(wet > 0u){
+    int wetTop = int(uint(bottom) + min(wet, wtOpen - uint(bottom)));
+    for(uint j = 0u; j < s.w[t + 2u]; j++){
+      uint index = s.w[t + 1u] + j;
+      uint storey = wsStorey(s, index);
+      int low = max(bottom, int(s.w[storey + 1u]));
+      int high = min(wetTop, int(s.w[storey + 2u]));
+      if(high > low){
+        uint lengthWet = uint(high) - uint(low);
+        VC1U64 given = (lengthWet == wet) ? wetAmount :
+                       wtDiv(vc1MulLow(wetAmount, vc1FromUint(lengthWet)), wet);
+        wtDeposit(index, given, source);
+        remainder = vc1Sub(remainder, given);
+      }
+    }
+  }
+  return remainder;
+}
+
+void wtMapOld(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint old = wsStorey(prev, i);
+  uint oldTexel = wsTexel(prev, prev.w[old]);
+  uint slot = wtFindTexel(s, prev.w[oldTexel]);
+  uint src = wtOld(i);
+  VC1U64 amount = wsRead64(prev, old + 3u);
+  VC1U64 remainder = amount;
+  uint target = wtNone;
+  uint identity = wtNone;
+  if(!vc1IsZero(amount)){
+    wtAdd64(tmp, 1u, amount);
+  }
+  if(slot != wtNone){
+    uint t = wsTexel(s, slot);
+    if((s.w[t + 8u] & 1u) == 0u){
+      target = s.w[t + 1u] + (i - prev.w[oldTexel + 1u]);
+      identity = target;
+      uint dest = wsStorey(s, target);
+      for(uint k = 3u; k <= 7u; k++){
+        s.w[dest + k] = prev.w[old + k];
+      }
+      remainder = vc1Zero();
+    }else{
+      int bottom = int(prev.w[old + 1u]);
+      int ceiling = int(prev.w[old + 2u]);
+      target = wtBest(s, t, bottom, ceiling);
+      if((target != wtNone) && !vc1IsZero(amount)){
+        remainder = wtWetOverlap(t, i, bottom, ceiling, prev.w[oldTexel + 3u], amount);
+      }
+    }
+  }
+  tmp.w[src] = target;
+  tmp.w[src + 1u] = (target == wtNone) ? wtNone : 0u;
+  tmp.w[src + 2u] = identity;
+  wsWrite64(tmp, src + 3u, remainder);
+  tmp.w[src + 5u] = target;
+  if((target == wtNone) && !vc1IsZero(remainder)){
+    atomicAdd(tmp.w[0], 1u);
+  }
+}
+
+// Compact the concatenation of the old bound list and the newly trapped
+// remainders. Each item contributes (kept, released). An old room with a
+// route to air has no entry in that concatenation and contributes (0,0).
+uvec2 wtRoute(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  if(i < prev.w[7]){
+    uint old = wsBound(prev, i);
+    VC1U64 amount = wsRead64(prev, old + 3u);
+    wtAdd64(tmp, 1u, amount);
+    uint slot = wtFindTexel(s, prev.w[old]);
+    if(slot != wtNone){
+      uint t = wsTexel(s, slot);
+      if((s.w[t + 8u] & 1u) != 0u){
+        uint target = wtBest(s, t, int(prev.w[old + 1u]), int(prev.w[old + 2u]));
+        if(target != wtNone){
+          wtDeposit(target, amount, wtMixed);
+          return uvec2(0u, 1u);
+        }
+      }
+    }
+    return uvec2(1u, 0u);
+  }
+  uint src = wtOld(i - prev.w[7]);
+  VC1U64 remainder = wsRead64(tmp, src + 3u);
+  if(!vc1IsZero(remainder)){
+    uint target = tmp.w[src];
+    if(target == wtNone){
+      return uvec2(1u, 0u);
+    }
+    wtDeposit(target, remainder, wtMixed);
+  }
+  return uvec2(0u);
+}
+
+void wtWriteBound(uint i, uint key, uint bottom, uint ceiling, VC1U64 amount){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint dest = wsBound(s, i);
+  s.w[dest] = key;
+  s.w[dest + 1u] = bottom;
+  s.w[dest + 2u] = ceiling;
+  wsWrite64(s, dest + 3u, amount);
+  wtAdd64(tmp, 3u, amount);
+}
+
+void wtCompactBound(uint i, uint count){
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uvec2 prefix = wtPrefix(i);
+  uint kept = tmp.w[5];
+  uint nextKept = ((i + 1u) < count) ? wtPrefix(i + 1u).x : kept;
+  if(nextKept != prefix.x){
+    uint position = prefix.x + prefix.y;
+    if(position >= kept){
+      // The reference replaces the released entry by the current last
+      // one and tests it again. Surviving tail entries therefore fill
+      // holes in reverse order. Find the hole by its release rank.
+      uint rank = kept - 1u - prefix.x;
+      uint left = 0u;
+      uint right = min(kept, prev.w[7]);
+      while(left < right){
+        uint mid = left + ((right - left) >> 1u);
+        if(wtPrefix(mid + 1u).y <= rank){
+          left = mid + 1u;
+        }else{
+          right = mid;
+        }
+      }
+      position = left;
+    }
+    if(i < prev.w[7]){
+      uint old = wsBound(prev, i);
+      wtWriteBound(position, prev.w[old], prev.w[old + 1u], prev.w[old + 2u], wsRead64(prev, old + 3u));
+    }else{
+      uint oldIndex = i - prev.w[7];
+      uint old = wsStorey(prev, oldIndex);
+      uint key = prev.w[wsTexel(prev, prev.w[old])];
+      wtWriteBound(position, key, prev.w[old + 1u], prev.w[old + 2u], wsRead64(tmp, wtOld(oldIndex) + 3u));
+    }
+  }
+}
+
+uint wtFinishStorey(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint storey = wsStorey(s, i);
+  uint t = wsTexel(s, s.w[storey]);
+  uint area = s.w[t + 3u];
+  uint bottom = s.w[storey + 1u];
+  uint ceiling = s.w[storey + 2u];
+  uint room = ceiling - bottom;
+  VC1U64 capacity = wtColumnAmount((ceiling == wtOpen) ? 536870912u : (room + 4194304u), area);
+  VC1U64 amount = wsRead64(s, storey + 3u);
+  VC1U64 excess = vc1Zero();
+  uint source = tmp.w[wtNew(i)];
+  if(vc1Less(capacity, amount)){
+    excess = vc1Sub(amount, capacity);
+    amount = capacity;
+    source = wtMixed;
+    wsWrite64(s, storey + 3u, amount);
+  }
+  wsWrite64(tmp, wtNew(i) + 1u, excess);
+  if(!vc1IsZero(amount)){
+    wtAdd64(tmp, 3u, amount);
+  }
+  if((s.w[t + 8u] & 1u) != 0u){
+    bool same = false;
+    if(source < prev.w[5]){
+      uint old = wsStorey(prev, source);
+      if((prev.w[old + 1u] == bottom) && (prev.w[old + 2u] == ceiling) &&
+         vc1Equal(wsRead64(prev, old + 3u), amount)){
+        s.w[storey + 5u] = prev.w[old + 5u] & 1u;
+        tmp.w[wtOld(source) + 2u] = i;
+        same = true;
+      }
+    }
+    if(!same){
+      bool full = !vc1Less(vc1ShiftLeft(amount, 16), vc1MulU32(room, area));
+      s.w[storey + 5u] = uint((ceiling != wtOpen) && full);
+    }
+    s.w[storey + 6u] = 0u;
+    s.w[storey + 7u] = 0u;
+  }
+  return uint(!vc1IsZero(excess));
+}
+
+void wtKeepEdge(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint old = wsEdge(prev, i);
+  uint a = tmp.w[wtOld(prev.w[old]) + 2u];
+  uint b = tmp.w[wtOld(prev.w[old + 1u]) + 2u];
+  if((a != wtNone) && (b != wtNone)){
+    uint storey = wsStorey(s, a);
+    for(uint j = 0u; j < s.w[storey + 9u]; j++){
+      uint edge = wsEdge(s, s.w[wsAdjacency(s, s.w[storey + 8u] + j)]);
+      if((s.w[edge] == a) && (s.w[edge + 1u] == b) &&
+         (s.w[edge + 3u] == prev.w[old + 3u]) && (s.w[edge + 4u] == prev.w[old + 4u])){
+        for(uint k = 6u; k <= 14u; k++){
+          s.w[edge + k] = prev.w[old + k];
+        }
+        break;
+      }
+    }
+  }
+}
+
+void main(){
+  uint i = wtIndex();
+  if(ws.phase == 20u){
+    wtBeginTransfer(i);
+    return;
+  }
+  if(!wtReady()){
+    return;
+  }
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint count = prev.w[7] + prev.w[5];
+  if(ws.phase == 21u){
+    if(i < prev.w[5]){
+      wtMapOld(i);
+    }
+  }else if(ws.phase == 25u){
+    uvec2 value = uvec2(0u);
+    if(i < count){
+      value = wtRoute(i);
+    }
+    wtLocalScan(count, value);
+  }else if(ws.phase == 26u){
+    uvec2 total = wtScanBlocks(count);
+    if(i == 0u){
+      tmp.w[5] = total.x;
+      s.w[7] = total.x;
+      if(total.x > s.w[13]){
+        atomicOr(s.w[0], 256u);
+      }
+    }
+  }else if(ws.phase == 27u){
+    if(i < count){
+      wtCompactBound(i, count);
+    }
+  }else if(ws.phase == 28u){
+    uint overflow = 0u;
+    if(i < s.w[5]){
+      overflow = wtFinishStorey(i);
+    }
+    wtLocalScan(s.w[5], uvec2(overflow, 0u));
+  }else if(ws.phase == 29u){
+    uint added = wtScanBlocks(s.w[5]).x;
+    if(i == 0u){
+      s.w[7] = tmp.w[5] + added;
+      if(s.w[7] > s.w[13]){
+        atomicOr(s.w[0], 256u);
+      }
+    }
+  }else if(ws.phase == 30u){
+    if(i < s.w[5]){
+      VC1U64 excess = wsRead64(tmp, wtNew(i) + 1u);
+      if(!vc1IsZero(excess)){
+        uint storey = wsStorey(s, i);
+        uint key = s.w[wsTexel(s, s.w[storey])];
+        wtWriteBound(tmp.w[5] + wtPrefix(i).x, key, s.w[storey + 1u], s.w[storey + 2u], excess);
+      }
+    }
+  }else if(ws.phase == 31u){
+    if(i < prev.w[6]){
+      wtKeepEdge(i);
+    }
+    if(i < prev.w[8]){
+      for(uint k = 0u; k < 9u; k++){
+        s.w[wsPump(s, i) + k] = prev.w[wsPump(prev, i) + k];
+      }
+    }
+  }else if((ws.phase == 32u) && (i == 0u)){
+    if(!vc1Equal(wsRead64(tmp, 1u), wsRead64(tmp, 3u))){
+      atomicOr(s.w[0], 1024u);
+    }
+  }
+}

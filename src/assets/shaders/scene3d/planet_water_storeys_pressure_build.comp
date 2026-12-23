@@ -1,0 +1,283 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_step_api.glsl"
+#include "planet_water_storeys_pressure_api.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#include "planet_water_storeys_pressure_spectrum.glsl"
+
+shared uint wpNext;
+
+// Nodes and targets on the finest level follow the packed solve order. Offsets and
+// counts address directed arcs. Node links are absolute word addresses in scratch.
+void wpFine(WSBuffer s, WSBuffer t, uint meta, uint base, uint count){
+  uint first = t.w[meta + 11u];
+  for(uint k = WP_LANE; k < count; k += 64u){
+    uint node = base + 24u * k;
+    uint j = t.w[wpTable(first + k) + 4u];
+    uint i = t.w[wsStepSolve(j)];
+    uint room = wsStorey(s, i);
+    uint row = wpTable(j);
+    uint offset = t.w[meta + 13u] * 24u + t.w[row + 3u];
+    t.w[node] = i;
+    t.w[node + 3u] = offset;
+    for(uint index = 0u; index < s.w[room + 9u]; index++){
+      uint e = s.w[wsAdjacency(s, s.w[room + 8u] + index)];
+      uint edge = wsEdge(s, e);
+      if((s.w[edge + 14u] == 1u) && (t.w[wsStepEdge(e) + 2u] == 0u)){
+        uint other = (i == s.w[edge]) ? s.w[edge + 1u] : s.w[edge];
+        uint neighbour = t.w[wsStepRoom(other) + 4u];
+        uint arc = wpArc(offset++);
+        t.w[arc] = base + 24u * t.w[wpTable(neighbour) + 2u];
+        t.w[arc + 1u] = s.w[edge + 5u] * s.w[28];
+      }
+    }
+    t.w[node + 4u] = offset - t.w[node + 3u];
+    wsWrite64(t, node + 5u, wsRead64(t, row + 5u));
+    wsWrite64(t, node + 7u, wsRead64(t, row + 7u));
+    wsWrite64(t, node + 9u, wsRead64(t, row + 9u));
+    wsWrite64(t, node + 11u, wsRead64(t, wsStepRoom(i)));
+  }
+  if(WP_LANE == 0u){
+    t.w[base + 17u] = count;
+    t.w[base + 18u] = 0u;
+  }
+  wpSync();
+}
+
+// Mutual choices pair up. An unmatched node joins its preferred neighbour's
+// pair when possible. The hash uses local indices even in later components.
+void wpChoose(WSBuffer t, uint base, uint count){
+  for(uint i = WP_LANE; i < count; i += 64u){
+    uint node = base + 24u * i;
+    uint best = WP_INVALID;
+    uint maxWeight = 0u;
+    uint maxPriority = 0u;
+    for(uint k = 0u; k < t.w[node + 4u]; k++){
+      uint arc = wpArc(t.w[node + 3u] + k);
+      uint target = t.w[arc];
+      uint j = (target - base) / 24u;
+      uint weight = t.w[arc + 1u];
+      uint priority = (min(i, j) * 1103515245u + max(i, j) * 12345u) & 0x7fffffffu;
+      if((weight > maxWeight) || ((weight == maxWeight) && (weight != 0u) &&
+         ((priority > maxPriority) || ((priority == maxPriority) && (target < best))))){
+        best = target;
+        maxWeight = weight;
+        maxPriority = priority;
+      }
+    }
+    t.w[node + 15u] = best;
+  }
+  wpSync();
+  for(uint i = WP_LANE; i < count; i += 64u){
+    uint node = base + 24u * i;
+    uint best = t.w[node + 15u];
+    uint root = node;
+    if(best != WP_INVALID){
+      uint neighbour = t.w[best + 15u];
+      if(neighbour == node){
+        root = min(node, best);
+      }else if((neighbour != WP_INVALID) && (t.w[neighbour + 15u] == best)){
+        root = min(best, neighbour);
+      }
+    }
+    t.w[node + 16u] = root;
+  }
+  wpSync();
+}
+
+// Number roots in local order and link the children in that same order. Order
+// matters for the saturated sums of residuals at restriction time.
+uint wpNumber(WSBuffer s, WSBuffer t, uint base, uint count, uint firstArc, uint capacity){
+  uint bound = base + 24u * count;
+  uint coarseCount = 0u;
+  for(uint node = base; node < bound; node += 24u){
+    if(t.w[node + 16u] == node){
+      t.w[node + 2u] = bound + 24u * coarseCount++;
+    }
+  }
+  if((coarseCount == 0u) || (10u * coarseCount > 9u * count)){
+    return 0u;
+  }
+  for(uint k = 0u; k < coarseCount; k++){
+    uint parent = bound + 24u * k;
+    t.w[parent] = WP_INVALID;
+    t.w[parent + 3u] = 0u;
+  }
+  for(uint k = count; k > 0u; k--){
+    uint node = base + 24u * (k - 1u);
+    uint parent = t.w[t.w[node + 16u] + 2u];
+    t.w[node + 2u] = parent;
+    t.w[node + 1u] = t.w[parent];
+    t.w[parent] = node;
+    t.w[parent + 3u] += t.w[node + 4u];
+  }
+  uint offset = firstArc;
+  for(uint k = 0u; k < coarseCount; k++){
+    uint parent = bound + 24u * k;
+    uint size = t.w[parent + 3u];
+    t.w[parent + 3u] = offset;
+    offset += size;
+  }
+  if((offset - firstArc) > capacity){
+    atomicOr(s.w[0], WP_GRAPH_FAULT);
+    return 0u;
+  }
+  t.w[bound + 17u] = coarseCount;
+  return coarseCount;
+}
+
+// Each lane owns its coarse rows. Insert by target and accumulate multiple
+// openings before rounding, carrying the high word in a temporary array.
+VC1U64 wpMergeRow(WSBuffer t, uint parent, uint highBase){
+  VC1U64 storage = vc1Zero();
+  VC1U64 coupling = vc1Zero();
+  uint first = t.w[parent + 3u];
+  uint end = first;
+  for(uint child = t.w[parent]; child != WP_INVALID; child = t.w[child + 1u]){
+    storage = vc1Add(storage, wsRead64(t, child + 5u));
+    for(uint k = 0u; k < t.w[child + 4u]; k++){
+      uint arc = wpArc(t.w[child + 3u] + k);
+      uint target = t.w[t.w[arc] + 2u];
+      if(target == parent){
+        continue;
+      }
+      uint weight = t.w[arc + 1u];
+      coupling = vc1Add(coupling, vc1FromUint(weight));
+      uint position = end;
+      while((position > first) && (t.w[wpArc(position - 1u)] > target)){
+        position--;
+      }
+      if((position > first) && (t.w[wpArc(position - 1u)] == target)){
+        uint low = wpArc(position - 1u) + 1u;
+        uint high = highBase + position - 1u;
+        VC1U64 sum = vc1Add(vc1Make(t.w[low], t.w[high]), vc1FromUint(weight));
+        t.w[low] = vc1Lo(sum);
+        t.w[high] = vc1Hi(sum);
+      }else{
+        for(uint entry = end; entry > position; entry--){
+          uint dest = wpArc(entry);
+          t.w[dest] = t.w[dest - 2u];
+          t.w[dest + 1u] = t.w[dest - 1u];
+          t.w[highBase + entry] = t.w[highBase + entry - 1u];
+        }
+        t.w[wpArc(position)] = target;
+        t.w[wpArc(position) + 1u] = weight;
+        t.w[highBase + position] = 0u;
+        end++;
+      }
+    }
+  }
+  t.w[parent + 4u] = end - first;
+  wsWrite64(t, parent + 5u, storage);
+  return vc1Add(storage, coupling);
+}
+
+void wpCoarsen(WSBuffer t, uint base, uint count, uint highBase){
+  VC1U64 largest = vc1Zero();
+  for(uint k = WP_LANE; k < count; k += 64u){
+    largest = wpMaximum(largest, wpMergeRow(t, base + 24u * k, highBase));
+  }
+  largest = wpReduce(largest, true);
+  int shift = 0;
+  while(vc1Less(vc1FromUint(1048576u), vc1ShiftRight(largest, shift))){
+    shift++;
+  }
+  if(WP_LANE == 0u){
+    t.w[base + 18u] = uint(shift);
+  }
+  for(uint k = WP_LANE; k < count; k += 64u){
+    uint node = base + 24u * k;
+    VC1U64 storage = wpMaximum(vc1FromUint(1u), wpRoundShift(wsRead64(t, node + 5u), shift));
+    wsWrite64(t, node + 5u, storage);
+    VC1U64 diagonal = storage;
+    for(uint j = 0u; j < t.w[node + 4u]; j++){
+      uint index = t.w[node + 3u] + j;
+      uint low = wpArc(index) + 1u;
+      VC1U64 weight = wpRoundShift(vc1Make(t.w[low], t.w[highBase + index]), shift);
+      t.w[low] = vc1Lo(weight);
+      diagonal = vc1Add(diagonal, weight);
+    }
+    wsWrite64(t, node + 7u, diagonal);
+  }
+  wpSync();
+}
+
+// On the finest level the diagonal contains the slot storage rounded up.
+// Restore the exact fraction in the lower bound. On other levels it is integral.
+void wpBounds(WSBuffer s, WSBuffer t, uint base, uint count, bool fine, bool last){
+  VC1U64 lower = WP_UNIT;
+  VC1U64 upper = WP_UNIT;
+  for(uint k = WP_LANE; k < count; k += 64u){
+    uint node = base + 24u * k;
+    VC1U64 storage = wsRead64(t, node + 5u);
+    VC1U64 diagonal = wsRead64(t, node + 7u);
+    VC1U64 n = storage;
+    VC1U64 d = diagonal;
+    if(fine){
+      uint area = s.w[wsTexel(s, s.w[wsStorey(s, t.w[node])]) + 3u];
+      uint rest = area % s.w[24];
+      if(rest != 0u){
+        n = vc1Sub(vc1MulLow(storage, vc1FromUint(s.w[24])), vc1FromUint(s.w[24] - rest));
+        d = vc1MulLow(diagonal, vc1FromUint(s.w[24]));
+      }
+    }
+    lower = wpMinimum(lower, wpRatio(n, d, -1));
+    upper = wpMaximum(upper, vc1Add(WP_UNIT, wpRatio(vc1Sub(diagonal, storage), diagonal, 1)));
+  }
+  lower = wpReduce(lower, false);
+  upper = wpReduce(upper, true);
+  if(WP_LANE == 0u){
+    if(!last){
+      lower = wpMaximum(lower, vc1ShiftRight(upper, 4));
+    }
+    lower = wpMaximum(lower, vc1FromUint(70368u));
+    VC1U64 sum = vc1Add(lower, upper);
+    VC1U64 ratio = wpRatio(vc1Sub(upper, lower), sum, 0);
+    VC1U64 center = vc1ShiftRight(vc1Add(sum, vc1FromUint(1u)), 1);
+    VC1U64 square = wpMaximum(vc1FromUint(70u), wpProduct(ratio, ratio, WP_HALF));
+    wsWrite64(t, base + 19u, center);
+    wsWrite64(t, base + 21u, square);
+    t.w[base + 23u] = last ? wpCycleLength(lower, upper) : s.w[35];
+  }
+  wpSync();
+}
+
+void main(){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer t = WSBuffer(ws.scratch);
+  uint component = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  if(component >= t.w[15]){
+    return;
+  }
+  uint meta = wpTable(component);
+  uint base = wpNode(t.w[meta + 11u] * 10u);
+  uint count = t.w[meta + 12u];
+  uint arcStart = t.w[meta + 13u];
+  uint capacity = t.w[meta + 14u];
+  wpFine(s, t, meta, base, count);
+  [[dont_unroll]] for(uint depth = 0u; depth < 24u; depth++){
+    uint firstArc = arcStart * 24u + (depth + 1u) * capacity;
+    uint nextCount = 0u;
+    if((s.w[23] == 1u) && (count > 1u) && (depth < 23u)){
+      wpChoose(t, base, count);
+      if(WP_LANE == 0u){
+        wpNext = wpNumber(s, t, base, count, firstArc, capacity);
+      }
+      wpSync();
+      nextCount = wpNext;
+    }
+    wpBounds(s, t, base, count, depth == 0u, nextCount == 0u);
+    if(nextCount == 0u){
+      if(WP_LANE == 0u){
+        t.w[meta + 16u] = depth + 1u;
+      }
+      break;
+    }
+    base += 24u * count;
+    count = nextCount;
+    wpCoarsen(t, base, count, wpHigh(arcStart) - firstArc);
+  }
+}

@@ -1,0 +1,150 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+#extension GL_GOOGLE_include_directive : enable
+
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_topology.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// The reverse search starts at all old rooms whose air space continues.
+// Each level selects the smallest new dense index among shortest paths.
+// Since dense indices are ordered by texel and ordinal this is also the
+// tie-break of a separate forward search from every displaced amount.
+//
+// Scratch per old room: destination, distance, identity map, remainder
+// (two words), initial destination, and one entry of each frontier queue.
+// The first sixteen levels use indirect dispatches. Once a queue is empty
+// all later commands remain zero. A single workgroup finishes longer paths
+// without a limit on the diameter or a CPU round trip.
+
+uint wtOtherEnd(WSBuffer prev, uint storey, uint adjacency){
+  uint edge = wsEdge(prev, prev.w[wsAdjacency(prev, adjacency)]);
+  return (prev.w[edge] == storey) ? prev.w[edge + 1u] : prev.w[edge];
+}
+
+void wtEnqueue(uint index, uint wave){
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint src = wtOld(index);
+  if((tmp.w[src + 3u] | tmp.w[src + 4u]) != 0u){
+    atomicAdd(tmp.w[0], wtNone);
+  }
+  uint command = 16u + (min(wave, 16u) * 4u);
+  uint counter = (wave <= 16u) ? (command + 3u) : (83u + ((wave & 1u) * 4u));
+  uint position = atomicAdd(tmp.w[counter], 1u);
+  tmp.w[wtOld(position) + 6u + (wave & 1u)] = index;
+  if(wave < 16u){
+    atomicMax(tmp.w[command], min(65535u, (position >> 6u) + 1u));
+  }else if(wave == 16u){
+    atomicExchange(tmp.w[command], 1u);
+  }
+}
+
+void wtSeed(uint index){
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint src = wtOld(index);
+  if(tmp.w[src + 5u] == wtNone){
+    WSBuffer prev = WSBuffer(ws.previous);
+    uint old = wsStorey(prev, index);
+    uint target = wtNone;
+    for(uint j = 0u; j < prev.w[old + 9u]; j++){
+      uint other = wtOtherEnd(prev, index, prev.w[old + 8u] + j);
+      target = min(target, tmp.w[wtOld(other) + 5u]);
+    }
+    if(target != wtNone){
+      tmp.w[src] = target;
+      tmp.w[src + 1u] = 1u;
+      wtEnqueue(index, 0u);
+    }
+  }
+}
+
+void wtExpand(uint position, uint wave){
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  uint index = tmp.w[wtOld(position) + 6u + (wave & 1u)];
+  uint old = wsStorey(prev, index);
+  uint target = tmp.w[wtOld(index)];
+  uint distance = wave + 2u;
+  for(uint j = 0u; j < prev.w[old + 9u]; j++){
+    uint other = wtOtherEnd(prev, index, prev.w[old + 8u] + j);
+    uint dest = wtOld(other);
+    uint known = atomicCompSwap(tmp.w[dest + 1u], wtNone, distance);
+    if((known == wtNone) || (known == distance)){
+      atomicMin(tmp.w[dest], target);
+      if(known == wtNone){
+        wtEnqueue(other, wave + 1u);
+      }
+    }
+  }
+}
+
+shared uint wtFrontCount;
+
+void wtLongPaths(){
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  WSBuffer prev = WSBuffer(ws.previous);
+  uint lane = gl_LocalInvocationIndex;
+  for(uint wave = 16u; wave < prev.w[5]; wave++){
+    if(lane == 0u){
+      wtFrontCount = (tmp.w[0] != 0u) ? tmp.w[83u + ((wave & 1u) * 4u)] : 0u;
+      tmp.w[83u + (((wave + 1u) & 1u) * 4u)] = 0u;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if(wtFrontCount == 0u){
+      break;
+    }
+    for(uint position = lane; position < wtFrontCount; position += 64u){
+      wtExpand(position, wave);
+    }
+    memoryBarrierBuffer();
+    barrier();
+  }
+}
+
+void main(){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer tmp = WSBuffer(ws.scratch);
+  if(s.w[0] != 0u){
+    return;
+  }
+  if(ws.phase == 24u){
+    wtLongPaths();
+  }else if(ws.phase == 23u){
+    // Finish the entire dispatched wave. Finding the last wet room can
+    // clear the remaining count while another group still has a smaller
+    // destination for it at the same distance. The indirect grid is capped
+    // at 65535 groups. Use that stride also when dispatching it in slices.
+    uint count = tmp.w[19u + (ws.iteration * 4u)];
+    for(uint i = wtIndex() + ws.flags; i < count; i += (65535u << 6u)){
+      wtExpand(i, ws.iteration);
+    }
+  }else{
+    // Each seed resolves all its direct neighbors itself. If no unassigned
+    // water remains, unvisited seeds cannot improve any wet destination.
+    if(gl_LocalInvocationIndex == 0u){
+      wtFrontCount = atomicOr(tmp.w[0], 0u);
+    }
+    barrier();
+    if(wtFrontCount != 0u){
+      if(ws.phase == 22u){
+        // ws.flags is the base index of the slice, zero for a full dispatch.
+        uint index = wtIndex() + ws.flags;
+//        if(wtIndex() < prev.w[5]){
+//          wtSeed(wtIndex());
+        if(index < prev.w[5]){
+          wtSeed(index);
+        }
+//      }else if(ws.phase == 23u){
+//        uint count = tmp.w[19u + (ws.iteration * 4u)];
+//        for(uint i = wtIndex(); i < count; i += (gl_NumWorkGroups.x << 6u)){
+//          wtExpand(i, ws.iteration);
+//        }
+      }
+    }
+  }
+}

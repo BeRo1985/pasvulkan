@@ -1,0 +1,332 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The storeys of listed water texels from the volume, the twin of ExtractTexel of
+// PasVulkan.Scene3D.Planet.WaterStoreys.pas, bit for bit: the profile of a texel (its column in the fine grid, the
+// exact mean of the one, two or four columns around it in the coarse grid of half the columns), every run of levels
+// with a value greater than zero a storey, its boundaries at the crossings in a 64th of a level from both values in
+// whole units of a 64000th of a meter, the highest storey open (ceiling 0xffff); and whether the texel is smooth (no
+// sample of its columns differs from the bare height map, the rule of the mesher). The values are composed step by
+// step in single precision, nothing contracted, the ground of a column without a page from the height map as
+// bottom + (top - bottom) * h (no mix, whose rounding is the vendor's).
+//
+// Three phases over the same list, each one dispatch, a barrier between them:
+//  0  one invocation per texel: the number of its storeys and its smooth flag
+//  1  one workgroup: the offsets of the storeys of each texel (an exclusive prefix sum in list order) and the total
+//  2  one invocation per texel: its storeys at its offset, as long as they fit (else counted in the overflow word,
+//     so that the caller grows the output and records the extraction again)
+//
+// Output (buffer device address), in 32 bit words:
+//  0              total storeys
+//  1              capacity in storeys
+//  2              overflow (storeys that did not fit)
+//  3              unused
+//  4 ..           per texel: count | (smooth << 31)
+//  4 + n ..       per texel: first storey
+//  4 + 2n ..      storeys: bottom | (ceiling << 16)
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "octahedral.glsl"
+#include "planet_volume.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D uTextureHeightMap;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WaterTexelList {
+  uint texels[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer WaterStoreysOutput {
+  uint words[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 info;
+  uvec2 texelList;
+  uvec2 outputAddress;
+  uint countTexels;
+  uint phase;
+  uint waterResolution;
+  uint padding;
+  uvec2 marks;
+} pushConstants;
+
+#define STOREY_BOUND_SUB_STEPS 64
+#define STOREY_BOUND_OPEN 0xffffu
+#define STOREY_ENCODE_SCALE 64000.0
+
+// The ground of a column of the height map in meters from the center, step by step (the twin of the ground the CPU is
+// given for a column without a page)
+float storeyGroundOfHeightMap(const in ivec2 column){
+  ivec2 texel = (column * volume.heightMapResolution) / volume.columnResolution;
+  precise float h = texelFetch(uTextureHeightMap, texel, 0).x;
+  precise float range = volume.topRadius - volume.bottomRadius;
+  precise float offset = range * h;
+  precise float result = volume.bottomRadius + offset;
+  return result;
+}
+
+// The larger of both, rounded off where they are less than the blend apart, without a division
+float storeySmoothMaximum(const in float a, const in float b){
+  precise float h = VOLUME_BLEND - abs(a - b);
+  precise float result = max(a, b);
+  if(h > 0.0){
+    precise float square = h * h;
+    precise float term = square * 1.25;
+    result = result + term;
+  }
+  return result;
+}
+
+// The composed value of a sample of a wrapped column (SampleValue), never exactly zero, the lowest level earth and the
+// highest air, and whether it differs from the bare height map; with the entry of the page of the last sample kept
+float storeySampleValue(const in ivec2 column, const in int level, inout ivec3 cachedPage, inout uint cachedEntry, out bool special){
+  special = false;
+  if(level <= 0){
+    return -1.0;
+  }
+  if(level >= (volume.countLevels - 1)){
+    return 1.0;
+  }
+  ivec3 page = ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT);
+  if(any(notEqual(page, cachedPage))){
+    cachedPage = page;
+    cachedEntry = volumeEntry(page);
+  }
+  uint entry = cachedEntry;
+  float ground;
+  ivec3 fields;
+  if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+    VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
+    ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
+    ground = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
+    int index = volumeSampleIndex(ivec3(local, level & VOLUME_PAGE_MASK));
+    fields = ivec3(volumePageField(pageData, VOLUME_PAGE_CARVE, index),
+                   volumePageField(pageData, VOLUME_PAGE_FILL, index),
+                   volumePageField(pageData, VOLUME_PAGE_DELTA, index));
+  }else{
+    ground = storeyGroundOfHeightMap(column);
+    fields = volumeUniformSample(entry);
+  }
+  precise float levelOffset = float(level) * volume.levelHeight;
+  precise float radius = volume.bottomRadius + levelOffset;
+  precise float distance = clamp(radius - ground, -VOLUME_GROUND_RANGE, VOLUME_GROUND_RANGE);
+  precise float value = distance;
+  if(fields.x != VOLUME_SAMPLE_NEVER){
+    precise float carve = float(fields.x) * 0.00025;
+    value = storeySmoothMaximum(value, carve);
+  }
+  if(fields.y != VOLUME_SAMPLE_NEVER){
+    precise float fill = float(fields.y) * 0.00025;
+    value = -storeySmoothMaximum(-value, fill);
+  }
+  precise float correction = float(fields.z) * 0.00025;
+  value = value + correction;
+  if((fields.x == VOLUME_SAMPLE_NEVER) && (fields.y == VOLUME_SAMPLE_NEVER) &&
+     (abs(value) >= VOLUME_MINIMUM_VALUE) && (abs(distance) >= VOLUME_MINIMUM_VALUE)){
+    special = abs(fields.z) > 4;
+  }else{
+    precise float composed = (abs(value) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : value;
+    precise float plain = (abs(distance) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : distance;
+    precise float difference = composed - plain;
+    special = abs(difference) > 1e-3;
+  }
+  return (abs(value) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : value;
+}
+
+// A value in whole units of a 64000th of a meter, rounded half up (EncodeValue)
+int storeyEncodeValue(const in float value){
+  precise float scaled = value * STOREY_ENCODE_SCALE;
+  precise float shifted = scaled + 0.5;
+  return int(floor(shifted));
+}
+
+// The crossing between two levels of different signs in a 64th of a level from the first (CrossingFraction)
+uint storeyCrossingFraction(const in int first, const in int second){
+  uint a = uint(abs(first));
+  uint b = uint(abs(second));
+  return min((a * uint(STOREY_BOUND_SUB_STEPS)) / (a + b), uint(STOREY_BOUND_SUB_STEPS - 1));
+}
+
+// The columns of a texel (TexelColumns), wrapped, and their count
+int storeyTexelColumns(const in ivec2 texel, out ivec2 columns[4]){
+  if(int(pushConstants.waterResolution) == volume.columnResolution){
+    columns[0] = volumeWrapColumn(texel);
+    columns[1] = columns[0];
+    columns[2] = columns[0];
+    columns[3] = columns[0];
+    return 1;
+  }
+  ivec2 c0 = texel >> ivec2(1);
+  ivec2 c1 = c0 + (texel & ivec2(1));
+  int count = 1;
+  columns[0] = volumeWrapColumn(c0);
+  columns[1] = columns[0];
+  columns[2] = columns[0];
+  columns[3] = columns[0];
+  if(c1.x != c0.x){
+    columns[count++] = volumeWrapColumn(ivec2(c1.x, c0.y));
+  }
+  if(c1.y != c0.y){
+    columns[count++] = volumeWrapColumn(ivec2(c0.x, c1.y));
+    if(c1.x != c0.x){
+      columns[count++] = volumeWrapColumn(c1);
+    }
+  }
+  return count;
+}
+
+// The value of the profile of a texel at a level (the exact mean of its columns, never exactly zero), and whether any
+// of its samples there differs from the bare height map
+float storeyProfileValue(const in ivec2 columns[4], const in int countColumns, const in int level,
+                         inout ivec3 cachedPages[4], inout uint cachedEntries[4], inout bool special){
+  bool s0, s1, s2, s3;
+  precise float sum;
+  if(countColumns == 1){
+    sum = storeySampleValue(columns[0], level, cachedPages[0], cachedEntries[0], s0);
+    special = special || s0;
+  }else if(countColumns == 2){
+    precise float a = storeySampleValue(columns[0], level, cachedPages[0], cachedEntries[0], s0);
+    precise float b = storeySampleValue(columns[1], level, cachedPages[1], cachedEntries[1], s1);
+    sum = a + b;
+    sum = sum * 0.5;
+    special = special || s0 || s1;
+  }else{
+    precise float a = storeySampleValue(columns[0], level, cachedPages[0], cachedEntries[0], s0);
+    precise float b = storeySampleValue(columns[1], level, cachedPages[1], cachedEntries[1], s1);
+    precise float c = storeySampleValue(columns[2], level, cachedPages[2], cachedEntries[2], s2);
+    precise float d = storeySampleValue(columns[3], level, cachedPages[3], cachedEntries[3], s3);
+    precise float ab = a + b;
+    precise float cd = c + d;
+    sum = ab + cd;
+    sum = sum * 0.25;
+    special = special || s0 || s1 || s2 || s3;
+  }
+  return (abs(sum) < VOLUME_MINIMUM_VALUE) ? VOLUME_MINIMUM_VALUE : sum;
+}
+
+// Goes up the profile of a texel: its storeys counted, and written from a word on where asked; its smooth flag
+uint storeyWalk(const in uint texelIndex, const in bool write, const in uint first, const in uint capacity,
+                const in WaterStoreysOutput outputData, const in uint storeysBase, out bool isSmooth, out uint overflow){
+  ivec2 texel = ivec2(int(texelIndex % pushConstants.waterResolution), int(texelIndex / pushConstants.waterResolution));
+  ivec2 columns[4];
+  int countColumns = storeyTexelColumns(texel, columns);
+  ivec3 cachedPages[4] = ivec3[4](ivec3(-1), ivec3(-1), ivec3(-1), ivec3(-1));
+  uint cachedEntries[4] = uint[4](0u, 0u, 0u, 0u);
+  bool special = false;
+  bool inAir = false;
+  uint bottom = 0u;
+  uint count = 0u;
+  overflow = 0u;
+  float previous = 0.0;
+  for(int level = 0; level < volume.countLevels; level++){
+    float value = storeyProfileValue(columns, countColumns, level, cachedPages, cachedEntries, special);
+    if(value > 0.0){
+      if(!inAir){
+        bottom = (level == 0) ? 0u : (uint((level - 1) * STOREY_BOUND_SUB_STEPS) + storeyCrossingFraction(storeyEncodeValue(previous), storeyEncodeValue(value)));
+        inAir = true;
+      }
+    }else if(inAir){
+      uint ceiling = uint((level - 1) * STOREY_BOUND_SUB_STEPS) + storeyCrossingFraction(storeyEncodeValue(previous), storeyEncodeValue(value));
+      if(write){
+        if((first + count) < capacity){
+          outputData.words[storeysBase + first + count] = bottom | (ceiling << 16u);
+        }else{
+          overflow++;
+        }
+      }
+      count++;
+      inAir = false;
+    }
+    previous = value;
+  }
+  if(inAir){
+    if(write){
+      if((first + count) < capacity){
+        outputData.words[storeysBase + first + count] = bottom | (STOREY_BOUND_OPEN << 16u);
+      }else{
+        overflow++;
+      }
+    }
+    count++;
+  }
+  isSmooth = !special;
+  return count;
+}
+
+shared uint sharedSums[64];
+
+// A diagnostic extraction has no marks. In a pending transaction the
+// predecessor supplies unchanged columns and removed columns need no samples.
+bool storeyNeedsProfile(uint index){
+  if(all(equal(pushConstants.marks, uvec2(0u)))){
+    return true;
+  }
+  return (WaterTexelList(pushConstants.marks).texels[index] & 3u) == 1u;
+}
+
+void main(){
+  volume = VolumeInfo(pushConstants.info);
+  WaterStoreysOutput outputData = WaterStoreysOutput(pushConstants.outputAddress);
+  uint countTexels = pushConstants.countTexels;
+  uint countsBase = 4u;
+  uint firstsBase = 4u + countTexels;
+  uint storeysBase = 4u + (2u * countTexels);
+  if(pushConstants.phase == 0u){
+    uint index = gl_GlobalInvocationID.x + (gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u);
+    if(index < countTexels){
+      if(!storeyNeedsProfile(index)){
+        outputData.words[countsBase + index] = 0u;
+        return;
+      }
+      bool isSmooth;
+      uint overflow;
+      uint count = storeyWalk(WaterTexelList(pushConstants.texelList).texels[index], false, 0u, 0u, outputData, storeysBase, isSmooth, overflow);
+      outputData.words[countsBase + index] = count | (isSmooth ? 0x80000000u : 0u);
+    }
+  }else if(pushConstants.phase == 1u){
+    // One workgroup: the list in chunks of 64, each chunk scanned in shared memory, carried over in a register
+    uint carry = 0u;
+    for(uint base = 0u; base < countTexels; base += 64u){
+      uint index = base + gl_LocalInvocationIndex;
+      uint count = (index < countTexels) ? (outputData.words[countsBase + index] & 0x7fffffffu) : 0u;
+      sharedSums[gl_LocalInvocationIndex] = count;
+      barrier();
+      for(uint offset = 1u; offset < 64u; offset <<= 1u){
+        uint value = (gl_LocalInvocationIndex >= offset) ? sharedSums[gl_LocalInvocationIndex - offset] : 0u;
+        barrier();
+        sharedSums[gl_LocalInvocationIndex] += value;
+        barrier();
+      }
+      if(index < countTexels){
+        outputData.words[firstsBase + index] = carry + (sharedSums[gl_LocalInvocationIndex] - count);
+      }
+      carry += sharedSums[63];
+      barrier();
+    }
+    if(gl_LocalInvocationIndex == 0u){
+      outputData.words[0] = carry;
+    }
+  }else{
+    uint index = gl_GlobalInvocationID.x + (gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u);
+    if((index < countTexels) && storeyNeedsProfile(index)){
+      bool isSmooth;
+      uint overflow;
+      uint capacity = outputData.words[1];
+      storeyWalk(WaterTexelList(pushConstants.texelList).texels[index], true, outputData.words[firstsBase + index], capacity, outputData, storeysBase, isSmooth, overflow);
+      if(overflow > 0u){
+        atomicAdd(outputData.words[2], overflow);
+      }
+    }
+  }
+}
