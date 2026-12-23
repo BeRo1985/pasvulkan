@@ -1725,6 +1725,14 @@ type EpvVulkanException=class(Exception);
        // chunk in that heap then starts out at half of it instead of asking for the same size again on
        // every allocation. Forgotten as soon as memory of that heap is given back.
        fFailedChunkSizes:array[0..VK_MAX_MEMORY_HEAPS-1] of TVkDeviceSize;
+       // Per heap, the bytes of the device memory objects of the chunks allocated now and the most there
+       // were at once since the last ResetHeapPeaks (under fLock, like fCountAllocations)
+       fHeapChunkBytes:array[0..VK_MAX_MEMORY_HEAPS-1] of TVkDeviceSize;
+       fHeapChunkBytesPeak:array[0..VK_MAX_MEMORY_HEAPS-1] of TVkDeviceSize;
+       // A limit to the bytes of the chunks in the device-local heaps (zero for none), for a test of a
+       // device with less memory: a chunk beyond it fails there as if the heap were full, and the budget
+       // reported for these heaps is no more than it
+       fDeviceLocalHeapLimit:TVkDeviceSize;
 {$ifdef PasVulkanMemoryFaultInjection}
        fInjectedHostVisibleDeviceLocalBytes:TVkDeviceSize;
 {$endif}
@@ -1821,6 +1829,12 @@ type EpvVulkanException=class(Exception);
        // Vulkan answered. Empty while no allocation has failed.
        function LastAllocationFailure:TpvUTF8String;
 
+       // The bytes of the device memory objects of the chunks of a heap now, and the most since the last
+       // ResetHeapPeaks (all heaps together where aDeviceLocalOnly is false, else only the device-local ones)
+       function HeapChunkBytes(const aDeviceLocalOnly:boolean):TVkDeviceSize;
+       function HeapChunkBytesPeak(const aDeviceLocalOnly:boolean):TVkDeviceSize;
+       procedure ResetHeapPeaks;
+
       published
 
        property UseAllocationGroupIDs:boolean read fUseAllocationGroupIDs write fUseAllocationGroupIDs;
@@ -1844,6 +1858,8 @@ type EpvVulkanException=class(Exception);
        property MaximumMemoryMappableDeviceLocalHeapSize:TVkDeviceSize read fMaximumMemoryMappableDeviceLocalHeapSize;
 
        property MaximumMemoryMappableNonDeviceLocalHeapSize:TVkDeviceSize read fMaximumMemoryMappableNonDeviceLocalHeapSize;
+
+       property DeviceLocalHeapLimit:TVkDeviceSize read fDeviceLocalHeapLimit write fDeviceLocalHeapLimit;
 
      end;
 
@@ -14354,6 +14370,9 @@ begin
   end;
   fMemoryManager.fDevice.Commands.FreeMemory(fMemoryManager.fDevice.fDeviceHandle,fMemoryHandle,fMemoryManager.fDevice.fAllocationCallbacks);
   dec(fMemoryManager.fCountAllocations);
+  if fMemoryHeapIndex<TpvUInt32(length(fMemoryManager.fHeapChunkBytes)) then begin
+   dec(fMemoryManager.fHeapChunkBytes[fMemoryHeapIndex],fSize);
+  end;
   // Memory of this heap is free again, so a chunk of the size which failed there may fit now
   if fMemoryHeapIndex<TpvUInt32(length(fMemoryManager.fFailedChunkSizes)) then begin
    fMemoryManager.fFailedChunkSizes[fMemoryHeapIndex]:=0;
@@ -15061,18 +15080,27 @@ begin
     end;
    end;
 
-{$ifdef PasVulkanMemoryFaultInjection}
-   if (pvVulkanFaultInjectionHostVisibleDeviceLocalCap>0) and
-      ((fMemoryPropertyFlags and (TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))=
-       (TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) and
-      ((fMemoryManager.fInjectedHostVisibleDeviceLocalBytes+BestWantedChunkSize)>pvVulkanFaultInjectionHostVisibleDeviceLocalCap) then begin
+   // A device-local heap with a limit (see DeviceLocalHeapLimit): a chunk beyond it fails there as if the heap were
+   // full, so that the allocation goes on to the next heap like on a device with less memory
+   if (fMemoryManager.fDeviceLocalHeapLimit>0) and
+      ((fMemoryHeapFlags and TVkMemoryHeapFlags(VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))<>0) and
+      (fMemoryHeapIndex<TpvUInt32(length(fMemoryManager.fHeapChunkBytes))) and
+      ((fMemoryManager.fHeapChunkBytes[fMemoryHeapIndex]+BestWantedChunkSize)>fMemoryManager.fDeviceLocalHeapLimit) then begin
     ResultCode:=VK_ERROR_OUT_OF_DEVICE_MEMORY;
    end else begin
-    ResultCode:=fMemoryManager.fDevice.Commands.AllocateMemory(fMemoryManager.fDevice.fDeviceHandle,@MemoryAllocateInfo,fMemoryManager.fDevice.fAllocationCallbacks,@fMemoryHandle);
-   end;
+{$ifdef PasVulkanMemoryFaultInjection}
+    if (pvVulkanFaultInjectionHostVisibleDeviceLocalCap>0) and
+       ((fMemoryPropertyFlags and (TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))=
+        (TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) and
+       ((fMemoryManager.fInjectedHostVisibleDeviceLocalBytes+BestWantedChunkSize)>pvVulkanFaultInjectionHostVisibleDeviceLocalCap) then begin
+     ResultCode:=VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    end else begin
+     ResultCode:=fMemoryManager.fDevice.Commands.AllocateMemory(fMemoryManager.fDevice.fDeviceHandle,@MemoryAllocateInfo,fMemoryManager.fDevice.fAllocationCallbacks,@fMemoryHandle);
+    end;
 {$else}
-   ResultCode:=fMemoryManager.fDevice.Commands.AllocateMemory(fMemoryManager.fDevice.fDeviceHandle,@MemoryAllocateInfo,fMemoryManager.fDevice.fAllocationCallbacks,@fMemoryHandle);
+    ResultCode:=fMemoryManager.fDevice.Commands.AllocateMemory(fMemoryManager.fDevice.fDeviceHandle,@MemoryAllocateInfo,fMemoryManager.fDevice.fAllocationCallbacks,@fMemoryHandle);
 {$endif}
+   end;
 
    case ResultCode of
     VK_ERROR_FRAGMENTED_POOL,
@@ -15194,6 +15222,14 @@ begin
  end;
 
  fSize:=BestWantedChunkSize;
+
+ // The bytes of the heap now and the most at once (given back in Destroy)
+ if fMemoryHeapIndex<TpvUInt32(length(fMemoryManager.fHeapChunkBytes)) then begin
+  inc(fMemoryManager.fHeapChunkBytes[fMemoryHeapIndex],fSize);
+  if fMemoryManager.fHeapChunkBytesPeak[fMemoryHeapIndex]<fMemoryManager.fHeapChunkBytes[fMemoryHeapIndex] then begin
+   fMemoryManager.fHeapChunkBytesPeak[fMemoryHeapIndex]:=fMemoryManager.fHeapChunkBytes[fMemoryHeapIndex];
+  end;
+ end;
 
  result:=true;
 
@@ -17432,6 +17468,9 @@ begin
  fLastAllocationFailure:='';
 
  FillChar(fFailedChunkSizes,SizeOf(fFailedChunkSizes),#0);
+ FillChar(fHeapChunkBytes,SizeOf(fHeapChunkBytes),#0);
+ FillChar(fHeapChunkBytesPeak,SizeOf(fHeapChunkBytesPeak),#0);
+ fDeviceLocalHeapLimit:=0;
 
 {$ifdef PasVulkanMemoryFaultInjection}
  fInjectedHostVisibleDeviceLocalBytes:=0;
@@ -17636,6 +17675,7 @@ end;
 
 function TpvVulkanDeviceMemoryManager.QueryMemoryBudget(out aMemoryBudget:TVkPhysicalDeviceMemoryBudgetPropertiesEXT):boolean;
 var MemoryProperties2:TVkPhysicalDeviceMemoryProperties2;
+    HeapIndex:TpvSizeInt;
 begin
 
  FillChar(aMemoryBudget,SizeOf(TVkPhysicalDeviceMemoryBudgetPropertiesEXT),#0);
@@ -17667,6 +17707,64 @@ begin
   end;
  end;
 
+ // A device-local heap with a limit reports no more budget than that (see DeviceLocalHeapLimit)
+ if result and (fDeviceLocalHeapLimit>0) then begin
+  for HeapIndex:=0 to TpvSizeInt(fDevice.fPhysicalDevice.fMemoryProperties.memoryHeapCount)-1 do begin
+   if ((fDevice.fPhysicalDevice.fMemoryProperties.memoryHeaps[HeapIndex].flags and TVkMemoryHeapFlags(VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))<>0) and
+      (aMemoryBudget.heapBudget[HeapIndex]>fDeviceLocalHeapLimit) then begin
+    aMemoryBudget.heapBudget[HeapIndex]:=fDeviceLocalHeapLimit;
+   end;
+  end;
+ end;
+
+end;
+
+function TpvVulkanDeviceMemoryManager.HeapChunkBytes(const aDeviceLocalOnly:boolean):TVkDeviceSize;
+var HeapIndex:TpvSizeInt;
+begin
+ result:=0;
+ fLock.Acquire;
+ try
+  for HeapIndex:=0 to Min(TpvSizeInt(fDevice.fPhysicalDevice.fMemoryProperties.memoryHeapCount),length(fHeapChunkBytes))-1 do begin
+   if (not aDeviceLocalOnly) or
+      ((fDevice.fPhysicalDevice.fMemoryProperties.memoryHeaps[HeapIndex].flags and TVkMemoryHeapFlags(VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))<>0) then begin
+    inc(result,fHeapChunkBytes[HeapIndex]);
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// The peaks of the heaps summed up, each the most of its own heap (their moments may differ)
+function TpvVulkanDeviceMemoryManager.HeapChunkBytesPeak(const aDeviceLocalOnly:boolean):TVkDeviceSize;
+var HeapIndex:TpvSizeInt;
+begin
+ result:=0;
+ fLock.Acquire;
+ try
+  for HeapIndex:=0 to Min(TpvSizeInt(fDevice.fPhysicalDevice.fMemoryProperties.memoryHeapCount),length(fHeapChunkBytesPeak))-1 do begin
+   if (not aDeviceLocalOnly) or
+      ((fDevice.fPhysicalDevice.fMemoryProperties.memoryHeaps[HeapIndex].flags and TVkMemoryHeapFlags(VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))<>0) then begin
+    inc(result,fHeapChunkBytesPeak[HeapIndex]);
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvVulkanDeviceMemoryManager.ResetHeapPeaks;
+var HeapIndex:TpvSizeInt;
+begin
+ fLock.Acquire;
+ try
+  for HeapIndex:=0 to length(fHeapChunkBytesPeak)-1 do begin
+   fHeapChunkBytesPeak[HeapIndex]:=fHeapChunkBytes[HeapIndex];
+  end;
+ finally
+  fLock.Release;
+ end;
 end;
 
 function TpvVulkanDeviceMemoryManager.MemorySummary:TpvUTF8String;
@@ -17708,6 +17806,9 @@ begin
  if not HasBudget then begin
   result:=result+', no VK_EXT_memory_budget';
  end;
+ if fDeviceLocalHeapLimit>0 then begin
+  result:=result+', device-local heaps limited to '+TpvUTF8String(SizeToHumanReadableString(fDeviceLocalHeapLimit));
+ end;
  result:=result+LineEnding;
 
  for Index:=0 to TpvSizeInt(MemoryProperties.memoryHeapCount)-1 do begin
@@ -17717,6 +17818,11 @@ begin
   if HasBudget then begin
    Line:=Line+', budget '+TpvUTF8String(SizeToHumanReadableString(MemoryBudget.heapBudget[Index]))+
               ', usage '+TpvUTF8String(SizeToHumanReadableString(MemoryBudget.heapUsage[Index]));
+  end;
+  // What this device holds in chunks there now and at the most since the last ResetHeapPeaks
+  if Index<length(fHeapChunkBytes) then begin
+   Line:=Line+', chunks '+TpvUTF8String(SizeToHumanReadableString(fHeapChunkBytes[Index]))+
+              ', chunk peak '+TpvUTF8String(SizeToHumanReadableString(fHeapChunkBytesPeak[Index]));
   end;
   result:=result+Line+LineEnding;
  end;

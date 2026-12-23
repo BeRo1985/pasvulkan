@@ -105,6 +105,10 @@ uses Classes,
      PasVulkan.Scene3D.Planet.VolumeMesh,
      PasVulkan.Scene3D.Planet.VolumePhysics,
      PasVulkan.Scene3D.Planet.VolumeQueries,
+     PasVulkan.Scene3D.Planet.WaterStoreys,
+     PasVulkan.Scene3D.Planet.WaterState,
+     PasVulkan.Scene3D.Planet.WaterColumns,
+     PasVulkan.Scene3D.Planet.WaterGPU,
      PasVulkan.Scene3D.Planet.SurfaceGrid;
 
 type TpvScene3DPlanets=class;
@@ -251,6 +255,14 @@ type TpvScene3DPlanets=class;
             TRaytracingTestHits=array of TRaytracingTestHit;
             // Words read back from the GPU side of the volume
             TVolumeWords=array of TpvUInt32;
+            {$ifdef DEBUG}
+            // The live topology and the first revision waiting for a visible mesh.
+            TVolumeWaterPublication=record
+             Live,LiveMarker,Pending,PendingMarker,DroppedSnapshot:TpvUInt64;
+             Prepared,Applying,UnmarkedAfterDrop:Boolean;
+             Words:TpvScene3DPlanetWaterWords;
+            end;
+            {$endif}
             // The collision mesh of the volume of a tile of the physics (see GetVolumePhysicsTile): its generation
             // (raised with every new mesh of the tile), the revision of the volume it was made from, the bit mask of the
             // triangles of the height map of the tile that go (in the order of its index group, both triangles of every
@@ -269,6 +281,17 @@ type TpvScene3DPlanets=class;
               GPU,
               CPU
              );
+            TWaterTopologyMode=
+             (
+              GPU,
+              CPU
+             );
+            TVolumeInt64Mode=
+             (
+              Auto,
+              Native,
+              Emulated
+             );
             // The way the ray test of the volume goes (see VolumeRayCast): on the CPU on the view of the queries (the
             // default), or on the GPU a frame or more later
             TVolumeRayCastMode=
@@ -281,6 +304,8 @@ type TpvScene3DPlanets=class;
             TConfiguration=class
              private
               fVolumePhysicsMode:TVolumePhysicsMode;
+              fWaterTopologyMode:TWaterTopologyMode;
+              fVolumeInt64Mode:TVolumeInt64Mode;
               fVolumeRayCastMode:TVolumeRayCastMode;
               fVolumeMeshMode:TpvScene3DPlanetVolumeMesher.TMeshMode;
               fVolumeCellOverflowTestLimit:TpvSizeInt;
@@ -290,6 +315,8 @@ type TpvScene3DPlanets=class;
               constructor Create; reintroduce;
              public
               property VolumePhysicsMode:TVolumePhysicsMode read fVolumePhysicsMode write fVolumePhysicsMode;
+              property WaterTopologyMode:TWaterTopologyMode read fWaterTopologyMode write fWaterTopologyMode;
+              property VolumeInt64Mode:TVolumeInt64Mode read fVolumeInt64Mode write fVolumeInt64Mode;
               property VolumeRayCastMode:TVolumeRayCastMode read fVolumeRayCastMode write fVolumeRayCastMode;
               // The resolution of the cells of the visible mesh of the volume on a coarser grid (Adaptive by default:
               // split where the step of the grid would change the topology of the fine samples), taken when the
@@ -668,6 +695,23 @@ type TpvScene3DPlanets=class;
              CountVertices:TpvUInt32;
             end;
             PGrassMetaData=^TGrassMetaData;
+            // What the generation of the grass made in the frames of the views that keep the grass in buffers (see
+            // TRendererViewInstance.BeginGrassFrame), the most of each count in a frame so far (the vertices as the
+            // patches wanted them, the indices as they got their place), the budget of the buffers, what they hold now
+            // (they grow with the grass up to the budget), the frames counted and those that wanted more blades than
+            // got their place, where grass was left out
+            TGrassStatistics=record
+             MaximumVertices:TpvUInt32;
+             MaximumIndices:TpvUInt32;
+             MaximumTaskIndices:TpvUInt32;
+             BudgetVertices:TpvUInt32;
+             BudgetIndices:TpvUInt32;
+             CapacityVertices:TpvUInt32;
+             CapacityIndices:TpvUInt32;
+             Frames:TpvUInt64;
+             FramesAtBudget:TpvUInt64;
+            end;
+            PGrassStatistics=^TGrassStatistics;
             TGrassVertex=packed record
 
              PositionX:TpvFloat;
@@ -2195,6 +2239,10 @@ type TpvScene3DPlanets=class;
                     // pending every frame may be more than MaximumMeshChunks chunks hold, and a batch that never
                     // completes would never publish
                     MaximumCompleteMeshBlocks=2048;
+              // The most bytes the staging (the buffer on the host and the bytes collected on the CPU) is kept at from
+              // one batch to the next: what a far larger batch staged (the import of a whole volume) is given back
+              // once it is done, see BeginBatch
+              const MaximumKeptStagingBytes=TpvInt64(64) shl 20;
               // The most bytes of the work buffer of the cell pass, and so the most blocks of one chunk in it: a batch
               // with more blocks is meshed in chunks one after the other in the same work buffer, whatever way the
               // meshing goes, so that the buffer stays within the limits of an allocation and of the memory of the
@@ -2491,6 +2539,17 @@ type TpvScene3DPlanets=class;
                     CountSquares:TpvUInt32;
                     Phase:TpvUInt32;
                    end;
+                   // The push constants of the extraction of the storeys of water texels
+                   TWaterStoreysPushConstants=packed record
+                    Info:TVkDeviceAddress;
+                    TexelList:TVkDeviceAddress;
+                    Output:TVkDeviceAddress;
+                    CountTexels:TpvUInt32;
+                    Phase:TpvUInt32;
+                    WaterResolution:TpvUInt32;
+                    Unused0:TpvUInt32;
+                    Marks:TVkDeviceAddress;
+                   end;
                    // The push constants of the cell pass
                    // (with the parts of the blocks of the list, the chains of the meshlets of the parts and the index
                    // of the first table of the chunk among those of the batch; zero addresses for blocks in one part
@@ -2664,6 +2723,28 @@ type TpvScene3DPlanets=class;
               fSquareShaderModule:TpvVulkanShaderModule;
               fSquareShaderStage:TpvVulkanPipelineShaderStage;
               fSquarePipeline:TpvVulkanComputePipeline;
+              // The extraction of the storeys of water texels (see DownloadWaterStoreys): its pass, the texels of the
+              // request with their water map resolution, and the offset of their list in the staging bytes
+              fWaterStoreysShaderModule:TpvVulkanShaderModule;
+              fWaterStoreysShaderStage:TpvVulkanPipelineShaderStage;
+              fWaterStoreysPipeline:TpvVulkanComputePipeline;
+              fWaterStoreysTexels:TVolumeWords;
+              fCountWaterStoreysTexels:TpvSizeInt;
+              fWaterStoreysResolution:TpvInt32;
+              fWaterStoreysListOffset:TpvSizeInt;
+              fWaterColumns:TpvScene3DPlanetWaterColumns;
+              fWaterRevision:TpvScene3DPlanetWaterGPU.TRevision;
+              fWaterPublication:TpvUInt64;
+              // Taking the last pending block only starts the last batch. The new mesh
+              // still needs a successful snapshot, even after an overflow and a retry.
+              fWaterMeshPending:Boolean;
+              {$ifdef DEBUG}
+              fWaterOverflowTest,fWaterUnmarkedAfterDrop:Boolean;
+              fWaterDroppedSnapshot:TpvUInt64;
+              {$endif}
+              fWaterTexels,fWaterMarks:TpvScene3DPlanetWaterWords;
+              fWaterHeights:THeightMap;
+              fWaterCPU:Boolean;
               // GPU time of the square pass, see GPUTimingEnabled: a timer query around it, read after the batch
               fSquareTimerQuery:TpvTimerQuery;
               fSquareTimerQueryStarted:Boolean;
@@ -2884,6 +2965,17 @@ type TpvScene3DPlanets=class;
               procedure AddHeightChangedTile(const aTileIndex:TpvInt32);
               procedure PrepareSquares;
               procedure RecordSquares(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure CreateWaterStoreysPass;
+              procedure SetWaterStoreysTexels(const aTexels:TVolumeWords;const aWaterResolution:TpvInt32);
+              procedure PrepareWaterStoreys;
+              //procedure RecordWaterStoreys(const aCommandBuffer:TpvVulkanCommandBuffer;const aOutput,aHost:TpvVulkanBuffer;const aCapacity:TpvUInt32);
+              procedure RecordWaterStoreys(const aCommandBuffer:TpvVulkanCommandBuffer;const aOutput,aHost:TpvVulkanBuffer;const aCapacity:TpvUInt32;
+                                           const aRevision:TpvScene3DPlanetWaterGPU.TRevision=nil);
+              procedure PlanWaterRevision;
+              procedure ExtractWaterRevision(const aCommandBuffer:TpvVulkanCommandBuffer);
+              function WaterGround(const aColumnX,aColumnY:TpvInt32):TpvFloat;
+              procedure ConfirmWaterRevision;
+              procedure RejectWaterRevision;
               function BlockTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
               procedure EnsureBlockTable(const aTileIndex:TpvInt32);
               procedure ResizeMeshletPool(const aCapacity:TpvUInt32);
@@ -3067,6 +3159,7 @@ type TpvScene3DPlanets=class;
               // The snapshot slots: one being written, one ready, and those whose publication may not have run yet
               const SnapshotSlots=MaxInFlightFrames+2;
               type TSnapshotState=(Free,Written,Ready,Published);
+                   TMirrorBuffers=array of TpvVulkanBuffer;
                    // A snapshot slot: its buffers, the number of its snapshot, the pool and capacity it belongs to,
                    // its state, and the frame its publication was recorded in
                    TSnapshot=record
@@ -3101,6 +3194,13 @@ type TpvScene3DPlanets=class;
                     CountTableTiles:TpvSizeInt;
                     Reset:Boolean;
                     CountPageBlocks:TpvSizeInt;
+                    // For a snapshot that resets the tables of the page mirror (the first one of an update side, the
+                    // first after the volume was cleared), where no other snapshot holds such: page blocks of its own,
+                    // a whole copy of the page blocks of the update side, which its publication takes over as the page
+                    // mirror, instead of the changed pages copied into Pages and from there into the mirror (which at
+                    // the first build of a large volume held every page a third time); nil otherwise (see
+                    // EnsureSnapshotMirror)
+                    MirrorPageBlocks:TMirrorBuffers;
                     Info:TVolumeUpdate.TInfo;
                     MeshInfo:TVolumeUpdate.TMeshInfo;
                     // For the ray tracing of the caves (only while it is on): the counts the batch made (host visible,
@@ -3169,7 +3269,6 @@ type TpvScene3DPlanets=class;
                    TMirrorTimerQueries=array[0..MaxInFlightFrames-1] of TpvTimerQuery;
                    TMirrorTimerQueryFlags=array[0..MaxInFlightFrames-1] of Boolean;
                    TMirrorTimerQueryCounts=array[0..MaxInFlightFrames-1] of TpvInt64;
-                   TMirrorBuffers=array of TpvVulkanBuffer;
                    TSnapshots=array[0..SnapshotSlots-1] of TSnapshot;
                    // A buffer given up while frames may still read it: freed once the safe number reaches FreeNumber
                    // (where not zero), or once the frame counter reaches FreeFrame (where not zero); one that waits for
@@ -3450,8 +3549,13 @@ type TpvScene3DPlanets=class;
               fMirrorStatistics:TMirrorStatistics;
               // Whether the update side was given up (the render data cleared with the next frame)
               fClearRequested:Boolean;
+              fClearBeforeNumber:TpvUInt64;
+              fWaterEvents:array[0..MaxInFlightFrames-1] of TpvVulkanEvent;
+              fWaterMarkers:array[0..MaxInFlightFrames-1] of TpvUInt64;
+              fWaterPublished:TpvUInt64;
               fGarbage:TGarbages;
               fCountGarbage:TpvSizeInt;
+              procedure CollectWaterMarkers;
               function CreateBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;const aUsage:TVkBufferUsageFlags=0):TpvVulkanBuffer;
               procedure AddGarbage(const aBuffer:TpvVulkanBuffer;const aFreeNumber,aFreeFrame:TpvUInt64);
               procedure EnsureBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String;const aInUse:Boolean;
@@ -3469,6 +3573,7 @@ type TpvScene3DPlanets=class;
               procedure RecordCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCountCutSlots:TpvUInt32);
               procedure RecordMirror(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
               procedure ClearMirror;
+              procedure ReleaseSnapshotMirror(const aSnapshot:PSnapshot);
               class function CutSlotIndices(const aTileResolution:TpvInt32):TpvUInt32; static;
              public
               constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
@@ -3565,10 +3670,15 @@ type TpvScene3DPlanets=class;
               // Takes the counts of the ray tracing of a snapshot over after its batch completed; called without the lock
               procedure TakeRaytracingCounts(const aSlot:TpvSizeInt);
               function PublishedNumberLocked:TpvUInt64;
+              function WaterPublished:TpvUInt64;
               // The snapshots ready to be published (for the self test)
               function CountReadySnapshots:TpvSizeInt;
               // The page buffers of a snapshot as large as needed (the update side, for TakeRenderChanges)
               procedure EnsureSnapshotPages(const aSlot:TpvSizeInt;const aPagesSize,aTablesSize:TVkDeviceSize);
+              // Page blocks of its own for a snapshot that resets the page mirror (see TSnapshot.MirrorPageBlocks), as
+              // many as the update side has; false (and none) where another snapshot still holds such (the update
+              // side, for TakeRenderChanges)
+              function EnsureSnapshotMirror(const aSlot,aCountPageBlocks:TpvSizeInt):Boolean;
               // Records copies of pages and tables of the page mirror into the given buffers (for the self test, which
               // waits for them): the pages of the given slots one after the other, the tables of the given tiles
               // likewise (zero for a tile without a table in the mirror); false where there is no mirror
@@ -6322,12 +6432,36 @@ type TpvScene3DPlanets=class;
                      constructor Create(const aRendererInstance:TObject;const aRenderPass:TpvScene3DRendererRenderPass);
                    end;
                    PKey=^TKey;
+                   // One generation of the grass buffers and the descriptor sets of the cull and the generation of the
+                   // grass that name them, with the vertices and indices they hold (the buffers nil where the grass is
+                   // made by mesh shaders): a frame records all its passes with the one generation taken for its
+                   // in-flight frame when it began (see BeginGrassFrame), a larger one replaces it as a whole
+                   TGrassGeneration=record
+                    Serial:TpvUInt64;
+                    DescriptorPool:TpvVulkanDescriptorPool;
+                    DescriptorSets:array[0..1] of TpvVulkanDescriptorSet;
+                    VerticesBuffer:TpvVulkanBuffer;
+                    IndicesBuffer:TpvVulkanBuffer;
+                    CapacityVertices:TpvUInt32;
+                    CapacityIndices:TpvUInt32;
+                   end;
+                   PGrassGeneration=^TGrassGeneration;
+                   TGrassGenerations=array of TGrassGeneration;
+              // The vertices the grass buffers of the main view port start with (32 MiB), and the indices per vertex of
+              // a blade (18 indices of its 6 triangles per 8 vertices, 9/4)
+              const InitialGrassVertices=TpvUInt32(1) shl 20;
+                    GrassIndicesPerVertexNumerator=9;
+                    GrassIndicesPerVertexDenominator=4;
              private
               fPlanet:TpvScene3DPlanet;
               fRendererInstance:TObject;
               fRenderPass:TpvScene3DRendererRenderPass;
               fKey:TKey;
               fVulkanVisiblityBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              // With a single frame in flight the bits of the frame before, copied by the first cull pass of a frame
+              // from the bits of that frame before it clears them (with two or more frames in flight those of the
+              // frame before are a buffer of their own anyway), nil otherwise
+              fVulkanVisiblityHistoryBuffer:TpvVulkanBuffer;
               fNotYetRendered:Boolean;
               // The draw commands of the tiles the volume cuts, laid out as fVulkanDrawIndexedIndirectCommandBuffer
               // (see planet_cull.comp), made only while the volume has render data
@@ -6338,6 +6472,8 @@ type TpvScene3DPlanets=class;
               // of the frame before are still to be set to visible (new or after the pool grew); and the frame (the
               // frame counter of TVolumeRender) the cull last wrote them in, for the draws of the frame to take them
               fVolumeVisibilityBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              // The bits of the frame before with a single frame in flight (see fVulkanVisiblityHistoryBuffer)
+              fVolumeVisibilityHistoryBuffer:TpvVulkanBuffer;
               fVolumeCommandBuffer:TpvVulkanBuffer;
               fVolumeListBuffer:TpvVulkanBuffer;
               fVolumeCullCapacity:TpvUInt32;
@@ -6347,6 +6483,11 @@ type TpvScene3DPlanets=class;
               // last pass of the cull of a frame in its own command buffer: host buffers of the lists, the commands and
               // the bits of the frame, the frame it was taken in, and what the cull worked with
               fVolumeCullCaptureRequested:Boolean;
+              // Where set, the capture waits for the first frame none of whose views looks along this direction (see
+              // RequestVolumeCullCapture)
+              fVolumeCullCaptureAwayCheck:Boolean;
+              fVolumeCullCaptureAwayDirection:TpvVector3;
+              fVolumeCullCaptureAwaySkip:TpvInt32; // frames after the first one looking away before the capture
               fVolumeCullCaptureBuffers:TVolumeCullCaptureBuffers;
               fVolumeCullCaptureFrame:TpvUInt64;
               fVolumeCullCapture:TVolumeCullCapture;
@@ -6354,13 +6495,27 @@ type TpvScene3DPlanets=class;
               fVulkanVisibleTileListBuffer:TpvVulkanBuffer;
               fVulkanGrassTaskIndicesBuffer:TpvVulkanBuffer;
               fVulkanGrassMetaDataBuffer:TpvVulkanBuffer;
-              fVulkanGrassVerticesBuffer:TpvVulkanBuffer;
-              fVulkanGrassIndicesBuffer:TpvVulkanBuffer;
+              // The counts of the generation of the grass per in-flight frame, copied back (host visible, only for the
+              // main view port with the grass in buffers), whether a frame wrote them, and what was read of them
+              fGrassStatisticsBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              fGrassStatisticsWritten:array[0..MaxInFlightFrames-1] of Boolean;
+              fGrassStatistics:TGrassStatistics;
+              // The generations of the grass buffers (see TGrassGeneration): they start small and grow with the most
+              // grass a frame generated (see BeginGrassFrame), up to the budget of the planet (fMaxGrassVertices,
+              // fMaxGrassIndices), so that the memory follows the grass there is to see rather than the most there
+              // could be. The newest is the current one; each in-flight frame records with the one it took when it
+              // began, and an older one is freed once no in-flight frame holds it any more.
+              fGrassGenerations:TGrassGenerations;
+              fCountGrassGenerations:TpvSizeInt;
+              // The task indices fVulkanGrassTaskIndicesBuffer holds (none for a view port other than the main one,
+              // whose list has room for its count only)
+              fGrassCapacityTaskIndices:TpvUInt32;
+              fGrassNextSerial:TpvUInt64;
+              fGrassCurrentSerial:TpvUInt64;
+              fGrassFrameSerials:array[0..MaxInFlightFrames-1] of TpvUInt64;
               fVulkanWaterAccelerationImage:TpvScene3DRendererArray2DImage;
               fPlanetCullDescriptorPool:TpvVulkanDescriptorPool;
               fPlanetCullDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
-              fGrassCullDescriptorPool:TpvVulkanDescriptorPool;
-              fGrassCullDescriptorSets:array[0..1] of TpvVulkanDescriptorSet;
               fTerrainMeshDescriptorPool:TpvVulkanDescriptorPool;
               // Per in-flight frame (its visibility bitmap, which the cull pass of that frame writes) and per vertex
               // buffer of the surface
@@ -6375,11 +6530,33 @@ type TpvScene3DPlanets=class;
               fWaterGridNodeBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
               fWaterGridStateBuffers:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
               fWaterGridSelectDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
+              function CreateGrassBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
              public
               constructor Create(const aPlanet:TpvScene3DPlanet;const aRendererInstance:TObject;const aRenderPass:TpvScene3DRendererRenderPass;const aMainViewPort:Boolean);
               destructor Destroy; override;
               procedure AfterConstruction; override;
               procedure BeforeDestruction; override;
+              // The descriptor pool and sets of a generation of the grass buffers (see TGrassGeneration), for its
+              // buffers; and everything of a generation freed
+              procedure CreateGrassCullDescriptorSets(var aGeneration:TGrassGeneration);
+              procedure FreeGrassGeneration(var aGeneration:TGrassGeneration);
+              // Records the copy of the visibility bits of the frame before (aCurrent, before the first cull pass clears
+              // it) into their own buffer (aHistory), behind what read and wrote both before (aReadStages and transfers)
+              // and before everything after
+              procedure RecordVisibilityHistory(const aCommandBuffer:TpvVulkanCommandBuffer;const aCurrent,aHistory:TpvVulkanBuffer;const aReadStages:TVkPipelineStageFlags);
+              // Records the copy of the counts of the generation of the grass of this frame (see BeginGrassFrame), after
+              // the generation
+              procedure RecordGrassStatistics(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+              // When a frame of this in-flight frame index begins on the draw side, before any of its passes is
+              // recorded (the frame before of this index is done): the counts that frame copied back taken into the
+              // statistics of the grass, a larger generation of the grass buffers made where that much grass needs
+              // more, the current generation taken for this frame, and the generations no in-flight frame holds any
+              // more freed
+              procedure BeginGrassFrame(const aInFlightFrameIndex:TpvSizeInt);
+              // The generation of the grass buffers a frame records with (see BeginGrassFrame)
+              function FrameGrassGeneration(const aInFlightFrameIndex:TpvSizeInt):PGrassGeneration;
+              function CurrentGrassGeneration:PGrassGeneration;
+              property GrassStatistics:TGrassStatistics read fGrassStatistics;
             end;
             { TRendererViewInstances }
             TRendererViewInstances=TpvObjectGenericList<TRendererViewInstance>;
@@ -6393,6 +6570,9 @@ type TpvScene3DPlanets=class;
        fScene3D:TObject;
        fIndex:TpvSizeInt;
        fSimulationActive:TPasMPBool32;
+       // Per in-flight frame: whether everything that advances the state of the planet over time (the growth of the
+       // grass, the water, the precipitation, the atmosphere) holds still in that frame, see SetSimulationHeld
+       fSimulationHeld:array[0..MaxInFlightFrames-1] of Boolean;
        // The weather on a switch of its own, next to the planet simulation as a whole: the precipitation map
        // is what the clouds are made of, so with this set it keeps being advected and the cloud fields keep
        // moving over the planet while grass, atmosphere spread and the rest stay still.
@@ -6645,6 +6825,9 @@ type TpvScene3DPlanets=class;
        fGrassInvocationVariants:TpvUInt32;
        fMaxGrassVertices:TpvSizeInt;
        fMaxGrassIndices:TpvSizeInt;
+       // The vertices the grass buffers of a main view port start with (see TRendererViewInstance.BeginGrassFrame, which
+       // grows them up to fMaxGrassVertices)
+       fGrassInitialVertices:TpvUInt32;
        fCountVisualMeshIndices:TpvSizeInt;
        fCountVisualMeshLODLevels:TpvSizeInt;
        fCountPhysicsMeshIndices:TpvSizeInt;
@@ -6760,6 +6943,8 @@ type TpvScene3DPlanets=class;
        fVolumePhysicsWorker:TThread; // builds the collision mesh of the volume of changed tiles on the CPU, see TVolumePhysicsWorker; made on first use
        fVolumePhysicsClearCount:TpvUInt64; // the clear count of the volume its tiles were last marked for
        fVolumePhysicsRevision:TpvUInt64; // raised with every copy of the volume a build of the collision mesh takes
+       fWaterGraph:TpvScene3DPlanetWaterGPU;
+       fWaterGraphClearMarker:TpvUInt64;
        fVolumePhysicsModeLogged:Boolean; // whether the fall back from the GPU to the CPU for the collision mesh was logged
        fVolumePhysicsFallback:TVolumeStamps; // builds of the physics pass whose output overflowed, made on the CPU instead: tile, serial and revision per build, see HandVolumePhysicsToCPU
        fCountVolumePhysicsFallback:TpvSizeInt; // the builds there
@@ -7077,6 +7262,18 @@ type TpvScene3DPlanets=class;
        // is nil while the planet has never had volume, so that nothing of it exists before.
        function GetVolume:TpvScene3DPlanetVolumeData;
        function HasVolume:Boolean;
+       // Whether saved volume data of another grid waits to be converted (once the height map is processed on the
+       // GPU); the volume has no content of its own until then
+       function VolumeLoadPending:Boolean;
+       // Whether the volume has ground of its own to mesh (a page or a uniform entry, journals alone not), so that a
+       // first snapshot of it is published; without it (also after a conversion that left nothing) none comes
+       function VolumeHasGeometry:Boolean;
+       // Holds everything that advances the state of the planet over time (the growth of the grass in either mode,
+       // the water steps with its bodies and drivers, rain and evaporation, the precipitation and the atmosphere) for
+       // an in-flight frame, set before its update; nothing is caught up afterwards. What the frame needs to be drawn
+       // and the volume go on. For a world that waits before it starts (the first build of its volume).
+       procedure SetSimulationHeld(const aInFlightFrameIndex:TpvSizeInt;const aHeld:Boolean);
+       function SimulationHeld(const aInFlightFrameIndex:TpvSizeInt):Boolean;
        // The collision mesh of the volume of a tile of the physics as last published; false where the tile has none
        // (its height map alone, as without volume). Thread safe.
        function GetVolumePhysicsTile(const aTile:TpvSizeInt;out aData:TVolumePhysicsTile):Boolean;
@@ -7212,6 +7409,10 @@ type TpvScene3DPlanets=class;
        // reading anything back, timed (for the self test): the time on the CPU to prepare the batch and the time from
        // the submission to the fence, in seconds; false where the volume has no GPU side
        function TimeVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aPrepareTime,aWaitTime:TpvDouble):Boolean;
+       // Extracts the storeys of water texels (linear indices in a water map of aWaterResolution) on the GPU in a batch
+       // of its own and reads them back, waiting for them: per texel its count (bit 31 set where it is smooth) and its
+       // first storey, and the storeys (bottom in the low half, ceiling in the high half); for the self test
+       function DownloadWaterStoreys(const aTexels:TVolumeWords;const aWaterResolution:TpvInt32;out aCounts,aFirsts,aStoreys:TVolumeWords):Boolean;
        // The meshlets of the volume read back and waited for (for the self test): the entries of the given blocks
        // (BlockEntryWords each, zero where a tile has no block table), the whole pool (MeshletWords per meshlet) and
        // the counts of the pool with its free list; false where the volume has no GPU side or no pool yet
@@ -7270,6 +7471,16 @@ type TpvScene3DPlanets=class;
        function DownloadSurfaceGridTriangles(const aStride,aFirstTile,aCountTiles:TpvInt32;out aMaxMeshlets:TpvInt32;out aTriangles:TVolumeWords):Boolean;
        // The number of the snapshot of the volume the frames draw (0 before the first), without waiting
        function VolumePublishedNumber:TpvUInt64;
+       function VolumeInt64Available:Boolean;
+       function VolumeInt64Native:Boolean;
+       function CreateWaterProcessor(const aNative:Boolean):TpvScene3DPlanetWaterGPU;
+       function WaterTopologyPending:Boolean;
+       function DownloadWaterTopology(out aWords:TpvScene3DPlanetWaterWords;out aFailures:TpvUInt32):Boolean;
+       {$ifdef DEBUG}
+       // Inject the pool overflow bit once on the final mesh batch of an unpublished topology change.
+       procedure SetVolumeWaterOverflowTest(const aEnabled:Boolean);
+       function GetVolumeWaterPublication(out aStatus:TVolumeWaterPublication;const aDownload:Boolean=false):Boolean;
+       {$endif}
        // A view of the queries of the volume for one set of answers (one gesture, one frame of a cursor), taken on the
        // update thread before the first question and given back after the last one: no change of the volume comes in
        // between (see TpvScene3DPlanetVolumeQueries). False where none can be taken now (another thread changes the
@@ -7314,7 +7525,8 @@ type TpvScene3DPlanets=class;
        // passed over once it is let go)
        procedure SetVolumeHoldPublication(const aHold:Boolean);
        function CountVolumeReadySnapshots:TpvSizeInt;
-       procedure RequestVolumeCullCapture;
+       procedure RequestVolumeCullCapture; overload;
+       procedure RequestVolumeCullCapture(const aAwayDirection:TpvVector3;const aSkipFrames:TpvInt32=0); overload;
        function GetVolumeCullCapture(out aList,aCommands,aVisible:TVolumeWords;out aCapture:TVolumeCullCapture):Boolean;
        // The live meshlets of the update side and the retired chains read back and waited for (for the self test):
        // one bit per meshlet, and per retired chain its first meshlet, its count and its number; false where the
@@ -7334,6 +7546,9 @@ type TpvScene3DPlanets=class;
        // What the page mirror of the frames costs: its memory now, and the copies into it measured since the last
        // call with aReset while the GPU timing of the volume is on
        procedure GetVolumeMirrorStatistics(out aStatistics:TVolumeRender.TMirrorStatistics;const aReset:Boolean);
+       // What the generation of the grass made in the frames so far, over all views that keep it in buffers (see
+       // TGrassStatistics)
+       procedure GetGrassStatistics(out aStatistics:TGrassStatistics);
        function GetVolumeGPUTiming(out aBatches,aSquares:TpvInt64;
                                    out aTotal,aMaximum,aClears,aPhase0,aPhase1:TpvDouble;
                                    out aCellPasses:TVolumeTimes;
@@ -7655,6 +7870,8 @@ type TpvScene3DPlanets=class;
        property GrassHeight:TpvFloat read fGrassHeight write fGrassHeight;
        property GrassThickness:TpvFloat read fGrassThickness write fGrassThickness;
        property GrassBladesPerPatch:TpvUInt32 read fGrassBladesPerPatch write fGrassBladesPerPatch;
+       // The vertices the grass buffers start with, for the views made after it is set (the indices follow it)
+       property GrassInitialVertices:TpvUInt32 read fGrassInitialVertices write fGrassInitialVertices;
        property GrassSelfShadowFloor:TpvFloat read fGrassSelfShadowFloor write fGrassSelfShadowFloor;
        property GrassRoughness:TpvFloat read fGrassRoughness write fGrassRoughness;
        property GrassOcclusion:TpvFloat read fGrassOcclusion write fGrassOcclusion;
@@ -7820,6 +8037,7 @@ procedure BrushesToUsedBrushes(const aBrushes:TpvScene3DPlanet.TBrushes;out aUse
 implementation
 
 uses PasVulkan.Scene3D,
+     PasVulkan.Scene3D.Planet.WaterMirror,
      PasVulkan.Scene3D.Renderer,
      PasVulkan.Scene3D.Renderer.Instance,
      PasVulkan.Scene3D.Atmosphere,
@@ -7906,6 +8124,7 @@ const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pa
                                                         'planet_volume_normals_comp.spv',
                                                         'planet_volume_undo_comp.spv');
       VolumeSquareShaderName='planet_volume_squares_comp.spv';
+      WaterStoreysExtractShaderName='planet_water_storeys_extract_comp.spv';
       VolumeCellPhysicsShaderName='planet_volume_cells_physics_comp.spv';
       VolumeReleaseShaderName='planet_volume_release_comp.spv';
       VolumeBorderShaderName='planet_volume_border_comp.spv';
@@ -7944,6 +8163,8 @@ constructor TpvScene3DPlanet.TConfiguration.Create;
 begin
  inherited Create;
  fVolumePhysicsMode:=TpvScene3DPlanet.TVolumePhysicsMode.GPU;
+ fWaterTopologyMode:=TpvScene3DPlanet.TWaterTopologyMode.GPU;
+ fVolumeInt64Mode:=TpvScene3DPlanet.TVolumeInt64Mode.Auto;
  fVolumeRayCastMode:=TpvScene3DPlanet.TVolumeRayCastMode.CPU;
  fVolumeMeshMode:=TpvScene3DPlanetVolumeMesher.TMeshMode.Adaptive;
  fVolumeCellOverflowTestLimit:=0;
@@ -8096,6 +8317,7 @@ begin
   AddShader(VolumeStrokeShaderNames[StrokePipeline]);
  end;
  AddShader(VolumeSquareShaderName);
+ AddShader(WaterStoreysExtractShaderName);
  AddShader(VolumeReleaseShaderName);
  for Index:=0 to TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1 do begin
   AddShader(VolumeCellShaderNames[Index]);
@@ -22176,6 +22398,10 @@ begin
  fVulkanDevice:=fPlanet.fVulkanDevice;
  fData:=aData;
  fClearCount:=aData.ClearCount;
+ if (fPlanet.fWaterMapResolution=fData.ColumnResolution) or
+    (fPlanet.fWaterMapResolution=(2*fData.ColumnResolution)) then begin
+  fWaterColumns:=TpvScene3DPlanetWaterColumns.Create(fData,fPlanet.fWaterMapResolution);
+ end;
 
  // The markers of the passes, told when the device is found lost
  fMarkerLock:=TPasMPCriticalSection.Create;
@@ -22554,6 +22780,8 @@ destructor TpvScene3DPlanet.TVolumeUpdate.Destroy;
 var Index:TpvSizeInt;
     StrokePipeline:TStrokePipeline;
 begin
+ FreeAndNil(fWaterRevision);
+ FreeAndNil(fWaterColumns);
  if fMarkersAvailable and assigned(fVulkanDevice) then begin
   fVulkanDevice.RemoveDeviceLostTracer(TraceMarkers);
  end;
@@ -22619,6 +22847,10 @@ begin
  FreeAndNil(fSquarePipeline);
  FreeAndNil(fSquareShaderStage);
  FreeAndNil(fSquareShaderModule);
+ FreeAndNil(fWaterStoreysPipeline);
+ FreeAndNil(fWaterStoreysShaderStage);
+ FreeAndNil(fWaterStoreysShaderModule);
+ fWaterStoreysTexels:=nil;
  for Index:=0 to length(fSquareTableBlocks)-1 do begin
   FreeAndNil(fSquareTableBlocks[Index]);
  end;
@@ -22979,6 +23211,9 @@ begin
  fHeldTruncatedBatchSize:=0;
  fCountLostMeshBlockKeys:=0;
  fCountLastBatchBlockKeys:=0;
+ // A cleared volume has no previous mesh to publish a ring change against.
+ fWaterMeshPending:=false;
+ fWaterPublication:=0;
 
  // The square tables of the physics mesh likewise, its cut mask cleared again, and every tile it made or has blocks in
  // made anew (without volume, if none comes back)
@@ -23085,6 +23320,9 @@ begin
  if (aTileIndex<0) or (aTileIndex>=(fData.TileMapResolution*fData.TileMapResolution)) then begin
   exit;
  end;
+ if assigned(fWaterColumns) then begin
+  fWaterColumns.MarkHeightTile(aTileIndex);
+ end;
  TileTable:=fData.GetTileTableByIndex(aTileIndex);
  if not assigned(TileTable) then begin
   exit;
@@ -23108,6 +23346,9 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.AddSquaresOfPage(const aKey:TpvUInt32);
 var PageX,PageY,PageZ:TpvInt32;
 begin
+ if assigned(fWaterColumns) then begin
+  fWaterColumns.MarkPage(aKey);
+ end;
  fData.KeyToPage(aKey,PageX,PageY,PageZ);
  AddCornersOfColumns(PageX shl TpvScene3DPlanetVolumeData.PageShift,
                      PageY shl TpvScene3DPlanetVolumeData.PageShift,
@@ -23355,6 +23596,7 @@ begin
  end;
  fPendingMeshBlockKeys[fCountPendingMeshBlockKeys]:=aBlockKey;
  inc(fCountPendingMeshBlockKeys);
+ fWaterMeshPending:=true;
 end;
 
 // The blocks whose mesh a changed page can change, pending: those whose cells or the cells around their owned edges
@@ -23527,6 +23769,9 @@ var TileIndex,EntryIndex:TpvSizeInt;
     Table:TpvScene3DPlanetVolumeData.PTileTable;
     TileX,TileY,LocalX,LocalY,PageZ:TpvInt32;
 begin
+ if assigned(fWaterColumns) then begin
+  fWaterColumns.Rebuild;
+ end;
  for TileIndex:=0 to (fData.TileMapResolution*fData.TileMapResolution)-1 do begin
   Table:=fData.GetTileTableByIndex(TileIndex);
   if not assigned(Table) then begin
@@ -23794,8 +24039,22 @@ begin
    fMeshletStatus.CountLive:=Words^[MeshletControlLive];
    fMeshletStatus.CountRetired:=Words^[MeshletControlRetired];
    fLastBatchOverflow:=Words^[MeshletControlOverflow];
-   fMeshletStatus.Overflow:=fMeshletStatus.Overflow or Words^[MeshletControlOverflow];
-   if (Words^[MeshletControlOverflow] and MeshletOverflowPool)<>0 then begin
+   {$ifdef DEBUG}
+   // Use the ordinary drop, growth and retry paths. No diagnostic mesh batch without
+   // a snapshot or a water revision can consume this one-shot injection.
+   if fWaterOverflowTest and (fSnapshotSlot>=0) and (fCountPendingMeshBlockKeys=0) and
+      assigned(fPlanet.fWaterGraph) and (assigned(fWaterRevision) or
+      (assigned(fPlanet.fWaterGraph.FirstPending) and
+       (fPlanet.fWaterGraph.FirstPending.Publication=High(TpvUInt64)))) then begin
+    fWaterOverflowTest:=false;
+    fWaterDroppedSnapshot:=fPlanet.fVolumeRender.Snapshot(fSnapshotSlot)^.Number;
+    fLastBatchOverflow:=fLastBatchOverflow or MeshletOverflowPool;
+   end;
+   {$endif}
+   //fMeshletStatus.Overflow:=fMeshletStatus.Overflow or Words^[MeshletControlOverflow];
+   //if (Words^[MeshletControlOverflow] and MeshletOverflowPool)<>0 then begin
+   fMeshletStatus.Overflow:=fMeshletStatus.Overflow or fLastBatchOverflow;
+   if (fLastBatchOverflow and MeshletOverflowPool)<>0 then begin
     inc(fMeshletStatus.PoolOverflows);
    end;
    if (Words^[MeshletControlOverflow] and MeshletOverflowCells)<>0 then begin
@@ -25284,8 +25543,16 @@ begin
  aCommandBuffer.CmdCopyBuffer(fTileCutCountsBuffer.Handle,Snapshot^.TileCutCounts.Handle,1,@BufferCopy);
  BufferCopy.size:=Snapshot^.LiveSize;
  aCommandBuffer.CmdCopyBuffer(fMeshletLiveBuffer.Handle,Snapshot^.Live.Handle,1,@BufferCopy);
- // The changed pages and tables for the page mirror, as the batch leaves them (the pages one copy per page block)
- if Snapshot^.CountPageSlots>0 then begin
+ // The changed pages and tables for the page mirror, as the batch leaves them (the pages one copy per page block); for
+ // a snapshot with page blocks of its own (see TSnapshot.MirrorPageBlocks) every page block whole into them instead
+ if length(Snapshot^.MirrorPageBlocks)>0 then begin
+  for Block:=0 to Min(length(fPageBlocks),length(Snapshot^.MirrorPageBlocks))-1 do begin
+   BufferCopy.srcOffset:=0;
+   BufferCopy.dstOffset:=0;
+   BufferCopy.size:=TVkDeviceSize(TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TPage);
+   aCommandBuffer.CmdCopyBuffer(fPageBlocks[Block].Handle,Snapshot^.MirrorPageBlocks[Block].Handle,1,@BufferCopy);
+  end;
+ end else if Snapshot^.CountPageSlots>0 then begin
   Regions:=nil;
   SetLength(Regions,Snapshot^.CountPageSlots);
   for Block:=0 to length(fPageBlocks)-1 do begin
@@ -25618,9 +25885,17 @@ begin
  Snapshot^.MeshInfo.MeshletLive:=0;
  Snapshot^.MeshInfo.MeshletRetired:=0;
 
- fPlanet.fVolumeRender.EnsureSnapshotPages(aSnapshotSlot,
-                                           TVkDeviceSize(Snapshot^.CountPageSlots)*SizeOf(TpvScene3DPlanetVolumeData.TPage),
-                                           TVkDeviceSize(Snapshot^.CountTableTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32));
+ // A snapshot that resets the tables of the mirror takes a whole copy of the page blocks as the mirror where it can
+ // (see TSnapshot.MirrorPageBlocks), and then copies no pages one by one
+ if Snapshot^.Reset and fPlanet.fVolumeRender.EnsureSnapshotMirror(aSnapshotSlot,length(fPageBlocks)) then begin
+  fPlanet.fVolumeRender.EnsureSnapshotPages(aSnapshotSlot,
+                                            0,
+                                            TVkDeviceSize(Snapshot^.CountTableTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32));
+ end else begin
+  fPlanet.fVolumeRender.EnsureSnapshotPages(aSnapshotSlot,
+                                            TVkDeviceSize(Snapshot^.CountPageSlots)*SizeOf(TpvScene3DPlanetVolumeData.TPage),
+                                            TVkDeviceSize(Snapshot^.CountTableTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32));
+ end;
 end;
 
 // Records a copy of the cell tables of the first blocks of the last cell pass into the given buffer (for the self
@@ -25788,6 +26063,255 @@ begin
  end;
  fCountSquareKeys:=0;
 
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+end;
+
+// The pass of the extraction of the storeys of water texels, made once (with the bindings and the layout of the
+// strokes, which give it the height map)
+procedure TpvScene3DPlanet.TVolumeUpdate.CreateWaterStoreysPass;
+var Stream:TStream;
+begin
+ if assigned(fWaterStoreysPipeline) then begin
+  exit;
+ end;
+ CreateStrokePasses;
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile(WaterStoreysExtractShaderName);
+ try
+  fWaterStoreysShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fWaterStoreysShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                        'TpvScene3DPlanet.TVolumeUpdate.fWaterStoreysShaderModule');
+ fWaterStoreysShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fWaterStoreysShaderModule,'main');
+ fWaterStoreysPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                        pvApplication.VulkanPipelineCache,
+                                                        TVkPipelineCreateFlags(0),
+                                                        fWaterStoreysShaderStage,
+                                                        fStrokePipelineLayout,
+                                                        nil,
+                                                        0);
+end;
+
+// The water texels (linear indices in a water map of aWaterResolution) whose storeys the next batch extracts
+procedure TpvScene3DPlanet.TVolumeUpdate.SetWaterStoreysTexels(const aTexels:TVolumeWords;const aWaterResolution:TpvInt32);
+begin
+ fWaterStoreysTexels:=Copy(aTexels);
+ fCountWaterStoreysTexels:=length(aTexels);
+ fWaterStoreysResolution:=aWaterResolution;
+end;
+
+// The same page dirt as the square pass, folded onto the water map by the
+// column list. Only interval extraction reads the mutable volume of the batch.
+procedure TpvScene3DPlanet.TVolumeUpdate.PlanWaterRevision;
+var Tiles,Groups,Capacity:TpvUInt32;
+    Index:TpvInt32;
+    Prior:TpvScene3DPlanetWaterGPU.TRevision;
+    Limits:TpvScene3DPlanetWaterState.TLimits;
+    BoundLimit:TpvUInt64;
+begin
+ if not assigned(fWaterColumns) then begin
+  exit;
+ end;
+ if not fWaterColumns.Prepare(fWaterTexels,fWaterMarks,Tiles,Groups,Capacity) then begin
+  exit;
+ end;
+ try
+  if (Groups=0) and not assigned(fPlanet.fWaterGraph) then begin
+   fWaterColumns.Confirm;
+   fWaterTexels:=nil;
+   fWaterMarks:=nil;
+   exit;
+  end;
+  if not assigned(fPlanet.fWaterGraph) then begin
+   fPlanet.fWaterGraph:=fPlanet.CreateWaterProcessor(fPlanet.VolumeInt64Native);
+  end;
+  Prior:=fPlanet.fWaterGraph.Predecessor(fPlanet.fWaterMapResolution);
+  fWaterCPU:=fPlanet.fConfiguration.WaterTopologyMode=TpvScene3DPlanet.TWaterTopologyMode.CPU;
+  Limits.Texels:=length(fWaterTexels);
+  Limits.Storeys:=Capacity;
+  Limits.Edges:=fWaterColumns.EdgeCapacity;
+  // No amount can be trapped before the first source or simulation tick.
+  // Do not accumulate the same empty volume again for every queued edit.
+  if Prior.Dry then begin
+   BoundLimit:=0;
+  end else begin
+   BoundLimit:=TpvUInt64(Prior.BoundLimit)+Prior.Layout.Header[11]+Capacity;
+  end;
+  if BoundLimit>High(TpvUInt32) then begin
+   raise EpvScene3DPlanetWaterStoreys.Create('Bound water exceeds the address space');
+  end;
+  Limits.BoundAmounts:=TpvUInt32(BoundLimit);
+  Limits.Pumps:=Prior.Layout.Header[14];
+  Limits.Falls:=Limits.Edges;
+  fWaterRevision:=fPlanet.fWaterGraph.Allocate(Prior,fWaterTexels,fWaterMarks,Limits,
+                                               TpvScene3DPlanetWaterStoreys.UnitsPerBound(fData.LevelHeight),Tiles,false);
+  for Index:=0 to 5 do begin
+   fWaterRevision.BlockUpper[Index]:=fWaterColumns.BlockCapacity(Index);
+   if assigned(Prior.Directory) then begin
+    fWaterRevision.ChangedBlocks[Index]:=fWaterColumns.ChangedBlockCapacity(Index);
+    fWaterRevision.Blocks[Index]:=Prior.BlockUpper[Index]+fWaterRevision.ChangedBlocks[Index];
+   end else begin
+    fWaterRevision.ChangedBlocks[Index]:=fWaterRevision.BlockUpper[Index];
+    fWaterRevision.Blocks[Index]:=fWaterRevision.BlockUpper[Index];
+   end;
+  end;
+ except
+  RejectWaterRevision;
+  raise;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeUpdate.ExtractWaterRevision(const aCommandBuffer:TpvVulkanCommandBuffer);
+begin
+ if assigned(fWaterRevision) and not fWaterCPU then begin
+  RecordWaterStoreys(aCommandBuffer,fWaterRevision.Extraction,nil,fWaterRevision.Layout.Header[11],fWaterRevision);
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeUpdate.WaterGround(const aColumnX,aColumnY:TpvInt32):TpvFloat;
+var X,Y:TpvInt32;
+begin
+ X:=(TpvInt64(aColumnX)*fPlanet.fHeightMapResolution) div fData.ColumnResolution;
+ Y:=(TpvInt64(aColumnY)*fPlanet.fHeightMapResolution) div fData.ColumnResolution;
+ result:=TpvScene3DPlanetWaterStoreysExtraction.GroundOfHeightMap(fPlanet.fBottomRadius,fPlanet.fTopRadius,
+                                                                 fWaterHeights[(Y*fPlanet.fHeightMapResolution)+X]);
+end;
+
+procedure TpvScene3DPlanet.TVolumeUpdate.ConfirmWaterRevision;
+var Mirror:TpvScene3DPlanetWaterWords;
+begin
+ if not assigned(fWaterRevision) then begin
+  exit;
+ end;
+ Mirror:=nil;
+ try
+  if fWaterCPU then begin
+   // Only the explicit CPU option downloads the matching ground. The ordinary
+   // height mirror can precede this batch and may lack its smoothing.
+   fPlanet.DownloadVolumeHeightMap(fWaterHeights);
+   try
+    Mirror:=BuildWaterMirror(fData,fPlanet.fWaterMapResolution,fWaterTexels,fWaterMarks,WaterGround);
+   finally
+    fWaterHeights:=nil;
+   end;
+  end;
+  fPlanet.fWaterGraph.Confirm(fWaterRevision,Mirror);
+  fWaterColumns.Confirm;
+ except
+  RejectWaterRevision;
+  raise;
+ end;
+ fWaterTexels:=nil;
+ fWaterMarks:=nil;
+end;
+
+procedure TpvScene3DPlanet.TVolumeUpdate.RejectWaterRevision;
+begin
+ FreeAndNil(fWaterRevision);
+ fWaterTexels:=nil;
+ fWaterMarks:=nil;
+ fWaterColumns.Reject;
+end;
+
+// Stages the list of the water texels to extract, while Prepare stages
+procedure TpvScene3DPlanet.TVolumeUpdate.PrepareWaterStoreys;
+begin
+ if fCountWaterStoreysTexels>0 then begin
+  fWaterStoreysListOffset:=Stage(fWaterStoreysTexels[0],fCountWaterStoreysTexels*SizeOf(TpvUInt32));
+ end;
+end;
+
+// Records the extraction of the listed water texels into aOutput (see planet_water_storeys_extract.comp for its
+// layout; aCapacity storeys fit) in its three phases, each finished before the next, then the copy into aHost
+//procedure TpvScene3DPlanet.TVolumeUpdate.RecordWaterStoreys(const aCommandBuffer:TpvVulkanCommandBuffer;const aOutput,aHost:TpvVulkanBuffer;const aCapacity:TpvUInt32);
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordWaterStoreys(const aCommandBuffer:TpvVulkanCommandBuffer;const aOutput,aHost:TpvVulkanBuffer;const aCapacity:TpvUInt32;
+                                                            const aRevision:TpvScene3DPlanetWaterGPU.TRevision);
+var PushConstants:TWaterStoreysPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    BufferCopy:TVkBufferCopy;
+    Phase:TpvUInt32;
+    GroupsX,GroupsY:TpvUInt32;
+    Header:array[0..3] of TpvUInt32;
+begin
+ //if fCountWaterStoreysTexels=0 then begin
+ if ((not assigned(aRevision)) and (fCountWaterStoreysTexels=0)) or
+    (assigned(aRevision) and (aRevision.Push.CountTexels=0)) then begin
+  exit;
+ end;
+ CreateWaterStoreysPass;
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterStoreysExtract',[0.0,0.25,0.5,1.0]);
+
+ // The header with the capacity, after everything the batch wrote before
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ Header[0]:=0;
+ Header[1]:=aCapacity;
+ Header[2]:=0;
+ Header[3]:=0;
+ aCommandBuffer.CmdUpdateBuffer(aOutput.Handle,0,SizeOf(Header),@Header);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
+                                      0,1,@fStrokeDescriptorSet.Handle,0,nil);
+ aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fWaterStoreysPipeline.Handle);
+ FillChar(PushConstants,SizeOf(TWaterStoreysPushConstants),#0);
+ PushConstants.Info:=fInfoBuffer.DeviceAddress;
+ PushConstants.Output:=aOutput.DeviceAddress;
+ if assigned(aRevision) then begin
+  PushConstants.TexelList:=aRevision.Push.Texels;
+  PushConstants.CountTexels:=aRevision.Push.CountTexels;
+  PushConstants.WaterResolution:=aRevision.Layout.Header[1];
+  PushConstants.Marks:=aRevision.Push.Marks;
+ end else begin
+  PushConstants.TexelList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fWaterStoreysListOffset);
+  PushConstants.CountTexels:=fCountWaterStoreysTexels;
+  PushConstants.WaterResolution:=fWaterStoreysResolution;
+ end;
+ GroupsX:=(PushConstants.CountTexels+63) shr 6;
+ GroupsY:=((GroupsX-1) div 65535)+1;
+ GroupsX:=(GroupsX+GroupsY-1) div GroupsY;
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+ for Phase:=0 to 2 do begin
+  PushConstants.Phase:=Phase;
+  aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TWaterStoreysPushConstants),@PushConstants);
+  if Phase=1 then begin
+   aCommandBuffer.CmdDispatch(1,1,1);
+  end else begin
+   //aCommandBuffer.CmdDispatch((fCountWaterStoreysTexels+63) div 64,1,1);
+   aCommandBuffer.CmdDispatch(GroupsX,GroupsY,1);
+  end;
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ end;
+
+ // The copy for the host
+ if assigned(aRevision) then begin
+  TpvScene3DPlanetWaterGPU.Barrier(aCommandBuffer);
+  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+  exit;
+ end;
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=Min(aOutput.Size,aHost.Size);
+ aCommandBuffer.CmdCopyBuffer(aOutput.Handle,aHost.Handle,1,@BufferCopy);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ fCountWaterStoreysTexels:=0;
+ fWaterStoreysTexels:=nil;
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 end;
 
@@ -25975,6 +26499,9 @@ begin
  // A cleared volume starts over with empty tables
  if fClearCount<>fData.ClearCount then begin
   fClearCount:=fData.ClearCount;
+  if assigned(fWaterColumns) then begin
+   fWaterColumns.Rebuild;
+  end;
   ResetTables;
  end;
 
@@ -26101,6 +26628,10 @@ begin
                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                     'TpvScene3DPlanet.TVolumeUpdate.fReadbackBuffer');
  end;
+
+ // The water texels whose storeys are asked for
+ PlanWaterRevision;
+ PrepareWaterStoreys;
 
  // The staging buffer, as large as needed
  if fCountStagingBytes>0 then begin
@@ -26412,8 +26943,20 @@ end;
 
 // Begins a batch of strokes: nothing staged, nothing listed. A clearing of the table of the flattenings asked for and
 // not yet recorded (a batch without strokes records none) stays asked for, until a batch with strokes records it.
+// A staging larger than MaximumKeptStagingBytes is given back: every batch begins after the GPU finished the one
+// before (its fence waited for), so nothing reads it any more, and the next batch that needs as much makes it anew.
 procedure TpvScene3DPlanet.TVolumeUpdate.BeginBatch;
 begin
+ if assigned(fWaterRevision) then begin
+  // An abandoned recording did not reach FinishBatch.
+  RejectWaterRevision;
+ end;
+ if assigned(fStagingBuffer) and (TpvInt64(fStagingBuffer.Size)>MaximumKeptStagingBytes) then begin
+  FreeAndNil(fStagingBuffer);
+ end;
+ if TpvInt64(length(fStagingBytes))>MaximumKeptStagingBytes then begin
+  fStagingBytes:=nil;
+ end;
  fCountStagingBytes:=0;
  fCountUploads:=0;
  fCountBatchStrokes:=0;
@@ -26998,6 +27541,7 @@ begin
  RecordUploadAndInitialization(aCommandBuffer);
  MarkEnd(aCommandBuffer,Marker);
  if (fCountBatchStrokes=0) and (fCountUndoItems=0) and (fCountNormalsPages=0) then begin
+  ExtractWaterRevision(aCommandBuffer);
   Marker:=MarkBegin(aCommandBuffer,'squares');
   RecordSquares(aCommandBuffer);
   MarkEnd(aCommandBuffer,Marker);
@@ -27223,6 +27767,7 @@ begin
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
  // The states of the squares the batch can have changed, then the cells of the blocks to mesh
+ ExtractWaterRevision(aCommandBuffer);
  Marker:=MarkBegin(aCommandBuffer,'squares');
  RecordSquares(aCommandBuffer);
  MarkEnd(aCommandBuffer,Marker);
@@ -27246,7 +27791,7 @@ var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
     Duration:TpvDouble;
     Section,ResultIndex,ReadySnapshotSlot:TpvSizeInt;
     QueryRevision:TpvUInt64;
-    SnapshotCurrent:Boolean;
+    SnapshotCurrent,RingOnly:Boolean;
 begin
  // The GPU time of the square pass of the batch, where measured
  if fSquareTimerQueryStarted then begin
@@ -27393,14 +27938,37 @@ begin
  // since the snapshot was taken (else of a revision not known, whose rays of the GPU never count)
  SnapshotCurrent:=(ReadySnapshotSlot>=0) and (fPlanet.fVolumeQueries.Revision=fSnapshotQueryRevision);
  FinishReadback;
+ // Height tiles in the ring can change water without changing a single mesh block.
+ // A batch with no snapshot of its own must never release work left by a dropped one.
+ RingOnly:=assigned(fWaterRevision) and not fWaterMeshPending;
+ ConfirmWaterRevision;
  if SnapshotCurrent then begin
   QueryRevision:=fPlanet.fVolumeQueries.Revision;
  end else begin
   QueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
  end;
  if ReadySnapshotSlot>=0 then begin
+  // Preparation can have queued more blocks since the batch took the pending list.
+  if fCountPendingMeshBlockKeys=0 then begin
+   fWaterMeshPending:=false;
+   fWaterPublication:=fPlanet.fVolumeRender.Snapshot(ReadySnapshotSlot)^.Number shl 1;
+   if assigned(fPlanet.fWaterGraph) then begin
+    fPlanet.fWaterGraph.PublishWith(fWaterPublication);
+   end;
+  end;
   fPlanet.fVolumeRender.SetSnapshotReady(ReadySnapshotSlot,QueryRevision);
+ //end else if assigned(fPlanet.fWaterGraph) and (fWaterPublication<>0) and
+ end else if RingOnly and assigned(fPlanet.fWaterGraph) and (fWaterPublication<>0) and
+             (fCountPendingMeshBlockKeys=0) and (fMeshletStatus.Faults=0) and fData.HasContent then begin
+  // A ground change in the ring alone has no volume block to publish.
+  fPlanet.fWaterGraph.PublishWith(fWaterPublication);
  end;
+ {$ifdef DEBUG}
+ if (fWaterDroppedSnapshot<>0) and ((fLastBatchOverflow and MeshletOverflowPool)<>0) then begin
+  fWaterUnmarkedAfterDrop:=assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.FirstPending) and
+                          (fPlanet.fWaterGraph.FirstPending.Publication=High(TpvUInt64));
+ end;
+ {$endif}
  FreeAndNil(fOldSnapshotBuffer);
  fCountBatchStrokes:=0;
  fCountUndoItems:=0;
@@ -27412,7 +27980,7 @@ end;
 function TpvScene3DPlanet.TVolumeUpdate.HasWork:Boolean;
 begin
  result:=(fCountUploads>0) or (fCountInitializations>0) or (fCountReadbackKeys>0) or (fCountSquareKeys>0) or
-         (fCountMeshBlockKeys>0) or (fCountPhysicsBatchTiles>0);
+         (fCountMeshBlockKeys>0) or (fCountPhysicsBatchTiles>0) or assigned(fWaterRevision);
 end;
 
 // After the update command buffer has completed: the pages read back into the CPU side, which gives up those that
@@ -27566,7 +28134,7 @@ end;
 // Everything frees at once (the planet is given up, nothing of the GPU uses it any more); the pools retired here are
 // the last references to them
 destructor TpvScene3DPlanet.TVolumeRender.Destroy;
-var Index:TpvSizeInt;
+var Index,BlockIndex:TpvSizeInt;
     RaytracingPass:TRaytracingPass;
 begin
  FreeAndNil(fBorderPipeline);
@@ -27609,6 +28177,9 @@ begin
  { FreeAndNil(fRaytracingState.Indices);
  FreeAndNil(fRaytracingState.Vertices); }
  FreeAndNil(fRaytracingState.BuildRanges);
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fWaterEvents[Index]);
+ end;
  for Index:=0 to SnapshotSlots-1 do begin
   FreeAndNil(fSnapshots[Index].RaytracingCounts);
   FreeAndNil(fSnapshots[Index].RaytracingPlaces);
@@ -27617,6 +28188,10 @@ begin
   FreeAndNil(fSnapshots[Index].Live);
   FreeAndNil(fSnapshots[Index].Pages);
   FreeAndNil(fSnapshots[Index].Tables);
+  for BlockIndex:=0 to length(fSnapshots[Index].MirrorPageBlocks)-1 do begin
+   FreeAndNil(fSnapshots[Index].MirrorPageBlocks[BlockIndex]);
+  end;
+  fSnapshots[Index].MirrorPageBlocks:=nil;
  end;
  for Index:=0 to fCountGarbage-1 do begin
   FreeAndNil(fGarbage[Index].Buffer);
@@ -27963,7 +28538,7 @@ begin
 end;
 
 procedure TpvScene3DPlanet.TVolumeRender.GetMirrorStatistics(out aStatistics:TMirrorStatistics;const aReset:Boolean);
-var Index:TpvSizeInt;
+var Index,BlockIndex:TpvSizeInt;
 
  // The size of a buffer, zero for none
  function BufferBytes(const aBuffer:TpvVulkanBuffer):TVkDeviceSize;
@@ -27990,6 +28565,9 @@ begin
   aStatistics.SnapshotBytes:=0;
   for Index:=0 to SnapshotSlots-1 do begin
    inc(aStatistics.SnapshotBytes,BufferBytes(fSnapshots[Index].Pages)+BufferBytes(fSnapshots[Index].Tables));
+   for BlockIndex:=0 to length(fSnapshots[Index].MirrorPageBlocks)-1 do begin
+    inc(aStatistics.SnapshotBytes,BufferBytes(fSnapshots[Index].MirrorPageBlocks[BlockIndex]));
+   end;
   end;
   aStatistics.CountMirrorPages:=length(fMirrorPageBlocks)*TpvScene3DPlanetVolumeData.SlotsPerBlock;
   if aReset then begin
@@ -28997,6 +29575,46 @@ begin
  end;
 end;
 
+// Page blocks of its own for a snapshot slot the update side writes (see TSnapshot.MirrorPageBlocks), new ones, the
+// size of those of the mirror; none where another slot still holds such, so that at most one more set of the pages
+// exists beside the update side and the mirror
+function TpvScene3DPlanet.TVolumeRender.EnsureSnapshotMirror(const aSlot,aCountPageBlocks:TpvSizeInt):Boolean;
+var Index:TpvSizeInt;
+begin
+ result:=false;
+ fLock.Acquire;
+ try
+  ReleaseSnapshotMirror(@fSnapshots[aSlot]);
+  if aCountPageBlocks<=0 then begin
+   exit;
+  end;
+  for Index:=0 to SnapshotSlots-1 do begin
+   if (Index<>aSlot) and (length(fSnapshots[Index].MirrorPageBlocks)>0) then begin
+    exit;
+   end;
+  end;
+  SetLength(fSnapshots[aSlot].MirrorPageBlocks,aCountPageBlocks);
+  for Index:=0 to aCountPageBlocks-1 do begin
+   fSnapshots[aSlot].MirrorPageBlocks[Index]:=CreateBuffer(TVkDeviceSize(TpvScene3DPlanetVolumeData.SlotsPerBlock)*SizeOf(TpvScene3DPlanetVolumeData.TPage),
+                                                           'TpvScene3DPlanet.TVolumeRender.fMirrorPageBlocks['+IntToStr(Index)+']');
+  end;
+  result:=true;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// The page blocks of its own a snapshot slot holds given up (see TSnapshot.MirrorPageBlocks), freed once the frames
+// recorded so far are done (the batch that wrote them may have run just before); called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.ReleaseSnapshotMirror(const aSnapshot:PSnapshot);
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to length(aSnapshot^.MirrorPageBlocks)-1 do begin
+  AddGarbage(aSnapshot^.MirrorPageBlocks[Index],0,fFrameCounter+MaxInFlightFrames+1);
+ end;
+ aSnapshot^.MirrorPageBlocks:=nil;
+end;
+
 // The page mirror given up with the render data: its buffers freed once the frames recorded so far are done
 procedure TpvScene3DPlanet.TVolumeRender.ClearMirror;
 var Index:TpvSizeInt;
@@ -29039,7 +29657,7 @@ var Index,Block,Slot,TableSlot,CountRegions,CountTiles,First:TpvSizeInt;
     Info:TVolumeUpdate.TInfo;
     BufferCopy:TVkBufferCopy;
     MemoryBarrier:TVkMemoryBarrier;
-    AddressesChanged:Boolean;
+    AddressesChanged,Adopted:Boolean;
 begin
  PageBytes:=SizeOf(TpvScene3DPlanetVolumeData.TPage);
  fMirrorEntriesPerTile:=aSnapshot^.Info.EntriesPerTile;
@@ -29067,10 +29685,23 @@ begin
   aCommandBuffer.CmdFillBuffer(fMirrorDirectory.Handle,0,VK_WHOLE_SIZE,0);
  end;
 
+ // The page blocks of a snapshot that has its own (see TSnapshot.MirrorPageBlocks) taken over as they are, the former
+ // ones freed once the frames recorded so far are done
+ Adopted:=length(aSnapshot^.MirrorPageBlocks)>0;
+ if Adopted then begin
+  for Index:=0 to length(fMirrorPageBlocks)-1 do begin
+   AddGarbage(fMirrorPageBlocks[Index],0,fFrameCounter+MaxInFlightFrames+1);
+  end;
+  fMirrorPageBlocks:=aSnapshot^.MirrorPageBlocks;
+  aSnapshot^.MirrorPageBlocks:=nil;
+ end;
+
  // The page blocks, as many as the update side has, their addresses in a table
- if length(fMirrorPageBlocks)<aSnapshot^.CountPageBlocks then begin
+ if Adopted or (length(fMirrorPageBlocks)<aSnapshot^.CountPageBlocks) then begin
   First:=length(fMirrorPageBlocks);
-  SetLength(fMirrorPageBlocks,aSnapshot^.CountPageBlocks);
+  if First<aSnapshot^.CountPageBlocks then begin
+   SetLength(fMirrorPageBlocks,aSnapshot^.CountPageBlocks);
+  end;
   for Index:=First to aSnapshot^.CountPageBlocks-1 do begin
    fMirrorPageBlocks[Index]:=CreateBuffer(TVkDeviceSize(TpvScene3DPlanetVolumeData.SlotsPerBlock)*PageBytes,
                                           'TpvScene3DPlanet.TVolumeRender.fMirrorPageBlocks['+IntToStr(Index)+']');
@@ -29127,22 +29758,24 @@ begin
   aCommandBuffer.CmdCopyBuffer(aSnapshot^.Tables.Handle,fMirrorTableBlocks[TableSlot div TVolumeUpdate.TablesPerBlock].Handle,1,@BufferCopy);
  end;
 
- // The changed pages into their slots, one copy per page block
- Regions:=nil;
- SetLength(Regions,Max(aSnapshot^.CountPageSlots,1));
- for Block:=0 to length(fMirrorPageBlocks)-1 do begin
-  CountRegions:=0;
-  for Index:=0 to aSnapshot^.CountPageSlots-1 do begin
-   Slot:=aSnapshot^.PageSlots[Index];
-   if (Slot div TpvScene3DPlanetVolumeData.SlotsPerBlock)=Block then begin
-    Regions[CountRegions].srcOffset:=TVkDeviceSize(Index)*PageBytes;
-    Regions[CountRegions].dstOffset:=TVkDeviceSize(Slot mod TpvScene3DPlanetVolumeData.SlotsPerBlock)*PageBytes;
-    Regions[CountRegions].size:=PageBytes;
-    inc(CountRegions);
+ // The changed pages into their slots, one copy per page block (none for page blocks taken over, which hold them)
+ if not Adopted then begin
+  Regions:=nil;
+  SetLength(Regions,Max(aSnapshot^.CountPageSlots,1));
+  for Block:=0 to length(fMirrorPageBlocks)-1 do begin
+   CountRegions:=0;
+   for Index:=0 to aSnapshot^.CountPageSlots-1 do begin
+    Slot:=aSnapshot^.PageSlots[Index];
+    if (Slot div TpvScene3DPlanetVolumeData.SlotsPerBlock)=Block then begin
+     Regions[CountRegions].srcOffset:=TVkDeviceSize(Index)*PageBytes;
+     Regions[CountRegions].dstOffset:=TVkDeviceSize(Slot mod TpvScene3DPlanetVolumeData.SlotsPerBlock)*PageBytes;
+     Regions[CountRegions].size:=PageBytes;
+     inc(CountRegions);
+    end;
    end;
-  end;
-  if CountRegions>0 then begin
-   aCommandBuffer.CmdCopyBuffer(aSnapshot^.Pages.Handle,fMirrorPageBlocks[Block].Handle,CountRegions,@Regions[0]);
+   if CountRegions>0 then begin
+    aCommandBuffer.CmdCopyBuffer(aSnapshot^.Pages.Handle,fMirrorPageBlocks[Block].Handle,CountRegions,@Regions[0]);
+   end;
   end;
  end;
 
@@ -29307,6 +29940,7 @@ begin
    end;}
    Usable:=SnapshotSlotUsable(Snapshot);
    if Usable then begin
+    ReleaseSnapshotMirror(Snapshot);
     EnsureBuffer(Snapshot^.CutMask,aCutMaskSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].CutMask',false);
     EnsureBuffer(Snapshot^.TileCutCounts,aTileCutCountsSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].TileCutCounts',false);
     EnsureBuffer(Snapshot^.Live,aLiveSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].Live',false);
@@ -29356,6 +29990,7 @@ begin
   if (aSlot>=0) and (aSlot<SnapshotSlots) and (fSnapshots[aSlot].State in [TSnapshotState.Written,TSnapshotState.Ready]) then begin
    fSnapshots[aSlot].State:=TSnapshotState.Free;
    fSnapshots[aSlot].Pool:=nil;
+   ReleaseSnapshotMirror(@fSnapshots[aSlot]);
   end;
  finally
   fLock.Release;
@@ -29394,6 +30029,37 @@ begin
  fLock.Acquire;
  try
   fClearRequested:=true;
+  fClearBeforeNumber:=fNextNumber;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Water sees a snapshot only once the command that actually published it
+// has executed. Even markers identify snapshots, odd markers the intervening
+// clears. A newer marker also completes all earlier ones on this queue.
+procedure TpvScene3DPlanet.TVolumeRender.CollectWaterMarkers;
+var Index:TpvSizeInt;
+    Status:TVkResult;
+begin
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  if fWaterMarkers[Index]>fWaterPublished then begin
+   Status:=fWaterEvents[Index].GetStatus;
+   if Status=VK_EVENT_SET then begin
+    fWaterPublished:=fWaterMarkers[Index];
+   end else if Status<>VK_EVENT_RESET then begin
+    raise EpvVulkanResultException.Create(Status);
+   end;
+  end;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.WaterPublished:TpvUInt64;
+begin
+ fLock.Acquire;
+ try
+  CollectWaterMarkers;
+  result:=fWaterPublished;
  finally
   fLock.Release;
  end;
@@ -29432,10 +30098,12 @@ var Index,NewestIndex,CountKept:TpvSizeInt;
     BorderPushConstants:TBorderPushConstants;
     FrameState:PFrameState;
     MirrorTimed,Raytracing:Boolean;
+    WaterMarker:TpvUInt64;
 begin
  fLock.Acquire;
  try
 
+  WaterMarker:=0;
   inc(fFrameCounter);
   Raytracing:=TpvScene3D(fPlanet.fScene3D).RaytracingActive;
   RaytracingSnapshot:=nil;
@@ -29467,6 +30135,7 @@ begin
   // the frames recorded so far are done; the snapshots not yet published dropped
   if fClearRequested then begin
    fClearRequested:=false;
+   WaterMarker:=(fClearBeforeNumber shl 1)-1;
    AddGarbage(fCutMask,0,fFrameCounter+MaxInFlightFrames+1);
    AddGarbage(fTileCutCounts,0,fFrameCounter+MaxInFlightFrames+1);
    AddGarbage(fLive,0,fFrameCounter+MaxInFlightFrames+1);
@@ -29558,9 +30227,10 @@ begin
     end;
    end;
    for Index:=0 to SnapshotSlots-1 do begin
-    if fSnapshots[Index].State=TSnapshotState.Ready then begin
+    if (fSnapshots[Index].State=TSnapshotState.Ready) and (fSnapshots[Index].Number<fClearBeforeNumber) then begin
      fSnapshots[Index].State:=TSnapshotState.Free;
      fSnapshots[Index].Pool:=nil;
+     ReleaseSnapshotMirror(@fSnapshots[Index]);
     end;
    end;
   end;
@@ -29649,6 +30319,7 @@ begin
    fPool:=Snapshot^.Pool;
    fCapacity:=Snapshot^.Capacity;
    fPublishedNumber:=Snapshot^.Number;
+   WaterMarker:=fPublishedNumber shl 1;
    fPublishedQueryRevision:=Snapshot^.QueryRevision;
    if Raytracing then begin
     RaytracingSnapshot:=Snapshot;
@@ -29668,6 +30339,7 @@ begin
     if (fSnapshots[Index].State=TSnapshotState.Ready) and (fSnapshots[Index].Number<Snapshot^.Number) then begin
      fSnapshots[Index].State:=TSnapshotState.Free;
      fSnapshots[Index].Pool:=nil;
+     ReleaseSnapshotMirror(@fSnapshots[Index]);
     end;
    end;
   end;
@@ -29732,6 +30404,18 @@ begin
   // this frame
   if assigned(RaytracingSnapshot) then begin
    RecordRaytracingFill(aCommandBuffer,RaytracingSnapshot);
+  end;
+
+  if (WaterMarker<>0) and (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+   // The former frame of this slot has completed before the slot is reused.
+   CollectWaterMarkers;
+   if assigned(fWaterEvents[aInFlightFrameIndex]) then begin
+    fWaterEvents[aInFlightFrameIndex].Reset;
+   end else begin
+    fWaterEvents[aInFlightFrameIndex]:=TpvVulkanEvent.Create(fPlanet.fVulkanDevice);
+   end;
+   fWaterMarkers[aInFlightFrameIndex]:=WaterMarker;
+   aCommandBuffer.CmdSetEvent(fWaterEvents[aInFlightFrameIndex].Handle,TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
   end;
 
   // What this frame draws; the volume only once its pipelines are ready in every render pass, and the cut of the
@@ -36002,7 +36686,7 @@ begin
  // Bodies in the water: into their slots, every frame and before the settle gate below, since a body that appears,
  // moves or goes wakes the water around it
  if assigned(fWaterBodies) then begin
-  if fPlanet.fWaterBodiesEnabled and fPlanet.fWaterSimulationEnabled then begin
+  if fPlanet.fWaterBodiesEnabled and fPlanet.fWaterSimulationEnabled and not fPlanet.SimulationHeld(aInFlightFrameIndex) then begin
    fWaterBodies.Collect(aInFlightFrameIndex,aDeltaTime);
   end else begin
    fWaterBodies.Clear(aInFlightFrameIndex);
@@ -36010,7 +36694,7 @@ begin
  end;
 
  // Running pumps and driven wheels keep the water around them awake, before the settle gate below as well
- if assigned(fWaterDrivers) and fPlanet.fWaterSimulationEnabled then begin
+ if assigned(fWaterDrivers) and fPlanet.fWaterSimulationEnabled and not fPlanet.SimulationHeld(aInFlightFrameIndex) then begin
   fWaterDrivers.Update(aDeltaTime);
  end;
 
@@ -36020,10 +36704,11 @@ begin
  // substeps into a single frame, spiking the GPU (and through that the frame time again). Capping at
  // MaximumTimeStepsPerFrame*TimeStep lets the water simulation slow down under load instead of piling up.
  MaximumTimeAccumulator:=fTimeStep*Max(1,fPlanet.fWaterRainSettings.fMaximumTimeStepsPerFrame);
- if not fPlanet.fWaterSimulationEnabled then begin
-  // Manual master switch is off: keep the accumulator at zero so the pipe model step loop below is skipped
-  // entirely. The water surface freezes in place but still renders, dropping the per-frame simulation cost to
-  // near zero.
+ if (not fPlanet.fWaterSimulationEnabled) or fPlanet.SimulationHeld(aInFlightFrameIndex) then begin
+  // Manual master switch is off, or the planet holds its simulation in this frame (see SetSimulationHeld; also
+  // without the forced first step of a new water state, which comes once it is released): keep the accumulator at
+  // zero so the pipe model step loop below is skipped entirely. The water surface freezes in place but still
+  // renders, dropping the per-frame simulation cost to near zero.
   fTimeAccumulator:=0.0;
   WaterResting:=true;
  end else if fPlanet.fData.fWaterActive and (fPlanet.fData.fWaterSimulationCountUnderThresholdFrames<fPlanet.fData.fWaterSimulationMaximumCountUnderThresholdFrames) then begin
@@ -46395,6 +47080,8 @@ var PlanetIndex,BaseViewIndex,CountViews,CountBufferMemoryBarriers:TpvSizeInt;
     VolumeCut:Boolean;
     MemoryBarrier:TVkMemoryBarrier;
     GraphicsReadStages:TVkPipelineStageFlags;
+    PreviousVisibilityBuffer:TpvVulkanBuffer;
+    GrassGeneration:TpvScene3DPlanet.TRendererViewInstance.PGrassGeneration;
 begin
 
  PreviousInFlightFrameIndex:=aInFlightFrameIndex-1;
@@ -46562,6 +47249,21 @@ begin
                                             0,1,@MemoryBarrier,0,nil,0,nil);
          end;
 
+         // The bits of the frame before: with a single frame in flight a buffer of their own, into which the first pass
+         // copies the bits of the frame before it clears them for this frame (see TRendererViewInstance.
+         // fVulkanVisiblityHistoryBuffer), else those of the in-flight frame before
+         if assigned(RendererViewInstance.fVulkanVisiblityHistoryBuffer) then begin
+          PreviousVisibilityBuffer:=RendererViewInstance.fVulkanVisiblityHistoryBuffer;
+          if fPass=0 then begin
+           RendererViewInstance.RecordVisibilityHistory(aCommandBuffer,
+                                                         RendererViewInstance.fVulkanVisiblityBuffers[aInFlightFrameIndex],
+                                                         RendererViewInstance.fVulkanVisiblityHistoryBuffer,
+                                                         GraphicsReadStages);
+          end;
+         end else begin
+          PreviousVisibilityBuffer:=RendererViewInstance.fVulkanVisiblityBuffers[PreviousInFlightFrameIndex];
+         end;
+
          begin
 
           CountBufferMemoryBarriers:=0;
@@ -46600,7 +47302,7 @@ begin
                                                                                             TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                                                             VK_QUEUE_FAMILY_IGNORED,
                                                                                             VK_QUEUE_FAMILY_IGNORED,
-                                                                                            RendererViewInstance.fVulkanVisiblityBuffers[PreviousInFlightFrameIndex].Handle,
+                                                                                            PreviousVisibilityBuffer.Handle,
                                                                                             0,
                                                                                             VK_WHOLE_SIZE);
             end else begin
@@ -46608,7 +47310,7 @@ begin
                                                                                             TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                                                                             VK_QUEUE_FAMILY_IGNORED,
                                                                                             VK_QUEUE_FAMILY_IGNORED,
-                                                                                            RendererViewInstance.fVulkanVisiblityBuffers[PreviousInFlightFrameIndex].Handle,
+                                                                                            PreviousVisibilityBuffer.Handle,
                                                                                             0,
                                                                                             VK_WHOLE_SIZE);
             end;
@@ -46676,9 +47378,9 @@ begin
                                        0);
 
           if RendererViewInstance.fNotYetRendered then begin
-           aCommandBuffer.CmdFillBuffer(RendererViewInstance.fVulkanVisiblityBuffers[PreviousInFlightFrameIndex].Handle,
+           aCommandBuffer.CmdFillBuffer(PreviousVisibilityBuffer.Handle,
                                         0,
-                                        RendererViewInstance.fVulkanVisiblityBuffers[PreviousInFlightFrameIndex].Size,
+                                        PreviousVisibilityBuffer.Size,
                                         $ffffffff);
           end;
 
@@ -46742,7 +47444,7 @@ begin
                                                                                             TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                                                                             VK_QUEUE_FAMILY_IGNORED,
                                                                                             VK_QUEUE_FAMILY_IGNORED,
-                                                                                            RendererViewInstance.fVulkanVisiblityBuffers[PreviousInFlightFrameIndex].Handle,
+                                                                                            PreviousVisibilityBuffer.Handle,
                                                                                             0,
                                                                                             VK_WHOLE_SIZE);
              inc(CountBufferMemoryBarriers);
@@ -46941,6 +47643,9 @@ begin
            Planet.fRendererViewInstanceHashMap.TryGet(TpvScene3DPlanet.TRendererViewInstance.TKey.Create(fRendererInstance,RenderPass),
                                                       RendererViewInstance) then begin
 
+         // The grass buffers this frame records with, the same in all of its passes
+         GrassGeneration:=RendererViewInstance.FrameGrassGeneration(aInFlightFrameIndex);
+
          fGrassPushConstants.PlanetData:=Planet.fPlanetDataVulkanBuffers[aInFlightFrameIndex].DeviceAddress;
          fGrassPushConstants.ViewBaseIndex:=BaseViewIndex;
          fGrassPushConstants.CountViews:=CountViews;
@@ -46966,9 +47671,9 @@ begin
          end;
          fPreviousTime:=fGrassPushConstants.Time;
          fGrassPushConstants.RaytracingFlags:=TpvScene3DRendererInstance(fRendererInstance).RawRaytracingFlags;
-         fGrassPushConstants.MaximumCountTaskIndices:=Planet.fVisualResolution*Planet.fVisualResolution;
-         fGrassPushConstants.MaximumCountVertices:=Planet.fMaxGrassVertices;
-         fGrassPushConstants.MaximumCountIndices:=Planet.fMaxGrassIndices;
+         fGrassPushConstants.MaximumCountTaskIndices:=RendererViewInstance.fGrassCapacityTaskIndices; // Planet.fVisualResolution*Planet.fVisualResolution
+         fGrassPushConstants.MaximumCountVertices:=GrassGeneration^.CapacityVertices; // Planet.fMaxGrassVertices
+         fGrassPushConstants.MaximumCountIndices:=GrassGeneration^.CapacityIndices; // Planet.fMaxGrassIndices
          fGrassPushConstants.InvocationVariants:=Planet.fGrassInvocationVariants;
          fGrassPushConstants.Jitter:=TpvScene3DRendererInstance(fRendererInstance).InFlightFrameStates[aInFlightFrameIndex].Jitter;
          fGrassPushConstants.TextureLODBias:=0.0;
@@ -47000,7 +47705,7 @@ begin
                                                                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                                                                          VK_QUEUE_FAMILY_IGNORED,
                                                                                          VK_QUEUE_FAMILY_IGNORED,
-                                                                                         RendererViewInstance.fVulkanGrassVerticesBuffer.Handle,
+                                                                                         GrassGeneration^.VerticesBuffer.Handle,
                                                                                          0,
                                                                                          VK_WHOLE_SIZE);
           inc(CountBufferMemoryBarriers);
@@ -47009,7 +47714,7 @@ begin
                                                                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
                                                                                          VK_QUEUE_FAMILY_IGNORED,
                                                                                          VK_QUEUE_FAMILY_IGNORED,
-                                                                                         RendererViewInstance.fVulkanGrassIndicesBuffer.Handle,
+                                                                                         GrassGeneration^.IndicesBuffer.Handle,
                                                                                          0,
                                                                                          VK_WHOLE_SIZE);
           inc(CountBufferMemoryBarriers);
@@ -47082,7 +47787,7 @@ begin
                                                fGrassPipelineLayout.Handle,
                                                1,
                                                1,
-                                               @RendererViewInstance.fGrassCullDescriptorSets[Planet.fData.fVisualMeshVertexBufferRenderIndex and 1].Handle,
+                                               @GrassGeneration^.DescriptorSets[Planet.fData.fVisualMeshVertexBufferRenderIndex and 1].Handle,
                                                0,
                                                nil);
 
@@ -47164,7 +47869,7 @@ begin
                                                                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT),
                                                                                          VK_QUEUE_FAMILY_IGNORED,
                                                                                          VK_QUEUE_FAMILY_IGNORED,
-                                                                                         RendererViewInstance.fVulkanGrassVerticesBuffer.Handle,
+                                                                                         GrassGeneration^.VerticesBuffer.Handle,
                                                                                          0,
                                                                                          VK_WHOLE_SIZE);
           inc(CountBufferMemoryBarriers);
@@ -47173,7 +47878,7 @@ begin
                                                                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_INDEX_READ_BIT),
                                                                                          VK_QUEUE_FAMILY_IGNORED,
                                                                                          VK_QUEUE_FAMILY_IGNORED,
-                                                                                         RendererViewInstance.fVulkanGrassIndicesBuffer.Handle,
+                                                                                         GrassGeneration^.IndicesBuffer.Handle,
                                                                                          0,
                                                                                          VK_WHOLE_SIZE);
           inc(CountBufferMemoryBarriers);
@@ -47185,6 +47890,9 @@ begin
                                             CountBufferMemoryBarriers,@BufferMemoryBarriers[0],
                                             0,nil);
          end;
+
+         // What the generation made, for the statistics of the grass
+         RendererViewInstance.RecordGrassStatistics(aCommandBuffer,aInFlightFrameIndex);
 
         end;
 
@@ -47199,7 +47907,7 @@ begin
    end;
 
    fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
- 
+
   end;
 
  finally
@@ -47258,6 +47966,8 @@ var ViewInstance:TpvScene3DPlanet.TRendererViewInstance;
     BufferCopy:TVkBufferCopy;
     Capture:Boolean;
     FrameCounter:TpvUInt64;
+    PreviousVisibilityBuffer:TpvVulkanBuffer;
+    Forward:TpvVector3;
 
  // A buffer of the cull of the volume
  function CreateCullBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -47296,6 +48006,10 @@ var ViewInstance:TpvScene3DPlanet.TRendererViewInstance;
     ViewInstance.fVolumeVisibilityBuffers[InFlightFrameIndex]:=nil;
    end;
   end;
+  if assigned(ViewInstance.fVolumeVisibilityHistoryBuffer) then begin
+   aPlanet.fVolumeRender.RetireFrameBuffer(ViewInstance.fVolumeVisibilityHistoryBuffer);
+   ViewInstance.fVolumeVisibilityHistoryBuffer:=nil;
+  end;
   if assigned(ViewInstance.fVolumeCommandBuffer) then begin
    aPlanet.fVolumeRender.RetireFrameBuffer(ViewInstance.fVolumeCommandBuffer);
    ViewInstance.fVolumeCommandBuffer:=nil;
@@ -47327,6 +48041,12 @@ begin
    ViewInstance.fVolumeVisibilityBuffers[Index]:=CreateCullBuffer(TVkDeviceSize((Capacity+31) shr 5)*SizeOf(TpvUInt32),
                                                                            'TpvScene3DPlanet.TRendererViewInstance.fVolumeVisibilityBuffers['+IntToStr(Index)+']');
   end;
+  // With a single frame in flight the bits of the frame before in a buffer of their own (see
+  // TRendererViewInstance.fVolumeVisibilityHistoryBuffer)
+  if TpvScene3D(fScene3D).CountInFlightFrames<2 then begin
+   ViewInstance.fVolumeVisibilityHistoryBuffer:=CreateCullBuffer(TVkDeviceSize((Capacity+31) shr 5)*SizeOf(TpvUInt32),
+                                                                 'TpvScene3DPlanet.TRendererViewInstance.fVolumeVisibilityHistoryBuffer');
+  end;
   ViewInstance.fVolumeCommandBuffer:=CreateCullBuffer((VolumeCullCommandsHeaderWords+(TVkDeviceSize(Capacity)*VolumeCullCommandWords*2))*SizeOf(TpvUInt32),
                                                                'TpvScene3DPlanet.TRendererViewInstance.fVolumeCommandBuffer');
   ViewInstance.fVolumeListBuffer:=CreateCullBuffer((VolumeCullListHeaderWords+(TVkDeviceSize(Capacity)*2))*SizeOf(TpvUInt32),
@@ -47341,6 +48061,13 @@ begin
                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
  if TpvScene3D(fScene3D).MeshShaderSupport then begin
   DestinationStages:=DestinationStages or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT);
+ end;
+
+ // The bits of the frame before: their own buffer with a single frame in flight, else those of the frame before
+ if assigned(ViewInstance.fVolumeVisibilityHistoryBuffer) then begin
+  PreviousVisibilityBuffer:=ViewInstance.fVolumeVisibilityHistoryBuffer;
+ end else begin
+  PreviousVisibilityBuffer:=ViewInstance.fVolumeVisibilityBuffers[aPreviousInFlightFrameIndex];
  end;
 
  // The counters and the dispatch arguments before the first pass, the bits of this frame cleared at the first pass and
@@ -47367,12 +48094,20 @@ begin
   aCommandBuffer.CmdUpdateBuffer(ViewInstance.fVolumeCommandBuffer.Handle,0,SizeOf(TCommandsHeader),@CommandsHeader);
   aCommandBuffer.CmdUpdateBuffer(ViewInstance.fVolumeListBuffer.Handle,0,SizeOf(TListHeader),@ListHeader);
   if fPass=0 then begin
+   // With a single frame in flight the bits of the frame before first into their own buffer, before they are cleared
+   // for this frame
+   if assigned(ViewInstance.fVolumeVisibilityHistoryBuffer) then begin
+    ViewInstance.RecordVisibilityHistory(aCommandBuffer,
+                                         ViewInstance.fVolumeVisibilityBuffers[aInFlightFrameIndex],
+                                         ViewInstance.fVolumeVisibilityHistoryBuffer,
+                                         DestinationStages);
+   end;
    aCommandBuffer.CmdFillBuffer(ViewInstance.fVolumeVisibilityBuffers[aInFlightFrameIndex].Handle,
                                 0,
                                 VK_WHOLE_SIZE,
                                 0);
    if ViewInstance.fVolumeNotYetRendered then begin
-    aCommandBuffer.CmdFillBuffer(ViewInstance.fVolumeVisibilityBuffers[aPreviousInFlightFrameIndex].Handle,
+    aCommandBuffer.CmdFillBuffer(PreviousVisibilityBuffer.Handle,
                                  0,
                                  VK_WHOLE_SIZE,
                                  $ffffffff);
@@ -47403,7 +48138,7 @@ begin
  fVolumePushConstants.Flags:=0;
  fVolumePushConstants.Pool:=PoolAddress;
  fVolumePushConstants.Live:=LiveAddress;
- fVolumePushConstants.PreviousVisible:=ViewInstance.fVolumeVisibilityBuffers[aPreviousInFlightFrameIndex].DeviceAddress;
+ fVolumePushConstants.PreviousVisible:=PreviousVisibilityBuffer.DeviceAddress;
  fVolumePushConstants.Visible:=ViewInstance.fVolumeVisibilityBuffers[aInFlightFrameIndex].DeviceAddress;
  fVolumePushConstants.Commands:=ViewInstance.fVolumeCommandBuffer.DeviceAddress;
  fVolumePushConstants.List:=ViewInstance.fVolumeListBuffer.DeviceAddress;
@@ -47438,7 +48173,26 @@ begin
   aPlanet.fVolumeRender.fLock.Acquire;
   try
    Capture:=ViewInstance.fVolumeCullCaptureRequested;
-   ViewInstance.fVolumeCullCaptureRequested:=false;
+   // A capture that waits for the views to look away from a direction stays requested while any of them still looks
+   // along it (see RequestVolumeCullCapture)
+   if Capture and ViewInstance.fVolumeCullCaptureAwayCheck then begin
+    for Index:=0 to aCountViews-1 do begin
+     Forward:=TpvScene3DRendererInstance(fRendererInstance).Views[aInFlightFrameIndex].Items[aBaseViewIndex+Index].ViewMatrix.Inverse.MulBasis(TpvVector3.Create(0.0,0.0,1.0)).Normalize;
+     if abs(Forward.Dot(ViewInstance.fVolumeCullCaptureAwayDirection))>0.999 then begin
+      Capture:=false;
+     end;
+    end;
+    // The frames to pass over after the first one looking away
+    if Capture and (ViewInstance.fVolumeCullCaptureAwaySkip>0) then begin
+     dec(ViewInstance.fVolumeCullCaptureAwaySkip);
+     Capture:=false;
+    end;
+   end;
+   if Capture then begin
+    ViewInstance.fVolumeCullCaptureRequested:=false;
+    ViewInstance.fVolumeCullCaptureAwayCheck:=false;
+   end;
+   //ViewInstance.fVolumeCullCaptureRequested:=false;
   finally
    aPlanet.fVolumeRender.fLock.Release;
   end;
@@ -49776,6 +50530,7 @@ var PlanetIndex,Level:TpvSizeInt;
     DescriptorSets:array[0..1] of TVkDescriptorSet;
     RendererInstance:TpvScene3DPlanet.TRendererInstance;
     RendererViewInstance:TpvScene3DPlanet.TRendererViewInstance;
+    GrassGeneration:TpvScene3DPlanet.TRendererViewInstance.PGrassGeneration;
     vkCmdDrawIndexedIndirectCount:TvkCmdDrawIndexedIndirectCount;
     UseTerrainMeshShader:Boolean;
     BoundTerrainMeshPipeline:TpvVulkanGraphicsPipeline;
@@ -50231,6 +50986,9 @@ begin
        Planet.fRendererViewInstanceHashMap.TryGet(TpvScene3DPlanet.TRendererViewInstance.TKey.Create(fRendererInstance,aRenderPass),
                                                   RendererViewInstance) then begin
 
+     // The grass buffers this frame records with, the same in all of its passes
+     GrassGeneration:=RendererViewInstance.FrameGrassGeneration(aInFlightFrameIndex);
+
      {if Planet.fData.fVisible then}begin
 
       if First then begin
@@ -50264,7 +51022,7 @@ begin
                                            fGrassPipelineLayout.Handle,
                                            3,
                                            1,
-                                           @RendererViewInstance.fGrassCullDescriptorSets[Planet.fData.fVisualMeshVertexBufferRenderIndex and 1].Handle,
+                                           @GrassGeneration^.DescriptorSets[Planet.fData.fVisualMeshVertexBufferRenderIndex and 1].Handle,
                                            0,
                                            nil);
 
@@ -50311,9 +51069,9 @@ begin
       end;
       fPreviousTime:=fGrassPushConstants.Time;
       fGrassPushConstants.RaytracingFlags:=TpvScene3DRendererInstance(fRendererInstance).RawRaytracingFlags;
-      fGrassPushConstants.MaximumCountTaskIndices:=Planet.fVisualResolution*Planet.fVisualResolution;
-      fGrassPushConstants.MaximumCountVertices:=Planet.fMaxGrassVertices;
-      fGrassPushConstants.MaximumCountIndices:=Planet.fMaxGrassIndices;
+      fGrassPushConstants.MaximumCountTaskIndices:=RendererViewInstance.fGrassCapacityTaskIndices; // Planet.fVisualResolution*Planet.fVisualResolution
+      fGrassPushConstants.MaximumCountVertices:=GrassGeneration^.CapacityVertices; // Planet.fMaxGrassVertices
+      fGrassPushConstants.MaximumCountIndices:=GrassGeneration^.CapacityIndices; // Planet.fMaxGrassIndices
       fGrassPushConstants.InvocationVariants:=Planet.fGrassInvocationVariants;
       if fMode in [TpvScene3DPlanet.TRenderPass.TMode.DepthPrepass,TpvScene3DPlanet.TRenderPass.TMode.DepthPrepassDisocclusion,TpvScene3DPlanet.TRenderPass.TMode.Opaque] then begin
        fGrassPushConstants.Jitter:=TpvScene3DRendererInstance(fRendererInstance).InFlightFrameStates[aInFlightFrameIndex].Jitter;
@@ -50340,10 +51098,10 @@ begin
          Planet.fRendererViewInstanceHashMap.TryGet(TpvScene3DPlanet.TRendererViewInstance.TKey.Create(fRendererInstance,aRenderPass),
                                                     RendererViewInstance) then begin
 
-       if assigned(RendererViewInstance.fVulkanGrassVerticesBuffer) or not TpvScene3D(fScene3D).PlanetGrassMeshShaderSupport then begin
+       if assigned(GrassGeneration^.VerticesBuffer) or not TpvScene3D(fScene3D).PlanetGrassMeshShaderSupport then begin
 
-        aCommandBuffer.CmdBindIndexBuffer(RendererViewInstance.fVulkanGrassIndicesBuffer.Handle,0,VK_INDEX_TYPE_UINT32);
-        aCommandBuffer.CmdBindVertexBuffers(0,1,@RendererViewInstance.fVulkanGrassVerticesBuffer.Handle,@Offsets);
+        aCommandBuffer.CmdBindIndexBuffer(GrassGeneration^.IndicesBuffer.Handle,0,VK_INDEX_TYPE_UINT32);
+        aCommandBuffer.CmdBindVertexBuffers(0,1,@GrassGeneration^.VerticesBuffer.Handle,@Offsets);
 
         if assigned(Planet.fVulkanDevice.BreadcrumbBuffer) then begin
          Planet.fVulkanDevice.BreadcrumbBuffer.BeginBreadcrumb(aCommandBuffer.Handle,TpvVulkanBreadcrumbType.DrawIndexedIndirect,'PlanetGrass');
@@ -53707,6 +54465,8 @@ end;
 constructor TpvScene3DPlanet.TRendererViewInstance.Create(const aPlanet:TpvScene3DPlanet;const aRendererInstance:TObject;const aRenderPass:TpvScene3DRendererRenderPass;const aMainViewPort:Boolean);
 var InFlightFrameIndex,PreviousInFlightFrameIndex,Index:TpvSizeInt;
     GrassMetaData:TGrassMetaData;
+    PreviousVisibilityBuffer:TpvVulkanBuffer;
+    GrassGeneration:PGrassGeneration;
 begin
  inherited Create;
 
@@ -53767,6 +54527,33 @@ begin
   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fVulkanVisiblityBuffers[InFlightFrameIndex].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.VisiblityBuffers['+IntToStr(InFlightFrameIndex)+']');
  end;
 
+ // With a single frame in flight the bits of the frame before in a buffer of their own (see
+ // fVulkanVisiblityHistoryBuffer), as the bits of this frame would otherwise be those of the frame before as well
+ if TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames<2 then begin
+  fVulkanVisiblityHistoryBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                                        fVulkanVisiblityBuffers[0].Size,
+                                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                                        TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                                        [],
+                                                        0,
+                                                        TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        [],
+                                                        0,
+                                                        pvAllocationGroupIDScene3DPlanetStatic,
+                                                        'TpvScene3DPlanet.VisiblityHistoryBuffer'
+                                                       );
+  fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fVulkanVisiblityHistoryBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.VisiblityHistoryBuffer');
+ end else begin
+  fVulkanVisiblityHistoryBuffer:=nil;
+ end;
+
  fVulkanDrawIndexedIndirectCommandBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                                  ((fPlanet.TileMapResolution*fPlanet.TileMapResolution)+1)*(SizeOf(TpvUInt32)*16)*2,
                                                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or // the capture of the self test
@@ -53813,20 +54600,43 @@ begin
                                                      );
  fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fVulkanVisibleTileListBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.VisibleTileListBuffer');
 
+ // The first generation of the grass buffers built right in its place, so that the destructor frees what was made of
+ // it should one of its parts fail (the serial and the frames that hold it follow once it is whole)
+ fGrassGenerations:=nil;
+ SetLength(fGrassGenerations,4);
+ FillChar(fGrassGenerations[0],SizeOf(TGrassGeneration),#0);
+ fCountGrassGenerations:=1;
+ GrassGeneration:=@fGrassGenerations[0];
+
  if TpvScene3DRendererInstance(fRendererInstance).Scene3D.PlanetGrassMeshShaderSupport then begin
 
   fVulkanGrassTaskIndicesBuffer:=nil;
 
   fVulkanGrassMetaDataBuffer:=nil;
 
-  fVulkanGrassVerticesBuffer:=nil;
+  fGrassCapacityTaskIndices:=fPlanet.fVisualResolution*fPlanet.fVisualResolution;
 
-  fVulkanGrassIndicesBuffer:=nil;
+  GrassGeneration^.VerticesBuffer:=nil;
+
+  GrassGeneration^.IndicesBuffer:=nil;
 
  end else begin
 
+  // The grass buffers start small (see BeginGrassFrame, which grows them), within the budget of the planet; those of
+  // another view port hold a single element
+  if aMainViewPort then begin
+   fGrassCapacityTaskIndices:=fPlanet.fVisualResolution*fPlanet.fVisualResolution;
+   GrassGeneration^.CapacityVertices:=Min(fPlanet.fMaxGrassVertices,Max(TpvInt64(256),TpvInt64(fPlanet.fGrassInitialVertices)));
+   GrassGeneration^.CapacityIndices:=Min(fPlanet.fMaxGrassIndices,(TpvInt64(GrassGeneration^.CapacityVertices)*GrassIndicesPerVertexNumerator) div GrassIndicesPerVertexDenominator);
+  end else begin
+   fGrassCapacityTaskIndices:=0;
+   GrassGeneration^.CapacityVertices:=1;
+   GrassGeneration^.CapacityIndices:=1;
+  end;
+
   fVulkanGrassTaskIndicesBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                         IfThen(aMainViewPort,((fPlanet.fVisualResolution*fPlanet.fVisualResolution)+3)*SizeOf(TpvUInt32),3*SizeOf(TpvUInt32)),
+                                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or // the count for the statistics of the grass
                                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
                                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
                                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT),
@@ -53885,8 +54695,9 @@ begin
                                              0,
                                              SizeOf(TGrassMetaData));
 
-  fVulkanGrassVerticesBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
-                                                     IfThen(aMainViewPort,fPlanet.fMaxGrassVertices*SizeOf(TpvScene3DPlanet.TGrassVertex),SizeOf(TpvScene3DPlanet.TGrassVertex)),
+  GrassGeneration^.VerticesBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                                     TVkDeviceSize(GrassGeneration^.CapacityVertices)*SizeOf(TpvScene3DPlanet.TGrassVertex),
+                                                    {IfThen(aMainViewPort,fPlanet.fMaxGrassVertices*SizeOf(TpvScene3DPlanet.TGrassVertex),SizeOf(TpvScene3DPlanet.TGrassVertex)),}
                                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
                                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
                                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),
@@ -53905,10 +54716,11 @@ begin
                                                      pvAllocationGroupIDScene3DPlanetStatic,
                                                      'TpvScene3DPlanet.GrassVerticesBuffer'
                                                     );
-  fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fVulkanGrassVerticesBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.GrassVerticesBuffer');
+  fPlanet.fVulkanDevice.DebugUtils.SetObjectName(GrassGeneration^.VerticesBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.GrassVerticesBuffer');
 
-  fVulkanGrassIndicesBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
-                                                    IfThen(aMainViewPort,fPlanet.fMaxGrassIndices*SizeOf(TpvUInt32),SizeOf(TpvUInt32)),
+  GrassGeneration^.IndicesBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                                    TVkDeviceSize(GrassGeneration^.CapacityIndices)*SizeOf(TpvUInt32),
+                                                   {IfThen(aMainViewPort,fPlanet.fMaxGrassIndices*SizeOf(TpvUInt32),SizeOf(TpvUInt32)),}
                                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
                                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
                                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
@@ -53927,7 +54739,40 @@ begin
                                                     pvAllocationGroupIDScene3DPlanetStatic,
                                                     'TpvScene3DPlanet.GrassIndicesBuffer'
                                                    );
-  fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fVulkanGrassIndicesBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.GrassIndicesBuffer');
+  fPlanet.fVulkanDevice.DebugUtils.SetObjectName(GrassGeneration^.IndicesBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.GrassIndicesBuffer');
+
+  // The counts of the generation per in-flight frame for the statistics of the grass: the meta data, then the count
+  // of the task indices
+  if aMainViewPort then begin
+   for InFlightFrameIndex:=0 to TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames-1 do begin
+    fGrassStatisticsBuffers[InFlightFrameIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                                                         SizeOf(TpvScene3DPlanet.TGrassMetaData)+(SizeOf(TpvUInt32)*2),
+                                                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                                                         TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                                                         [],
+                                                                         TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                                                         TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                                                         TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                                                         0,
+                                                                         pvAllocationGroupIDScene3DPlanetStatic,
+                                                                         'TpvScene3DPlanet.GrassStatisticsBuffers['+IntToStr(InFlightFrameIndex)+']'
+                                                                        );
+    fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fGrassStatisticsBuffers[InFlightFrameIndex].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.GrassStatisticsBuffers['+IntToStr(InFlightFrameIndex)+']');
+    fGrassStatisticsWritten[InFlightFrameIndex]:=false;
+   end;
+  end;
+  FillChar(fGrassStatistics,SizeOf(TGrassStatistics),#0);
+  fGrassStatistics.BudgetVertices:=fPlanet.fMaxGrassVertices;
+  fGrassStatistics.BudgetIndices:=fPlanet.fMaxGrassIndices;
+  fGrassStatistics.CapacityVertices:=GrassGeneration^.CapacityVertices;
+  fGrassStatistics.CapacityIndices:=GrassGeneration^.CapacityIndices;
 
  end;
 
@@ -53943,6 +54788,11 @@ begin
   PreviousInFlightFrameIndex:=InFlightFrameIndex-1;
   if PreviousInFlightFrameIndex<0 then begin
    PreviousInFlightFrameIndex:=TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames-1;
+  end;
+  if assigned(fVulkanVisiblityHistoryBuffer) then begin
+   PreviousVisibilityBuffer:=fVulkanVisiblityHistoryBuffer;
+  end else begin
+   PreviousVisibilityBuffer:=fVulkanVisiblityBuffers[PreviousInFlightFrameIndex];
   end;
 
   begin
@@ -53972,7 +54822,7 @@ begin
                                                                       1,
                                                                       TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                                                                       [],
-                                                                      [fVulkanVisiblityBuffers[PreviousInFlightFrameIndex].DescriptorBufferInfo],
+                                                                      [PreviousVisibilityBuffer.DescriptorBufferInfo],
                                                                       [],
                                                                       false);
 
@@ -54029,10 +54879,6 @@ begin
 
  end;
 
- fGrassCullDescriptorPool:=TpvScene3DPlanet.CreatePlanetGrassCullAndMeshGenerationDescriptorPool(fPlanet.fVulkanDevice,
-                                                                                                 TpvScene3DRendererInstance(fRendererInstance).Scene3D.PlanetGrassMeshShaderSupport,
-                                                                                                 TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames);
-
  if TpvScene3D(fPlanet.Scene3D).PlanetTerrainMeshShaderSupport then begin
   fTerrainMeshDescriptorPool:=TpvScene3DPlanet.CreatePlanetTerrainMeshDescriptorPool(fPlanet.fVulkanDevice,
                                                                                       TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames);
@@ -54060,85 +54906,14 @@ begin
   end;
  end;
 
- for Index:=0 to 1 do begin
-
-  begin
-
-   fGrassCullDescriptorSets[Index]:=TpvVulkanDescriptorSet.Create(fGrassCullDescriptorPool,TpvScene3D(fPlanet.Scene3D).PlanetGrassCullAndMeshGenerationDescriptorSetLayout);
-
-   fGrassCullDescriptorSets[Index].WriteToDescriptorSet(0,
-                                                        0,
-                                                        1,
-                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                                        [],
-                                                        [fVulkanVisibleTileListBuffer.DescriptorBufferInfo],
-                                                        [],
-                                                        false);
-
-   fGrassCullDescriptorSets[Index].WriteToDescriptorSet(1,
-                                                        0,
-                                                        1,
-                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                                        [],
-                                                        [fPlanet.fData.fVisualMeshVertexBuffers[Index].DescriptorBufferInfo],
-                                                        [],
-                                                        false);
-
-   fGrassCullDescriptorSets[Index].WriteToDescriptorSet(2,
-                                                        0,
-                                                        1,
-                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                                        [],
-                                                        [fPlanet.fData.fVisualMeshDistanceBuffers[Index].DescriptorBufferInfo],
-                                                        [],
-                                                        false);
-
-   if not TpvScene3D(fPlanet.fScene3D).PlanetGrassMeshShaderSupport then begin
-
-    fGrassCullDescriptorSets[Index].WriteToDescriptorSet(3,
-                                                         0,
-                                                         1,
-                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                                         [],
-                                                         [fVulkanGrassTaskIndicesBuffer.DescriptorBufferInfo],
-                                                         [],
-                                                         false);
-
-    fGrassCullDescriptorSets[Index].WriteToDescriptorSet(4,
-                                                         0,
-                                                         1,
-                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                                         [],
-                                                         [fVulkanGrassMetaDataBuffer.DescriptorBufferInfo],
-                                                         [],
-                                                         false);
-
-    fGrassCullDescriptorSets[Index].WriteToDescriptorSet(5,
-                                                         0,
-                                                         1,
-                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                                         [],
-                                                         [fVulkanGrassVerticesBuffer.DescriptorBufferInfo],
-                                                         [],
-                                                         false);
-
-    fGrassCullDescriptorSets[Index].WriteToDescriptorSet(6,
-                                                         0,
-                                                         1,
-                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                                         [],
-                                                         [fVulkanGrassIndicesBuffer.DescriptorBufferInfo],
-                                                         [],
-                                                         false);
-
-   end;
-
-   fGrassCullDescriptorSets[Index].Flush;
-
-   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fGrassCullDescriptorSets[Index].Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET,'TpvScene3DPlanet.TRendererViewInstance.fGrassCullDescriptorSets['+IntToStr(Index)+']');
-
-  end;
-
+ // The first generation of the grass buffers, the one of every in-flight frame
+ CreateGrassCullDescriptorSets(GrassGeneration^);
+ fGrassNextSerial:=1;
+ GrassGeneration^.Serial:=fGrassNextSerial;
+ inc(fGrassNextSerial);
+ fGrassCurrentSerial:=GrassGeneration^.Serial;
+ for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
+  fGrassFrameSerials[InFlightFrameIndex]:=GrassGeneration^.Serial;
  end;
 
  if aMainViewPort then begin
@@ -54356,6 +55131,7 @@ begin
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   FreeAndNil(fVolumeVisibilityBuffers[InFlightFrameIndex]);
  end;
+ FreeAndNil(fVolumeVisibilityHistoryBuffer);
  FreeAndNil(fVolumeCommandBuffer);
  FreeAndNil(fVolumeListBuffer);
  for Index:=0 to length(fVolumeCullCaptureBuffers)-1 do begin
@@ -54370,10 +55146,11 @@ begin
   FreeAndNil(fWaterGridStateBuffers[InFlightFrameIndex]);
  end;
  FreeAndNil(fWaterRenderDescriptorPool);
- for Index:=0 to 1 do begin
-  FreeAndNil(fGrassCullDescriptorSets[Index]);
+ for Index:=0 to fCountGrassGenerations-1 do begin
+  FreeGrassGeneration(fGrassGenerations[Index]);
  end;
- FreeAndNil(fGrassCullDescriptorPool);
+ fGrassGenerations:=nil;
+ fCountGrassGenerations:=0;
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   for Index:=0 to 1 do begin
    FreeAndNil(fTerrainMeshDescriptorSets[InFlightFrameIndex,Index]);
@@ -54387,12 +55164,14 @@ begin
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   FreeAndNil(fVulkanVisiblityBuffers[InFlightFrameIndex]);
  end;
+ FreeAndNil(fVulkanVisiblityHistoryBuffer);
  FreeAndNil(fVulkanDrawIndexedIndirectCommandBuffer);
  FreeAndNil(fVulkanVisibleTileListBuffer);
  FreeAndNil(fVulkanGrassTaskIndicesBuffer);
  FreeAndNil(fVulkanGrassMetaDataBuffer);
- FreeAndNil(fVulkanGrassVerticesBuffer);
- FreeAndNil(fVulkanGrassIndicesBuffer);
+ for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fGrassStatisticsBuffers[InFlightFrameIndex]);
+ end;
  FreeAndNil(fVulkanWaterAccelerationImage);
  inherited Destroy;
 end;
@@ -54423,6 +55202,359 @@ begin
   end;
  end;
  inherited BeforeDestruction;
+end;
+
+procedure TpvScene3DPlanet.TRendererViewInstance.RecordVisibilityHistory(const aCommandBuffer:TpvVulkanCommandBuffer;const aCurrent,aHistory:TpvVulkanBuffer;const aReadStages:TVkPipelineStageFlags);
+var MemoryBarrier:TVkMemoryBarrier;
+    BufferCopy:TVkBufferCopy;
+begin
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(aReadStages or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=Min(aCurrent.Size,aHistory.Size);
+ aCommandBuffer.CmdCopyBuffer(aCurrent.Handle,aHistory.Handle,1,@BufferCopy);
+ // The copy done before the clear of the bits of this frame and before the cull reads the bits of the frame before
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   aReadStages or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+end;
+
+procedure TpvScene3DPlanet.TRendererViewInstance.CreateGrassCullDescriptorSets(var aGeneration:TGrassGeneration);
+var Index:TpvSizeInt;
+begin
+
+ aGeneration.DescriptorPool:=TpvScene3DPlanet.CreatePlanetGrassCullAndMeshGenerationDescriptorPool(fPlanet.fVulkanDevice,
+                                                                                                    TpvScene3DRendererInstance(fRendererInstance).Scene3D.PlanetGrassMeshShaderSupport,
+                                                                                                    TpvScene3DRendererInstance(fRendererInstance).Scene3D.CountInFlightFrames);
+
+ for Index:=0 to 1 do begin
+
+  begin
+
+   aGeneration.DescriptorSets[Index]:=TpvVulkanDescriptorSet.Create(aGeneration.DescriptorPool,TpvScene3D(fPlanet.Scene3D).PlanetGrassCullAndMeshGenerationDescriptorSetLayout);
+
+   aGeneration.DescriptorSets[Index].WriteToDescriptorSet(0,
+                                                        0,
+                                                        1,
+                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                        [],
+                                                        [fVulkanVisibleTileListBuffer.DescriptorBufferInfo],
+                                                        [],
+                                                        false);
+
+   aGeneration.DescriptorSets[Index].WriteToDescriptorSet(1,
+                                                        0,
+                                                        1,
+                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                        [],
+                                                        [fPlanet.fData.fVisualMeshVertexBuffers[Index].DescriptorBufferInfo],
+                                                        [],
+                                                        false);
+
+   aGeneration.DescriptorSets[Index].WriteToDescriptorSet(2,
+                                                        0,
+                                                        1,
+                                                        TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                        [],
+                                                        [fPlanet.fData.fVisualMeshDistanceBuffers[Index].DescriptorBufferInfo],
+                                                        [],
+                                                        false);
+
+   if not TpvScene3D(fPlanet.fScene3D).PlanetGrassMeshShaderSupport then begin
+
+    aGeneration.DescriptorSets[Index].WriteToDescriptorSet(3,
+                                                         0,
+                                                         1,
+                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                         [],
+                                                         [fVulkanGrassTaskIndicesBuffer.DescriptorBufferInfo],
+                                                         [],
+                                                         false);
+
+    aGeneration.DescriptorSets[Index].WriteToDescriptorSet(4,
+                                                         0,
+                                                         1,
+                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                         [],
+                                                         [fVulkanGrassMetaDataBuffer.DescriptorBufferInfo],
+                                                         [],
+                                                         false);
+
+    aGeneration.DescriptorSets[Index].WriteToDescriptorSet(5,
+                                                         0,
+                                                         1,
+                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                         [],
+                                                         [aGeneration.VerticesBuffer.DescriptorBufferInfo],
+                                                         [],
+                                                         false);
+
+    aGeneration.DescriptorSets[Index].WriteToDescriptorSet(6,
+                                                         0,
+                                                         1,
+                                                         TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                                         [],
+                                                         [aGeneration.IndicesBuffer.DescriptorBufferInfo],
+                                                         [],
+                                                         false);
+
+   end;
+
+   aGeneration.DescriptorSets[Index].Flush;
+
+   fPlanet.fVulkanDevice.DebugUtils.SetObjectName(aGeneration.DescriptorSets[Index].Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET,'TpvScene3DPlanet.TRendererViewInstance.fGrassCullDescriptorSets['+IntToStr(Index)+']');
+
+  end;
+
+ end;
+
+end;
+
+// Everything of a generation of the grass buffers freed
+procedure TpvScene3DPlanet.TRendererViewInstance.FreeGrassGeneration(var aGeneration:TGrassGeneration);
+begin
+ FreeAndNil(aGeneration.DescriptorSets[0]);
+ FreeAndNil(aGeneration.DescriptorSets[1]);
+ FreeAndNil(aGeneration.DescriptorPool);
+ FreeAndNil(aGeneration.VerticesBuffer);
+ FreeAndNil(aGeneration.IndicesBuffer);
+end;
+
+// The generation of the grass buffers a frame of this in-flight frame index records with, the current one where the
+// frame has none (yet)
+function TpvScene3DPlanet.TRendererViewInstance.FrameGrassGeneration(const aInFlightFrameIndex:TpvSizeInt):PGrassGeneration;
+var Index:TpvSizeInt;
+    Serial:TpvUInt64;
+begin
+ if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+  Serial:=fGrassFrameSerials[aInFlightFrameIndex];
+  for Index:=0 to fCountGrassGenerations-1 do begin
+   if fGrassGenerations[Index].Serial=Serial then begin
+    result:=@fGrassGenerations[Index];
+    exit;
+   end;
+  end;
+ end;
+ result:=CurrentGrassGeneration;
+end;
+
+function TpvScene3DPlanet.TRendererViewInstance.CurrentGrassGeneration:PGrassGeneration;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to fCountGrassGenerations-1 do begin
+  if fGrassGenerations[Index].Serial=fGrassCurrentSerial then begin
+   result:=@fGrassGenerations[Index];
+   exit;
+  end;
+ end;
+ result:=@fGrassGenerations[fCountGrassGenerations-1];
+end;
+
+procedure TpvScene3DPlanet.TRendererViewInstance.BeginGrassFrame(const aInFlightFrameIndex:TpvSizeInt);
+type TWords=array[0..7] of TpvUInt32;
+     PWords=^TWords;
+var Buffer:TpvVulkanBuffer;
+    MappedPointer:Pointer;
+    Words:PWords;
+    WantedVertices,ReservedIndices,NewCapacityVertices,NewCapacityIndices:TpvUInt64;
+    Index,OtherIndex,CountKept:TpvSizeInt;
+    Current:PGrassGeneration;
+    Candidate:TGrassGeneration;
+    Held,CountsRead:Boolean;
+begin
+
+ if (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) or (fCountGrassGenerations=0) then begin
+  exit;
+ end;
+
+ // The counts the frame before of this in-flight frame index wrote (it is done): the indices reserved (the first word
+ // of the draw command), the vertices the patches wanted (the word after it, see planet_grass.mesh, counted whether
+ // they got their place or not) and the task indices written
+ WantedVertices:=0;
+ CountsRead:=false;
+ Buffer:=fGrassStatisticsBuffers[aInFlightFrameIndex];
+ if assigned(Buffer) and fGrassStatisticsWritten[aInFlightFrameIndex] then begin
+  fGrassStatisticsWritten[aInFlightFrameIndex]:=false;
+  MappedPointer:=Buffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   CountsRead:=true;
+   try
+    Buffer.Invalidate(MappedPointer,0,SizeOf(TWords));
+    Words:=MappedPointer;
+    ReservedIndices:=Words^[0];
+    WantedVertices:=Words^[5];
+    if fGrassStatistics.MaximumIndices<Words^[0] then begin
+     fGrassStatistics.MaximumIndices:=Words^[0];
+    end;
+    if fGrassStatistics.MaximumVertices<Words^[5] then begin
+     fGrassStatistics.MaximumVertices:=Words^[5];
+    end;
+    if fGrassStatistics.MaximumTaskIndices<Words^[6] then begin
+     fGrassStatistics.MaximumTaskIndices:=Words^[6];
+    end;
+    inc(fGrassStatistics.Frames);
+    // Grass left out where the blades wanted are more than the blades that got their place (8 vertices and 18
+    // indices each)
+    if (WantedVertices div 8)>(ReservedIndices div 18) then begin
+     inc(fGrassStatistics.FramesAtBudget);
+    end;
+   finally
+    Buffer.Memory.UnmapMemory;
+   end;
+  end;
+ end;
+
+ // A larger generation for twice as much as the frame wanted, within the budget of the planet, made whole before it
+ // replaces the current one (where making it fails, what was made of it is freed and the current one stays as it was)
+ Current:=CurrentGrassGeneration;
+ if CountsRead and assigned(Current^.VerticesBuffer) and assigned(Current^.IndicesBuffer) then begin
+  NewCapacityVertices:=Current^.CapacityVertices;
+  while ((WantedVertices+64)*2)>NewCapacityVertices do begin
+   NewCapacityVertices:=NewCapacityVertices*2;
+  end;
+  if NewCapacityVertices>TpvUInt64(fPlanet.fMaxGrassVertices) then begin
+   NewCapacityVertices:=fPlanet.fMaxGrassVertices;
+  end;
+  NewCapacityIndices:=(NewCapacityVertices*GrassIndicesPerVertexNumerator) div GrassIndicesPerVertexDenominator;
+  if NewCapacityIndices<Current^.CapacityIndices then begin
+   NewCapacityIndices:=Current^.CapacityIndices;
+  end;
+  if NewCapacityIndices>TpvUInt64(fPlanet.fMaxGrassIndices) then begin
+   NewCapacityIndices:=fPlanet.fMaxGrassIndices;
+  end;
+  if (NewCapacityVertices>Current^.CapacityVertices) or (NewCapacityIndices>Current^.CapacityIndices) then begin
+   FillChar(Candidate,SizeOf(TGrassGeneration),#0);
+   try
+    Candidate.CapacityVertices:=NewCapacityVertices;
+    Candidate.CapacityIndices:=NewCapacityIndices;
+    Candidate.VerticesBuffer:=CreateGrassBuffer(TVkDeviceSize(Candidate.CapacityVertices)*SizeOf(TpvScene3DPlanet.TGrassVertex),
+                                                TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),
+                                                'TpvScene3DPlanet.GrassVerticesBuffer');
+    Candidate.IndicesBuffer:=CreateGrassBuffer(TVkDeviceSize(Candidate.CapacityIndices)*SizeOf(TpvUInt32),
+                                               TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
+                                               'TpvScene3DPlanet.GrassIndicesBuffer');
+    CreateGrassCullDescriptorSets(Candidate);
+   except
+    FreeGrassGeneration(Candidate);
+    raise;
+   end;
+   Candidate.Serial:=fGrassNextSerial;
+   inc(fGrassNextSerial);
+   if length(fGrassGenerations)<=fCountGrassGenerations then begin
+    SetLength(fGrassGenerations,(fCountGrassGenerations*2)+4);
+   end;
+   fGrassGenerations[fCountGrassGenerations]:=Candidate;
+   inc(fCountGrassGenerations);
+   fGrassCurrentSerial:=Candidate.Serial;
+  end;
+ end;
+
+ // This frame records with the current generation
+ fGrassFrameSerials[aInFlightFrameIndex]:=fGrassCurrentSerial;
+ if assigned(Buffer) then begin
+  Current:=CurrentGrassGeneration;
+  fGrassStatistics.CapacityVertices:=Current^.CapacityVertices;
+  fGrassStatistics.CapacityIndices:=Current^.CapacityIndices;
+ end;
+
+ // The generations neither current nor held by an in-flight frame freed: an in-flight frame lets go of its former
+ // generation only here, when it begins again, after its frame before is done
+ CountKept:=0;
+ for Index:=0 to fCountGrassGenerations-1 do begin
+  Held:=fGrassGenerations[Index].Serial=fGrassCurrentSerial;
+  for OtherIndex:=0 to TpvScene3D(fPlanet.Scene3D).CountInFlightFrames-1 do begin
+   if fGrassFrameSerials[OtherIndex]=fGrassGenerations[Index].Serial then begin
+    Held:=true;
+   end;
+  end;
+  if Held then begin
+   if CountKept<>Index then begin
+    fGrassGenerations[CountKept]:=fGrassGenerations[Index];
+   end;
+   inc(CountKept);
+  end else begin
+   FreeGrassGeneration(fGrassGenerations[Index]);
+  end;
+ end;
+ fCountGrassGenerations:=CountKept;
+
+end;
+
+// A grass buffer the generation writes and a draw reads (see the constructor), of a size and an extra usage
+function TpvScene3DPlanet.TRendererViewInstance.CreateGrassBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
+begin
+ result:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
+                                aSize,
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                aUsage,
+                                TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                [],
+                                0,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                [],
+                                0,
+                                pvAllocationGroupIDScene3DPlanetStatic,
+                                aName
+                               );
+ // The name given by the constructor itself, aName (a second naming here could raise with the buffer not yet handed
+ // over to the caller)
+end;
+
+procedure TpvScene3DPlanet.TRendererViewInstance.RecordGrassStatistics(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+var Buffer:TpvVulkanBuffer;
+    BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+
+ if (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) then begin
+  exit;
+ end;
+ Buffer:=fGrassStatisticsBuffers[aInFlightFrameIndex];
+ if not (assigned(Buffer) and assigned(fVulkanGrassMetaDataBuffer) and assigned(fVulkanGrassTaskIndicesBuffer)) then begin
+  exit;
+ end;
+
+ // The counts of this frame, after the generation (whose writes the barrier before made visible to the compute and
+ // indirect stages only)
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=SizeOf(TpvScene3DPlanet.TGrassMetaData);
+ aCommandBuffer.CmdCopyBuffer(fVulkanGrassMetaDataBuffer.Handle,Buffer.Handle,1,@BufferCopy);
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=SizeOf(TpvScene3DPlanet.TGrassMetaData);
+ BufferCopy.size:=SizeOf(TpvUInt32);
+ aCommandBuffer.CmdCopyBuffer(fVulkanGrassTaskIndicesBuffer.Handle,Buffer.Handle,1,@BufferCopy);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ fGrassStatisticsWritten[aInFlightFrameIndex]:=true;
+
 end;
 
 { TpvScene3DPlanet.TRendererViewInstanceList }
@@ -54464,6 +55596,8 @@ begin
  fVulkanDevice:=TpvScene3D(fScene3D).VulkanDevice;
 
  fSimulationActive:=true;
+
+ FillChar(fSimulationHeld,SizeOf(fSimulationHeld),#0);
 
  fPrecipitationSimulationActive:=false;
 
@@ -54805,6 +55939,8 @@ begin
 
  fMaxGrassIndices:=Max(65536,TpvScene3D(fScene3D).MaxGrassIndices);
 
+ fGrassInitialVertices:=TRendererViewInstance.InitialGrassVertices;
+
  fGenerateLODIndices:=aGenerateLODIndices;
 
  fTiledVisualMeshIndices:=TMeshIndices.Create;
@@ -55045,9 +56181,9 @@ begin
     fGlobalBufferQueueFamilyIndices:=[fVulkanDevice.UniversalQueueFamilyIndex,
                                       fVulkanDevice.TransferQueueFamilyIndex];
    end else begin
+    // Compute and transfer refer to the same family here.
     fGlobalBufferQueueFamilyIndices:=[fVulkanDevice.UniversalQueueFamilyIndex,
-                                      fVulkanDevice.ComputeQueueFamilyIndex,
-                                      fVulkanDevice.TransferQueueFamilyIndex];
+                                      fVulkanDevice.ComputeQueueFamilyIndex];
    end;
   end else begin
    fGlobalBufferSharingMode:=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE);
@@ -55913,6 +57049,7 @@ begin
 
  WaitVolumeMeshBatch;
  FreeAndNil(fVolumeUpdate);
+ FreeAndNil(fWaterGraph);
  FreeAndNil(fVolumeRender);
  FreeAndNil(fVolumeMeshFence);
  FreeAndNil(fVolumeMeshCommandBuffer);
@@ -56531,9 +57668,15 @@ begin
  result:=TpvVulkanDescriptorPool.Create(aVulkanDevice,
                                         TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                         aCountInFlightFrames*2);
- result.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),IfThen(aMeshShaders,3,7)*aCountInFlightFrames*2);
- result.Initialize;
- aVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.PlanetGrassCullMeshGenerationDescriptorPool');
+ // The pool freed here where it cannot be made, as the caller has nothing of it yet
+ try
+  result.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),IfThen(aMeshShaders,3,7)*aCountInFlightFrames*2);
+  result.Initialize;
+  aVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.PlanetGrassCullMeshGenerationDescriptorPool');
+ except
+  FreeAndNil(result);
+  raise;
+ end;
 end;
 
 class function TpvScene3DPlanet.CreatePlanetTerrainMeshDescriptorSetLayout(const aVulkanDevice:TpvVulkanDevice;const aMeshShaders:Boolean):TpvVulkanDescriptorSetLayout;
@@ -56864,10 +58007,11 @@ var SubmitInfo:TVkSubmitInfo;
     CountWaitSemaphores,CountSignalSemaphores:TpvSizeInt;
     CmdBufHandle:TVkCommandBuffer;
     UseTimelineWait:boolean;
-    WaterWaitValue,WaterSignalValue:TpvUInt64;
+    // WaterWaitValue,WaterSignalValue:TpvUInt64;
+    WaterWait,WaterSignal,GrassWait,GrassSignal:PpvUInt64;
     Scene3D:TpvScene3D;
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
-    GrassAgeMapSyncWaitValue:TpvUInt64;
+    // GrassAgeMapSyncWaitValue:TpvUInt64;
 {$endif}
     StartWaitTime:TpvHighResolutionTime;
 begin
@@ -56886,15 +58030,23 @@ begin
  CountWaitSemaphores:=0;
  CountSignalSemaphores:=0;
 
+ // Reserve the positions only. The queue owner fills in the values and
+ // publishes the signals under the same lock as the water and frame submits.
+ WaterWait:=nil;
+ WaterSignal:=nil;
+ GrassWait:=nil;
+ GrassSignal:=nil;
  UseTimelineWait:=Scene3D.PlanetWaterSimulationUseParallelQueue and assigned(Scene3D.PlanetWaterSimulationTimelineSemaphore);
  if UseTimelineWait then begin
-  WaterSignalValue:=Scene3D.AcquirePlanetWaterSimulationTimelineSequence(WaterWaitValue);
+  // WaterSignalValue:=Scene3D.AcquirePlanetWaterSimulationTimelineSequence(WaterWaitValue);
   WaitSemaphoreHandles[CountWaitSemaphores]:=Scene3D.PlanetWaterSimulationTimelineSemaphore.Handle;
-  WaitSemaphoreValues[CountWaitSemaphores]:=WaterWaitValue;
+  // WaitSemaphoreValues[CountWaitSemaphores]:=WaterWaitValue;
+  WaterWait:=@WaitSemaphoreValues[CountWaitSemaphores];
   WaitDstStageMasks[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
   inc(CountWaitSemaphores);
   SignalSemaphoreHandles[CountSignalSemaphores]:=Scene3D.PlanetWaterSimulationTimelineSemaphore.Handle;
-  SignalSemaphoreValues[CountSignalSemaphores]:=WaterSignalValue;
+  // SignalSemaphoreValues[CountSignalSemaphores]:=WaterSignalValue;
+  WaterSignal:=@SignalSemaphoreValues[CountSignalSemaphores];
   inc(CountSignalSemaphores);
  end;
 
@@ -56902,15 +58054,19 @@ begin
  // Cross-queue sync (approach B): GPU-wait on the grass-age-map sync timeline so
  // the update queue's TransferTo layout transition of the master grass age map
  // runs after the universal-queue grass-age-map passes that last wrote it. The
- // value is the latest one ProcessFrame signalled; 0 means none yet (skip).
+ // value is the latest one ProcessFrame signalled. Zero is already satisfied.
  if assigned(Scene3D.PlanetGrassAgeMapSyncTimelineSemaphore) then begin
-  GrassAgeMapSyncWaitValue:=Scene3D.GetPlanetGrassAgeMapSyncWaitValue;
+  { GrassAgeMapSyncWaitValue:=Scene3D.GetPlanetGrassAgeMapSyncWaitValue;
   if GrassAgeMapSyncWaitValue>0 then begin
    WaitSemaphoreHandles[CountWaitSemaphores]:=Scene3D.PlanetGrassAgeMapSyncTimelineSemaphore.Handle;
    WaitSemaphoreValues[CountWaitSemaphores]:=GrassAgeMapSyncWaitValue;
    WaitDstStageMasks[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
    inc(CountWaitSemaphores);
-  end;
+  end; }
+  WaitSemaphoreHandles[CountWaitSemaphores]:=Scene3D.PlanetGrassAgeMapSyncTimelineSemaphore.Handle;
+  GrassWait:=@WaitSemaphoreValues[CountWaitSemaphores];
+  WaitDstStageMasks[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
+  inc(CountWaitSemaphores);
  end;
 
  // Cross-queue sync (approach B, reverse direction): signal the reverse timeline
@@ -56920,7 +58076,8 @@ begin
  // for the latest value.
  if assigned(Scene3D.PlanetGrassAgeMapSyncReverseTimelineSemaphore) then begin
   SignalSemaphoreHandles[CountSignalSemaphores]:=Scene3D.PlanetGrassAgeMapSyncReverseTimelineSemaphore.Handle;
-  SignalSemaphoreValues[CountSignalSemaphores]:=Scene3D.AcquirePlanetGrassAgeMapSyncReverseSignalValue;
+  // SignalSemaphoreValues[CountSignalSemaphores]:=Scene3D.AcquirePlanetGrassAgeMapSyncReverseSignalValue;
+  GrassSignal:=@SignalSemaphoreValues[CountSignalSemaphores];
   inc(CountSignalSemaphores);
  end;
 {$endif}
@@ -56954,7 +58111,8 @@ begin
    SubmitInfo.pSignalSemaphores:=@SignalSemaphoreHandles[0];
   end;
 
-  fVulkanUpdateQueue.Submit(1,@SubmitInfo,aFence);
+  // fVulkanUpdateQueue.Submit(1,@SubmitInfo,aFence);
+  Scene3D.SubmitPlanetUpdate(fVulkanUpdateQueue,SubmitInfo,aFence,WaterWait,WaterSignal,GrassWait,GrassSignal);
   if aWaitOnHost then begin
    WaitUpdateFence(aFence,'a submit waiting on '+IntToStr(CountWaitSemaphores)+' semaphores');
    { aFence.WaitFor;
@@ -59468,14 +60626,14 @@ end;
 
 procedure TpvScene3DPlanet.ProcessGrassAgeMapUpdate(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
 begin
- if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and fSimulationActive then begin
+ if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and fSimulationActive and not SimulationHeld(aInFlightFrameIndex) then begin
   fGrassAgeMapUpdate.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex]);
  end;
 end;
 
 procedure TpvScene3DPlanet.ProcessGrassAgeMapSandboxGrowth(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
 begin
- if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and not fSimulationActive then begin
+ if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and not (fSimulationActive or SimulationHeld(aInFlightFrameIndex)) then begin
   fGrassAgeMapSandboxGrowth.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex]);
  end;
 end;
@@ -61609,6 +62767,80 @@ begin
  result:=true;
 end;
 
+// See the declaration; where the storeys did not fit into the output, once more with the room the first pass counted
+function TpvScene3DPlanet.DownloadWaterStoreys(const aTexels:TVolumeWords;const aWaterResolution:TpvInt32;out aCounts,aFirsts,aStoreys:TVolumeWords):Boolean;
+var OutputBuffer,HostBuffer:TpvVulkanBuffer;
+    Size:TVkDeviceSize;
+    Capacity,Total,Overflow:TpvUInt32;
+    Count,Attempt:TpvSizeInt;
+    Words:TVolumeWords;
+    MappedPointer:Pointer;
+begin
+ aCounts:=nil;
+ aFirsts:=nil;
+ aStoreys:=nil;
+ result:=false;
+ Count:=length(aTexels);
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (Count=0) then begin
+  exit;
+ end;
+ Capacity:=Count*16;
+ for Attempt:=0 to 1 do begin
+  Size:=TVkDeviceSize((4+(2*Count))+TpvSizeInt(Capacity))*SizeOf(TpvUInt32);
+  fVolumeLock.Acquire;
+  try
+   WaitVolumeMeshBatch;
+   OutputBuffer:=fVolumeUpdate.CreateDeviceBuffer(Size,'TpvScene3DPlanet.DownloadWaterStoreys.OutputBuffer',0);
+   try
+    HostBuffer:=fVolumeUpdate.CreateHostBuffer(Size,TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                               'TpvScene3DPlanet.DownloadWaterStoreys.HostBuffer');
+    try
+     fVolumeUpdate.BeginBatch;
+     fVolumeUpdate.SetWaterStoreysTexels(aTexels,aWaterResolution);
+     fVolumeUpdate.PrepareBatch;
+     BeginUpdate;
+     try
+      fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+      fVolumeUpdate.RecordWaterStoreys(fVulkanUpdateCommandBuffer,OutputBuffer,HostBuffer,Capacity);
+     finally
+      EndUpdate;
+     end;
+     fVolumeUpdate.FinishBatch;
+     fVolumeUpdate.BeginBatch;
+     Words:=nil;
+     SetLength(Words,Size div SizeOf(TpvUInt32));
+     MappedPointer:=HostBuffer.Memory.MapMemory;
+     if not assigned(MappedPointer) then begin
+      exit;
+     end;
+     try
+      HostBuffer.Invalidate(MappedPointer,0,Size);
+      Move(MappedPointer^,Words[0],Size);
+     finally
+      HostBuffer.Memory.UnmapMemory;
+     end;
+    finally
+     FreeAndNil(HostBuffer);
+    end;
+   finally
+    FreeAndNil(OutputBuffer);
+   end;
+  finally
+   fVolumeLock.Release;
+  end;
+  Total:=Words[0];
+  Overflow:=Words[2];
+  if Overflow=0 then begin
+   aCounts:=Copy(Words,4,Count);
+   aFirsts:=Copy(Words,4+Count,Count);
+   aStoreys:=Copy(Words,4+(2*Count),Total);
+   result:=true;
+   exit;
+  end;
+  Capacity:=Total;
+ end;
+end;
+
 // The cell pass over blocks of the meshing grid all in one batch, timed
 function TpvScene3DPlanet.TimeVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aPrepareTime,aWaitTime:TpvDouble):Boolean;
 var Index:TpvSizeInt;
@@ -62240,6 +63472,114 @@ begin
  end;
 end;
 
+function TpvScene3DPlanet.VolumeInt64Available:Boolean;
+begin
+ result:=assigned(fVulkanDevice) and
+         assigned(fVulkanDevice.EnabledFeatures) and
+         (fVulkanDevice.EnabledFeatures^.shaderInt64<>VK_FALSE);
+end;
+
+function TpvScene3DPlanet.VolumeInt64Native:Boolean;
+begin
+ case fConfiguration.fVolumeInt64Mode of
+  TpvScene3DPlanet.TVolumeInt64Mode.Native:begin
+   if not VolumeInt64Available then begin
+    raise EpvScene3DPlanet.Create('Native volume arithmetic requested without shaderInt64 on the logical device');
+   end;
+   result:=true;
+  end;
+  TpvScene3DPlanet.TVolumeInt64Mode.Emulated:begin
+   result:=false;
+  end;
+  else begin
+   result:=VolumeInt64Available;
+  end;
+ end;
+end;
+
+function TpvScene3DPlanet.CreateWaterProcessor(const aNative:Boolean):TpvScene3DPlanetWaterGPU;
+var Queue:TpvVulkanQueue;
+begin
+ Queue:=TpvScene3D(fScene3D).PlanetWaterSimulationQueue;
+ if not assigned(Queue) then begin
+  Queue:=fVulkanDevice.UniversalQueue;
+ end;
+ result:=TpvScene3DPlanetWaterGPU.Create(fVulkanDevice,Queue,fGlobalBufferSharingMode,fGlobalBufferQueueFamilyIndices,aNative);
+end;
+
+function TpvScene3DPlanet.WaterTopologyPending:Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fWaterGraph) and not fWaterGraph.Idle;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.DownloadWaterTopology(out aWords:TpvScene3DPlanetWaterWords;out aFailures:TpvUInt32):Boolean;
+begin
+ aWords:=nil;
+ aFailures:=0;
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fWaterGraph) and fWaterGraph.DownloadLive(aWords);
+  if assigned(fWaterGraph) then begin
+   aFailures:=fWaterGraph.FailureCount;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+{$ifdef DEBUG}
+procedure TpvScene3DPlanet.SetVolumeWaterOverflowTest(const aEnabled:Boolean);
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.fWaterOverflowTest:=aEnabled;
+   fVolumeUpdate.fWaterDroppedSnapshot:=0;
+   fVolumeUpdate.fWaterUnmarkedAfterDrop:=false;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.GetVolumeWaterPublication(out aStatus:TVolumeWaterPublication;const aDownload:Boolean):Boolean;
+var Pending:TpvScene3DPlanetWaterGPU.TRevision;
+begin
+ fVolumeLock.Acquire;
+ try
+  aStatus.Words:=nil;
+  result:=assigned(fVolumeUpdate) and assigned(fWaterGraph) and assigned(fWaterGraph.Live);
+  if result then begin
+   aStatus.Live:=fWaterGraph.Live.Number;
+   aStatus.LiveMarker:=fWaterGraph.Live.Publication;
+   aStatus.DroppedSnapshot:=fVolumeUpdate.fWaterDroppedSnapshot;
+   aStatus.UnmarkedAfterDrop:=fVolumeUpdate.fWaterUnmarkedAfterDrop;
+   Pending:=fWaterGraph.FirstPending;
+   aStatus.Pending:=0;
+   aStatus.PendingMarker:=0;
+   aStatus.Prepared:=false;
+   aStatus.Applying:=false;
+   if assigned(Pending) then begin
+    aStatus.Pending:=Pending.Number;
+    aStatus.PendingMarker:=Pending.Publication;
+    aStatus.Prepared:=Pending.Prepared;
+    aStatus.Applying:=Pending.Applying;
+   end;
+   if aDownload then begin
+    result:=fWaterGraph.DownloadLive(aStatus.Words,true);
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+{$endif}
+
 function TpvScene3DPlanet.VolumePublishedNumber:TpvUInt64;
 begin
  if assigned(fVolumeRender) then begin
@@ -62392,6 +63732,40 @@ begin
     RendererViewInstance:=fRendererViewInstances[Index];
     if RendererViewInstance.fRenderPass=TpvScene3DRendererRenderPass.View then begin
      RendererViewInstance.fVolumeCullCaptureRequested:=true;
+     RendererViewInstance.fVolumeCullCaptureAwayCheck:=false;
+     RendererViewInstance.fVolumeCullCaptureFrame:=0;
+    end;
+   end;
+  finally
+   fVolumeRender.fLock.Release;
+  end;
+ finally
+  fRendererViewInstanceListLock.Release;
+ end;
+end;
+
+// A capture as above, taken by the first frame none of whose views looks along aAwayDirection (a direction in the
+// world, as the inverse view matrices give the forward direction), so that a camera moved away from there is caught
+// in exactly the first frame its view shows (or aSkipFrames frames after it), whatever the frames the views follow the
+// camera by
+procedure TpvScene3DPlanet.RequestVolumeCullCapture(const aAwayDirection:TpvVector3;const aSkipFrames:TpvInt32);
+var RendererViewInstance:TpvScene3DPlanet.TRendererViewInstance;
+    Index:TpvSizeInt;
+begin
+ if not assigned(fVolumeRender) then begin
+  exit;
+ end;
+ fRendererViewInstanceListLock.Acquire;
+ try
+  fVolumeRender.fLock.Acquire;
+  try
+   for Index:=0 to fRendererViewInstances.Count-1 do begin
+    RendererViewInstance:=fRendererViewInstances[Index];
+    if RendererViewInstance.fRenderPass=TpvScene3DRendererRenderPass.View then begin
+     RendererViewInstance.fVolumeCullCaptureRequested:=true;
+     RendererViewInstance.fVolumeCullCaptureAwayCheck:=true;
+     RendererViewInstance.fVolumeCullCaptureAwayDirection:=aAwayDirection.Normalize;
+     RendererViewInstance.fVolumeCullCaptureAwaySkip:=Max(aSkipFrames,0);
      RendererViewInstance.fVolumeCullCaptureFrame:=0;
     end;
    end;
@@ -62712,6 +64086,42 @@ end;
 procedure TpvScene3DPlanet.GetVolumeMirrorStatistics(out aStatistics:TVolumeRender.TMirrorStatistics;const aReset:Boolean);
 begin
  fVolumeRender.GetMirrorStatistics(aStatistics,aReset);
+end;
+
+// What the generation of the grass made, see TRendererViewInstance.RecordGrassStatistics: the most of each view, the
+// frames of all of them
+procedure TpvScene3DPlanet.GetGrassStatistics(out aStatistics:TGrassStatistics);
+var Index:TpvSizeInt;
+    Statistics:TGrassStatistics;
+begin
+ FillChar(aStatistics,SizeOf(TGrassStatistics),#0);
+ aStatistics.BudgetVertices:=fMaxGrassVertices;
+ aStatistics.BudgetIndices:=fMaxGrassIndices;
+ fRendererViewInstanceListLock.Acquire;
+ try
+  for Index:=0 to fRendererViewInstances.Count-1 do begin
+   Statistics:=fRendererViewInstances[Index].GrassStatistics;
+   if aStatistics.MaximumVertices<Statistics.MaximumVertices then begin
+    aStatistics.MaximumVertices:=Statistics.MaximumVertices;
+   end;
+   if aStatistics.MaximumIndices<Statistics.MaximumIndices then begin
+    aStatistics.MaximumIndices:=Statistics.MaximumIndices;
+   end;
+   if aStatistics.MaximumTaskIndices<Statistics.MaximumTaskIndices then begin
+    aStatistics.MaximumTaskIndices:=Statistics.MaximumTaskIndices;
+   end;
+   if aStatistics.CapacityVertices<Statistics.CapacityVertices then begin
+    aStatistics.CapacityVertices:=Statistics.CapacityVertices;
+   end;
+   if aStatistics.CapacityIndices<Statistics.CapacityIndices then begin
+    aStatistics.CapacityIndices:=Statistics.CapacityIndices;
+   end;
+   inc(aStatistics.Frames,Statistics.Frames);
+   inc(aStatistics.FramesAtBudget,Statistics.FramesAtBudget);
+  end;
+ finally
+  fRendererViewInstanceListLock.Release;
+ end;
 end;
 
 // The GPU time of the stroke passes of the volume since the last call with aReset (see TVolumeUpdate.GetStrokeGPUTiming),
@@ -63459,6 +64869,7 @@ end;
 // Works off the volume operations queued for the in-flight frame on the GPU, in batches, and takes the results over
 procedure TpvScene3DPlanet.ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
 var CountOperations,Index:TpvSizeInt;
+    Published:TpvUInt64;
     Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
     Operation:PVolumeOperation;
 
@@ -63532,6 +64943,16 @@ begin
 
   // The slots freed frames ago may be handed out again
   fVolume.AdvanceFrame;
+  if assigned(fWaterGraph) then begin
+   Published:=fVolumeRender.WaterPublished;
+   fWaterGraph.Advance(Published);
+   if (fWaterGraphClearMarker<>0) and (Published>=fWaterGraphClearMarker) and fWaterGraph.Idle then begin
+    if not assigned(fWaterGraph.Live) or fWaterGraph.Live.Dry then begin
+     FreeAndNil(fWaterGraph);
+    end;
+    fWaterGraphClearMarker:=0;
+   end;
+  end;
 
   // The GPU side only once there is something for it
   if not assigned(fVolumeUpdate) then begin
@@ -63540,6 +64961,7 @@ begin
     exit;
    end;
    fVolumeUpdate:=TVolumeUpdate.Create(self,fVolume);
+   fWaterGraphClearMarker:=0;
    fVolumeUpdate.GPUTimingEnabled:=fVolumeGPUTimingEnabled;
    if fVolumeMeshParametersSet then begin
     fVolumeUpdate.SetMeshParameters(fVolumeMeshParameters);
@@ -63610,6 +65032,10 @@ begin
 
   // Without volume left nothing of the GPU side stays; the update command buffer that last used it has completed
   if (not fVolume.HasContent) and (fVolume.CountDirtyKeys=0) and (fVolume.CountGPUInitializations=0) then begin
+   if assigned(fWaterGraph) then begin
+    fWaterGraphClearMarker:=(fVolumeRender.NextNumber shl 1)-1;
+    fWaterGraph.PublishWith(fWaterGraphClearMarker);
+   end;
    FreeAndNil(fVolumeUpdate);
    // And every tile with a collision mesh of the volume is made again (without volume around it, empty)
    if assigned(fVolumePhysicsTiles) then begin
@@ -63842,6 +65268,33 @@ end;
 function TpvScene3DPlanet.HasVolume:Boolean;
 begin
  result:=assigned(fVolume) and fVolume.HasContent;
+end;
+
+function TpvScene3DPlanet.VolumeLoadPending:Boolean;
+begin
+ result:=assigned(fPendingVolumeData);
+end;
+
+procedure TpvScene3DPlanet.SetSimulationHeld(const aInFlightFrameIndex:TpvSizeInt;const aHeld:Boolean);
+begin
+ if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+  fSimulationHeld[aInFlightFrameIndex]:=aHeld;
+ end;
+end;
+
+function TpvScene3DPlanet.SimulationHeld(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+begin
+ result:=(aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) and fSimulationHeld[aInFlightFrameIndex];
+end;
+
+function TpvScene3DPlanet.VolumeHasGeometry:Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolume) and fVolume.HasGeometry;
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 function TpvScene3DPlanet.VolumeQueryHeight(const aDirection:TpvVector3D):TpvDouble;
@@ -64767,7 +66220,7 @@ begin
     end;
 
     // Process precipitation simulation
-    if (aInFlightFrameIndex>=0) and assigned(fPrecipitationMapSimulation) and assigned(fPrecipitationMapSimulationTransfer) and (fPrecipitationSimulationSettings.fInterval>1e-6) and (fSimulationActive or fPrecipitationSimulationActive) then begin
+    if (aInFlightFrameIndex>=0) and assigned(fPrecipitationMapSimulation) and assigned(fPrecipitationMapSimulationTransfer) and (fPrecipitationSimulationSettings.fInterval>1e-6) and (fSimulationActive or fPrecipitationSimulationActive) and not SimulationHeld(aInFlightFrameIndex) then begin
      fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.ProcessAtmospherePrecipitationSimulation.PrecipitationSimulation',[0.5,0.75,0.25,1.0]);
      try
       fPrecipitationMapSimulation.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex]);
@@ -64797,7 +66250,7 @@ begin
 
     // Process atmosphere simulation using time accumulator
     if fAtmosphereAdditionTextureImageView<>VK_NULL_HANDLE then begin
-     if assigned(fVulkanDevice) and fSimulationActive then begin
+     if assigned(fVulkanDevice) and fSimulationActive and not SimulationHeld(aInFlightFrameIndex) then begin
       fAtmosphereUpdateTimeAccumulator:=fAtmosphereUpdateTimeAccumulator+TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex];
       if fAtmosphereUpdateTimeAccumulator>=fAtmosphereUpdateTimeInterval then begin
        Steps:=Trunc(fAtmosphereUpdateTimeAccumulator/fAtmosphereUpdateTimeInterval);
@@ -64864,6 +66317,7 @@ end;
 procedure TpvScene3DPlanet.BeginFrame(const aInFlightFrameIndex:TpvSizeInt;var aWaitSemaphore:TpvVulkanSemaphore;const aWaitFence:TpvVulkanFence);
 var InFlightFrameData:TData;
     CommandBuffer:TpvVulkanCommandBuffer;
+    Index:TpvSizeInt;
 begin
 
  if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) then begin
@@ -64898,6 +66352,17 @@ begin
 
   if assigned(fRaytracingTiles) then begin
    fRaytracingTileQueue:=InFlightFrameData.fRaytracingTileQueue;
+  end;
+
+  // The grass buffers of every view for this frame, on the draw side before any of its passes is recorded (see
+  // TRendererViewInstance.BeginGrassFrame)
+  fRendererViewInstanceListLock.Acquire;
+  try
+   for Index:=0 to fRendererViewInstances.Count-1 do begin
+    fRendererViewInstances[Index].BeginGrassFrame(aInFlightFrameIndex);
+   end;
+  finally
+   fRendererViewInstanceListLock.Release;
   end;
 
  end;

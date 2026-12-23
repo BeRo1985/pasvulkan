@@ -326,8 +326,9 @@ void main() {
 
   uint invocationIndex = gl_WorkGroupID.x;
 
-  // Check if the task index is out of bounds 
-  if(invocationIndex >= inputData.data[0u]){
+  // Check if the task index is out of bounds (of the count, and of the list, which the count can pass while the
+  // task pass appends beyond the list)
+  if((invocationIndex >= inputData.data[0u]) || (invocationIndex >= pushConstants.maximalCountTaskIndices)){
     invocationIndex = 0u; // Reset the index to zero, because we are out of bounds
     validInvocation = false; // No return here, because of usage of barriers, instead just mark the invocation as invalid and output nothing
   } 
@@ -519,21 +520,30 @@ void main() {
 
   if(gl_LocalInvocationIndex == 0u){
 
-    validGroup = ((outputMetaData.countVertices + countVertices) < pushConstants.maximalCountVertices) && 
-                 ((outputMetaData.indexCount + countIndicesPerPayload) < pushConstants.maximalCountIndices);
+    // The vertices the patch wants, counted whether they get their place or not (for the growth of the buffers on the
+    // CPU side, not read by the draw)
+    atomicAdd(outputMetaData.countVertices, countVertices);
 
-    if(validGroup){
-
-      baseVertex = atomicAdd(outputMetaData.countVertices, countVerticesPerBlade * countBlades);
-      baseIndex = atomicAdd(outputMetaData.indexCount, countTrianglesPerBlade * countBlades * 3u);
-
-      // Re-check if we are out of bounds in case of race conditions
-      if(((baseVertex + (countVerticesPerBlade * countBlades)) > pushConstants.maximalCountVertices) ||
-         ((baseIndex + (countTrianglesPerBlade * countBlades * 3u)) > pushConstants.maximalCountIndices)){
-        validGroup = false;
+    // One reservation of whole blades, bounded and atomic: the index count is the count the indirect draw takes, so it
+    // never grows beyond what the buffers hold and never counts indices nobody writes. The first vertex follows from
+    // the first index (every blade has its 8 vertices for its 18 indices), so that both stay together without a
+    // second counter.
+    validGroup = false;
+    baseIndex = 0u;
+    if(countIndicesPerPayload > 0u){
+      const uint maximalIndex = countIndicesPerBlade * min(pushConstants.maximalCountVertices / countVerticesPerBlade, pushConstants.maximalCountIndices / countIndicesPerBlade);
+      uint currentIndex = atomicOr(outputMetaData.indexCount, 0u);
+      while((currentIndex + countIndicesPerPayload) <= maximalIndex){
+        const uint previousIndex = atomicCompSwap(outputMetaData.indexCount, currentIndex, currentIndex + countIndicesPerPayload);
+        if(previousIndex == currentIndex){
+          validGroup = true;
+          baseIndex = currentIndex;
+          break;
+        }
+        currentIndex = previousIndex;
       }
-
-    }  
+    }
+    baseVertex = (baseIndex / countIndicesPerBlade) * countVerticesPerBlade;
 
   }
 

@@ -367,6 +367,7 @@ type // Raised for volume data that cannot be read or does not fit
               procedure AdvanceFrame;
               function GetSlot(const aSlot:TpvUInt32):Pointer; inline;
               procedure Clear;
+              function Compact(out aMap:TSlots):Boolean;
              public
               property SlotSize:TpvSizeInt read fSlotSize;
               property MaximumSlots:TpvSizeInt read fMaximumSlots write fMaximumSlots;
@@ -428,6 +429,7 @@ type // Raised for volume data that cannot be read or does not fit
        procedure LoadNative(const aStream:TStream;const aCountEntries,aCountJournals:TpvUInt32);
        procedure ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble;
                              const aKeepSourceHeights:Boolean);
+       procedure CompactSlots;
        procedure ComputePageNormals(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32);
        procedure ComputePageNormalsParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;
                                                   const aFromIndex,aToIndex:TPasMPNativeInt);
@@ -497,6 +499,7 @@ type // Raised for volume data that cannot be read or does not fit
        function TakeDirtyTiles(out aTiles:TTileIndices):TpvSizeInt;
        procedure AdvanceFrame;
        function HasContent:Boolean;
+       function HasGeometry:Boolean;
        procedure Clear;
        procedure SaveToStream(const aStream:TStream);
        procedure LoadFromStream(const aStream:TStream);
@@ -705,6 +708,69 @@ begin
  fPendingSlots:=nil;
  fCountPendingSlots:=0;
  fCountUsed:=0;
+end;
+
+// Moves the slots in use to the front, in their order, and frees the blocks no longer needed; the free and the
+// pending slots are forgotten, the slots after the last one in use zeroed as new ones are. aMap gives for each slot
+// handed out before its new number (the free and pending ones keep theirs, as nothing refers to them). Only for a
+// pool whose slots nobody else has seen yet (a volume filled anew before any of it went to the GPU), as every slot
+// in use may get a new number. False where nothing moved.
+function TpvScene3DPlanetVolumeData.TPool.Compact(out aMap:TSlots):Boolean;
+type TSlotFlags=array of Boolean;
+var Unused:TSlotFlags;
+    Index,Next,CountBlocksNeeded:TpvSizeInt;
+    Block:Pointer;
+begin
+ aMap:=nil;
+ SetLength(aMap,fCountSlots);
+ result:=false;
+
+ // The slots not in use
+ Unused:=nil;
+ SetLength(Unused,fCountSlots);
+ for Index:=0 to fCountSlots-1 do begin
+  Unused[Index]:=false;
+ end;
+ for Index:=0 to fCountFreeSlots-1 do begin
+  Unused[fFreeSlots[Index]]:=true;
+ end;
+ for Index:=0 to fCountPendingSlots-1 do begin
+  Unused[fPendingSlots[Index].Slot]:=true;
+ end;
+
+ // Those in use to the front, in their order: a slot moves only to a lower number, whose own content went before
+ Next:=0;
+ for Index:=0 to fCountSlots-1 do begin
+  if Unused[Index] then begin
+   aMap[Index]:=Index;
+  end else begin
+   aMap[Index]:=Next;
+   if Next<>Index then begin
+    Move(GetSlot(Index)^,GetSlot(Next)^,fSlotSize);
+    result:=true;
+   end;
+   inc(Next);
+  end;
+ end;
+ Assert(Next=fCountUsed);
+
+ // The blocks after the last one needed freed, the slots after the last one in use zeroed
+ CountBlocksNeeded:=(Next+(SlotsPerBlock-1)) div SlotsPerBlock;
+ for Index:=CountBlocksNeeded to fCountBlocks-1 do begin
+  FreeMem(fBlocks[Index]);
+  fBlocks[Index]:=nil;
+  result:=true;
+ end;
+ fCountBlocks:=CountBlocksNeeded;
+ if (Next mod SlotsPerBlock)<>0 then begin
+  Block:=fBlocks[Next div SlotsPerBlock];
+  FillChar(Pointer(TpvPtrUInt(TpvPtrUInt(Block)+(TpvPtrUInt(Next mod SlotsPerBlock)*TpvPtrUInt(fSlotSize))))^,
+           (SlotsPerBlock-(Next mod SlotsPerBlock))*fSlotSize,
+           #0);
+ end;
+ fCountSlots:=Next;
+ fCountFreeSlots:=0;
+ fCountPendingSlots:=0;
 end;
 
 { TpvScene3DPlanetVolumeData }
@@ -1926,6 +1992,58 @@ begin
  end;
 end;
 
+// The pages and the color pages moved to the front of their pools and the blocks after them freed, the entries of the
+// tables, the color pages of the pages and the pages the GPU is to initialize renumbered with them. Only for a volume
+// filled anew (see ConvertFrom), none of whose slots went to the GPU yet: a conversion makes pages for every place the
+// source reaches and gives most of them up again, which leaves the pools full of holes, and the GPU takes as many
+// blocks as the pools have (twice, with the page mirror of the frames).
+procedure TpvScene3DPlanetVolumeData.CompactSlots;
+var PageMap,ColorMap:TSlots;
+    TileIndex,EntryIndex,Index:TpvSizeInt;
+    Table:PTileTable;
+    Value:TpvUInt32;
+    Page:PPage;
+begin
+
+ // The pages, and the entries that name them
+ if fPagePool.Compact(PageMap) then begin
+  for TileIndex:=0 to length(fTileTables)-1 do begin
+   Table:=fTileTables[TileIndex];
+   if assigned(Table) then begin
+    for EntryIndex:=0 to fEntriesPerTile-1 do begin
+     Value:=Table^.Entries[EntryIndex] and EntryPageMask;
+     if Value>=EntryFirstPage then begin
+      Table^.Entries[EntryIndex]:=(Table^.Entries[EntryIndex] and not EntryPageMask) or
+                                  (PageMap[Value-EntryFirstPage]+EntryFirstPage);
+     end;
+    end;
+   end;
+  end;
+  for Index:=0 to fCountGPUInitializations-1 do begin
+   fGPUInitializations[Index].Slot:=PageMap[fGPUInitializations[Index].Slot];
+  end;
+ end;
+
+ // The color pages, and the pages that name them
+ if fColorPagePool.Compact(ColorMap) then begin
+  for TileIndex:=0 to length(fTileTables)-1 do begin
+   Table:=fTileTables[TileIndex];
+   if assigned(Table) then begin
+    for EntryIndex:=0 to fEntriesPerTile-1 do begin
+     Value:=Table^.Entries[EntryIndex] and EntryPageMask;
+     if Value>=EntryFirstPage then begin
+      Page:=GetSlotPage(Value-EntryFirstPage);
+      if Page^.ColorPage<>ColorPageNone then begin
+       Page^.ColorPage:=ColorMap[Page^.ColorPage-1]+1;
+      end;
+     end;
+    end;
+   end;
+  end;
+ end;
+
+end;
+
 // The normals of a stored page from the gradient of the composed field, see GetGradient, alone (UpdatePageNormals
 // also marks the page as changed); it reads and writes nothing shared but the normals of the page
 procedure TpvScene3DPlanetVolumeData.ComputePageNormals(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32);
@@ -2263,10 +2381,17 @@ end;
 
 // Whether there is anything at all: a page, a uniform entry or a journal
 function TpvScene3DPlanetVolumeData.HasContent:Boolean;
+begin
+ result:=(fCountJournals>0) or HasGeometry;
+end;
+
+// Whether there is any ground of its own, which is meshed: a page or a uniform entry (a journal alone is none, its
+// changes were all taken back)
+function TpvScene3DPlanetVolumeData.HasGeometry:Boolean;
 var TileIndex,EntryIndex:TpvSizeInt;
     Table:PTileTable;
 begin
- result:=(fCountPages>0) or (fCountJournals>0);
+ result:=fCountPages>0;
  if not result then begin
   for TileIndex:=0 to length(fTileTables)-1 do begin
    Table:=fTileTables[TileIndex];
@@ -3354,6 +3479,10 @@ begin
    end;
   end;
  end;
+
+ // The pages kept moved together, so that the pools (and the GPU, which takes as many blocks) hold no more blocks
+ // than they need; none of them went to the GPU yet, this volume was empty (the keys of KeptKeys stay as they are)
+ CompactSlots;
 
  // The normals of the pages kept, side by side on the workers (each page writes its own normals only; the ground
  // heights the planet gives are asked for from several threads at once)

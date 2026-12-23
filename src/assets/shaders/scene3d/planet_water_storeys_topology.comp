@@ -1,0 +1,362 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+#extension GL_GOOGLE_include_directive : enable
+
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_topology.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "planet_water_storeys_topology_pool.glsl"
+
+// The sorted union of keys, including removed columns, makes compaction
+// deterministic regardless of extraction and block allocation order.
+uvec2 wtColumnSize(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer keys = WSBuffer(ws.texels);
+  WSBuffer marks = WSBuffer(ws.marks);
+  uint key = keys.w[i];
+  uint mark = marks.w[i];
+  if((key >= (s.w[1] * s.w[1])) || ((i > 0u) && (key <= keys.w[i - 1u]))){
+    atomicOr(s.w[0], 2u);
+    return uvec2(0u);
+  }
+  uint count = 0u;
+  if((mark & 1u) == 0u){
+    uint oldSlot = wtFindTexel(prev, key);
+    if(oldSlot == wtNone){
+      atomicOr(s.w[0], 2u);
+    }else{
+      count = prev.w[wsTexel(prev, oldSlot) + 2u];
+    }
+  }else if((mark & 2u) == 0u){
+    WSBuffer extraction = WSBuffer(ws.extraction);
+    uint first = extraction.w[4u + ws.countTexels + i];
+    count = extraction.w[4u + i] & 0x7fffffffu;
+    if((extraction.w[2] != 0u) || (first > extraction.w[1]) || (count > (extraction.w[1] - first))){
+      atomicOr(s.w[0], 2u);
+      return uvec2(0u);
+    }
+  }
+  return uvec2(uint(count != 0u), count);
+}
+
+void wtMakeColumn(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer prev = WSBuffer(ws.previous);
+  WSBuffer keys = WSBuffer(ws.texels);
+  WSBuffer marks = WSBuffer(ws.marks);
+  WSBuffer extraction = WSBuffer(ws.extraction);
+  uvec2 prefix = wtPrefix(i);
+  uvec2 end = ((i + 1u) < ws.countTexels) ? wtPrefix(i + 1u) : uvec2(s.w[4], s.w[5]);
+  uint count = end.y - prefix.y;
+  if(count == 0u){
+    return;
+  }
+  uint t = wsTexel(s, prefix.x);
+  uint key = keys.w[i];
+  uint mark = marks.w[i];
+  uint oldSlot = wtFindTexel(prev, key);
+  uint old = wsTexel(prev, oldSlot);
+  uint first;
+  s.w[t] = key;
+  s.w[t + 1u] = prefix.y;
+  s.w[t + 2u] = count;
+  if((mark & 1u) == 0u){
+    s.w[t + 3u] = prev.w[old + 3u];
+    s.w[t + 8u] = prev.w[old + 8u] & 2u;
+    first = prev.w[old + 1u];
+  }else{
+    uint area = marks.w[ws.countTexels + i];
+    s.w[t + 3u] = (area == 0u) ? 65536u : area;
+    s.w[t + 8u] = 1u | ((extraction.w[4u + i] >> 31u) << 1u);
+    first = extraction.w[4u + ws.countTexels + i];
+  }
+  for(uint side = 0u; side < 4u; side++){
+    s.w[t + 4u + side] = (oldSlot == wtNone) ? 65536u : prev.w[old + 4u + side];
+  }
+  s.w[t + 11u] = 0u;
+  int lastCeiling = int(0x80000000u);
+  for(uint ordinal = 0u; ordinal < count; ordinal++){
+    uint layer = first + ordinal;
+    uint bottom, ceiling;
+    if((mark & 1u) == 0u){
+      uint src = wsStorey(prev, layer);
+      bottom = prev.w[src + 1u];
+      ceiling = prev.w[src + 2u];
+    }else if((mark & 4u) != 0u){
+      uint src = 4u + (2u * ws.countTexels) + (2u * layer);
+      bottom = extraction.w[src];
+      ceiling = extraction.w[src + 1u];
+    }else{
+      uint bounds = extraction.w[4u + (2u * ws.countTexels) + layer];
+      bottom = (bounds & 65535u) * ws.unitsPerBound;
+      ceiling = ((bounds >> 16u) == 65535u) ? wtOpen : ((bounds >> 16u) * ws.unitsPerBound);
+    }
+    if((int(bottom) < lastCeiling) || (int(ceiling) <= int(bottom))){
+      atomicOr(s.w[0], 2u);
+    }
+    lastCeiling = int(ceiling);
+    uint dest = wsStorey(s, prefix.y + ordinal);
+    s.w[dest] = prefix.x;
+    s.w[dest + 1u] = bottom;
+    s.w[dest + 2u] = ceiling;
+    for(uint word = 3u; word < 10u; word++){
+      s.w[dest + word] = 0u;
+    }
+  }
+}
+
+// Merge two sorted lists of intervals once per owned side. The two sides
+// facing the same texel at a corner count only once.
+uint wtEdges(uint t, bool writeGeometry, inout WTBlockCursor cursor){
+  WSBuffer s = WSBuffer(ws.state);
+  uint key = s.w[t];
+  uvec4 neighbors;
+  uint count = 0u;
+  for(uint side = 0u; side < 4u; side++){
+    uint other = wtNeighbor(key, side, s.w[1]);
+    neighbors[side] = other;
+    bool duplicate = false;
+    for(uint prior = 0u; prior < side; prior++){
+      duplicate = duplicate || (neighbors[prior] == other);
+    }
+    if((other <= key) || duplicate){
+      continue;
+    }
+    uint otherSlot = wtFindTexel(s, other);
+    if(otherSlot == wtNone){
+      continue;
+    }
+    uint u = wsTexel(s, otherSlot);
+    uint ordinalA = 0u;
+    uint ordinalB = 0u;
+    while((ordinalA < s.w[t + 2u]) && (ordinalB < s.w[u + 2u])){
+      uint a = wsStorey(s, s.w[t + 1u] + ordinalA);
+      uint b = wsStorey(s, s.w[u + 1u] + ordinalB);
+      int ceilingA = int(s.w[a + 2u]);
+      int ceilingB = int(s.w[b + 2u]);
+      int low = max(int(s.w[a + 1u]), int(s.w[b + 1u]));
+      int high = min(ceilingA, ceilingB);
+      if(high > low){
+        count++;
+        if(writeGeometry){
+          wtWrite(cursor, ordinalA);
+          wtWrite(cursor, ordinalB);
+          wtWrite(cursor, side);
+          wtWrite(cursor, uint(low));
+          wtWrite(cursor, uint(high));
+        }
+      }
+      ordinalA += uint(ceilingA <= ceilingB);
+      ordinalB += uint(ceilingB <= ceilingA);
+    }
+  }
+  return count;
+}
+
+void wtWriteGeometry(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  uint t = wsTexel(s, i);
+  s.w[t + 9u] = wtPrefix(i).x;
+  uint head = wtHeader(dir, s.w[t], s.w[1]);
+  if((dir.w[head + 1u] & 1u) == 0u){
+    return;
+  }
+  uvec2 address = wtAddress(dir.w[head]);
+  WSBuffer block = WSBuffer(address);
+  uint table = wtColumnTable(s.w[t], s.w[1]);
+  uint count = s.w[t + 2u];
+  uint edges = s.w[t + 10u];
+  uint start = atomicAdd(block.w[3], 2u + (count * 2u) + (edges * 5u));
+  block.w[table] = start;
+  block.w[table + 1u] = start + 2u + (count * 2u);
+  WTBlockCursor cursor = WTBlockCursor(address, start);
+  wtWrite(cursor, count);
+  wtWrite(cursor, edges);
+  for(uint ordinal = 0u; ordinal < count; ordinal++){
+    uint src = wsStorey(s, s.w[t + 1u] + ordinal);
+    wtWrite(cursor, s.w[src + 1u]);
+    wtWrite(cursor, s.w[src + 2u]);
+  }
+  if(wtEdges(t, true, cursor) != edges){
+    atomicOr(s.w[0], 64u);
+  }
+}
+
+uint wtConductance(uint opening, uint factor){
+  WSBuffer s = WSBuffer(ws.state);
+  uint base = s.w[25];
+  if(opening < s.w[30]){
+    base = vc1Lo(wtDiv(vc1MulU32(base, opening), s.w[30]));
+  }
+  return vc1Lo(vc1ShiftRight(vc1MulU32(base, factor), 16));
+}
+
+// Resolve local ordinals through this revision's directory. The geometry
+// of an inherited group stays valid even when every dense index changed.
+void wtReadGeometry(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  uint t = wsTexel(s, i);
+  uint key = s.w[t];
+  uint head = wtHeader(dir, key, s.w[1]);
+  uvec2 address = wtAddress(dir.w[head]);
+  WSBuffer block = WSBuffer(address);
+  uint table = wtColumnTable(key, s.w[1]);
+  WTBlockCursor cursor = WTBlockCursor(address, block.w[table]);
+  uint count = wtRead(cursor);
+  uint edges = wtRead(cursor);
+  if((count != s.w[t + 2u]) || (edges != s.w[t + 10u])){
+    atomicOr(s.w[0], 64u);
+    return;
+  }
+  for(uint ordinal = 0u; ordinal < count; ordinal++){
+    uint dest = wsStorey(s, s.w[t + 1u] + ordinal);
+    s.w[dest + 1u] = wtRead(cursor);
+    s.w[dest + 2u] = wtRead(cursor);
+  }
+  cursor = WTBlockCursor(address, block.w[table + 1u]);
+  uint lastSide = wtNone;
+  uint other = 0u;
+  for(uint j = 0u; j < edges; j++){
+    uint ordinalA = wtRead(cursor);
+    uint ordinalB = wtRead(cursor);
+    uint side = wtRead(cursor);
+    uint low = wtRead(cursor);
+    uint high = wtRead(cursor);
+    if(side > 3u){
+      atomicOr(s.w[0], 64u);
+      return;
+    }
+    if(side != lastSide){
+      uint slot = wtFindTexel(s, wtNeighbor(key, side, s.w[1]));
+      if(slot == wtNone){
+        atomicOr(s.w[0], 64u);
+        return;
+      }
+      other = wsTexel(s, slot);
+      lastSide = side;
+    }
+    if((ordinalA >= count) || (ordinalB >= s.w[other + 2u])){
+      atomicOr(s.w[0], 64u);
+      return;
+    }
+    uint a = s.w[t + 1u] + ordinalA;
+    uint b = s.w[other + 1u] + ordinalB;
+    uint edge = wsEdge(s, s.w[t + 9u] + j);
+    s.w[edge] = a;
+    s.w[edge + 1u] = b;
+    s.w[edge + 2u] = side;
+    s.w[edge + 3u] = low;
+    s.w[edge + 4u] = high;
+    s.w[edge + 5u] = wtConductance(high - low, s.w[t + 4u + side]);
+    for(uint word = 6u; word < 18u; word++){
+      s.w[edge + word] = 0u;
+    }
+    atomicAdd(s.w[wsStorey(s, a) + 9u], 1u);
+    atomicAdd(s.w[wsStorey(s, b) + 9u], 1u);
+  }
+}
+
+void wtSortAdjacency(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  uint storey = wsStorey(s, i);
+  uint first = wsAdjacency(s, s.w[storey + 8u]);
+  uint count = s.w[storey + 9u];
+  for(uint gap = count >> 1u; gap != 0u; gap >>= 1u){
+    for(uint j = gap; j < count; j++){
+      uint value = s.w[first + j];
+      uint k = j;
+      while((k >= gap) && (s.w[first + k - gap] > value)){
+        s.w[first + k] = s.w[first + k - gap];
+        k -= gap;
+      }
+      s.w[first + k] = value;
+    }
+  }
+}
+
+void main(){
+  if(!wtReady()){
+    return;
+  }
+  WSBuffer s = WSBuffer(ws.state);
+  uint i = wtIndex();
+  if(ws.phase == 1u){
+    uvec2 value = uvec2(0u);
+    if(i < ws.countTexels){
+      value = wtColumnSize(i);
+    }
+    wtLocalScan(ws.countTexels, value);
+  }else if(ws.phase == 2u){
+    uvec2 total = wtScanBlocks(ws.countTexels);
+    if(i == 0u){
+      s.w[4] = total.x;
+      s.w[5] = total.y;
+      if((total.x > s.w[10]) || (total.y > s.w[11])){
+        atomicOr(s.w[0], 4u);
+      }
+    }
+  }else if(ws.phase == 3u){
+    if(i < ws.countTexels){
+      wtMakeColumn(i);
+    }
+  }else if(ws.phase == 4u){
+    uint edges = 0u;
+    if(i < s.w[4]){
+      uint t = wsTexel(s, i);
+      WTBlockCursor unused = WTBlockCursor(uvec2(0u), 0u);
+      edges = wtEdges(t, false, unused);
+      s.w[t + 10u] = edges;
+    }
+    wtLocalScan(s.w[4], uvec2(edges, 0u));
+  }else if(ws.phase == 5u){
+    uint count = wtScanBlocks(s.w[4]).x;
+    if(i == 0u){
+      s.w[6] = count;
+      if(count > s.w[12]){
+        atomicOr(s.w[0], 8u);
+      }
+    }
+  }else if(ws.phase == 10u){
+    if(i < s.w[4]){
+      wtWriteGeometry(i);
+    }
+  }else if(ws.phase == 11u){
+    if(i < s.w[4]){
+      wtReadGeometry(i);
+    }
+  }else if(ws.phase == 12u){
+    uint degree = (i < s.w[5]) ? s.w[wsStorey(s, i) + 9u] : 0u;
+    wtLocalScan(s.w[5], uvec2(degree, 0u));
+  }else if(ws.phase == 13u){
+    uint count = wtScanBlocks(s.w[5]).x;
+    if((i == 0u) && (count != (s.w[6] * 2u))){
+      atomicOr(s.w[0], 8u);
+    }
+  }else if(ws.phase == 14u){
+    if(i < s.w[5]){
+      uint storey = wsStorey(s, i);
+      s.w[storey + 8u] = wtPrefix(i).x;
+      s.w[storey + 9u] = 0u;
+    }
+  }else if(ws.phase == 15u){
+    if(i < s.w[6]){
+      uint edge = wsEdge(s, i);
+      for(uint k = 0u; k < 2u; k++){
+        uint storey = wsStorey(s, s.w[edge + k]);
+        uint ordinal = atomicAdd(s.w[storey + 9u], 1u);
+        s.w[wsAdjacency(s, s.w[storey + 8u] + ordinal)] = i;
+      }
+    }
+  }else if(ws.phase == 16u){
+    if(i < s.w[5]){
+      wtSortAdjacency(i);
+    }
+  }
+}
