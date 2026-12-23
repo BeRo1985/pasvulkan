@@ -619,6 +619,9 @@ type // Raised for volume data that cannot be read or does not fit
        procedure SetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample);
        function TrySetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample):Boolean;
        function GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
+       // The ground height a sample of the column is composed with where this side keeps it (its own page, or the basis
+       // of the column for a layer without page); false where it is the height map's (the column not edited)
+       function GetStoredComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32;out aHeight:TpvDouble):Boolean;
        procedure GetComposeMaterial(const aColumnX,aColumnY,aLevel:TpvInt32;out aMaterial:TMaterial);
        function ColumnSourcePage(const aPageX,aPageY:TpvInt32;out aSlot:TpvUInt32):PPage;
        class function ColumnValid(const aPage:PPage;const aIndex:TpvInt32):Boolean; static; inline;
@@ -2399,6 +2402,15 @@ end;
 // A layer can have its own legacy value. Missing layers use the common base.
 // The input map is authoritative only where the whole column is unedited.
 function TpvScene3DPlanetVolumeData.GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
+var ColumnX,ColumnY:TpvInt32;
+begin
+ if not GetStoredComposeHeight(aColumnX,aColumnY,aLevel,result) then begin
+  WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
+  result:=ColumnHeight(ColumnX,ColumnY);
+ end;
+end;
+(*
+function TpvScene3DPlanetVolumeData.GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
 var ColumnX,ColumnY,Level,Index:TpvInt32;
     Page:PPage;
     Block:PColumnBlock;
@@ -2423,6 +2435,37 @@ begin
   result:=Page^.Heights[Index];
  end else begin
   result:=ColumnHeight(ColumnX,ColumnY);
+ end;
+end;
+*)
+
+// A layer can have its own legacy value. Missing layers use the common base (or the first detached base of the column).
+// The input map is authoritative only where the whole column is unedited (false then).
+function TpvScene3DPlanetVolumeData.GetStoredComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32;out aHeight:TpvDouble):Boolean;
+var ColumnX,ColumnY,Level,Index:TpvInt32;
+    Page:PPage;
+    Block:PColumnBlock;
+begin
+ WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
+ Level:=Min(Max(aLevel,0),fCountLevels-1);
+ Index:=((ColumnY and PageMask) shl PageShift)+(ColumnX and PageMask);
+ Page:=FindPage(ColumnX shr PageShift,ColumnY shr PageShift,Level shr PageShift);
+ if not assigned(Page) then begin
+  Block:=ColumnBlock(ColumnX shr PageShift,ColumnY shr PageShift);
+  if assigned(Block) then begin
+   Page:=Block^.First;
+   if (not assigned(Page)) and (length(Block^.Detached)>0) then begin
+    aHeight:=Block^.Detached[0].Heights[Index];
+    result:=true;
+    exit;
+   end;
+  end;
+ end;
+ result:=ColumnValid(Page,Index);
+ if result then begin
+  aHeight:=Page^.Heights[Index];
+ end else begin
+  aHeight:=0.0;
  end;
 end;
 

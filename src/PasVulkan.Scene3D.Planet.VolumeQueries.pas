@@ -926,6 +926,14 @@ begin
     ColumnX:=TpvInt32(fColumnCorners[Corner] mod TpvUInt32(fVolume.ColumnResolution));
     ColumnY:=TpvInt32(fColumnCorners[Corner] div TpvUInt32(fVolume.ColumnResolution));
     fColumnHeights[Corner]:=fVolume.ColumnHeight(ColumnX,ColumnY);
+    // The layers without a stored page share the ground of the column (its basis where one is kept, see
+    // TpvScene3DPlanetVolumeData.GetComposeHeight), not the height map as it is now; stored layers keep their own
+    for Layer:=0 to fVolume.PageLayers-1 do begin
+     if not assigned(fVolume.FindPage(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,ColumnY shr TpvScene3DPlanetVolumeData.PageShift,Layer)) then begin
+      fColumnHeights[Corner]:=fVolume.GetComposeHeight(ColumnX,ColumnY,Layer shl TpvScene3DPlanetVolumeData.PageShift);
+      break;
+     end;
+    end;
     fColumnHeightKnown[Corner]:=true;
     fColumnPlainMinimum:=Min(fColumnPlainMinimum,fColumnHeights[Corner]);
     fColumnPlainMaximum:=Max(fColumnPlainMaximum,fColumnHeights[Corner]);

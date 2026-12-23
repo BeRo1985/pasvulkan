@@ -93,6 +93,8 @@ type // A provisional set of intervals and its own working set. Queue submission
               Groups,DirectoryWords:TpvUInt32;
               Number,Publication,LastReader:TpvUInt64;
               Prepared,Applying,Dry,Retried:Boolean;
+              // Last revision covered by a mesh publication observed by Advance.
+              PublicationEnd,TransferChecked:Boolean;
               Next:TRevision;
               destructor Destroy; override;
               procedure ReleaseInputs;
@@ -1340,6 +1342,97 @@ var Item,Prior:TRevision;
     Status:TWords;
     Index:TpvInt32;
     NewSize,Finished:TpvUInt64;
+
+ // A mesh can cover several transfers. Until the last one has completed, keep the old live state and
+ // continue queuing the rest. Remember an observed end even when a later frame overtakes the queue.
+ procedure PublishCompleted;
+ var Current,Previous,Through:TRevision;
+     ReleaseCommand:TpvVulkanCommandBuffer;
+     ReleaseAt:TpvUInt64;
+     Ready:Boolean;
+ begin
+  Through:=nil;
+  Ready:=true;
+  Previous:=fLive;
+  Current:=fFirst;
+  while assigned(Current) and (aCleared or ((Current.Publication<>High(TpvUInt64)) and (Current.Publication<=aPublished))) do begin
+   if (not assigned(Current.Next)) or ((not aCleared) and
+      ((Current.Next.Publication=High(TpvUInt64)) or (Current.Next.Publication>aPublished))) then begin
+    Current.PublicationEnd:=true;
+   end;
+   Ready:=Ready and Current.Applying and (Current.LastReader<=Finished);
+   if Ready and not Current.TransferChecked then begin
+    Read(Current.Status,Status);
+    if Status[0]<>0 then begin
+     raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water transfer %d fault %.8x',[Current.Number,Status[0]]);
+    end;
+    if (Status[47]<>2) or (Status[38]<>Previous.Layout.Header[2]) or (Status[39]<>Previous.Layout.Header[3]) then begin
+     raise EpvScene3DPlanetWaterStoreys.Create('Water revision applied out of order');
+    end;
+    Current.BoundLimit:=Status[7];
+    Current.TransferChecked:=true;
+   end;
+   if Ready and Current.PublicationEnd then begin
+    Through:=Current;
+   end;
+   Previous:=Current;
+   Current:=Current.Next;
+  end;
+  if not assigned(Through) then begin
+   exit;
+  end;
+
+  // Enqueue all predecessor releases together before changing any link. A failed
+  // submission leaves the whole chain available for a retry without repeating a transfer.
+  Previous:=fLive;
+  Current:=fFirst;
+  ReleaseCommand:=nil;
+  ReleaseAt:=0;
+  try
+   repeat
+    if assigned(Previous.Directory) then begin
+     if not assigned(ReleaseCommand) then begin
+      ReleaseCommand:=BeginCommands;
+     end;
+     RecordRelease(ReleaseCommand,Previous);
+    end;
+    Previous:=Current;
+    Current:=Current.Next;
+   until Previous=Through;
+   if assigned(ReleaseCommand) then begin
+    ReleaseAt:=Submit(ReleaseCommand);
+   end;
+  except
+   FreeAndNil(ReleaseCommand);
+   raise;
+  end;
+
+  Previous:=fLive;
+  Previous.Next:=fFirst;
+  fFirst:=Through.Next;
+  if not assigned(fFirst) then begin
+   fLast:=nil;
+  end;
+  Through.Next:=nil;
+  fLive:=Through;
+  FreeAndNil(fLive.Command);
+  FreeAndNil(fLive.Scratch);
+  while Previous<>Through do begin
+   Current:=Previous;
+   Previous:=Current.Next;
+   if assigned(Current.Directory) then begin
+    FreeAndNil(Current.Command);
+    Current.Command:=ReleaseCommand;
+    ReleaseCommand:=nil;
+    Current.LastReader:=ReleaseAt;
+    Current.Next:=fRetired;
+    fRetired:=Current;
+   end else begin
+    Current.Free;
+   end;
+  end;
+ end;
+
 begin
  ReleaseRetired;
  if not assigned(fFirst) then begin
@@ -1349,12 +1442,19 @@ begin
   PublishWith(0);
  end;
  Finished:=Completed;
+ PublishCompleted;
  Prior:=fLive;
  Item:=fFirst;
- // A whole run of published revisions may be queued in one frame. Each
- // submission waits for its predecessor on the same timeline. The live
- // pointer only advances through the completed prefix of that run.
+ // Each submission waits for its predecessor on the same timeline.
  while assigned(Item) do begin
+  if Item.Applying then begin
+   Prior:=Item;
+   Item:=Item.Next;
+   continue;
+  end;
+  {// A whole run of published revisions may be queued in one frame. Each
+  // submission waits for its predecessor on the same timeline. The live
+  // pointer only advances through the completed prefix of that run.
   if Item.Applying then begin
    if Item.LastReader>Finished then begin
     Prior:=Item;
@@ -1396,7 +1496,7 @@ begin
    Prior:=fLive;
    Item:=fFirst;
    continue;
-  end;
+  end;}
   if not Item.Prepared then begin
    if not assigned(Item.Command) then begin
     SubmitGeometry(Prior,Item);

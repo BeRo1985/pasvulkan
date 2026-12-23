@@ -106,16 +106,26 @@ float storeySampleValue(const in ivec2 column, const in int level, inout ivec3 c
   uint entry = cachedEntry;
   float ground;
   ivec3 fields;
+  // The ground the volume composes the sample with: the stored height of its own page where valid, else the basis of
+  // the column (also over an empty or uniform page); the exact ground of the water only where the column is not edited
+  uint base = volumeBaseEntry(column, entry);
+  if(base >= VOLUME_ENTRY_FIRST_PAGE){
+    VolumePage basePage = VolumePage(volumePageAddress(base - VOLUME_ENTRY_FIRST_PAGE));
+    ivec2 baseLocal = column & ivec2(VOLUME_PAGE_MASK);
+    ground = uintBitsToFloat(basePage.words[VOLUME_PAGE_HEIGHTS + ((baseLocal.y << VOLUME_PAGE_SHIFT) + baseLocal.x)]);
+  }else{
+    ground = storeyGroundOfHeightMap(column);
+  }
   if(entry >= VOLUME_ENTRY_FIRST_PAGE){
     VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
     ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
-    ground = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
+//  ground = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
     int index = volumeSampleIndex(ivec3(local, level & VOLUME_PAGE_MASK));
     fields = ivec3(volumePageField(pageData, VOLUME_PAGE_CARVE, index),
                    volumePageField(pageData, VOLUME_PAGE_FILL, index),
                    volumePageField(pageData, VOLUME_PAGE_DELTA, index));
   }else{
-    ground = storeyGroundOfHeightMap(column);
+//  ground = storeyGroundOfHeightMap(column);
     fields = volumeUniformSample(entry);
   }
   precise float levelOffset = float(level) * volume.levelHeight;

@@ -2875,6 +2875,8 @@ type TpvScene3DPlanets=class;
               // Taking the last pending block only starts the last batch. The new mesh
               // still needs a successful snapshot, even after an overflow and a retry.
               fWaterMeshPending:Boolean;
+              // Whether the batches prepared now leave the water to a later batch (see WaterDeferred)
+              fWaterDeferred:Boolean;
               {$ifdef DEBUG}
               fWaterOverflowTest,fWaterUnmarkedAfterDrop:Boolean;
               fWaterDroppedSnapshot:TpvUInt64;
@@ -3219,6 +3221,11 @@ type TpvScene3DPlanets=class;
               // runs each such stroke in a batch of its own. What the batch taken over last recorded: its changes, its
               // pages, and the index of its stroke (-1 for none).
               property RecordChanges:Boolean read fRecordChanges write fRecordChanges;
+              // The batches prepared while it is set plan no revision of the water: the columns they change stay noted
+              // for the next batch prepared without it, so that the many batches of the operations of one call (a
+              // batch for every stroke whose changes are recorded, the replay of an undo) make one revision of the
+              // water from the volume they leave, and not one for each of them
+              property WaterDeferred:Boolean read fWaterDeferred write fWaterDeferred;
               property BatchChanges:TpvScene3DPlanetVolumeSampleChanges read fBatchChanges;
               property CountBatchChanges:TpvSizeInt read fCountBatchChanges;
               property BatchChangedPages:TpvScene3DPlanetVolumePageKeys read fBatchChangedPages;
@@ -7051,6 +7058,9 @@ type TpvScene3DPlanets=class;
        fVolumePhysicsClearCount:TpvUInt64; // the clear count of the volume its tiles were last marked for
        fVolumePhysicsRevision:TpvUInt64; // raised with every copy of the volume a build of the collision mesh takes
        fWaterGraph:TpvScene3DPlanetWaterGPU;
+       // The last confirmed column set belongs to the graph and survives a restart of the volume updater.
+       fWaterGraphColumns:TpvScene3DPlanetWaterColumns;
+       fWaterGraphRetry:Boolean;
        fWaterGraphClearMarker:TpvUInt64;
        fVolumePhysicsModeLogged:Boolean; // whether the fall back from the GPU to the CPU for the collision mesh was logged
        fVolumePhysicsFallback:TVolumeStamps; // builds of the physics pass whose output overflowed, made on the CPU instead: tile, serial and revision per build, see HandVolumePhysicsToCPU
@@ -7552,6 +7562,18 @@ type TpvScene3DPlanets=class;
        procedure DoneVolumeTest;
        procedure ProcessVolumeTest(const aFrame:TpvSizeInt);
        procedure FinishVolumeTest;
+       // A batch read back with aReadback as the stored page aPageX,aPageY,aPageZ taken over as TakeOverBatch takes it
+       // over (the changes of its one stroke recorded); with aFault the take-over fails after the page, as the self test
+       // injects it (aRaised). The column changes the queries were told by it, false where they overflowed, and the
+       // changes the batch recorded
+       function TakeOverVolumeTest(const aPageX,aPageY,aPageZ:TpvInt32;const aReadback:TpvScene3DPlanetVolumeData.TPage;const aFault:Boolean;
+                                   out aChanges:TpvScene3DPlanetVolumeQueries.TColumnChanges;out aCountBatchChanges:TpvSizeInt;
+                                   out aRaised:Boolean):Boolean;
+       // The samples of aSamples restored on the host as an undo without replay restores them, the pages that say nothing
+       // more given up; the column changes the queries were told, false where they overflowed, and how far their
+       // revision went on
+       function RestoreVolumeTest(const aSamples:TpvScene3DPlanetVolumeData.TUndoSamples;
+                                  out aChanges:TpvScene3DPlanetVolumeQueries.TColumnChanges;out aRevisions:TpvUInt64):Boolean;
 {$endif}
        function CountVolumeRebuilds:TpvInt64;
        function CheckVolumeStructure(out aMessage:string):Boolean;
@@ -22662,7 +22684,14 @@ begin
  fClearCount:=aData.ClearCount;
  if (fPlanet.fWaterMapResolution=fData.ColumnResolution) or
     (fPlanet.fWaterMapResolution=(2*fData.ColumnResolution)) then begin
-  fWaterColumns:=TpvScene3DPlanetWaterColumns.Create(fData,fPlanet.fWaterMapResolution);
+//fWaterColumns:=TpvScene3DPlanetWaterColumns.Create(fData,fPlanet.fWaterMapResolution);
+  if not assigned(fPlanet.fWaterGraphColumns) then begin
+   fPlanet.fWaterGraphColumns:=TpvScene3DPlanetWaterColumns.Create(fData,fPlanet.fWaterMapResolution);
+  end else begin
+   // Keep the confirmed texels, including the ones removed before an indeterminate submission.
+   fPlanet.fWaterGraphColumns.Reject;
+  end;
+  fWaterColumns:=fPlanet.fWaterGraphColumns;
  end;
 
  // The changes of the strokes for the history (set by the planet)
@@ -23066,7 +23095,8 @@ var Index:TpvSizeInt;
     StrokePipeline:TStrokePipeline;
 begin
  FreeAndNil(fWaterRevision);
- FreeAndNil(fWaterColumns);
+//FreeAndNil(fWaterColumns);
+ fWaterColumns:=nil;
  if fMarkersAvailable and assigned(fVulkanDevice) then begin
   fVulkanDevice.RemoveDeviceLostTracer(TraceMarkers);
  end;
@@ -26659,6 +26689,8 @@ begin
   exit;
  end;
  if not fWaterColumns.Prepare(fWaterTexels,fWaterMarks,Tiles,Groups,Capacity) then begin
+  // After rejection the planner scans the whole domain. No difference means there is nothing to retry.
+  fPlanet.fWaterGraphRetry:=false;
   exit;
  end;
  try
@@ -26743,6 +26775,7 @@ begin
   end;
   fPlanet.fWaterGraph.Confirm(fWaterRevision,Mirror);
   fWaterColumns.Confirm;
+  fPlanet.fWaterGraphRetry:=false;
  except
   RejectWaterRevision;
   raise;
@@ -27219,8 +27252,11 @@ begin
                                     'TpvScene3DPlanet.TVolumeUpdate.fReadbackBuffer');
  end;
 
- // The water texels whose storeys are asked for
- PlanWaterRevision;
+ // The water texels whose storeys are asked for (the revision of the water not while it is left to a later batch)
+//PlanWaterRevision;
+ if not fWaterDeferred then begin
+  PlanWaterRevision;
+ end;
  PrepareWaterStoreys;
 
  // The staging buffer, as large as needed
@@ -29119,9 +29155,41 @@ end;
 // Refresh its normals on the GPU before publishing the upload, even where no replay follows.
 function TpvScene3DPlanet.TVolumeUpdate.RestoreSamples(const aSamples:TpvScene3DPlanetVolumeData.TUndoSamples;const aCount:TpvSizeInt;
                                                       const aBases,aExceptions:TpvScene3DPlanetVolumeData.TColumnBases):TpvSizeInt;
-var Blocks:TReadbackKeys;
-    Index,Count:TpvSizeInt;
+var Blocks,Told,Before:TReadbackKeys;
+    Index,Count,CountTold:TpvSizeInt;
+    Noted:Boolean;
+
+ // Tells the navigation all columns of the page column of aKey, once per call and not where an earlier round told it
+ procedure NoteRestoredColumns(const aKey:TpvUInt32);
+ var Column:TpvUInt32;
+     PageX,PageY,PageZ:TpvInt32;
+     Other:TpvSizeInt;
+ begin
+  Column:=aKey and TpvUInt32($00ffffff);
+  for Other:=0 to length(Before)-1 do begin
+   if Before[Other]=Column then begin
+    exit;
+   end;
+  end;
+  for Other:=0 to CountTold-1 do begin
+   if Told[Other]=Column then begin
+    exit;
+   end;
+  end;
+  if length(Told)<=CountTold then begin
+   SetLength(Told,(CountTold*2)+16);
+  end;
+  Told[CountTold]:=Column;
+  inc(CountTold);
+  fData.KeyToPage(Column,PageX,PageY,PageZ);
+  fPlanet.fVolumeQueries.NoteColumnChanges(PageX,PageY,High(TpvUInt64));
+  Noted:=true;
+ end;
+
 begin
+ Told:=nil;
+ Before:=nil;
+ CountTold:=0;
  Count:=length(fRestoredBlocks);
  Blocks:=Copy(fRestoredBlocks,0,Count);
  SetLength(Blocks,Count+length(aBases)+aCount);
@@ -29140,7 +29208,27 @@ begin
  SetLength(Blocks,Count);
  result:=fData.WriteSamplesWithBases(aSamples,aCount,aBases,aExceptions);
  if result>=0 then begin
+  Before:=fRestoredBlocks;
   fRestoredBlocks:=Blocks;
+  // The columns of the pages written, their bases and exceptions, for the navigation, and a new revision of the queries:
+  // a page the restore emptied is given up and reaches neither the upload with its data nor the readback of a batch
+  // (see Prepare, TakeOverBatch), so that only this tells them (a block already told by an earlier round of a replay
+  // is not told again)
+  Noted:=false;
+  for Index:=0 to length(aBases)-1 do begin
+   NoteRestoredColumns(aBases[Index].Key);
+  end;
+  for Index:=0 to length(aExceptions)-1 do begin
+   NoteRestoredColumns(aExceptions[Index].Key);
+  end;
+  for Index:=0 to aCount-1 do begin
+   if (Index=0) or (aSamples[Index].Key<>aSamples[Index-1].Key) then begin
+    NoteRestoredColumns(aSamples[Index].Key);
+   end;
+  end;
+  if Noted then begin
+   fPlanet.fVolumeQueries.NoteChange;
+  end;
  end;
 end;
 
@@ -30266,6 +30354,7 @@ begin
    ConfirmWaterRevision;
   except
    on e:Exception do begin
+    fPlanet.fWaterGraphRetry:=true;
     // The volume batch is taken over already and stays; the revision was rejected, so that the next batch extracts
     // the columns of the water anew
     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.FinishBatch','Water revision of a volume batch not confirmed; the columns are extracted anew: '+e.Message);
@@ -30289,7 +30378,7 @@ begin
    if fCountPendingMeshBlockKeys=0 then begin
     fWaterMeshPending:=false;
     fWaterPublication:=fPlanet.fVolumeRender.Snapshot(fSnapshotSlot)^.Number shl 1;
-    if assigned(fPlanet.fWaterGraph) then begin
+    if assigned(fPlanet.fWaterGraph) and not fPlanet.fWaterGraphRetry then begin
      fPlanet.fWaterGraph.PublishWith(fWaterPublication);
     end;
    end;
@@ -30298,7 +30387,7 @@ begin
   end;
   fSnapshotSlot:=-1;
  end;
- if (not SnapshotReady) and RingOnly and assigned(fPlanet.fWaterGraph) and (fWaterPublication<>0) and
+ if (not SnapshotReady) and RingOnly and (not fPlanet.fWaterGraphRetry) and assigned(fPlanet.fWaterGraph) and (fWaterPublication<>0) and
     (fCountPendingMeshBlockKeys=0) and (fMeshletStatus.Faults=0) and fData.HasContent then begin
   // A ground change in the ring alone has no volume block to publish.
   fPlanet.fWaterGraph.PublishWith(fWaterPublication);
@@ -30468,7 +30557,7 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.TakeOverBatch(const aReadbackPointer,aJournalPointer:Pointer);
 var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
     BatchStroke:PBatchStroke;
-    Before,After,Page:TpvScene3DPlanetVolumeData.PPage;
+    Before,After,Page,Previous:TpvScene3DPlanetVolumeData.PPage;
     SampleIndex:TpvInt32;
     BeforeSample,AfterSample:TpvScene3DPlanetVolumeData.TSample;
     PageX,PageY,PageZ:TpvInt32;
@@ -30574,6 +30663,12 @@ begin
   for Index:=0 to fCountReadbackKeys-1 do begin
    fData.KeyToPage(fReadbackKeys[Index],PageX,PageY,PageZ);
    Page:=Pointer(TpvPtrUInt(TpvPtrUInt(aReadbackPointer)+(TpvPtrUInt(Index)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
+   // The columns whose ground or field the batch changed, for the navigation (before the page is replaced; noted also
+   // where the transaction is rolled back below, which only asks for those columns to be looked at again)
+   Previous:=fData.FindPage(PageX,PageY,PageZ);
+   if assigned(Previous) then begin
+    fPlanet.fVolumeQueries.ComparePageColumns(PageX,PageY,Previous^,Page^);
+   end;
    if not fData.ReplacePageData(PageX,PageY,PageZ,Page^) then begin
     raise EpvScene3DPlanet.Create('Planet volume page read back not stored');
    end;
@@ -59246,6 +59341,7 @@ begin
  WaitVolumeMeshBatch;
  FreeAndNil(fVolumeUpdate);
  FreeAndNil(fWaterGraph);
+ FreeAndNil(fWaterGraphColumns);
  FreeAndNil(fVolumeRender);
  FreeAndNil(fVolumeMeshFence);
  FreeAndNil(fVolumeMeshCommandBuffer);
@@ -67149,7 +67245,8 @@ function TpvScene3DPlanet.WaterTopologyPending:Boolean;
 begin
  fVolumeLock.Acquire;
  try
-  result:=assigned(fWaterGraph) and not fWaterGraph.Idle;
+//result:=assigned(fWaterGraph) and not fWaterGraph.Idle;
+  result:=fWaterGraphRetry or (assigned(fWaterGraph) and not fWaterGraph.Idle);
  finally
   fVolumeLock.Release;
  end;
@@ -67161,7 +67258,8 @@ begin
  aFailures:=0;
  fVolumeLock.Acquire;
  try
-  result:=assigned(fWaterGraph) and fWaterGraph.DownloadLive(aWords);
+//result:=assigned(fWaterGraph) and fWaterGraph.DownloadLive(aWords);
+  result:=(not fWaterGraphRetry) and assigned(fWaterGraph) and fWaterGraph.DownloadLive(aWords);
   if assigned(fWaterGraph) then begin
    aFailures:=fWaterGraph.FailureCount;
   end;
@@ -69808,8 +69906,16 @@ begin
   CountOperations:=0;
   if Frame>=0 then begin
    try
-//  fVolumeQueue.Process(Frame,ExecuteVolumeOperation);
-    CountOperations:=fVolumeQueue.Process(Frame,ExecuteVolumeOperation);
+    // One revision of the water for the batches of all these operations, made by the batch of the rest below
+    fVolumeUpdate.WaterDeferred:=true;
+    try
+//   fVolumeQueue.Process(Frame,ExecuteVolumeOperation);
+     CountOperations:=fVolumeQueue.Process(Frame,ExecuteVolumeOperation);
+    finally
+     if assigned(fVolumeUpdate) then begin
+      fVolumeUpdate.WaterDeferred:=false;
+     end;
+    end;
    except
     // The operation that raised is told failed by the queue, those after it stay queued; the batch built so far is
     // given up (it never ran), its operations told failed, both sides as before it
@@ -69872,6 +69978,10 @@ begin
 
   // Without volume left nothing of the GPU side stays; the update command buffer that last used it has completed
   if (not fVolume.HasContent) and (fVolume.CountDirtyKeys=0) and (fVolume.CountGPUInitializations=0) then begin
+   // A rejected last removal must be re-extracted before dropping the updater and publishing the clear.
+   if fWaterGraphRetry then begin
+    exit;
+   end;
    if assigned(fWaterGraph) then begin
     fWaterGraphClearMarker:=(fVolumeRender.NextNumber shl 1)-1;
     fWaterGraph.PublishWith(fWaterGraphClearMarker);
