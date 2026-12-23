@@ -131,6 +131,14 @@ type { TpvScene3DPlanetVolumeQueries }
        // The number of entries of the cache of the edited columns of the page columns
        const EditedCacheSize=4096;
 
+       // A sample near a surface for IsVolumeAround: within this distance of a surface, and composed other than the
+       // plain ground by more than the difference, in meters
+       const VolumeAroundSurfaceReach=0.4;
+             VolumeAroundDifference=0.05;
+
+       // The number of entries of the cache of the columns of the pages with such samples (see PageSurfaceColumns)
+       const SurfaceCacheSize=65536;
+
        type // The state of the volume the answers are about: none (the height map alone), saved data of another grid
             // waiting to be converted (no answers then, as the volume is not known yet), ready
             TState=
@@ -190,6 +198,16 @@ type { TpvScene3DPlanetVolumeQueries }
             PEditedEntry=^TEditedEntry;
             TEditedEntries=array of TEditedEntry;
 
+            // The columns of a page with a sample near a surface (bit y*8+x of its columns, see PageSurfaceColumns),
+            // for the revision they were found in
+            TSurfaceEntry=record
+             Key:TpvUInt64;
+             Revision:TpvUInt64;
+             Mask:TpvUInt64;
+            end;
+            PSurfaceEntry=^TSurfaceEntry;
+            TSurfaceEntries=array of TSurfaceEntry;
+
             // A bit per column of the page, in the same order as the samples of one level.
             TColumnChange=record
              PageX,PageY:TpvInt32;
@@ -217,6 +235,7 @@ type { TpvScene3DPlanetVolumeQueries }
        fOnHeight:THeightEvent;
        fOnMask:TMaskEvent;
        fEditedEntries:TEditedEntries;
+       fSurfaceEntries:TSurfaceEntries;
        // Whether the volume has any change of the ground in it, for the revision found
        fHasContent:Boolean;
        fHasContentRevision:TpvUInt64;
@@ -238,7 +257,12 @@ type { TpvScene3DPlanetVolumeQueries }
        fColumnStamps:TLevelStamps;
        fColumnChanges:TColumnChanges;
        fCountColumnChanges:TpvSizeInt;
-       fAllColumnsChanged:Boolean;
+       // The serial of the first column change kept (each change noted has the next serial); every consumer keeps the
+       // serial it read up to (see TakeColumnChanges), so that no consumer takes the changes away from another one
+       fFirstColumnChange:TpvUInt64;
+       // The serial read up to by the consumer of TakeColumnChanges without a serial of its own
+       fDefaultColumnCursor:TpvUInt64;
+//     fAllColumnsChanged:Boolean;
        fColumnStamp:TpvUInt32;
        // The page layers of the open column of the volume whose four corner columns are all untouched (their values
        // the plain ground of the height map), and the lowest and highest ground height of the four corners: the walks
@@ -250,6 +274,8 @@ type { TpvScene3DPlanetVolumeQueries }
        function PlainValue(const aRadius,aHeight:TpvDouble):TpvDouble;
        function PageEditedColumns(const aPageX,aPageY,aPageZ:TpvInt32):TpvUInt64;
        function PageColumnEditedColumns(const aPageX,aPageY:TpvInt32):TpvUInt64;
+       function IsSurfaceSample(const aColumnX,aColumnY,aLevel:TpvInt32;var aHeight:TpvDouble;var aHeightKnown:Boolean):Boolean;
+       function PageSurfaceColumns(const aPageX,aPageY,aPageZ:TpvInt32):TpvUInt64;
        function NearVolume(const aPosition:TpvVector3D):Boolean;
        function NearVolumeColumn(const aDirection:TpvVector3D):Boolean;
        function VolumeFieldAt(const aPosition:TpvVector3D;out aValue:TpvDouble):Boolean;
@@ -268,10 +294,16 @@ type { TpvScene3DPlanetVolumeQueries }
        destructor Destroy; override;
        procedure Synchronize(const aVolume:TpvScene3DPlanetVolumeData;const aLoadPending:Boolean;const aStamp:TpvUInt64);
        procedure NoteChange;
-       // One consumer, under the volume lock. A false return requests a full rescan.
+       // Under the volume lock. Any number of consumers, each with the serial it read up to (aCursor, 0 at first): the
+       // changes since then, and the serial up to them; a false return (the changes since then no longer all kept)
+       // requests a full rescan from that consumer.
        procedure NoteColumnChanges(const aPageX,aPageY:TpvInt32;const aMask:TpvUInt64);
        procedure ComparePageColumns(const aPageX,aPageY:TpvInt32;const aBefore,aAfter:TpvScene3DPlanetVolumeData.TPage);
-       function TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
+       function TakeColumnChanges(var aCursor:TpvUInt64;out aChanges:TColumnChanges):Boolean; overload;
+       // The same for a single consumer without a serial of its own
+       function TakeColumnChanges(out aChanges:TColumnChanges):Boolean; overload;
+       // The serial after the last column change noted, for a consumer that starts reading now
+       function ColumnChangeSerial:TpvUInt64;
        procedure SeedRevision(const aSeed:TpvUInt64);
        procedure SetRadii(const aBottomRadius,aTopRadius:TpvDouble);
        function BeginView:Boolean;
@@ -433,11 +465,22 @@ begin
   fEditedEntries[Index].Revision:=0;
   fEditedEntries[Index].Mask:=0;
  end;
+ fSurfaceEntries:=nil;
+ SetLength(fSurfaceEntries,SurfaceCacheSize);
+ for Index:=0 to SurfaceCacheSize-1 do begin
+  fSurfaceEntries[Index].Key:=0;
+  fSurfaceEntries[Index].Revision:=0;
+  fSurfaceEntries[Index].Mask:=0;
+ end;
  fHasContent:=false;
  fHasContentRevision:=0;
  fNearKey:=High(TpvUInt64);
  fNearRevision:=0;
  fNearResult:=false;
+ fColumnChanges:=nil;
+ fCountColumnChanges:=0;
+ fFirstColumnChange:=0;
+ fDefaultColumnCursor:=0;
  fColumnVolume:=false;
  fColumnValid:=false;
  fColumnValues:=nil;
@@ -449,6 +492,7 @@ destructor TpvScene3DPlanetVolumeQueries.Destroy;
 begin
  FreeAndNil(fMesher);
  fEditedEntries:=nil;
+ fSurfaceEntries:=nil;
  fColumnValues:=nil;
  fColumnStamps:=nil;
  if fOwnLock then begin
@@ -502,17 +546,28 @@ begin
  end;
 end;
 
-// Keep the changes until the reader has a consistent view. Bound the queue even when no reader is attached.
+// Keep the changes until the readers have a consistent view. Bound the queue even when no reader is attached: at the
+// bound the older half goes, a reader that had not read it yet rescans all (see TakeColumnChanges).
 procedure TpvScene3DPlanetVolumeQueries.NoteColumnChanges(const aPageX,aPageY:TpvInt32;const aMask:TpvUInt64);
 const MaximumChanges=65536;
+var Dropped:TpvSizeInt;
 begin
- if (aMask=0) or fAllColumnsChanged then begin
+{if (aMask=0) or fAllColumnsChanged then begin
   exit;
  end;
  if fCountColumnChanges>=MaximumChanges then begin
   fAllColumnsChanged:=true;
   fCountColumnChanges:=0;
   exit;
+ end;}
+ if aMask=0 then begin
+  exit;
+ end;
+ if fCountColumnChanges>=MaximumChanges then begin
+  Dropped:=fCountColumnChanges shr 1;
+  Move(fColumnChanges[Dropped],fColumnChanges[0],(fCountColumnChanges-Dropped)*SizeOf(TColumnChange));
+  dec(fCountColumnChanges,Dropped);
+  inc(fFirstColumnChange,Dropped);
  end;
  if fCountColumnChanges>=length(fColumnChanges) then begin
   SetLength(fColumnChanges,Min((fCountColumnChanges*2)+16,MaximumChanges));
@@ -545,12 +600,42 @@ begin
  NoteColumnChanges(aPageX,aPageY,Mask);
 end;
 
-function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
+{function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
 begin
  result:=not fAllColumnsChanged;
  aChanges:=Copy(fColumnChanges,0,fCountColumnChanges);
  fAllColumnsChanged:=false;
  fCountColumnChanges:=0;
+end;}
+
+// The changes a consumer has not read yet (from its serial aCursor on), without taking them from any other consumer;
+// false where some of them are no longer kept (the consumer rescans all), with none of them then
+function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(var aCursor:TpvUInt64;out aChanges:TColumnChanges):Boolean;
+var Last:TpvUInt64;
+begin
+ Last:=fFirstColumnChange+TpvUInt64(fCountColumnChanges);
+ if aCursor<fFirstColumnChange then begin
+  result:=false;
+  aChanges:=nil;
+ end else begin
+  result:=true;
+  if aCursor<Last then begin
+   aChanges:=Copy(fColumnChanges,TpvSizeInt(aCursor-fFirstColumnChange),TpvSizeInt(Last-aCursor));
+  end else begin
+   aChanges:=nil;
+  end;
+ end;
+ aCursor:=Last;
+end;
+
+function TpvScene3DPlanetVolumeQueries.TakeColumnChanges(out aChanges:TColumnChanges):Boolean;
+begin
+ result:=TakeColumnChanges(fDefaultColumnCursor,aChanges);
+end;
+
+function TpvScene3DPlanetVolumeQueries.ColumnChangeSerial:TpvUInt64;
+begin
+ result:=fFirstColumnChange+TpvUInt64(fCountColumnChanges);
 end;
 
 // Lets the revision go on from at least aSeed, so that the revisions of an owner made after another one (a planet
@@ -750,6 +835,79 @@ begin
                                          (aPageX div fVolume.PagesPerTileAxis))) then begin
   for PageZ:=0 to fVolume.PageLayers-1 do begin
    result:=result or PageEditedColumns(aPageX,aPageY,PageZ);
+  end;
+ end;
+ Entry^.Key:=Key;
+ Entry^.Revision:=fRevision;
+ Entry^.Mask:=result;
+end;
+
+// Whether a sample lies near a surface (within VolumeAroundSurfaceReach) and is composed other than the plain ground
+// (by more than VolumeAroundDifference), with the ground height of its column asked for at most once where it has no
+// page (see SampleValue)
+function TpvScene3DPlanetVolumeQueries.IsSurfaceSample(const aColumnX,aColumnY,aLevel:TpvInt32;var aHeight:TpvDouble;
+                                                       var aHeightKnown:Boolean):Boolean;
+var Value,Plain:TpvDouble;
+//  Page:TpvScene3DPlanetVolumeData.PPage;
+begin
+ result:=false;
+ Value:=SampleValue(aColumnX,aColumnY,aLevel,aHeight,aHeightKnown);
+ if abs(Value)>=VolumeAroundSurfaceReach then begin
+  exit;
+ end;
+{Page:=fVolume.FindPage(aColumnX shr TpvScene3DPlanetVolumeData.PageShift,
+                        aColumnY shr TpvScene3DPlanetVolumeData.PageShift,
+                        aLevel shr TpvScene3DPlanetVolumeData.PageShift);
+ if assigned(Page) then begin
+  Plain:=PlainValue(fVolume.LevelRadius(aLevel),
+                    Page^.Heights[((aColumnY and TpvScene3DPlanetVolumeData.PageMask) shl TpvScene3DPlanetVolumeData.PageShift)+
+                                  (aColumnX and TpvScene3DPlanetVolumeData.PageMask)]);
+ end else begin
+  if not aHeightKnown then begin
+   aHeight:=fVolume.ColumnHeight(aColumnX,aColumnY);
+   aHeightKnown:=true;
+  end;
+  Plain:=PlainValue(fVolume.LevelRadius(aLevel),aHeight);
+ end;}
+ // The plain ground the sample is composed with (its own stored height, else the basis of the column), as the value
+ Plain:=PlainValue(fVolume.LevelRadius(aLevel),fVolume.GetComposeHeight(aColumnX,aColumnY,aLevel));
+ result:=abs(Value-Plain)>VolumeAroundDifference;
+end;
+
+// The columns of a page (bit y*8+x) with a sample near a surface (IsSurfaceSample) on a level of the page other than
+// the lowest and the highest of the volume, cached for the revision. An untouched entry has none: its samples are
+// composed as the plain ground itself (nothing carved, nothing filled, no delta).
+function TpvScene3DPlanetVolumeQueries.PageSurfaceColumns(const aPageX,aPageY,aPageZ:TpvInt32):TpvUInt64;
+var Key:TpvUInt64;
+    Entry:PSurfaceEntry;
+    Column,ColumnX,ColumnY,LocalLevel,Level:TpvInt32;
+    Height:TpvDouble;
+    HeightKnown:Boolean;
+begin
+ Key:=((((TpvUInt64(aPageY)*TpvUInt64(fVolume.PagesPerAxis))+TpvUInt64(aPageX))*TpvUInt64(fVolume.PageLayers))+
+       TpvUInt64(aPageZ))+1;
+ Entry:=@fSurfaceEntries[(((TpvUInt32(Key) xor TpvUInt32(Key shr 32))*TpvUInt32(2654435761)) shr 16) and (SurfaceCacheSize-1)];
+ if (Entry^.Key=Key) and (Entry^.Revision=fRevision) then begin
+  result:=Entry^.Mask;
+  exit;
+ end;
+ result:=0;
+ if (fVolume.GetEntry(aPageX,aPageY,aPageZ) and TpvScene3DPlanetVolumeData.EntryPageMask)<>TpvScene3DPlanetVolumeData.EntryUntouched then begin
+  for Column:=0 to TpvScene3DPlanetVolumeData.PageColumns-1 do begin
+   ColumnX:=(aPageX shl TpvScene3DPlanetVolumeData.PageShift)+(Column and TpvScene3DPlanetVolumeData.PageMask);
+   ColumnY:=(aPageY shl TpvScene3DPlanetVolumeData.PageShift)+(Column shr TpvScene3DPlanetVolumeData.PageShift);
+   Height:=0.0;
+   HeightKnown:=false;
+   for LocalLevel:=0 to TpvScene3DPlanetVolumeData.PageSize-1 do begin
+    Level:=(aPageZ shl TpvScene3DPlanetVolumeData.PageShift)+LocalLevel;
+    if (Level<=0) or (Level>=(fVolume.CountLevels-1)) then begin
+     continue;
+    end;
+    if IsSurfaceSample(ColumnX,ColumnY,Level,Height,HeightKnown) then begin
+     result:=result or (TpvUInt64(1) shl Column);
+     break;
+    end;
+   end;
   end;
  end;
  Entry^.Key:=Key;
@@ -1360,15 +1518,16 @@ begin
 end;
 
 // Whether a surface of the volume lies within the sphere of aRadius around a point: a sample of an edited column
-// within it that is near a surface (within 0.4 m) and composed other than the plain ground (by more than 0.05 m)
+// within it that is near a surface (within 0.4 m) and composed other than the plain ground (by more than 0.05 m), see
+// IsSurfaceSample. Only the columns that have such a sample in a page within the levels of the sphere (PageSurfaceColumns,
+// a level of margin on both sides against the rounding of the levels of each column) are looked at sample by sample.
 function TpvScene3DPlanetVolumeQueries.IsVolumeAround(const aPosition:TpvVector3D;const aRadius:TpvDouble):Boolean;
 const MaximumReach=2048;
-      SurfaceReach=0.4;
-      Difference=0.05;
-var Distance,RadiusSquared,Along,SideSquared,Chord,Height,Value,Plain:TpvDouble;
+var Distance,RadiusSquared,Along,SideSquared,Chord,Height:TpvDouble;
     Direction,ColumnDirection:TpvVector3D;
-    CenterX,CenterY,Reach,FromX,FromY,ToX,ToY,BlockX,BlockY,ColumnX,ColumnY,WrappedX,WrappedY,Level,FromLevel,ToLevel:TpvInt32;
-    Mask:TpvUInt64;
+    CenterX,CenterY,Reach,FromX,FromY,ToX,ToY,BlockX,BlockY,ColumnX,ColumnY,WrappedX,WrappedY,Level,FromLevel,ToLevel,
+    PageX,PageY,PageZ,FromPageZ,ToPageZ:TpvInt32;
+    Mask,Surface:TpvUInt64;
     HeightKnown:Boolean;
     //Page:TpvScene3DPlanetVolumeData.PPage;
 begin
@@ -1388,12 +1547,32 @@ begin
  FromY:=CenterY-Reach;
  ToX:=CenterX+Reach;
  ToY:=CenterY+Reach;
+ // The page layers of the levels within the sphere (every point of it lies between Distance-aRadius and
+ // Distance+aRadius from the centre), with a level of margin on both sides
+ FromLevel:=Max(Ceil(((Distance-Max(aRadius,0.0))-fBottomRadius)/fVolume.LevelHeight)-1,1);
+ ToLevel:=Min(Floor(((Distance+Max(aRadius,0.0))-fBottomRadius)/fVolume.LevelHeight)+1,fVolume.CountLevels-2);
+ if FromLevel>ToLevel then begin
+  exit;
+ end;
+ FromPageZ:=FromLevel shr TpvScene3DPlanetVolumeData.PageShift;
+ ToPageZ:=ToLevel shr TpvScene3DPlanetVolumeData.PageShift;
  for BlockY:=PageOfColumn(FromY) to PageOfColumn(ToY) do begin
   for BlockX:=PageOfColumn(FromX) to PageOfColumn(ToX) do begin
    TpvScene3DPlanetVolumeData.WrapColumn(BlockX*TpvScene3DPlanetVolumeData.PageSize,
                                          BlockY*TpvScene3DPlanetVolumeData.PageSize,
                                          fVolume.ColumnResolution,WrappedX,WrappedY);
-   Mask:=PageColumnEditedColumns(WrappedX shr TpvScene3DPlanetVolumeData.PageShift,WrappedY shr TpvScene3DPlanetVolumeData.PageShift);
+   PageX:=WrappedX shr TpvScene3DPlanetVolumeData.PageShift;
+   PageY:=WrappedY shr TpvScene3DPlanetVolumeData.PageShift;
+   Mask:=PageColumnEditedColumns(PageX,PageY);
+   if Mask=0 then begin
+    continue;
+   end;
+   // Only the columns with a sample near a surface in a page within the levels of the sphere
+   Surface:=0;
+   for PageZ:=FromPageZ to ToPageZ do begin
+    Surface:=Surface or PageSurfaceColumns(PageX,PageY,PageZ);
+   end;
+   Mask:=Mask and Surface;
    if Mask=0 then begin
     continue;
    end;
@@ -1420,6 +1599,12 @@ begin
      Height:=0.0;
      HeightKnown:=false;
      for Level:=FromLevel to ToLevel do begin
+      if IsSurfaceSample(WrappedX,WrappedY,Level,Height,HeightKnown) then begin
+       result:=true;
+       exit;
+      end;
+     end;
+     (* for Level:=FromLevel to ToLevel do begin
       Value:=SampleValue(WrappedX,WrappedY,Level,Height,HeightKnown);
       if abs(Value)>=SurfaceReach then begin
        continue;
@@ -1443,7 +1628,7 @@ begin
        result:=true;
        exit;
       end;
-     end;
+     end; *)
     end;
    end;
   end;
