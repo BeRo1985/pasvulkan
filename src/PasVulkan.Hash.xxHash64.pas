@@ -144,7 +144,8 @@ begin
  if (fDataSize+aDataLength)<TpvSizeUInt(32) then begin
 
   Move(CurrentData^,fData[fDataSize],aDataLength);
-  inc(fDataSize,32);
+  //inc(fDataSize,32);
+  inc(fDataSize,aDataLength);
 
  end else begin
 
@@ -550,7 +551,8 @@ begin
  if (DataSize+aDataLength)<TpvSizeUInt(32) then begin
 
   Move(CurrentData^,Data[DataSize],aDataLength);
-  inc(DataSize,32);
+  //inc(DataSize,32);
+  inc(DataSize,aDataLength);
 
  end else begin
 

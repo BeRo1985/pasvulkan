@@ -102,7 +102,11 @@ uses Classes,
      PasVulkan.Hash.xxHash64,
      PasVulkan.Scene3D.Planet.Volume,
      PasVulkan.Scene3D.Planet.VolumeStrokes,
+     PasVulkan.Scene3D.Planet.VolumeHistory,
+     PasVulkan.Scene3D.Planet.VolumeArithmetic,
      PasVulkan.Scene3D.Planet.VolumeMesh,
+     PasVulkan.Scene3D.Planet.VolumePhysics,
+     PasVulkan.Scene3D.Planet.VolumeQueries,
      PasVulkan.Scene3D.Planet.SurfaceGrid;
 
 type TpvScene3DPlanets=class;
@@ -125,7 +129,7 @@ type TpvScene3DPlanets=class;
        const CountBlendMapLayers=2; // with each four values
              MaximumCountRainDrops=65536; // must be power of two
              DefaultCountRainDrops=4096; // must be power of two
-             CountBrushes=256;
+             CountBrushes=TpvScene3DPlanetVolumeStrokes.MaximumShapeCount;
              BrushSize=256;
              BrushSmoothLevels=16;
              // Descriptor count of binding 0 of the planet descriptor set layout: 11 planet textures +
@@ -211,8 +215,105 @@ type TpvScene3DPlanets=class;
        type THeightValue=TpvFloat;
             PHeightValue=^THeightValue;
             THeightMap=array of THeightValue;
+            // What the cave tiles of the ray tracing were last found to be against the state they were built for (see
+            // EnableRaytracingCaveCheck): the generation of that state, the cave tiles, and where they did not match it
+            TRaytracingCaveCheck=record
+             Valid:Boolean;
+             Generation:TpvUInt64;
+             CaveTiles:TpvSizeInt;
+             EmptyCaveTiles:TpvSizeInt;
+             // The cave tiles built anew and kept by the last update that took a new state (with the update counted
+             // from the start, so that a check after another update is told apart)
+             RebuiltTiles:TpvSizeInt;
+             KeptTiles:TpvSizeInt;
+             Updates:TpvUInt64;
+             Problems:TpvSizeInt;
+             FirstProblem:string;
+            end;
+            // A ray traced for tests against the acceleration structure the renderer uses (see TraceTestRays)
+            TRaytracingTestRay=packed record
+             Origin:TpvVector3;
+             MinimumDistance:TpvFloat;
+             Direction:TpvVector3;
+             MaximumDistance:TpvFloat;
+            end;
+            TRaytracingTestRays=array of TRaytracingTestRay;
+            // Its closest hit: Kind 0 for none (then Distance is -1 and the indices -1), else the distance along the
+            // direction as given, the custom index of the instance, the geometry within it, the primitive and its
+            // barycentrics
+            TRaytracingTestHit=packed record
+             Distance:TpvFloat;
+             Kind:TpvUInt32;
+             InstanceCustomIndex:TpvInt32;
+             GeometryIndex:TpvInt32;
+             PrimitiveIndex:TpvInt32;
+             InstanceIndex:TpvInt32;
+             Barycentrics:TpvVector2;
+            end;
+            TRaytracingTestHits=array of TRaytracingTestHit;
             // Words read back from the GPU side of the volume
             TVolumeWords=array of TpvUInt32;
+            // The collision mesh of the volume of a tile of the physics (see GetVolumePhysicsTile): its generation
+            // (raised with every new mesh of the tile), the revision of the volume it was made from, the bit mask of the
+            // triangles of the height map of the tile that go (in the order of its index group, both triangles of every
+            // cut square of the physics), and the triangles of the volume that come instead, planet-local, three
+            // vertices each, facing the air
+            TVolumePhysicsTile=record
+             Generation:TpvUInt64;
+             Revision:TpvUInt64;
+             HeightStamp:TpvUInt64; // of the heights it was made from, see VolumePhysicsHeightStamp
+             CutTriangles:TVolumeWords;
+             Vertices:TpvVector3DynamicArray;
+            end;
+            // Where the collision mesh of the volume is made: in a pass of the GPU (the default) or on the CPU
+            TVolumePhysicsMode=
+             (
+              GPU,
+              CPU
+             );
+            // The way the ray test of the volume goes (see VolumeRayCast): on the CPU on the view of the queries (the
+            // default), or on the GPU a frame or more later
+            TVolumeRayCastMode=
+             (
+              CPU,
+              GPU
+             );
+            // Which translation of the integer arithmetic of the volume the shaders run (see VolumeInt64Native): by the
+            // feature shaderInt64 of the logical device (the default), with native 64 bit integers (refused without that
+            // feature), or with two words of 32 bits (always possible); the results are the same in both
+            TVolumeInt64Mode=
+             (
+              Auto,
+              Native,
+              Emulated
+             );
+            { TConfiguration }
+            // Settings of a planet that its owner chooses
+            TConfiguration=class
+             private
+              fVolumePhysicsMode:TVolumePhysicsMode;
+              fVolumeRayCastMode:TVolumeRayCastMode;
+              fVolumeInt64Mode:TVolumeInt64Mode;
+             public
+              constructor Create; reintroduce;
+             public
+              property VolumePhysicsMode:TVolumePhysicsMode read fVolumePhysicsMode write fVolumePhysicsMode;
+              property VolumeRayCastMode:TVolumeRayCastMode read fVolumeRayCastMode write fVolumeRayCastMode;
+              property VolumeInt64Mode:TVolumeInt64Mode read fVolumeInt64Mode write fVolumeInt64Mode;
+            end;
+            // Change stamps per tile of the ray tracing of the caves
+            TVolumeStamps=array of TpvUInt64;
+            // The names of the passes of a batch of the volume (see TVolumeUpdate.MarkBegin)
+            TVolumeMarkerNames=array of TpvUTF8String;
+            // The indices and the dense vertices of a cave tile of the ray tracing of the caves read back (for the self
+            // test), per tile (empty for a tile without them)
+            TRaytracingCaveTileWords=record
+             Indices:TVolumeWords;
+             Vertices:TVolumeWords;
+            end;
+            TRaytracingCaveTilesWords=array of TRaytracingCaveTileWords;
+            // Per tile its meshlets of the pool by their places among the meshlets of the tile (for the self test)
+            TRaytracingCaveTileMeshlets=array of TVolumeWords;
             // The tiles of the square tables read back, their slot each, -1 for none
             TVolumeTileSlots=array of TpvInt32;
             // Times of the passes of the meshing, in seconds
@@ -285,7 +386,8 @@ type TpvScene3DPlanets=class;
               MeshletPoolCreation,
               MeshBatchBeforeSubmit,
               BlockTableCreation,
-              MeshBatchAfterSubmit
+              MeshBatchAfterSubmit,
+              MeshletFault
              );
             // Whether a batch of the volume ran on the GPU: not at all (it failed before it was submitted), yes (it
             // completed), or not known (its submission or the wait for it failed)
@@ -297,6 +399,26 @@ type TpvScene3DPlanets=class;
              );
             // Raised by an injected failure before a batch of the volume is submitted
             EpvScene3DPlanetVolumeFault=class(Exception);
+            // Raised where a rule of the volume batches is broken (a bug, not a condition of the world)
+            EpvScene3DPlanetVolumeInvariant=class(Exception);
+            // The request a queued operation of the volume belongs to, by its serial
+            TVolumeRequestSerial=record
+             Serial:TpvUInt64;
+             ID:TpvScene3DPlanetVolumeRequestID;
+             //GestureEnded:Boolean;
+             Refusal:TpvScene3DPlanetVolumeRefusal;
+            end;
+            TVolumeRequestSerials=array of TVolumeRequestSerial;
+            // Committed pictures of one smoothing press, indexed by logical page, independent of GPU slots.
+            TVolumePressPage=packed array[0..(2*TpvScene3DPlanetVolumeData.PageSamples)-1] of TpvInt32;
+            TVolumePressPages=array of TVolumePressPage;
+            TVolumePlayerGesture=record
+             Player,FlattenSerial,SmoothSerial:TpvUInt64;
+             FlattenOpen,SmoothOpen:Boolean;
+             Keys:TVolumeWords;
+             Pages:TVolumePressPages;
+            end;
+            TVolumePlayerGestures=array of TVolumePlayerGesture;
             // One mask map overlay as the planet render pass reads it from the planet data.
             TMaskMapOverlayData=packed record
              Bits:TpvUInt32; // layers, 0 = overlay off
@@ -365,6 +487,19 @@ type TpvScene3DPlanets=class;
               Screen
              );
             PVolumeNormalMode=^TVolumeNormalMode;
+            // The first surface a ray meets in the queries of the volume (see VolumeRayCast)
+            TVolumeRayHit=TpvScene3DPlanetVolumeQueries.TRayHit;
+            // The state of the volume a view of the queries is about (see BeginVolumeQueries)
+            TVolumeQueryState=TpvScene3DPlanetVolumeQueries.TState;
+            // A view of the queries of the volume (see BeginVolumeQueries): the queries to ask, the revision of the
+            // state they answer from, that state, and whether the view is held
+            TVolumeQueryView=record
+             Queries:TpvScene3DPlanetVolumeQueries;
+             Revision:TpvUInt64;
+             State:TVolumeQueryState;
+             Active:Boolean;
+            end;
+            PVolumeQueryView=^TVolumeQueryView;
             // The part of the planet data about the volume as a frame draws it (the render data, see TVolumeRender),
             // all zero without volume: the cut of the surface, the page mirror, the mesh info and the pool, and how
             // the fragments of the volume shade; written with the planet data, and again once the frame took over
@@ -374,8 +509,7 @@ type TpvScene3DPlanets=class;
              TileCutCounts:TVkDeviceAddress; // the cut fine squares of each tile
              CutResolution:TpvUInt32; // fine columns per axis of the cut mask
              CutStep:TpvUInt32; // fine columns per square of the meshing grid and axis
-             CutUnused1:TpvUInt32;
-             CutUnused2:TpvUInt32;
+             RaytracingGenerations:TVkDeviceAddress; // the generation slots of the ray tracing of the caves (per slot its index ranges and its meshlet pool), 0 without ray tracing
              Info:TVkDeviceAddress; // the volume info of the page mirror
              MeshInfo:TVkDeviceAddress; // the mesh info of the frames (for the grid of the fine columns)
              Pool:TVkDeviceAddress; // the meshlets of the pool
@@ -694,6 +828,7 @@ type TpvScene3DPlanets=class;
              Value:TpvFloat;
              BrushIndex:TpvUInt32;
              BrushRotation:TpvFloat;
+             MaskBits:TpvUInt32; // mask map layers which protect the grass from this modification, 0 = none
             end;
             PGrassMapModificationItem=^TGrassMapModificationItem;
             TGrassMapModificationItems=TpvDynamicQueue<TGrassMapModificationItem>;
@@ -1704,6 +1839,7 @@ type TpvScene3DPlanets=class;
                     InnerRadiusValueMinMax:TpvVector4; // x = inner radius, y = value, z = min, w = max
                     BrushIndex:TpvUInt32;
                     BrushRotation:TpvFloat;
+                    MaskBits:TpvUInt32;
                    end;
                    PPushConstants=^TPushConstants;
              private
@@ -1995,6 +2131,8 @@ type TpvScene3DPlanets=class;
                     MeshFlagCrossingCatmullRom=8;
                     MeshFlagCrossingMonotone=16;
                     MeshFlagFieldOfParts=32;
+                    MeshFlagCellGradientNormals=64; // the normal of a vertex of a cell from the gradient of the field of the fine cell
+                    MeshFlagPhysicsSurface=128; // the vertices of the surface on the physics mesh of the surface (the physics mesh)
               // The cell table of a block in the work buffer of the cell pass (CELL_BLOCK_* of planet_volume_cells.comp):
               // the counts, the keys and the data of its slots, the list of its cells with the values of their corners
               // (two vectors each), the crossings of their edges (one vector each) and its vertices (two vectors each);
@@ -2048,20 +2186,40 @@ type TpvScene3DPlanets=class;
                     CellReferenceSurface=3;
                     CellRingLevel=15;
               // The passes of the cell pass (CELL_PASS of planet_volume_cells.comp): clear, gather, rings, list, around,
-              // faces, edges, vertices, finish, polygons, count, order, meshlets, blocks; each dispatched with the blocks
-              // along x and its chunks of 64 items of a block along y
-              const CountCellPasses=14;
+              // faces, edges, vertices, finish, polygons, count, order, meshlets, blocks, gradient normals; each
+              // dispatched with the blocks along x and its chunks of 64 items of a block along y, in the order of
+              // CellPassOrder (the gradient normals right after the finish pass)
+              const CountCellPasses=15;
                     CellPassItemsPerChunk=64;
               // The blocks the meshing in the frames works on per chunk of the cell pass (one after the other in the
               // same work buffer), and the most chunks of one batch
               const MeshBlocksPerChunk=32;
                     MaximumMeshChunks=8;
+                    // The most blocks a batch meshes at once to complete, so that a snapshot follows: where no more
+                    // are pending, all of them in one batch (in more chunks), as the blocks a changing volume makes
+                    // pending every frame may be more than MaximumMeshChunks chunks hold, and a batch that never
+                    // completes would never publish
+                    MaximumCompleteMeshBlocks=2048;
               // The most bytes of the work buffer of the cell pass, and so the most blocks of one chunk in it: a batch
               // with more blocks is meshed in chunks one after the other in the same work buffer, whatever way the
               // meshing goes, so that the buffer stays within the limits of an allocation and of the memory of the
               // device (a batch of all blocks of a large volume would otherwise ask for tens of gigabytes)
               const MaximumCellBlocksBytes=256*1024*1024;
                     MaximumCellChunkBlocks=MaximumCellBlocksBytes div CellBlockBytes;
+              // The physics mesh of the volume: the pass after the polygons (CELL_PASS 15) instead of the passes of the
+              // meshlets; the bytes of its own work buffer of the cell pass, and so the blocks of one of its chunks; the
+              // output of the physics pass (MeshPhysicsOutput of planet_volume_cells.comp): the bytes of its head with
+              // the keys of the blocks that overflowed, the words of one triangle, the triangles it holds at first and at
+              // most (it grows where a batch overflowed it); the blocks of the tiles of one batch (at least one tile)
+              const PhysicsCellPass=15;
+                    MaximumPhysicsCellBytes=32*1024*1024;
+                    PhysicsCellChunkBlocks=MaximumPhysicsCellBytes div CellBlockBytes;
+                    PhysicsOutputOverflowKeys=64;
+                    PhysicsOutputHeadBytes=(4+PhysicsOutputOverflowKeys)*4;
+                    PhysicsTriangleWords=16;
+                    InitialPhysicsCapacity=65536;
+                    MaximumPhysicsCapacity=524288;
+                    PhysicsBlocksPerBatch=PhysicsCellChunkBlocks*8;
               // The meshlets of the volume in a pool of meshlets of a fixed size (MESH_MESHLET_* of
               // planet_volume_meshlet.glsl): their words (a header of 16 words: block key, counts, next, count of border
               // vertices, bounds and sphere; 128 vertices of 4 words, 128 sources, 256 triangles as three indices of 16
@@ -2088,6 +2246,9 @@ type TpvScene3DPlanets=class;
                     MeshletControlLive=3;
                     MeshletControlOverflow=4;
                     MeshletControlRetired=5;
+                    MeshletControlFaults=6; // MESH_FAULT_* of planet_volume_mesh.glsl, sticky
+                    MeshletFaultCounts=TpvUInt32($100); // in TMeshletStatus.Faults: the counts of the pool did not add up (found on the CPU)
+                    MeshletFaultInjected=TpvUInt32($80); // the fault the self test injects (TVolumeFaultInjection.MeshletFault), no guard sets it
                     MeshletRetiredHeaderWords=4;
                     MeshletRetiredEntryWords=4;
                     MeshletOverflowPool=1;
@@ -2100,6 +2261,10 @@ type TpvScene3DPlanets=class;
               type TCellShaderModules=array[0..CountCellPasses-1] of TpvVulkanShaderModule;
                    TCellShaderStages=array[0..CountCellPasses-1] of TpvVulkanPipelineShaderStage;
                    TCellPipelines=array[0..CountCellPasses-1] of TpvVulkanComputePipeline;
+                   TCellPassOrder=array[0..CountCellPasses-1] of TpvInt32;
+              // The order the passes run in: the normals (14) right after the finish pass (8), whose positions and
+              // normals they read, and before the polygons (9), which split by the normals
+              const CellPassOrder:TCellPassOrder=(0,1,2,3,4,5,6,7,8,14,9,10,11,12,13);
               // The measured sections of the meshing passes: the clears, phase 0 and phase 1 of the square pass, and each
               // pass of the cell pass
               const FirstCellTimingSection=3;
@@ -2141,7 +2306,9 @@ type TpvScene3DPlanets=class;
                     Slot:TpvUInt32;
                     Key:TpvUInt32;
                     Previous:TpvUInt32;
-                    Unused0:TpvUInt32;
+                    // The slot of the page the ground heights and materials are copied from plus one, zero for those
+                    // of the height map and the blend map (see TpvScene3DPlanetVolumeData.ColumnSourcePage)
+                    Source:TpvUInt32;
                    end;
                    // Blocks of a kind
                    TBuffers=array of TpvVulkanBuffer;
@@ -2163,6 +2330,7 @@ type TpvScene3DPlanets=class;
                    TReadbackKeys=array of TpvUInt32;
                    // Four unsigned words, as an uvec4 of a shader
                    TUnsignedWords=array[0..3] of TpvUInt32;
+                   TSignedWords=array[0..3] of TpvInt32;
                    // One stroke as planet_volume_strokes.glsl reads it (VolumeStroke)
                    TStroke=packed record
                     PositionRadius:TpvVector4;
@@ -2180,7 +2348,20 @@ type TpvScene3DPlanets=class;
                     KindFlagsMaskShape:TUnsignedWords;
                     StrokeFormSteps:TUnsignedWords;
                     SmoothBlur:TpvVector4;
+                    // The places of the way between the previous and the current position (xyz), their count in
+                    // StrokeFormSteps[3]
+                    Way:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay-1] of TpvVector4;
+                    // For the integer arithmetic in micrometers: the radius, the band, the bottom radius of the grid
+                    // and its span to the top radius; the intervals between the levels; and every place of the way
+                    // from the previous to the current position (xyz)
+                    Micrometers:TSignedWords;
+                    MicrometerLevels:TSignedWords;
+                    PlacesMicrometers:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TSignedWords;
+                    EventInputs:TVkDeviceAddress;
+                    CountInputs,InputPadding:TpvUInt32;
+                    VC:TVCBrush;
                    end;
+                   PStroke=^TStroke;
                    // A listed page as the stroke passes read it: slot, key, flags (bit 0 untouched before, bit 1 new
                    // to the press of a smoothing), snapshot index, and the columns of the page the stroke works on
                    TPageListItem=packed record
@@ -2249,9 +2430,13 @@ type TpvScene3DPlanets=class;
                     PageListOffset:TpvSizeInt;
                     CountPages:TpvSizeInt;
                     ColumnListOffset:TpvSizeInt;
+                    FlattenOffset:TpvSizeInt;
+                    PressMapOffset,PressOffset,PressInputSize:TpvSizeInt;
                     CountColumns:TpvSizeInt;
                     WallCells:TpvInt32;
                     JournalID:TpvUInt64;
+                    // Whether its pages are copied before it, so that its changes are known (see TakeOverBatch)
+                    RecordChanges:Boolean;
                     Keys:TpvScene3DPlanetVolumeStrokes.TPageKeys;
                    end;
                    PBatchStroke=^TBatchStroke;
@@ -2332,7 +2517,19 @@ type TpvScene3DPlanets=class;
                     BlockDirectory:TVkDeviceAddress;
                     MeshletLive:TVkDeviceAddress;
                     MeshletRetired:TVkDeviceAddress;
+                    PhysicsOutput:TVkDeviceAddress;
+                    PhysicsResolution:TpvInt32;
+                    PhysicsTileResolution:TpvInt32;
+                    PhysicsCapacity:TpvUInt32;
+                    PhysicsTileMapResolution:TpvInt32;
+                    PhysicsVertices:TVkDeviceAddress;
+                    PhysicsBlockTriangleLimit:TpvUInt32; // a test limit, see TVolumeUpdate.CreatePhysics
+                    PhysicsPadding:TpvUInt32;
                    end;
+                   // Per tile keys of the physics mesh (blocks, or the squares of the triangles of its index group), and
+                   // counts
+                   TPhysicsTileBlocks=array of TReadbackKeys;
+                   TPhysicsTileCounts=array of TpvSizeInt;
                    // The push constants of the square pass
                    TSquaresPushConstants=packed record
                     Info:TVkDeviceAddress;
@@ -2369,6 +2566,7 @@ type TpvScene3DPlanets=class;
                     FoldSampling:TpvScene3DPlanetVolumeMesher.TFoldSampling;
                     CrossingInterpolation:TpvScene3DPlanetVolumeMesher.TCrossingInterpolation;
                     FieldOfParts:Boolean;
+                    CellGradientNormals:Boolean;
                    end;
                    // The counts of the pool of meshlets as last copied back after a batch: its capacity, the meshlets
                    // ever handed out, the free ones, those of blocks, those retired (still drawn perhaps), what
@@ -2383,10 +2581,14 @@ type TpvScene3DPlanets=class;
                     Overflow:TpvUInt32;
                     PoolOverflows:TpvUInt32;
                     CellOverflows:TpvUInt32;
+                    // The faults the guards of the chains and lists of the pool met (MESH_FAULT_* of
+                    // planet_volume_mesh.glsl), each a broken invariant
+                    Faults:TpvUInt32;
                     Valid:Boolean;
                    end;
                    // Pipelines of the stroke passes
-                   TStrokePipeline=(Pages,Columns,WallCells,Normals,Undo);
+                   //TStrokePipeline=(Pages,Columns,WallCells,Normals,Undo);
+                   TStrokePipeline=(Pages,PagesWall,PagesSmooth,PagesPush,Columns,WallCells,Normals,Undo);
                    TStrokeShaderModules=array[TStrokePipeline] of TpvVulkanShaderModule;
                    TStrokeShaderStages=array[TStrokePipeline] of TpvVulkanPipelineShaderStage;
                    TStrokePipelines=array[TStrokePipeline] of TpvVulkanComputePipeline;
@@ -2573,11 +2775,28 @@ type TpvScene3DPlanets=class;
               fCountSnapshots:TpvSizeInt;
               fSnapshotMapBuffer:TpvVulkanBuffer;
               fSnapshotIndices:TSnapshotIndices;
+              fResidentPlayer:TpvUInt64;
+              fPressResident:Boolean;
+              fNextPress:TVolumePlayerGesture;
               fClearSnapshotMap:Boolean;
               fFlattenTableBuffer:TpvVulkanBuffer;
               // The copies of the pages of journaled strokes before they ran
               fJournalBuffer:TpvVulkanBuffer;
               fCountJournalPages:TpvSizeInt;
+              // Whether every stroke records its changes for the history (one such stroke per batch, see RecordChanges),
+              // and the changes and pages of the stroke of the batch taken over last
+              fRecordChanges:Boolean;
+              fBatchChanges:TpvScene3DPlanetVolumeSampleChanges;
+              fCountBatchChanges:TpvSizeInt;
+              fBatchChangedPages:TpvScene3DPlanetVolumePageKeys;
+              fCountBatchChangedPages:TpvSizeInt;
+              fBatchChangesStroke:TpvSizeInt;
+              fColumnInputs,fBeforeBases,fBeforeExceptions:TpvScene3DPlanetVolumeData.TColumnBases;
+              fColumnInputOffset,fExceptionOffset:TpvSizeInt;
+              fInputKeys:TReadbackKeys;
+              fCountInputKeys:TpvSizeInt;
+              fRestoredBlocks:TReadbackKeys;
+              fReplayInputs:Boolean;
               // The grid of the meshing at the step of the surface (fixed for the planet), the CPU mesher of the same
               // grid (for the canonical squares and the merged pairs), its info for the shaders
               fMesher:TpvScene3DPlanetVolumeMesher;
@@ -2644,6 +2863,69 @@ type TpvScene3DPlanets=class;
               fCellShaderModules:TCellShaderModules;
               fCellShaderStages:TCellShaderStages;
               fCellPipelines:TCellPipelines;
+              // The physics mesh of the volume (see PreparePhysics): the grid of the fine columns whose vertices of the
+              // surface lie on the physics mesh of the surface, its CPU mesher (for the canonical squares) and its mesh
+              // info; its own square tables, cut mask and cut counts of the tiles; its own work buffer of the cell pass
+              // (at most MaximumPhysicsCellBytes); the output of the physics pass and the copy of its cut mask, both
+              // host visible and read after the batch; the physics pass
+              fPhysicsMesher:TpvScene3DPlanetVolumeMesher;
+              fPhysicsMeshInfo:TMeshInfo;
+              fPhysicsMeshInfoBuffer:TpvVulkanBuffer;
+              fPhysicsMeshInfoChanged:Boolean;
+              fPhysicsSquareDirectoryBuffer:TpvVulkanBuffer;
+              fPhysicsSquareTableBlocks:TBuffers;
+              fPhysicsCountClearedSquareTableBlocks:TpvSizeInt;
+              fPhysicsTileSquareSlots:TTileTableSlots;
+              fPhysicsCountSquareSlots:TpvSizeInt;
+              fPhysicsSquaresPerTile:TpvSizeInt;
+              fPhysicsCutMaskBuffer:TpvVulkanBuffer;
+              fPhysicsTileCutCountsBuffer:TpvVulkanBuffer;
+              fPhysicsCutMaskCleared:Boolean;
+              fPhysicsCellBlocksBuffer:TpvVulkanBuffer;
+              fPhysicsOutputBuffer:TpvVulkanBuffer;
+              fPhysicsCutMaskHostBuffer:TpvVulkanBuffer;
+              fPhysicsCapacity:TpvUInt32;
+              fPhysicsMaximumCapacity:TpvUInt32; // MaximumPhysicsCapacity, or a lower limit for tests (see CreatePhysics)
+              fPhysicsShaderModule:TpvVulkanShaderModule;
+              fPhysicsShaderStage:TpvVulkanPipelineShaderStage;
+              fPhysicsPipeline:TpvVulkanComputePipeline;
+              // Per tile the blocks of the physics grid that pages changed since the start can have meshed (each once,
+              // see AddPhysicsBlocksOfPage), and the builds of tiles of the collision mesh handed to the GPU (see
+              // AddPhysicsJob): the tile, the serial of the build, the revision it was asked for and the stamp of the
+              // heights when it was asked for (see TpvScene3DPlanet.VolumePhysicsHeightStamp)
+              fPhysicsTileBlocks:TPhysicsTileBlocks;
+              fPhysicsTileBlockCounts:TPhysicsTileCounts;
+              fPhysicsJobTiles:TReadbackKeys;
+              fPhysicsJobSerials:TVolumeStamps;
+              fPhysicsJobRevisions:TVolumeStamps;
+              fPhysicsJobHeightStamps:TVolumeStamps;
+              fCountPhysicsJobs:TpvSizeInt;
+              // The tiles of the batch (with the serials, revisions and stamps of the heights of their builds), their
+              // blocks and the squares around them (staged), and whether the batch recorded the physics pass for them
+              fPhysicsBatchTiles:TReadbackKeys;
+              fPhysicsBatchSerials:TVolumeStamps;
+              fPhysicsBatchRevisions:TVolumeStamps;
+              fPhysicsBatchHeightStamps:TVolumeStamps;
+              fCountPhysicsBatchTiles:TpvSizeInt;
+              fPhysicsBlockKeys:TReadbackKeys;
+              fCountPhysicsBlockKeys:TpvSizeInt;
+              fPhysicsBlockListOffset:TpvSizeInt;
+              fPhysicsSquareKeys:TReadbackKeys;
+              fCountPhysicsSquareKeys:TpvSizeInt;
+              fPhysicsSquareListOffset:TpvSizeInt;
+              fPhysicsCornerKeys:TReadbackKeys;
+              fCountPhysicsCornerKeys:TpvSizeInt;
+              fPhysicsRecorded:Boolean;
+              fPhysicsInBatch:Boolean; // see PhysicsInBatch
+              // The cut of the physics mesh as read back after the batch
+              fPhysicsCut:TpvScene3DPlanetVolumeCut;
+              // GPU time of the physics pass: a timer query around it where GPUTimingEnabled, read after the batch
+              fPhysicsTimerQuery:TpvTimerQuery;
+              fPhysicsTimerQueryStarted:Boolean;
+              fPhysicsGPUTimeLast:TpvDouble;
+              fPhysicsGPUTimeTotal:TpvDouble;
+              fPhysicsGPUTimeMaximum:TpvDouble;
+              fPhysicsGPUBatches:TpvInt64;
               // The block tables of the meshing: one per tile with a meshed block, in buffers, found through the block
               // directory; the buffers still to be cleared (no meshlets) before their first use
               fBlockDirectoryBuffer:TpvVulkanBuffer;
@@ -2669,6 +2951,14 @@ type TpvScene3DPlanets=class;
               fOldMeshletPoolBuffer:TpvVulkanBuffer;
               fOldMeshletControlBuffer:TpvVulkanBuffer;
               fOldMeshletCapacity:TpvUInt32;
+              // Whether a batch that recorded the cells with the current pool of meshlets ran (and with the old one,
+              // while it is kept), and whether the batch now records them: a pool is copied from only where a batch
+              // ran with it, its counts and free list are otherwise never written (see RecordCells)
+              fMeshletPoolRan:Boolean;
+              fOldMeshletPoolRan:Boolean;
+              fMeshletPoolRecorded:Boolean;
+              // Whether the faults of the pool asked for this GPU side to be made anew already (once, see FinishBatch)
+              fMeshletFaultsRebuildRequested:Boolean;
               fLastBatchBlockKeys:TReadbackKeys;
               fCountLastBatchBlockKeys:TpvSizeInt;
               // Every block ever meshed, sorted and each once (the CPU knows nothing of their meshlets)
@@ -2678,6 +2968,23 @@ type TpvScene3DPlanets=class;
               // TakePendingMeshBlocks sorted them; meshed a budget per batch, the rest in the next ones
               fPendingMeshBlockKeys:TReadbackKeys;
               fCountPendingMeshBlockKeys:TpvSizeInt;
+              // The key of the last block TakePendingMeshBlocks took, from which the next take goes on
+              fLastTakenMeshBlockKey:TpvUInt32;
+              fMeshTakeStarted:Boolean;
+              // Per tile the change stamp of the ray tracing of the caves: a new one where a block of the tile is
+              // meshed again or a page of the tile changes (from the counter of the planet), taken into each snapshot
+              // (TSnapshot.RaytracingTileStamps)
+              fRaytracingTileStamps:TVolumeStamps;
+              // The markers of the passes of a batch (VK_AMD_buffer_marker, where the device has it): word 0 the last
+              // pass begun, word 1 the last one finished, each ((batch and $fff) shl 20) or (pass+1); the names of the
+              // passes of the last two batches by their numbers, the number of the batch, and their lock (the device
+              // lost tracer reads them from another thread, see TraceMarkers)
+              fMarkerBuffer:TpvVulkanBuffer;
+              fMarkersAvailable:Boolean;
+              fMarkerSerial:TpvUInt32;
+              fMarkerNames:array[0..1] of TVolumeMarkerNames;
+              fCountMarkerNames:array[0..1] of TpvSizeInt;
+              fMarkerLock:TPasMPCriticalSection;
               // The live meshlets of the update side (one bit each) and the retired chains (see MeshMeshletRetired),
               // with the old ones while a batch copies them into those of a new pool, and the number from which on the
               // old pool is no longer in any snapshot
@@ -2694,6 +3001,8 @@ type TpvScene3DPlanets=class;
               // (-1 for none)
               fMeshChunkBlocks:TpvSizeInt;
               fSnapshotSlot:TpvSizeInt;
+              // The revision of the queries when the snapshot of the batch was taken (see FinishBatch)
+              fSnapshotQueryRevision:TpvUInt64;
               fLastBatchOverflow:TpvUInt32; // what the last batch that meshed overflowed (MeshletOverflow*)
               // What changed for the page mirror of the render data (see TVolumeRender) since a published snapshot
               // took it: the pages (by key) and the tables of tiles (by index), each with the number of the first
@@ -2711,12 +3020,15 @@ type TpvScene3DPlanets=class;
               procedure AddChangedPage(const aKey:TpvUInt32);
               procedure TakeRenderChanges(const aSnapshotSlot:TpvSizeInt);
               procedure CreateStrokePasses;
+              procedure StagePress(const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;const aBatch:PBatchStroke;const aRestart:Boolean);
+              procedure ReadGesture(const aPointer:Pointer);
               procedure CreateMeshPasses;
               function SquareTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
               procedure EnsureSquareTable(const aTileIndex:TpvInt32);
               procedure AddSquare(const aKey:TpvUInt32);
               procedure AddCornersOfColumns(const aColumnX,aColumnY,aColumns:TpvInt32);
               procedure AddSquaresOfPage(const aKey:TpvUInt32);
+              procedure AddHeightChangedTile(const aTileIndex:TpvInt32);
               procedure PrepareSquares;
               procedure RecordSquares(const aCommandBuffer:TpvVulkanCommandBuffer);
               function BlockTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
@@ -2729,6 +3041,17 @@ type TpvScene3DPlanets=class;
               procedure AddDirtyBlocksOfPage(const aKey:TpvUInt32);
               procedure PrepareCells;
               procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure CreatePhysics;
+              procedure EnsurePhysicsSquareTable(const aTileIndex:TpvInt32);
+              procedure AddPhysicsBlocksOfPage(const aKey:TpvUInt32);
+              procedure AddPhysicsDirtyTile(const aTileIndex:TpvInt32);
+              procedure RequeuePhysicsBatch;
+              procedure AbandonPhysicsJobs;
+              procedure PreparePhysics;
+              procedure RecordPhysics(const aCommandBuffer:TpvVulkanCommandBuffer);
+              procedure FinishPhysics;
+              function PhysicsVertex(const aX,aY:TpvInt32):TpvVector3D;
+              function PhysicsCutTriangle(const aX,aY:TpvInt32;const aSecond:Boolean):Boolean;
               class function SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt; static;
               class function MeshletLiveBytes(const aCapacity:TpvUInt32):TVkDeviceSize; static;
               procedure RecordRelease(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -2778,12 +3101,20 @@ type TpvScene3DPlanets=class;
               function CheckStructure(out aMessage:string):Boolean;
               function MaximumDispatchGroups:TpvInt64;
               procedure AddClearFlattenTable;
+              function RestoreSamples(const aSamples:TpvScene3DPlanetVolumeData.TUndoSamples;const aCount:TpvSizeInt;
+                                      const aBases,aExceptions:TpvScene3DPlanetVolumeData.TColumnBases):TpvSizeInt;
+              procedure PrepareColumnInputs;
               procedure PrepareBatch;
+              procedure BeginMarkers;
+              function MarkBegin(const aCommandBuffer:TpvVulkanCommandBuffer;const aName:TpvUTF8String):TpvInt32;
+              procedure MarkEnd(const aCommandBuffer:TpvVulkanCommandBuffer;const aIndex:TpvInt32);
+              procedure TraceMarkers;
               procedure RecordBatch(const aCommandBuffer:TpvVulkanCommandBuffer);
               procedure FinishBatch;
               function BatchHasJournal:Boolean;
               procedure DownloadMeshGrid(const aCommandBuffer:TpvVulkanCommandBuffer;const aSquareStates,aCutMask,aTileCutCounts:TpvVulkanBuffer);
               procedure AddMeshBlock(const aBlockKey:TpvUInt32);
+              procedure StampRaytracingTile(const aTileIndex:TpvInt32);
               procedure DownloadCellBlocks(const aCommandBuffer:TpvVulkanCommandBuffer;const aCellBlocks:TpvVulkanBuffer;const aCountBlocks:TpvSizeInt);
               // Records copies of the counts of the pool with its free list, the whole pool and the entries of blocks
               // (BlockEntryWords each, zero for a block whose tile has no table) into the given buffers (for the self
@@ -2818,6 +3149,15 @@ type TpvScene3DPlanets=class;
               procedure GetStrokeGPUTiming(out aBatches,aNormalsPages:TpvInt64;out aStrokes,aStrokesMaximum,aNormals,aNormalsMaximum:TpvDouble;
                                            const aReset:Boolean);
               property CountBatchStrokes:TpvSizeInt read fCountBatchStrokes;
+              // Every stroke records the samples it changes (its pages copied before it), for the history; the caller
+              // runs each such stroke in a batch of its own. What the batch taken over last recorded: its changes, its
+              // pages, and the index of its stroke (-1 for none).
+              property RecordChanges:Boolean read fRecordChanges write fRecordChanges;
+              property BatchChanges:TpvScene3DPlanetVolumeSampleChanges read fBatchChanges;
+              property CountBatchChanges:TpvSizeInt read fCountBatchChanges;
+              property BatchChangedPages:TpvScene3DPlanetVolumePageKeys read fBatchChangedPages;
+              property CountBatchChangedPages:TpvSizeInt read fCountBatchChangedPages;
+              property BatchChangesStroke:TpvSizeInt read fBatchChangesStroke;
               property UndoPending:Boolean read fUndoJournalPending;
               property UndoOutcome:TpvScene3DPlanetVolumeOperationState read fUndoOutcome;
               property BatchFailed:Boolean read fBatchFailed;
@@ -2845,6 +3185,23 @@ type TpvScene3DPlanets=class;
               property CountPendingMeshBlocks:TpvSizeInt read fCountPendingMeshBlockKeys;
               // The pending blocks sorted and each once; their count
               function CountUniquePendingMeshBlocks:TpvSizeInt;
+              // The tiles whose physics mesh is still to be made (also those of a batch on the GPU)
+              function CountPendingPhysicsTiles:TpvSizeInt;
+              // A build of the collision mesh of a tile for the physics pass (taken from the tiles of the collision mesh
+              // of the planet with its serial, published or given up there once done)
+              procedure AddPhysicsJob(const aTileIndex:TpvInt32;const aSerial,aRevision,aHeightStamp:TpvUInt64);
+              // The physics mesher (the grid of the fine columns with the fixed parameters of the physics), nil before
+              // the first physics pass
+              property PhysicsMesher:TpvScene3DPlanetVolumeMesher read fPhysicsMesher;
+              // The GPU time of the physics pass in seconds: of the last batch, in all and the most, and the batches
+              property PhysicsGPUTimeLast:TpvDouble read fPhysicsGPUTimeLast;
+              property PhysicsGPUTimeTotal:TpvDouble read fPhysicsGPUTimeTotal;
+              property PhysicsGPUTimeMaximum:TpvDouble read fPhysicsGPUTimeMaximum;
+              property PhysicsGPUBatches:TpvInt64 read fPhysicsGPUBatches;
+              property PhysicsCapacity:TpvUInt32 read fPhysicsCapacity;
+              // Whether the batch prepared next takes tiles of the physics mesh (only the batches of the meshing that
+              // are not waited for, so that the physics pass never makes a frame wait)
+              property PhysicsInBatch:Boolean read fPhysicsInBatch write fPhysicsInBatch;
               // Takes a snapshot of the render data into a slot of the render data at the end of the batch (after
               // PrepareBatch); false where no slot is free
               function TakeSnapshot:Boolean;
@@ -2899,6 +3256,10 @@ type TpvScene3DPlanets=class;
                     CutStep:TpvUInt32;
                     CountCutSlots:TpvUInt32;
                     Number:TpvUInt64;
+                    // The revision of the queries of the volume whose state the pages of the snapshot are (the
+                    // CPU side after the readback of its batch, with nothing else taken over between), else
+                    // TpvScene3DPlanetVolumeRayRequests.UnknownRevision; for the rays of the GPU (TVolumeRayCast)
+                    QueryRevision:TpvUInt64;
                     Pool:TpvVulkanBuffer;
                     Capacity:TpvUInt32;
                     State:TSnapshotState;
@@ -2918,6 +3279,23 @@ type TpvScene3DPlanets=class;
                     CountPageBlocks:TpvSizeInt;
                     Info:TVolumeUpdate.TInfo;
                     MeshInfo:TVolumeUpdate.TMeshInfo;
+                    // For the ray tracing of the caves (only while it is on): the counts the batch made (host visible,
+                    // see planet_volume_raytracing.comp), the places of the meshlets among the triangles of their tiles,
+                    // the counts as taken over after the batch, and whether they were
+                    RaytracingCounts:TpvVulkanBuffer;
+                    RaytracingPlaces:TpvVulkanBuffer;
+                    RaytracingTileCounts:TVolumeWords;
+                    RaytracingMeshlets:TpvUInt32; // the live meshlets of the cave tiles
+                    RaytracingTileMeshlets:TVolumeWords; // per tile its live meshlets, the meshlets of its dense vertices
+                    // Per tile the change stamp of its blocks as this snapshot was taken (see
+                    // TVolumeUpdate.fRaytracingTileStamps): a tile is filled anew where it differs from the stamp it
+                    // was filled with last
+                    RaytracingTileStamps:TVolumeStamps;
+                    RaytracingReady:Boolean;
+                    // the blocks of the meshing grid the counts were made with (per axis, per tile and axis), which
+                    // the fill passes take to find the same tiles
+                    RaytracingBlocksPerAxis:TpvUInt32;
+                    RaytracingBlocksPerTileAxis:TpvUInt32;
                    end;
                    PSnapshot=^TSnapshot;
                    // What a frame draws of the published render data, taken when the frame is recorded (RecordFrame),
@@ -2941,6 +3319,9 @@ type TpvScene3DPlanets=class;
                     TileCommands:TpvVulkanBuffer;
                     MirrorInfo:TpvVulkanBuffer;
                     MeshInfo:TpvVulkanBuffer;
+                    // The revision of the queries the page mirror of the frame is the state of (see
+                    // TSnapshot.QueryRevision), unknown without one
+                    QueryRevision:TpvUInt64;
                     FrameCounter:TpvUInt64;
                    end;
                    PFrameState=^TFrameState;
@@ -3008,11 +3389,173 @@ type TpvScene3DPlanets=class;
                     TileMapResolution:TpvUInt32;
                     Unused0:TpvUInt32;
                    end;
+                   // The passes of the index ranges of the cave tiles for the ray tracing (planet_volume_raytracing.comp)
+                   TRaytracingPass=(VolumeCount,SurfaceCount,SurfaceFill,VolumeFill);
+                   TRaytracingShaderModules=array[TRaytracingPass] of TpvVulkanShaderModule;
+                   TRaytracingShaderStages=array[TRaytracingPass] of TpvVulkanPipelineShaderStage;
+                   TRaytracingPipelines=array[TRaytracingPass] of TpvVulkanComputePipeline;
+                   // Their push constants
+                   TRaytracingPushConstants=packed record
+                    CutMask:TVkDeviceAddress;
+                    TileCutCounts:TVkDeviceAddress;
+                    Live:TVkDeviceAddress;
+                    Pool:TVkDeviceAddress;
+                    TileGroups:TVkDeviceAddress;
+                    SurfaceIndices:TVkDeviceAddress;
+                    Counts:TVkDeviceAddress;
+                    MeshletPlaces:TVkDeviceAddress;
+                    Targets:TVkDeviceAddress; // per tile the addresses of its indices and of its vertices, nought for a tile not filled
+                    FillTiles:TVkDeviceAddress; // the tiles filled, one per workgroup of the fill pass of the surface
+                    Unused0:TVkDeviceAddress;
+                    { Ranges:TVkDeviceAddress;
+                    Indices:TVkDeviceAddress;
+                    Vertices:TVkDeviceAddress; }
+                    BuildRanges:TVkDeviceAddress; // per tile filled (in the order of FillTiles) the ranges of its geometries
+                    TileResolution:TpvUInt32;
+                    TileMapResolution:TpvUInt32;
+                    CutResolution:TpvUInt32;
+                    CutStep:TpvUInt32;
+                    Capacity:TpvUInt32;
+                    BlocksPerAxis:TpvUInt32;
+                    BlocksPerTileAxis:TpvUInt32;
+                    TestFlags:TpvUInt32; // RaytracingTestFlag* (for the self test), nought otherwise
+                   end;
+                   // The ray tracing of a cave tile as it was filled last: its generation (a new one each time it is
+                   // filled anew or emptied, its slot in the table of the generations tile*RaytracingCaveGenerations+
+                   // (generation and (RaytracingCaveGenerations-1))), the change stamp of its blocks it was filled with
+                   // (see TVolumeUpdate.fRaytracingTileStamps), its indices (the cut surface, then the triangles of its
+                   // meshlets), its vertices (dense, RaytracingDenseMeshletVertices per meshlet of the tile, copied
+                   // from the pool after the border pass, then per meshlet its meshlet in the pool), the ranges of its
+                   // geometries as the fill pass of the surface
+                   // wrote them (a buffer of the fill it was filled in, at its offset; for the indirect builds and the
+                   // self test, nil without either), and its counts: the triangles of its surface with the flags
+                   // RaytracingTile*, the triangles of its meshlets, its meshlets
+                   TRaytracingTileState=record
+                    Generation:TpvUInt64;
+                    Stamp:TpvUInt64;
+                    Indices:TpvVulkanBuffer;
+                    Vertices:TpvVulkanBuffer;
+                    BuildRanges:TpvVulkanBuffer; // not owned (see TRaytracingState.BuildRanges)
+                    BuildRangesOffset:TVkDeviceSize;
+                    SurfaceCount:TpvUInt32;
+                    MeshletTriangles:TpvUInt32;
+                    Meshlets:TpvUInt32;
+                   end;
+                   PRaytracingTileState=^TRaytracingTileState;
+                   TRaytracingTileStates=array of TRaytracingTileState;
+                   // The state of the ray tracing of the caves as the frames publish it (see GetRaytracingState): its
+                   // generation (a new one with each publication that changes any tile), the counts and the places of
+                   // the snapshot filled from last (the places borrowed from it), the pool and its capacity as then,
+                   // the tiles filled by the last fill and the ranges of their geometries (owned here, the tiles
+                   // filled by it refer to it; for the indirect builds and the self test, nil without either), and the
+                   // state of each tile
+                   TRaytracingState=record
+                    Generation:TpvUInt64;
+                    Counts:TpvVulkanBuffer;
+                    Pool:TpvVulkanBuffer;
+                    Capacity:TpvUInt32;
+                    Places:TpvVulkanBuffer;
+                    FilledTiles:TVolumeWords;
+                    BuildRanges:TpvVulkanBuffer;
+                    Tiles:TRaytracingTileStates;
+                   end;
+                   (*
+                   // The state of the ray tracing of the caves as the frames publish it (see GetRaytracingState): its
+                   // generation (a new one with each publication that changes it), the index ranges (their buffer),
+                   // the vertices of the volume (the pool and its meshlets), and per tile its counts (the triangles of
+                   // its surface with the flags RaytracingTile*, the triangles of its meshlets) and the first index of
+                   // its range (RaytracingNoRange for none)
+                   TRaytracingState=record
+                    Generation:TpvUInt64;
+                    Counts:TpvVulkanBuffer; // the counts of the snapshot published with it (the header holds the mismatches the fill passes found)
+                    Indices:TpvVulkanBuffer;
+                    // The vertices of the live meshlets in its ranges as published (copied by the fill pass of the
+                    // volume after the border pass, at their places in the pool, the other slots untouched): the
+                    // builds of the acceleration structures and the shaders of the hits read the vertices of the volume
+                    // from it, as the meshing on the queue beside the frames reuses the slots of the pool once the
+                    // frames are done with them, whatever acceleration structures still read them
+                    Vertices:TpvVulkanBuffer;
+                    // Per tile two VkAccelerationStructureBuildRangeInfoKHR, the ranges of its geometries as the fill
+                    // pass of the surface writes them (for the indirect builds and the self test), nil without either
+                    BuildRanges:TpvVulkanBuffer;
+                    Pool:TpvVulkanBuffer;
+                    Capacity:TpvUInt32;
+                    // The live meshlets of the cave tiles in Vertices (RaytracingDenseMeshletVertices vertices each),
+                    // and the places of the meshlets of the snapshot (per meshlet of the pool its place among the
+                    // triangles of its tile, then its place among the live meshlets; borrowed from the snapshot)
+                    Meshlets:TpvUInt32;
+                    Places:TpvVulkanBuffer;
+                    TileCounts:TVolumeWords;
+                    TileFirsts:TVolumeWords;
+                   end;
+                   *)
+             public
+              // The flags of the triangles of the surface of a tile in the counts of the ray tracing
+              const RaytracingTileCave=TpvUInt32($80000000); // a cave tile (cut, or holding meshlets)
+                    RaytracingTileCut=TpvUInt32($40000000); // its surface is cut
+                    RaytracingTileCountMask=TpvUInt32($3fffffff);
+                    RaytracingCountsHeaderWords=4; // before the counts of the tiles (two per tile, then one per tile, its meshlets): x = mismatches the fill passes found, y = the live meshlets of the cave tiles
+                    // The vertices of a meshlet in the dense vertices of the ray tracing of the caves (the most of a
+                    // meshlet, MESH_MESHLET_VERTICES), and their bytes (16 each, as in the pool)
+                    RaytracingDenseMeshletVertices=128;
+                    RaytracingDenseMeshletBytes=RaytracingDenseMeshletVertices*16;
+                    RaytracingNoRange=TpvUInt32($ffffffff);
+                    // The generation slots per cave tile of the ray tracing of the caves (a power of two, more than the
+                    // frames a generation of a tile may be traced in after its next one is published, at most one per
+                    // frame; RAYTRACING_PLANET_CAVE_GENERATIONS in globaldescriptorset.glsl)
+                    RaytracingCaveGenerations=8;
+                    // The flags of the self test of the fill passes: the fill of the volume reports one mismatch on
+                    // purpose (RAYTRACING_TEST_FLAG_MISMATCH of planet_volume_raytracing.comp)
+                    RaytracingTestFlagMismatch=TpvUInt32(1);
              private
               fPlanet:TpvScene3DPlanet;
               fVulkanDevice:TpvVulkanDevice;
               fLock:TPasMPCriticalSection;
               fSnapshots:TSnapshots;
+              // The passes of the ray tracing of the caves, made with the first snapshot while the ray tracing is on
+              fRaytracingShaderModules:TRaytracingShaderModules;
+              fRaytracingShaderStages:TRaytracingShaderStages;
+              fRaytracingPipelineLayout:TpvVulkanPipelineLayout;
+              fRaytracingPipelines:TRaytracingPipelines;
+              // The index groups of every tile at the finest and the coarsest step for them (host visible, made once)
+              fRaytracingTileGroups:TpvVulkanBuffer;
+              // Per generation slot (generation and RaytracingCaveGenerations-1) the index ranges and the vertices of
+              // that generation, which the shaders of the hits take through the slot in the hit data of a cave
+              // geometry, so that a hit reads what its acceleration structure was built from whatever a frame has taken
+              // over: the words on the CPU (written with each publication) and a table of them per frame in flight
+              // (host visible, written when the frame is recorded, so never while a frame before still reads it)
+              // (per cave tile its RaytracingCaveGenerations slots, tile*RaytracingCaveGenerations+slot; of each table only
+              // the slots changed since it was written last are written, see fRaytracingGenerationDirty)
+              fRaytracingGenerations:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              fRaytracingGenerationWords:TVolumeWords;
+              // Per table a bit per slot changed since it was written last, and how many bits are set (a bit, not a list,
+              // so that a table of a frame not in use, which is never written, stays bounded and holds each slot once)
+              fRaytracingGenerationDirty:array[0..MaxInFlightFrames-1] of TVolumeWords;
+              fRaytracingCountGenerationChanges:array[0..MaxInFlightFrames-1] of TpvSizeInt;
+              // Per table the slots changed since it was written last, and their count
+              // fRaytracingGenerationChanges:array[0..MaxInFlightFrames-1] of TVolumeWords;
+              // fRaytracingCountGenerationChanges:array[0..MaxInFlightFrames-1] of TpvSizeInt;
+              // Per tile whether the surface under it changed since it was filled last (see RequestRaytracingRefresh),
+              // and whether every tile is to be filled anew with the next fill (a cleared volume, another grid)
+              fRaytracingSurfaceChanged:TVolumeWords;
+              fRaytracingFillAll:Boolean;
+              // The ray tracing of the caves as published
+              fRaytracingState:TRaytracingState;
+              // Whether the surface changed since the ray tracing of the caves was published (see
+              // RequestRaytracingRefresh)
+              fRaytracingRefresh:Boolean;
+              // The flags of the self test for the next fill of the ray tracing of the caves (see
+              // RequestRaytracingTestFlags), taken by it
+              fRaytracingTestFlags:TpvUInt32;
+              // The tile the self test leaves out of the fills (but those of all tiles), so that a check that a change
+              // reached the ray tracing can be seen to fail without it; -1 for none
+              fRaytracingExcludedTile:TpvSizeInt;
+              fRaytracingLoggedCapacity:TpvUInt32; // the capacity of the pool the size of the copy of the vertices was last logged for
+              // { fRaytracingRanges:TpvVulkanBuffer; }
+              // Per fill the targets of the tiles (the addresses of their indices and vertices) and the tiles filled
+              // (host visible, new ones with each fill, the old ones to the garbage)
+              fRaytracingTargets:TpvVulkanBuffer;
+              fRaytracingFillTiles:TpvVulkanBuffer;
               // The border pass, made with the first render data
               fBorderShaderModule:TpvVulkanShaderModule;
               fBorderShaderStage:TpvVulkanPipelineShaderStage;
@@ -3030,8 +3573,12 @@ type TpvScene3DPlanets=class;
               fSafeNumber:TpvUInt64;
               fPublications:TPublications;
               fCountPublications:TpvSizeInt;
+              // The snapshots published and dropped so far (for the self test, see GetSnapshotCounts)
+              fCountPublished:TpvInt64;
+              fCountDropped:TpvInt64;
               // The render data: the published number (zero for none), the buffers, the pool and its capacity
               fPublishedNumber:TpvUInt64;
+              fPublishedQueryRevision:TpvUInt64; // see TSnapshot.QueryRevision
               fCutMask:TpvVulkanBuffer;
               fTileCutCounts:TpvVulkanBuffer;
               fLive:TpvVulkanBuffer;
@@ -3090,6 +3637,14 @@ type TpvScene3DPlanets=class;
                                      const aUsage:TVkBufferUsageFlags=0);
               procedure CreateBorderPass;
               procedure CreateCutListsPass;
+              function CreateRaytracingHostBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;const aExtraUsage:TVkBufferUsageFlags=0):TpvVulkanBuffer;
+              procedure WriteRaytracingHostWords(const aBuffer:TpvVulkanBuffer;const aWords:TVolumeWords);
+              procedure CreateRaytracingPasses;
+              procedure RaytracingPushConstants(out aPushConstants:TRaytracingPushConstants);
+              procedure WriteRaytracingGenerationChanges(const aInFlightFrameIndex:TpvSizeInt);
+              procedure SetRaytracingTileGeneration(const aTileIndex:TpvSizeInt;const aIndices,aVertices:TpvVulkanBuffer);
+              procedure ReleaseRaytracingTile(const aTileIndex:TpvSizeInt);
+              procedure RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
               procedure RecordCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCountCutSlots:TpvUInt32);
               procedure RecordMirror(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
               procedure ClearMirror;
@@ -3100,12 +3655,15 @@ type TpvScene3DPlanets=class;
               // Whether a snapshot slot is free for a batch to write (the update side, before it prepares a batch that
               // would take a snapshot)
               function SnapshotSlotAvailable:Boolean;
+              // Whether a snapshot slot may be taken for a new snapshot (with the lock held)
+              function SnapshotSlotUsable(const aSnapshot:PSnapshot):Boolean;
               // A free snapshot slot for a batch, with buffers of at least the given sizes, its number given and the
               // pool and capacity noted; -1 for none
               function AcquireSnapshot(const aCutMaskSize,aTileCutCountsSize,aLiveSize:TVkDeviceSize;const aCutResolution,aCutStep,aCountCutSlots:TpvUInt32;
                                        const aPool:TpvVulkanBuffer;const aCapacity:TpvUInt32):TpvSizeInt;
-              // The snapshot of a finished batch ready to be published, or dropped (where the pool overflowed)
-              procedure SetSnapshotReady(const aSlot:TpvSizeInt);
+              // The snapshot of a finished batch ready to be published with the revision of the queries its pages
+              // are the state of (see TSnapshot.QueryRevision), or dropped (where the pool overflowed)
+              procedure SetSnapshotReady(const aSlot:TpvSizeInt;const aQueryRevision:TpvUInt64);
               procedure DropSnapshot(const aSlot:TpvSizeInt);
               // A slot of a snapshot (its buffers stay as they are while the batch writes it)
               function Snapshot(const aSlot:TpvSizeInt):PSnapshot;
@@ -3154,9 +3712,39 @@ type TpvScene3DPlanets=class;
               // What the fragments of the volume of a frame read: the volume info of the page mirror, the mesh info of
               // the frames, the pool, its live bits and its capacity; all zero where the frame does not draw the volume
               procedure GetRender(const aInFlightFrameIndex:TpvSizeInt;out aInfo,aMeshInfo,aPool,aLive:TVkDeviceAddress;out aCapacity:TpvUInt32);
+              // The volume info of the page mirror and the mesh info a frame took over, whether it draws the volume
+              // or not (its pipelines may not be ready yet); both zero where it has no render data; and the revision
+              // of the queries the page mirror is the state of (TpvScene3DPlanetVolumeRayRequests.UnknownRevision
+              // where it is not known or there is none)
+              procedure GetMirror(const aInFlightFrameIndex:TpvSizeInt;out aInfo,aMeshInfo:TVkDeviceAddress;
+                                  out aQueryRevision:TpvUInt64);
               // Whether a frame draws the volume
               function FrameDrawsVolume(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+              // The device address of the generation slots of the ray tracing of the caves a frame reads (see
+              // fRaytracingGenerations), 0 before the passes of it were made
+              function RaytracingGenerationsAddress(const aInFlightFrameIndex:TpvSizeInt):TVkDeviceAddress;
+              // The ray tracing of the caves as published last (a copy, under the lock)
+              procedure GetRaytracingState(out aState:TRaytracingState);
+              // Its generation only (under the lock)
+              function RaytracingGeneration:TpvUInt64;
+              // The surface changed under the tiles given (a change of the height map): the next frame publishes the
+              // ray tracing of these tiles and their neighbours anew from the snapshot it draws (their vertices with
+              // the border vertices after the border pass of that frame, which follow the surface), with a new
+              // snapshot or without
+              procedure RequestRaytracingRefresh(const aTiles:TVolumeWords);
+              // { procedure RequestRaytracingRefresh; }
+              // The flags of the self test (RaytracingTestFlag*) for the next fill of the ray tracing of the caves only,
+              // which fills every tile from the snapshot the next frame draws
+              procedure RequestRaytracingTestFlags(const aFlags:TpvUInt32);
+              procedure RequestRaytracingExcludedTile(const aTileIndex:TpvSizeInt);
+              // Records the count passes of the ray tracing of the caves for a snapshot, into its buffers (the update
+              // side, after the copies of the snapshot); called without the lock held
+              procedure RecordRaytracingCounts(const aCommandBuffer:TpvVulkanCommandBuffer;const aSlot:TpvSizeInt;
+                                               const aBlocksPerAxis,aBlocksPerTileAxis:TpvUInt32);
+              // Takes the counts of the ray tracing of a snapshot over after its batch completed; called without the lock
+              procedure TakeRaytracingCounts(const aSlot:TpvSizeInt);
               function PublishedNumberLocked:TpvUInt64;
+              procedure GetSnapshotCounts(out aPublished,aDropped:TpvInt64);
               // The snapshots ready to be published (for the self test)
               function CountReadySnapshots:TpvSizeInt;
               // The page buffers of a snapshot as large as needed (the update side, for TakeRenderChanges)
@@ -4990,10 +5578,20 @@ type TpvScene3DPlanets=class;
               fRaytracingBLASGeometryInfoBufferItemIndex:TpvSizeInt;
               fLODLevels:TLODLevels;
               fActiveLODLevelIndex:TpvSizeInt;
+              // The acceleration structure of the tile while it is a cave tile (its cut surface and the triangles of
+              // its meshlets, see TpvScene3DPlanet.UpdateRaytracingCaves), active then instead of every level of
+              // detail; nil otherwise
+              fCaveBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+              // Whether the tile is a cave tile with nothing left to trace (its surface cut away entirely and no
+              // triangle of the volume in it): then neither a cave acceleration structure nor a level of detail
+              fCaveEmpty:Boolean;
              private
              public
               constructor Create(const aPlanet:TpvScene3DPlanet;const aTileIndex:TpvSizeInt);
               destructor Destroy; override;
+              // The tile as a cave tile with aBLAS, as an empty cave tile (aBLAS nil, aEmpty), or as an ordinary tile
+              // again (aBLAS nil, not aEmpty)
+              procedure SetCaveBLAS(const aInFlightFrameIndex:TpvSizeInt;const aBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;const aEmpty:Boolean=false);
               function CheckAndUpdateGeneration(const aInFlightFrameIndex:TpvSizeInt):Boolean;
               function Update(const aInFlightFrameIndex:TpvSizeInt):Boolean;
               function UpdateTransform(const aInFlightFrameIndex:TpvSizeInt):Boolean;
@@ -5037,6 +5635,58 @@ type TpvScene3DPlanets=class;
                procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aRayOrigin,aRayDirection:TpvVector3);
               public
                property PushConstants:TPushConstants read fPushConstants write fPushConstants;
+            end;
+            { TVolumeRayCast }
+            // The ray test of the composed ground on the GPU (the volume ray of planet_ray_intersection.comp, see
+            // VolumeRayCast): the ray asked for last recorded with the next frame (ProcessVolumeFrame) against the page
+            // mirror that frame draws, its result taken over when the same in-flight frame comes round again, so
+            // nobody waits for it
+            TVolumeRayCast=class
+             public
+              type TPushConstants=packed record
+                    RayOriginMaximumDistance:TpvVector4; // xyz = planet-local ray origin, w = the maximum distance
+                    RayDirection:TpvVector4; // xyz = ray direction
+                    Radii:TpvVector4; // x = bottom radius, y = top radius
+                    Info:TVkDeviceAddress; // the volume info of the page mirror of the frame, zero without volume
+                    MeshInfo:TVkDeviceAddress; // the mesh info of the frame
+                    Result:TVkDeviceAddress; // the result buffer of the in-flight frame
+                    Unused:TVkDeviceAddress;
+                   end;
+                   PPushConstants=^TPushConstants;
+                   // The result as the shader writes it
+                   TResult=packed record
+                    PositionDistance:TpvVector4; // xyz = the point on the ray, w = the distance, negative for no hit
+                    NormalSource:TpvVector4; // xyz = the normal out of the earth, w = the surface
+                   end;
+                   PResult=^TResult;
+                   // A ray asked for, see TpvScene3DPlanetVolumeRayRequests
+                   TRequest=TpvScene3DPlanetVolumeRayRequests.TRequest;
+                   TDescriptorSets=array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
+                   TResultBuffers=array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+                   TRequests=array[0..MaxInFlightFrames-1] of TRequest;
+              private
+               fPlanet:TpvScene3DPlanet;
+               fVulkanDevice:TpvVulkanDevice;
+               fComputeShaderModule:TpvVulkanShaderModule;
+               fComputeShaderStage:TpvVulkanPipelineShaderStage;
+               fPipeline:TpvVulkanComputePipeline;
+               fDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
+               fDescriptorPool:TpvVulkanDescriptorPool;
+               fDescriptorSets:TDescriptorSets;
+               fResultBuffers:TResultBuffers;
+               fPipelineLayout:TpvVulkanPipelineLayout;
+               fCountInFlightFrames:TpvSizeInt;
+               fLock:TPasMPCriticalSection;
+               // The rays asked for per consumer with their answers, the ray recorded into each in-flight frame
+               fRequests:TpvScene3DPlanetVolumeRayRequests;
+               fRecorded:TRequests;
+              public
+               constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
+               destructor Destroy; override;
+               class procedure DeliverResult(const aRequests:TpvScene3DPlanetVolumeRayRequests;const aRequest:TRequest;const aResult:TResult); static;
+               procedure RecordFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+              public
+               property Requests:TpvScene3DPlanetVolumeRayRequests read fRequests;
             end;
             { TCullPass } // Used by multiple TpvScene3DPlanet instances per renderer instance
             TCullPass=class
@@ -6263,8 +6913,27 @@ type TpvScene3DPlanets=class;
        fVolumeMeshInFlight:Boolean; // such a batch is submitted and not yet finished (see WaitVolumeMeshBatch)
        fVolumeMeshingInFrame:Boolean; // see VolumeMeshingInFrame
        fVolumeRender:TVolumeRender; // the render data of the volume, what the frames read of it
+       // The last change stamp of the tiles of the ray tracing of the caves (see TVolumeUpdate.StampRaytracingTile),
+       // kept here so that it never repeats over the update sides of the planet
+       fVolumeRaytracingStamp:TpvUInt64;
+       // The time waited for and taken to finish the batches of the meshing, and the batches, for measurements (see
+       // TakeVolumeMeshWaitTimes)
+       fVolumeMeshWaitSeconds:TpvDouble;
+       fVolumeMeshFinishSeconds:TpvDouble;
+       fVolumeMeshWaitBatches:TpvSizeInt;
+       // The tiles the height map changed under since the volume took them last (with their neighbours, over the folds),
+       // a flag per tile and the tiles flagged (under fVolumeLock; the volume takes them in the frame after the change,
+       // when the height map the GPU reads has it, see ProcessVolumeModifications)
+       fVolumeHeightTileFlags:TVolumeWords;
+       fVolumeHeightTiles:TVolumeWords;
+       fCountVolumeHeightTiles:TpvSizeInt;
        fPendingVolumeData:TMemoryStream; // a saved volume of another grid waiting to be converted (see ConvertPendingVolume), nil while none waits
+       fPendingVolumeFrame:TpvSizeInt;
+       fPendingVolumeRestart:Boolean;
+       fVolumeGeneration:TpvUInt64;
+       fVolumeBrushCount:TpvSizeInt;
        fPendingVolumeHeights:THeightMap; // the height map the GPU makes pages from, while a waiting volume is converted
+       fPendingVolumeMaterials:TVolumeWords;
        fVolumeNormalMode:TVolumeNormalMode; // see VolumeNormalMode
        fVolumeBand:TpvFloat; // see VolumeBand
        fVolumePipelineWarmUp:TThread; // makes the pipelines of the volume once in the background, see TVolumePipelineWarmUp
@@ -6279,13 +6948,41 @@ type TpvScene3DPlanets=class;
        fVolumeQueue:TpvScene3DPlanetVolumeOperationQueue; // the operations on the volume of each in-flight frame and those waiting, in order
        fVolumeBatchGesture:TpvScene3DPlanetVolumeStrokes.TGestureState; // the gestures of the strokes before the batch of the volume being built, see TakeVolumeBatchGesture
        fVolumeBatchGestureTaken:Boolean;
+       fVolumeGestures:TVolumePlayerGestures;
+       fVolumePlayerIndex:TpvSizeInt;
+       fVolumeGestureRollback:Boolean;
        fVolumeFaultInjection:TVolumeFaultInjection; // for the self test, see SetVolumeFaultInjection
        fVolumeDispatchGroupLimit:TpvInt64; // for the self test, see SetVolumeDispatchGroupLimit
        fVolumeGivenUpBatches:TpvInt64; // for the self test, see CountVolumeGivenUpBatches
        fVolumeUpdateRebuild:Boolean; // the GPU side is made anew before its next use (after a batch whose execution is not known)
+       fVolumeHistory:TpvScene3DPlanetVolumeHistory; // what was done to the volume, see PasVulkan.Scene3D.Planet.VolumeHistory
+       fVolumeEventPending:Boolean; // a stroke of the batch being built waits for its changes (see TakeVolumeBatchEvent)
+       fVolumeEventPendingEvent:TpvScene3DPlanetVolumeEvent; // its event, without its changes
+       fVolumeEventReplayIndex:TpvSizeInt; // the event of the history the stroke runs again (-1 for a new one)
+       fVolumeEventInCommit:Boolean; // the event joins the commit open in the history (a door action) instead of one of its own
+       fVolumeEventTaken:Boolean; // the batch flushed last took its event over
+       fVolumeLastFlushSucceeded:Boolean; // the batch flushed last ran and was taken over (see FlushVolumeBatch)
+       fVolumeAnswers:TpvScene3DPlanetVolumeAnswerRecords; // the answers to requests not taken yet, see TakeVolumeAnswers
+       fCountVolumeAnswers:TpvSizeInt;
+       fVolumeRequestSerials:TVolumeRequestSerials; // the requests of queued operations by their serials
+       fCountVolumeRequestSerials:TpvSizeInt;
+       fVolumeKeptResults:TpvScene3DPlanetVolumeOperationResults; // the results of the queue kept for TakeVolumeOperationResults
+       fCountVolumeKeptResults:TpvSizeInt;
        fVolumeRebuilds:TpvInt64; // for the self test, see CountVolumeRebuilds
        fVolumeMeshBatchesGivenUp:TpvInt64; // for the self test, see CountVolumeMeshBatchesGivenUp
        fVolumeMeshletCapacityAfterGivenUp:TpvUInt32; // for the self test, see RequestVolumeMeshletCapacityAfterGivenUp
+       fVolumeMeshletFaults:TpvUInt32; // the faults the pools of meshlets met, across the GPU sides made anew (for the self test)
+       fVolumeMeshletFaultRebuilds:TpvInt64; // how often a GPU side was made anew after its pool met a fault (for the self test)
+       fConfiguration:TConfiguration; // see Configuration
+       fVolumePhysicsTiles:TpvScene3DPlanetVolumePhysicsTiles; // the tiles of the collision mesh of the volume: changed, being built, published
+       fVolumePhysicsWorker:TThread; // builds the collision mesh of the volume of changed tiles on the CPU, see TVolumePhysicsWorker; made on first use
+       fVolumePhysicsClearCount:TpvUInt64; // the clear count of the volume its tiles were last marked for
+       fVolumePhysicsRevision:TpvUInt64; // raised with every copy of the volume a build of the collision mesh takes
+       fVolumePhysicsModeLogged:Boolean; // whether the fall back from the GPU to the CPU for the collision mesh was logged
+       fVolumePhysicsFallback:TVolumeStamps; // builds of the physics pass whose output overflowed, made on the CPU instead: tile, serial and revision per build, see HandVolumePhysicsToCPU
+       fCountVolumePhysicsFallback:TpvSizeInt; // the builds there
+       fVolumeQueries:TpvScene3DPlanetVolumeQueries; // the questions about the ground, see BeginVolumeQueries
+       fVolumeQueryHeightStamp:TpvUInt64; // raised whenever the CPU side copy of the physics vertices of the height map changed
        fMaskMapDataGeneration:TpvUInt64;
        fMaskMapOverlays:array[0..CountMaskMapOverlays-1] of TMaskMapOverlay;
        fPrecipitationMapInitialization:TPrecipitationMapInitialization;
@@ -6320,6 +7017,7 @@ type TpvScene3DPlanets=class;
        fWaterCullPass:TWaterCullPass;
        fWaterSimulation:TWaterSimulation;
        fRayIntersection:TRayIntersection;
+       fVolumeRayCast:TVolumeRayCast; // the ray test of the composed ground on the GPU, see VolumeRayCast
        fCommandBufferLevel:TpvInt32;
        fCommandBufferLock:TPasMPInt32;
        fComputeQueueLock:TPasMPInt32;
@@ -6342,6 +7040,14 @@ type TpvScene3DPlanets=class;
        fRaytracingTileNextQueue:TRaytracingTiles;
        fRaytracingTileQueues:TRaytracingTileQueues;
        fRaytracingTileQueueUpdateIndex:TPasMPUInt32;
+       fRaytracingCaveGeneration:TpvUInt64; // the generation of the ray tracing of the caves the cave tiles were built for
+       fRaytracingCaveTileGenerations:TVolumeStamps; // per tile the generation of its own its cave acceleration structure was built for
+       fRaytracingCaveRebuilt:TpvSizeInt; // the cave tiles built anew by the last update that took a new state
+       fRaytracingCaveKept:TpvSizeInt; // the cave tiles kept by it
+       fRaytracingCaveUpdates:TpvUInt64; // the updates that took a new state
+       fRaytracingCaveCheckEnabled:TPasMPBool32; // whether UpdateRaytracingCaves checks its cave tiles after each update (for the self test)
+       fRaytracingObjectIndex:TpvSizeInt; // the index of the planet its hit data of the ray tracing carry (see UpdateRaytracingObjectIndex)
+       fRaytracingCaveCheck:TRaytracingCaveCheck; // its last finding (under fRaytracingLock)
        fHeightMapModificationItems:THeightMapModificationItems;
        fHeightMapFlattenItems:THeightMapFlattenItems;
        fHeightMapFlattenBeforeStateItems:THeightMapFlattenBeforeStateItems;
@@ -6441,7 +7147,7 @@ type TpvScene3DPlanets=class;
        // the CPU side; the GPU side is made on first need and given up once the planet has no volume left
 //     function AddVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TVolumeOperationKind):PVolumeOperation;
        function EnqueueVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TpvScene3DPlanetVolumeOperationKind;
-                                       const aStroke:TpvScene3DPlanetVolumeStroke;const aJournalID:TpvUInt64):TpvUInt64;
+                                       const aStroke:TpvScene3DPlanetVolumeStroke;const aJournalID:TpvUInt64;const aLegacy:Boolean=false):TpvUInt64;
        procedure FlushVolumeBatch;
        procedure EndVolumeGeneration;
        procedure TakeVolumeBatchGesture;
@@ -6449,7 +7155,52 @@ type TpvScene3DPlanets=class;
        procedure DropVolumeBatchGesture;
        function VolumePagesState(const aMissingPages,aNeededPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
        function ExecuteVolumeOperation(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+       // The history of the volume: the event of a stroke noted before it is added to a batch, taken over with its
+       // changes once its batch is (TakeVolumeBatchEvent, from TVolumeUpdate.FinishBatch), the pages read around a page
+       // (for the plan of an undo), a stroke carried out at once in a batch of its own (for the parts of a door action
+       // and the strokes run again by an undo), the undo of a journal by putting back and running again, a door action,
+       // a control event committed on its own, and the answers to the requests of finished operations
+       procedure NoteVolumeEvent(const aOperation:TpvScene3DPlanetVolumeOperation;const aStroke:TpvScene3DPlanetVolumeStroke;
+                                 const aReplayIndex:TpvSizeInt;const aInCommit:Boolean);
+       procedure TakeVolumeBatchEvent(const aEmpty:Boolean);
+       procedure VolumeReadPagesAround(const aKey:TpvUInt32;var aKeys:TpvScene3DPlanetVolumePageKeys;var aCount:TpvSizeInt);
+       function RunVolumeStroke(const aOperation:TpvScene3DPlanetVolumeOperation;const aStroke:TpvScene3DPlanetVolumeStroke;
+                                const aReplayIndex:TpvSizeInt;const aInCommit:Boolean;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+       function ExecuteVolumeUndo(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+       function ExecuteVolumeTransaction(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+       function CommitVolumeControlEvent(const aOperation:TpvScene3DPlanetVolumeOperation;const aKind:TpvScene3DPlanetVolumeEventKind):TpvUInt64;
+       procedure EndVolumeGestureState;
+       function FindVolumeGesture(const aPlayer:TpvUInt64;const aCreate:Boolean):TpvSizeInt;
+       function SelectVolumeGesture(const aKey:TpvScene3DPlanetVolumeGestureKey;const aStroke:TpvScene3DPlanetVolumeStroke;const aReplay:Boolean):Boolean;
+       procedure ClearVolumePlayer(const aPlayer:TpvUInt64;const aFlattenOnly:Boolean);
+       procedure CommitVolumeUndo(const aOperation:TpvScene3DPlanetVolumeOperation;const aOpen:TVolumePlayerGestures);
+       function ReplayVolumeUndo(const aOperation:TpvScene3DPlanetVolumeOperation;const aOpen:TVolumePlayerGestures;
+                                 out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+       function RunVolumeTransaction(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+       procedure AnswerVolumeResults;
+       function RefuseVolumeOperation(const aOperation:TpvScene3DPlanetVolumeOperation;const aReason:TpvScene3DPlanetVolumeRefusal):TpvScene3DPlanetVolumeOperationState;
+       procedure FinishVolumeOperation(const aResult:TpvScene3DPlanetVolumeOperationResult);
+       procedure EnqueueVolumeRequestOperation(const aInFlightFrameIndex:TpvSizeInt;const aRequest:TpvScene3DPlanetVolumeRequest);
+       function RunVolumeDiagnosticBatch(const aWhere:string;const aBlockKeys:TVolumeWords;const aHostBuffer:TpvVulkanBuffer;
+                                         out aRecordedTime,aWaitedTime:TpvHighResolutionTime):Boolean;
+       procedure WriteVolumeSave(const aStream:TMemoryStream);
+       procedure ReadVolumeSave(const aStream:TMemoryStream);
+       procedure InvalidateVolumeWorld;
+       procedure WriteVolumeWithHistory(const aStream:TStream);
+       //procedure ReadVolumeHistory(const aStream:TStream;const aConverted:Boolean);
+       procedure ImportVolumeJournals;
+       function ValidVolumeStroke(const aStroke:TpvScene3DPlanetVolumeCanonicalStroke):Boolean;
        procedure ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
+       procedure AddVolumeHeightTile(const aTileIndex:TpvUInt32);
+       // The collision mesh of the volume: a vertex of the physics for the copies of the builds, a tile and its
+       // neighbors noted as changed, and the changed tiles handed to the builds (after the modifications of a frame)
+       function VolumePhysicsVertex(const aX,aY:TpvInt32):TpvVector3D;
+       procedure MarkVolumePhysicsTile(const aTileIndex:TpvInt32);
+       // A build of the physics pass whose output overflowed (its triangles cut off, or a block without its cell
+       // table), made on the CPU instead under the same serial (by DispatchVolumePhysics, on the update thread like the
+       // physics pass); nothing of the incomplete output is published
+       procedure HandVolumePhysicsToCPU(const aTile:TpvInt32;const aSerial,aRevision:TpvUInt64);
+       procedure DispatchVolumePhysics;
        procedure WaitVolumeMeshBatch;
        procedure ProcessVolumeMeshing;
        function CreateVolumeReadbackBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -6485,7 +7236,9 @@ type TpvScene3DPlanets=class;
                           const aUseHeightMapSmoothing:Boolean=true;
                           const aWaterMetricCompensation:Boolean=false;
                           const aWaterSimulationPrecisionMode:TpvScene3DPlanetWaterSimulationPrecisionMode=TpvScene3DPlanetWaterSimulationPrecisionMode.Auto;
-                          const aMaskMapResolution:TpvInt32=0); reintroduce;
+                          //const aMaskMapResolution:TpvInt32=0); reintroduce;
+                          const aMaskMapResolution:TpvInt32=0;
+                          const aVolumeInt64Mode:TVolumeInt64Mode=TVolumeInt64Mode.Auto); reintroduce;
        destructor Destroy; override;
        procedure AfterConstruction; override;
        procedure BeforeDestruction; override;
@@ -6516,6 +7269,7 @@ type TpvScene3DPlanets=class;
        procedure BeginUpdate;
        function BeginOutermostUpdate:Boolean;
        procedure SubmitOnUpdateQueue(const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence;const aWaitOnHost:Boolean);
+       procedure WaitUpdateFence(const aFence:TpvVulkanFence;const aWhat:TpvUTF8String);
        procedure SubmitUpdateCommandBuffer;
        procedure EndUpdate;
        function AbortUpdate:Boolean;
@@ -6576,14 +7330,49 @@ type TpvScene3DPlanets=class;
        // The mask at a direction for the layers of aMaskBits, as planet_maskmap.glsl reads it: the largest signed
        // distance to the edge of those layers in meters at aRadius (positive inside) and the covered share in [0, 1]
        procedure GetMaskMapDistanceAndCoverage(const aNormal:TpvVector3D;const aRadius:TpvDouble;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
+       procedure GetVolumeMask(const aColumnX,aColumnY,aResolution:TpvInt32;const aRadius:TpvFloat;
+                               const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
        // The volume of the planet, created on first use with the grid of VolumeColumnResolution and
        // VolumeCountLevels; VolumeLock guards its data against the saving and loading of the planet. ExistingVolume
        // is nil while the planet has never had volume, so that nothing of it exists before.
        function GetVolume:TpvScene3DPlanetVolumeData;
        function HasVolume:Boolean;
+       // The collision mesh of the volume of a tile of the physics as last published; false where the tile has none
+       // (its height map alone, as without volume). Thread safe.
+       function GetVolumePhysicsTile(const aTile:TpvSizeInt;out aData:TVolumePhysicsTile):Boolean;
+       // The stamp of the heights of the surface a collision mesh of the volume of a tile is made from: the generations
+       // of the height map of the tile and of its eight neighbors (over the folds), summed. A published mesh fits the
+       // height map of the tile only while its TVolumePhysicsTile.HeightStamp is this; until a mesh made from the
+       // current heights is published, the collision mesh of the tile is kept as it was (it stays closed).
+       function VolumePhysicsHeightStamp(const aTile:TpvSizeInt):TpvUInt64;
+       // The collision mesh of the volume of a tile as TakeVolumePhysicsChanges took it over last (the one state of
+       // every tile the builds of the collision mesh from one list of changes share, whatever is published meanwhile;
+       // see TpvScene3DPlanetVolumePhysicsTiles.GetTaken); false where it had none
+       function GetTakenVolumePhysicsTile(const aTile:TpvSizeInt;out aData:TVolumePhysicsTile):Boolean;
+       // Whether the tile had a collision mesh of the volume made from other heights than the current ones (its stamp
+       // of the heights is not VolumePhysicsHeightStamp) as TakeVolumePhysicsChanges took it over last, without
+       // copying it
+       function VolumePhysicsTileWaitsForHeights(const aTile:TpvSizeInt):Boolean;
+       // The tiles whose collision mesh got a new generation since the last call, also those now without one
+       procedure TakeVolumePhysicsChanges(out aTiles:TVolumeWords);
+       // Whether builds of the collision mesh of the volume are noted or running (for tests that wait for them)
+       function VolumePhysicsBusy:Boolean;
        // The ground height of a column of a volume grid as the GPU makes pages from it (see
        // volumeHeightMapColumnHeight), from the height map read back for the conversion of a waiting volume
        function PendingVolumeColumnHeight(const aColumnX,aColumnY,aResolution:TpvInt32):TpvFloat;
+       procedure PendingVolumeColumnMaterial(const aColumnX,aColumnY,aResolution:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
+       procedure DownloadVolumeMap(const aBlend:Boolean;out aHeights:THeightMap;out aMaterials:TVolumeWords);
+       procedure LoadVolumeNative(const aStream:TStream);
+       procedure WriteVolumeGestures(const aStream:TStream;const aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark);
+       function ReadVolumeGestures(const aStream:TStream;out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark;
+                                   out aPlayers:TVolumePlayerGestures;out aStates:TpvScene3DPlanetVolumeStrokes.TGestureStates):Boolean;
+       //procedure ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
+       procedure ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aLive:Boolean=false);
+       procedure ResumeVolumeRequests(const aInFlightFrameIndex:TpvSizeInt);
+{$ifdef DEBUG}
+       function ExecuteVolumeTestOperation(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+{$endif}
+       procedure FinishPendingVolume;
        // Converts a saved volume of another grid that waits for the height map the GPU makes pages from (see
        // TSerializedData.Upload) once that is done, with the ground heights of that height map, so that every page has
        // the same ground whether the conversion or the GPU makes it
@@ -6596,15 +7385,42 @@ type TpvScene3DPlanets=class;
        procedure VolumeColumnMaterial(const aColumnX,aColumnY,aResolution:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
        // The mask at a column of the volume grid, see GetMaskMapDistanceAndCoverage
        procedure VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
+       // The ground of the height map and the mask layers in a direction, for the queries of the volume
+       function VolumeQueryHeight(const aDirection:TpvVector3D):TpvDouble;
+       function VolumeQueryMask(const aDirection:TpvVector3D):TpvUInt32;
        // A stroke on the volume, applied in order with the others of the same in-flight frame by the GPU; the number
        // its result is told under (see TakeVolumeOperationResults)
        function EnqueueVolumeStroke(const aInFlightFrameIndex:TpvSizeInt;const aStroke:TpvScene3DPlanetVolumeStroke):TpvUInt64;
        // Takes a journal back on the GPU (each field where it still holds what the journal made of it), in order with
        // the strokes of the same in-flight frame; the number its result is told under. Only a result Done means the
        // journal was taken back; whoever removes what made the journal waits for it.
-       function EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64):TpvUInt64;
+       function EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64;const aLegacy:Boolean=false):TpvUInt64;
        // Forgets what the flattenings kept of their columns, as a new flattening stroke begins
        function EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt):TpvUInt64;
+       // Makes a journal permanent (it can never be undone afterwards), in order with the other operations
+       function EnqueueVolumeForgetJournal(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64;const aLegacy:Boolean=false):TpvUInt64;
+       // The serial of the last operation queued on the volume (0 before the first), counted over all in-flight frames
+       function VolumeOperationSerial:TpvUInt64;
+       // Whether an operation queued with a serial up to aSerial waits in the queue, is being carried out or is in a
+       // batch that did not tell its result yet: a state of the volume taken over (for a save) is to hold every
+       // operation queued before it was asked for, which the processing of the frames works off in their order
+       function VolumeOperationsPendingUpTo(const aSerial:TpvUInt64):Boolean;
+       // Holds the operations of the serial given and later back (0 for none), as for a frame that is late: for checks
+       // of what waits for the operations
+       procedure SetVolumeOperationHoldFrom(const aSerial:TpvUInt64);
+       // The history of the volume (see PasVulkan.Scene3D.Planet.VolumeHistory): a new journal id (false where none is
+       // left), a request through the one door (repeat protection, queued in order; see TpvScene3DPlanetVolumeAcceptance),
+       // a number given up before it was sent, the answers to requests since the last call (in the order of their
+       // answer numbers), the history itself (read under VolumeLock), and the volume with its history and the mark of
+       // revision and answer number taken together, saved for a late join or a save
+       function AllocateVolumeJournalID(out aID:TpvUInt64):Boolean;
+       function SubmitVolumeRequest(const aInFlightFrameIndex:TpvSizeInt;const aRequest:TpvScene3DPlanetVolumeRequest;
+                                    out aAnswer:TpvScene3DPlanetVolumeAnswer):TpvScene3DPlanetVolumeAcceptance;
+       function DiscardVolumeRequest(const aID:TpvScene3DPlanetVolumeRequestID):Boolean;
+       function TakeVolumeAnswers(out aAnswers:TpvScene3DPlanetVolumeAnswerRecords):TpvSizeInt;
+       function VolumeHistory:TpvScene3DPlanetVolumeHistory;
+       procedure SaveVolumeSnapshot(const aStream:TStream;out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark);
+       procedure LoadVolumeSnapshot(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
        // What became of the queued volume operations since the last call, in the order it happened: done, refused for
        // good, failed (an undo not confirmed by the readback, its journal kept) or waiting for pages (told once)
        function TakeVolumeOperationResults(out aResults:TpvScene3DPlanetVolumeOperationResults):TpvSizeInt;
@@ -6628,6 +7444,11 @@ type TpvScene3DPlanets=class;
        procedure SetVolumeFaultInjectionSkip(const aSkip:TpvSizeInt);
        procedure RequestVolumeMeshletCapacityAfterGivenUp(const aCapacity:TpvUInt32);
        function CountVolumeMeshBatchesGivenUp:TpvInt64;
+       // For the self test: the faults the pools of meshlets met (MESH_FAULT_* and MeshletFault* bits, across the GPU
+       // sides made anew), and how often a GPU side was made anew after its pool met one
+       function VolumeMeshletFaults:TpvUInt32;
+       function CountVolumeMeshletFaultRebuilds:TpvInt64;
+       procedure GetVolumeSnapshotCounts(out aPublished,aDropped:TpvInt64);
        function VolumePublishedNumber:TpvUInt64;
        procedure SetVolumeDispatchGroupLimit(const aLimit:TpvInt64);
        // For the self test: the batches of the volume given up so far, whether a smoothing has to begin a new press,
@@ -6647,6 +7468,16 @@ type TpvScene3DPlanets=class;
        // (with aWhileRestoring only one while they are still to be put back from the copy before)
        procedure ForceVolumeSnapshotCopyGrowth(const aWhileRestoring:Boolean);
        procedure ReplaceVolume(const aStream:TStream);
+{$ifdef DEBUG}
+       // A CPU-only fixture for loading and resuming volume operations without a rendering device.
+       //procedure InitVolumeTest;
+       procedure InitVolumeTest(const aResolution:TpvInt32=512);
+       procedure SaveVolumeTest(const aStream:TMemoryStream);
+       procedure LoadVolumeTest(const aStream:TMemoryStream);
+       procedure DoneVolumeTest;
+       procedure ProcessVolumeTest(const aFrame:TpvSizeInt);
+       procedure FinishVolumeTest;
+{$endif}
        function CountVolumeRebuilds:TpvInt64;
        function CheckVolumeStructure(out aMessage:string):Boolean;
        // For the self test: the shader modules of the volume as loaded (pvScene3DShaderVirtualFileSystem) against those
@@ -6656,6 +7487,77 @@ type TpvScene3DPlanets=class;
        // The height map the volume and the surface are made of (the smoothed one where the planet smooths), normalized
        // between the radii, read back from the GPU and waited for; for checks
        procedure DownloadVolumeHeightMap(out aHeights:THeightMap);
+       // Traces rays in planet space against the top level acceleration structure the renderer uses and returns
+       // the closest hit of each, after waiting for the device to be idle and for the rays; false without ray
+       // tracing or without such a structure. For tests of what the shadows and the lighting of ray tracing see.
+       function TraceTestRays(const aRays:TRaytracingTestRays;out aHits:TRaytracingTestHits):Boolean;
+       // The name of the module of a shader of the integer arithmetic of the volume in one of its two translations (the
+       // one resolver for the shader package, the loading and the check of the modules)
+       class function VolumeInt64ShaderName(const aBaseName:TpvUTF8String;const aNative:Boolean):TpvUTF8String; static;
+       // Whether the logical device has the feature shaderInt64 enabled
+       function VolumeInt64Available:Boolean;
+       // Whether the driver's first compilation has finished for this planet.
+       function VolumePipelineWarmUpComplete:Boolean;
+       // Whether the shaders of the integer arithmetic of the volume run their native translation, as the configuration
+       // asks (TVolumeInt64Mode); raises where the native one is asked for without the feature (no silent fall back)
+       function VolumeInt64Native:Boolean;
+       // Evaluates the records of a check of the integer arithmetic of the volume on the GPU in the translation asked for
+       // (planet_volume_vc1_check.comp), waiting for them; false where that translation is not possible on this device
+       // or nothing could be read back
+       function RunVolumeArithmeticCheck(const aNative:Boolean;const aRecords:TpvVolumeArithmeticCheckRecords;
+                                         out aResults:TpvVolumeArithmeticCheckResults):Boolean;
+       // The acceleration structures of the cave tiles from the ray tracing of the caves the frames published (see
+       // TVolumeRender.RecordRaytracingFill), within the update of the ray tracing of the frame: with a new generation
+       // (also one published anew for a changed surface, see TVolumeRender.RequestRaytracingRefresh) each tile whose
+       // own generation changed anew (a cave tile a new acceleration structure of its own, never one rebuilt in place,
+       // the others back to their levels of detail), the other tiles kept, and every frame the vertices of the
+       // surface the frame reads; true where the acceleration structures changed
+       function UpdateRaytracingCaves(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+       // The index of the planet in the hit data of all its acceleration structures (levels of detail and cave tiles)
+       // made the one of its place in the list of the planets again, which changes when a planet before it is freed
+       // (the last one takes its place), within the update of the ray tracing of the frame; true where it changed
+       function UpdateRaytracingObjectIndex:Boolean;
+       // Lets UpdateRaytracingCaves check its cave tiles against the state they were built for after each update
+       // (for the self test): a cave tile exactly where the state has a range, with the geometries and triangles of
+       // its counts and the hit data of its range
+       procedure EnableRaytracingCaveCheck;
+       // The flags of the self test (TVolumeRender.RaytracingTestFlag*) for the next fill of the ray tracing of the
+       // caves only
+       procedure RequestRaytracingCaveTestFlags(const aFlags:TpvUInt32);
+       procedure RequestRaytracingCaveExcludedTile(const aTileIndex:TpvSizeInt);
+       // The last finding of that check; false before the first
+       function GetRaytracingCaveCheck(out aCheck:TRaytracingCaveCheck):Boolean;
+       // The ray tracing of the caves as published last, read back from the GPU and waited for (for the self test):
+       // its state, the indices and the dense vertices of each cave tile and the mismatches the last fill passes found;
+       // false without it
+       function DownloadRaytracingCaves(out aState:TVolumeRender.TRaytracingState;out aTiles:TRaytracingCaveTilesWords;out aMismatches:TpvUInt32):Boolean;
+       // The state of the ray tracing of the caves as published last, without reading anything back (for the self
+       // test); false without the volume
+       function GetRaytracingCaveState(out aState:TVolumeRender.TRaytracingState):Boolean;
+       // The meshlet pool of the snapshot the ray tracing of the caves was filled from last, read back from the GPU and
+       // waited for (for the self test), with the number of the snapshot the frames draw
+       function DownloadRaytracingCavePool(const aState:TVolumeRender.TRaytracingState;out aPool:TVolumeWords;out aPublishedNumber:TpvUInt64):Boolean;
+       // Per tile of a state of the ray tracing of the caves, per meshlet of its dense vertices its meshlet in the pool
+       // (from the places of the snapshot filled from last), read back and waited for (for the self test); false where
+       // they cannot be read or do not make a one to one map of the meshlets of each tile as the tile has them
+       function DownloadRaytracingCaveMeshlets(const aState:TVolumeRender.TRaytracingState;out aTileMeshlets:TRaytracingCaveTileMeshlets):Boolean;
+       { function DownloadRaytracingCaves(out aState:TVolumeRender.TRaytracingState;out aIndices:TVolumeWords;out aMismatches:TpvUInt32):Boolean;
+       function DownloadRaytracingCaveVertices(out aState:TVolumeRender.TRaytracingState;out aVertices,aPool:TVolumeWords;out aPublishedNumber:TpvUInt64):Boolean;
+       function DownloadRaytracingCaveMeshlets(const aState:TVolumeRender.TRaytracingState;out aPoolMeshlets:TVolumeWords):Boolean; }
+       // A hit of a test ray (see TraceTestRays) decoded as the shaders of the hits decode it (for the self test): the
+       // cave acceleration structure of the tile of the point hit, the hit data of its geometry, the generation slot
+       // in the table of every frame, the triangle from the index ranges, its corners from the vertices it was built
+       // from (a vertex of the volume one of those of its meshlet), and the point of its barycentrics; 1 with aError
+       // the distance of that point from the point along the ray and aType the type of the geometry hit, 0 for a hit on
+       // no cave geometry, -1 with aText on a mismatch
+       function CheckRaytracingCaveHit(const aRay:TRaytracingTestRay;const aHit:TRaytracingTestHit;out aError:TpvDouble;out aType:TpvUInt32;out aText:string):TpvInt32;
+       // The ranges of the geometries of the cave tiles filled by the last fill as the fill pass of the surface wrote
+       // them (those the indirect builds read) against the ranges set on the host, byte for byte, waiting for the
+       // device: the number of tiles compared, -1 with aText on the first mismatch or where there are none to compare
+       // (aText empty then)
+       function CheckRaytracingBuildRanges(out aText:string):TpvInt32;
+       // A device buffer read back whole, after all work before (for the self test)
+       function DownloadDeviceBuffer(const aBuffer:TpvVulkanBuffer;out aWords:TVolumeWords):Boolean;
        // The grid of the meshing read back from the GPU and waited for (for the self test): the square states (one
        // table of SquaresPerTile words per slot), the slot of each tile, the cut mask and the cut fine squares of
        // each tile; false where the volume has no GPU side
@@ -6673,6 +7575,8 @@ type TpvScene3DPlanets=class;
        // (BlockEntryWords each, zero where a tile has no block table), the whole pool (MeshletWords per meshlet) and
        // the counts of the pool with its free list; false where the volume has no GPU side or no pool yet
        function DownloadVolumeMeshlets(const aBlockKeys:TVolumeWords;out aEntries,aPool,aControl:TVolumeWords):Boolean;
+       // For the self test of the guards of the pool: a meshlet put on the free list twice between two batches
+       function InjectVolumeMeshletDuplicateFree(out aCountFree:TpvUInt32):Boolean;
        // Every block of the volume ever meshed (sorted, each once), and the counts of the pool as last copied back;
        // false where the volume has no GPU side
        function GetVolumeMeshedBlocks(out aBlockKeys:TVolumeWords):Boolean;
@@ -6680,9 +7584,21 @@ type TpvScene3DPlanets=class;
        // Asks for another capacity of the pool of meshlets with the next batch that meshes (for the self test, which
        // forces an overflow with it); false where the volume has no GPU side
        function RequestVolumeMeshletCapacity(const aCapacity:TpvUInt32):Boolean;
-       // How many blocks wait to be meshed, plus one while a batch of the meshing is on the GPU (zero once the meshing
-       // has caught up with every change)
+       // How many blocks wait to be meshed, plus one while a batch of the meshing is on the GPU, plus the tiles the height
+       // map changed under that the volume has not taken yet (zero once the meshing has caught up with every change)
        function GetVolumeMeshingBacklog:TpvSizeInt;
+       // The tiles whose collision mesh of the volume is still to be made or being made, plus one while a batch of the
+       // meshing is on the GPU (zero once the physics has caught up with every change); for the self test
+       function GetVolumePhysicsBacklog:TpvSizeInt;
+       // The GPU time of the physics pass in seconds (of the last batch with one, in all, the most of one batch) and
+       // its batches, and the triangles its output holds; false where the volume has no GPU side
+       function GetVolumePhysicsTiming(out aLast,aTotal,aMaximum:TpvDouble;out aBatches:TpvInt64;out aCapacity:TpvUInt32):Boolean;
+       // The blocks of the physics grid the physics pass meshes for a tile (sorted); false where the volume has no GPU
+       // side; for the self test
+       function GetVolumePhysicsTileBlocks(const aTile:TpvSizeInt;out aBlockKeys:TVolumeWords):Boolean;
+       // The time the CPU waited for the batches of the meshing to finish and the time it took to finish them, in
+       // seconds, and the batches, since the last call (for measurements)
+       procedure TakeVolumeMeshWaitTimes(out aWaitSeconds,aFinishSeconds:TpvDouble;out aBatches:TpvSizeInt);
        // The render data of the volume for a frame, recorded into the command buffer of the frame's preparation on the
        // universal queue before the frame draws (by TpvScene3D.ProcessFrame)
        procedure ProcessVolumeFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
@@ -6699,6 +7615,35 @@ type TpvScene3DPlanets=class;
        // published
        function DownloadVolumeCutLists(out aCutGroups,aCutIndices:TVolumeWords):Boolean;
        function DownloadSurfaceGridTriangles(const aStride,aFirstTile,aCountTiles:TpvInt32;out aMaxMeshlets:TpvInt32;out aTriangles:TVolumeWords):Boolean;
+       // A view of the queries of the volume for one set of answers (one gesture, one frame of a cursor), taken on the
+       // update thread before the first question and given back after the last one: no change of the volume comes in
+       // between (see TpvScene3DPlanetVolumeQueries). False where none can be taken now (another thread changes the
+       // volume, or saved data waits to be converted, aView.State LoadPending), so that the caller pauses rather than
+       // answers from nothing; nothing is created by taking it.
+       function BeginVolumeQueries(out aView:TVolumeQueryView):Boolean;
+       procedure EndVolumeQueries(var aView:TVolumeQueryView);
+       // The first surface along a ray within aMaxDistance (planet-local), the composed one of the height map and the
+       // volume, from the view; false without a hit or without a view. Without a consumer (or with
+       // Configuration.VolumeRayCastMode CPU) the queries of the view answer at once. With a consumer (a key of the
+       // caller, not zero) and the mode GPU the ray is also asked of the GPU for the frames to come, and the answer of
+       // the GPU counts only where it is for this very ray of this consumer and of the state of the view
+       // (TpvScene3DPlanetVolumeRayRequests); else the queries of the view answer, so the answer is always one for
+       // this ray and this state. aAnswer tells where it came from.
+       function VolumeRayCast(const aView:TVolumeQueryView;const aOrigin,aDirection:TpvVector3D;const aMaxDistance:TpvDouble;
+                              out aHit:TVolumeRayHit):Boolean; overload;
+       function VolumeRayCast(const aView:TVolumeQueryView;const aConsumer:TpvUInt64;const aOrigin,aDirection:TpvVector3D;
+                              const aMaxDistance:TpvDouble;out aHit:TVolumeRayHit;
+                              out aAnswer:TpvScene3DPlanetVolumeRayRequests.TAnswer):Boolean; overload;
+       // The ray test on the GPU itself, whatever the configuration (for the self test): a ray asked for with an id of
+       // the caller, recorded with the next frame, and the last result taken over with the id of its ray; false while
+       // there is none yet. Its rays are those of a consumer of their own
+       // (TpvScene3DPlanetVolumeRayRequests.SelfTestConsumer).
+       procedure RequestVolumeRayCastGPU(const aOrigin,aDirection:TpvVector3D;const aMaxDistance:TpvDouble;const aID:TpvUInt64);
+       function GetVolumeRayCastGPU(out aID:TpvUInt64;out aFound:Boolean;out aHit:TVolumeRayHit):Boolean;
+       // The revision the queries of the volume answer from now: raised by every change taken over into the CPU side
+       // (a readback of a batch, an undo, a clearing, a loading, a conversion), by every change of the physics vertices
+       // of the height map and of the mask, and by a new planet
+       function GetVolumeQueryRevision:TpvUInt64;
        // The render data of the volume read back and waited for (for the self test): the cut mask, the cut counts of
        // the tiles and the live meshlets as published, the number of the published snapshot and its capacity; false
        // where nothing is published
@@ -6776,7 +7721,9 @@ type TpvScene3DPlanets=class;
        // belongs between two frames and not into the middle of one.
        procedure UploadHeightMapRegion(const aX,aY,aWidth,aHeight:TpvInt32;const aData:pointer);
        procedure EnqueueBlendMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aReplace:Boolean);
-       procedure EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean=false);
+       // The grass map modifications leave the grass alone where any of the mask map layers of aMaskBits covers the
+       // ground (0 for none), as the height map modifications do
+       procedure EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean=false;const aMaskBits:TpvUInt32=0);
        procedure EnqueueGrassAgeMapSet(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aAge:TpvFloat);
        procedure EnqueueGrassAgeMapMow(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aMowAmount:TpvFloat);
        procedure ProcessGrassAgeMapUpdate(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
@@ -6904,7 +7851,11 @@ type TpvScene3DPlanets=class;
        property MaskMapResolution:TpvInt32 read fMaskMapResolution;
        property Volume:TpvScene3DPlanetVolumeData read GetVolume;
        property ExistingVolume:TpvScene3DPlanetVolumeData read fVolume;
+       property VolumeQueryRevision:TpvUInt64 read GetVolumeQueryRevision;
        property VolumeLock:TPasMPCriticalSection read fVolumeLock;
+       property VolumeBrushCount:TpvSizeInt read fVolumeBrushCount;
+       // The settings the owner of the planet chooses (see TConfiguration)
+       property Configuration:TConfiguration read fConfiguration;
        // Whether the meshing of the volume runs on the universal queue before the frames (else on the update queue
        // beside them, the default); switched once the batch on the GPU is done
        property VolumeMeshingInFrame:Boolean read fVolumeMeshingInFrame write SetVolumeMeshingInFrame;
@@ -7229,6 +8180,34 @@ type TVector3Array=TpvDynamicArray<TpvVector3>;
      TVolumeCellShaderNames=array[0..TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1] of TpvUTF8String;
      // The variants of the cull of the volume: simple, first pass, second pass, voxelization
      TVolumeCullShaderNames=array[0..3] of TpvUTF8String;
+     TVolumeRaytracingShaderNames=array[TpvScene3DPlanet.TVolumeRender.TRaytracingPass] of TpvUTF8String;
+
+     // Builds the collision mesh of the volume of the tiles handed to it (each with the copy of what it reads, taken
+     // when it was handed over) one after the other in the background, and publishes each result; a thread of its
+     // own rather than jobs of PasMP, which a thread waiting for its own jobs would take over for the whole build
+     TVolumePhysicsWorker=class(TThread)
+      private
+       type TJob=record
+             Builder:TpvScene3DPlanetVolumePhysicsTileBuilder;
+             Serial:TpvUInt64;
+             Revision:TpvUInt64;
+             HeightStamp:TpvUInt64;
+            end;
+            TJobs=array of TJob;
+      private
+       fTiles:TpvScene3DPlanetVolumePhysicsTiles;
+       fLock:TPasMPCriticalSection;
+       fEvent:TPasMPSimpleEvent;
+       fJobs:TJobs;
+       fCountJobs:TpvSizeInt;
+      protected
+       procedure Execute; override;
+      public
+       constructor Create(const aTiles:TpvScene3DPlanetVolumePhysicsTiles); reintroduce;
+       destructor Destroy; override;
+       procedure Add(const aBuilder:TpvScene3DPlanetVolumePhysicsTileBuilder;const aSerial,aRevision,aHeightStamp:TpvUInt64);
+       procedure Stop;
+     end;
 
      // Creates every pipeline of the volume once against the pipeline cache of the application and frees it again, in
      // the background while a planet is made, so that the GPU side of the volume, made with the first stroke or the
@@ -7240,15 +8219,18 @@ type TVector3Array=TpvDynamicArray<TpvVector3>;
       private
        fDevice:TpvVulkanDevice;
        fStreams:TStreams;
+       fCompleted:TPasMPInt32;
        fBorderStream:TMemoryStream; // the border pass, which has a layout of its own (push constants only)
        fCutListsStream:TMemoryStream; // the pass of the cut lists, which has a layout of its own (push constants only)
        fCullStreams:TStreams; // the cull of the volume (simple, first pass, second pass, voxelization), see TCullPass
+       fRaytracingStreams:TStreams; // the passes of the index ranges of the cave tiles, with ray tracing only
+       procedure Compile;
        procedure WarmUpOwnLayout(const aStream:TMemoryStream;const aPushConstantsSize:TpvUInt32);
        procedure WarmUpCull(const aStream:TMemoryStream;const aDepth,aCascades:Boolean);
       protected
        procedure Execute; override;
       public
-       constructor Create(const aDevice:TpvVulkanDevice); reintroduce;
+       constructor Create(const aDevice:TpvVulkanDevice;const aRaytracing,aInt64Native:Boolean); reintroduce;
        destructor Destroy; override;
      end;
 
@@ -7266,14 +8248,22 @@ type TVector3Array=TpvDynamicArray<TpvVector3>;
      end;
 
 const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pages_comp.spv',
+                                                        'planet_volume_stroke_pages_wall_comp.spv',
+                                                        'planet_volume_stroke_pages_smooth_comp.spv',
+                                                        'planet_volume_stroke_pages_push_comp.spv',
                                                         'planet_volume_stroke_columns_comp.spv',
                                                         'planet_volume_wall_cells_comp.spv',
                                                         'planet_volume_normals_comp.spv',
                                                         'planet_volume_undo_comp.spv');
       VolumeSquareShaderName='planet_volume_squares_comp.spv';
+      VolumeCellPhysicsShaderName='planet_volume_cells_physics_comp.spv';
       VolumeReleaseShaderName='planet_volume_release_comp.spv';
       VolumeBorderShaderName='planet_volume_border_comp.spv';
       VolumeCutListsShaderName='planet_volume_cut_lists_comp.spv';
+      VolumeRaytracingShaderNames:TVolumeRaytracingShaderNames=('planet_volume_raytracing_volume_count_comp.spv',
+                                                                'planet_volume_raytracing_surface_count_comp.spv',
+                                                                'planet_volume_raytracing_surface_fill_comp.spv',
+                                                                'planet_volume_raytracing_volume_fill_comp.spv');
       VolumeCullShaderNames:TVolumeCullShaderNames=('planet_volume_cull_simple_comp.spv',
                                                     'planet_volume_cull_pass0_comp.spv',
                                                     'planet_volume_cull_pass1_comp.spv',
@@ -7291,12 +8281,159 @@ const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pa
                                                     'planet_volume_cells_count_comp.spv',
                                                     'planet_volume_cells_order_comp.spv',
                                                     'planet_volume_cells_meshlets_comp.spv',
-                                                    'planet_volume_cells_blocks_comp.spv');
+                                                    'planet_volume_cells_blocks_comp.spv',
+                                                    'planet_volume_cells_gradient_normals_comp.spv');
+
+{ TpvScene3DPlanet.TConfiguration }
+
+// The defaults: the collision mesh of the volume from the GPU, the ray test of the volume on the CPU
+constructor TpvScene3DPlanet.TConfiguration.Create;
+begin
+ inherited Create;
+ fVolumePhysicsMode:=TpvScene3DPlanet.TVolumePhysicsMode.GPU;
+ fVolumeRayCastMode:=TpvScene3DPlanet.TVolumeRayCastMode.CPU;
+ fVolumeInt64Mode:=TpvScene3DPlanet.TVolumeInt64Mode.Auto;
+end;
+
+{ TVolumePhysicsWorker }
+
+// A worker without jobs, waiting for them
+constructor TVolumePhysicsWorker.Create(const aTiles:TpvScene3DPlanetVolumePhysicsTiles);
+begin
+ fTiles:=aTiles;
+ fLock:=TPasMPCriticalSection.Create;
+ fEvent:=TPasMPSimpleEvent.Create;
+ fJobs:=nil;
+ fCountJobs:=0;
+ inherited Create(false);
+end;
+
+// The jobs not begun are given up (their tiles noted as changed again)
+destructor TVolumePhysicsWorker.Destroy;
+var Index:TpvSizeInt;
+begin
+ Stop;
+ for Index:=0 to fCountJobs-1 do begin
+  fTiles.Abandon(fJobs[Index].Builder.Tile,fJobs[Index].Serial);
+  FreeAndNil(fJobs[Index].Builder);
+ end;
+ fJobs:=nil;
+ FreeAndNil(fEvent);
+ FreeAndNil(fLock);
+ inherited Destroy;
+end;
+
+// Ends the thread after the build it is in
+procedure TVolumePhysicsWorker.Stop;
+begin
+ if not Finished then begin
+  Terminate;
+  fEvent.SetEvent;
+  WaitFor;
+ end;
+end;
+
+// Hands a build over, with the stamp of the heights its copy of the vertices of the physics was taken at
+procedure TVolumePhysicsWorker.Add(const aBuilder:TpvScene3DPlanetVolumePhysicsTileBuilder;const aSerial,aRevision,aHeightStamp:TpvUInt64);
+begin
+ fLock.Acquire;
+ try
+  if length(fJobs)<=fCountJobs then begin
+   SetLength(fJobs,(fCountJobs*2)+16);
+  end;
+  fJobs[fCountJobs].Builder:=aBuilder;
+  fJobs[fCountJobs].Serial:=aSerial;
+  fJobs[fCountJobs].Revision:=aRevision;
+  fJobs[fCountJobs].HeightStamp:=aHeightStamp;
+  inc(fCountJobs);
+ finally
+  fLock.Release;
+ end;
+ fEvent.SetEvent;
+end;
+
+// The builds in the order they came, each published and its time logged
+procedure TVolumePhysicsWorker.Execute;
+var Job:TJob;
+    Index:TpvSizeInt;
+    HasJob:Boolean;
+    CutTriangles:TpvScene3DPlanetVolumePhysicsWords;
+    Vertices:TpvVector3DynamicArray;
+    StartTime:TpvHighResolutionTime;
+begin
+ while not Terminated do begin
+  HasJob:=false;
+  fLock.Acquire;
+  try
+   if fCountJobs>0 then begin
+    Job:=fJobs[0];
+    for Index:=1 to fCountJobs-1 do begin
+     fJobs[Index-1]:=fJobs[Index];
+    end;
+    dec(fCountJobs);
+    fJobs[fCountJobs].Builder:=nil;
+    HasJob:=true;
+   end;
+  finally
+   fLock.Release;
+  end;
+  if HasJob then begin
+   try
+    StartTime:=pvApplication.HighResolutionTimer.GetTime;
+    CutTriangles:=nil;
+    Vertices:=nil;
+    Job.Builder.Build(CutTriangles,Vertices);
+    fTiles.Publish(Job.Builder.Tile,Job.Serial,Job.Revision,CutTriangles,Vertices,Job.HeightStamp);
+    if Job.Builder.HasVolume then begin
+     pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumePhysicsWorker',
+                       'Tile '+IntToStr(Job.Builder.Tile)+': '+
+                       IntToStr(Job.Builder.CountVolumeTriangles)+' volume triangles, '+
+                       IntToStr(Job.Builder.CountSurfaceTriangles)+' surface triangles, '+
+                       IntToStr(Job.Builder.CountCutSquares)+' cut squares, '+
+                       IntToStr(Job.Builder.CountBlocks)+' blocks, '+
+                       IntToStr(Job.Builder.CountCopiedPages)+' pages, '+
+                       FloatToStrF(pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-StartTime)*1000.0,
+                                   ffFixed,10,2)+' ms');
+    end;
+   except
+    on e:Exception do begin
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumePhysicsWorker','Tile '+IntToStr(Job.Builder.Tile)+': '+e.Message);
+     fTiles.Abandon(Job.Builder.Tile,Job.Serial);
+    end;
+   end;
+   FreeAndNil(Job.Builder);
+  end else begin
+   fEvent.WaitFor(100);
+   fEvent.ResetEvent;
+  end;
+ end;
+end;
+
+// Select the same integer arithmetic for all passes of a stroke.
+function VolumeStrokeShaderName(const aPipeline:TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline;const aNative:Boolean):TpvUTF8String;
+begin
+ if aPipeline=TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline.Pages then begin
+  result:=TpvScene3DPlanet.VolumeInt64ShaderName('planet_volume_stroke_pages',aNative);
+ end else if aPipeline=TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline.PagesWall then begin
+  result:=TpvScene3DPlanet.VolumeInt64ShaderName('planet_volume_stroke_pages_wall',aNative);
+ end else if aPipeline=TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline.PagesSmooth then begin
+  result:=TpvScene3DPlanet.VolumeInt64ShaderName('planet_volume_stroke_pages_smooth',aNative);
+ end else if aPipeline=TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline.PagesPush then begin
+  result:=TpvScene3DPlanet.VolumeInt64ShaderName('planet_volume_stroke_pages_push',aNative);
+ end else if aPipeline=TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline.Columns then begin
+  result:=TpvScene3DPlanet.VolumeInt64ShaderName('planet_volume_stroke_columns',aNative);
+ end else if aPipeline=TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline.WallCells then begin
+  result:=TpvScene3DPlanet.VolumeInt64ShaderName('planet_volume_wall_cells',aNative);
+ end else begin
+  result:=VolumeStrokeShaderNames[aPipeline];
+ end;
+end;
 
 // The shaders read from the shader file system here (in the thread that makes the planet), the pipelines made in the
 // background
-constructor TVolumePipelineWarmUp.Create(const aDevice:TpvVulkanDevice);
+constructor TVolumePipelineWarmUp.Create(const aDevice:TpvVulkanDevice;const aRaytracing,aInt64Native:Boolean);
 var StrokePipeline:TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline;
+    RaytracingPass:TpvScene3DPlanet.TVolumeRender.TRaytracingPass;
     Index:TpvSizeInt;
 
  // Copies a shader into a stream of its own
@@ -7322,7 +8459,8 @@ begin
  fDevice:=aDevice;
  fStreams:=nil;
  for StrokePipeline:=Low(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) to High(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) do begin
-  AddShader(VolumeStrokeShaderNames[StrokePipeline]);
+  //AddShader(VolumeStrokeShaderNames[StrokePipeline]);
+  AddShader(VolumeStrokeShaderName(StrokePipeline,aInt64Native));
  end;
  AddShader(VolumeSquareShaderName);
  AddShader(VolumeReleaseShaderName);
@@ -7344,6 +8482,19 @@ begin
   fCullStreams[Index]:=fStreams[length(fStreams)-1];
   SetLength(fStreams,length(fStreams)-1);
  end;
+ // The passes of the index ranges of the cave tiles (see TpvScene3DPlanet.TVolumeRender.CreateRaytracingPasses), apart
+ // as well, only where the ray tracing is active
+ fRaytracingStreams:=nil;
+ if aRaytracing then begin
+  SetLength(fRaytracingStreams,length(VolumeRaytracingShaderNames));
+  Index:=0;
+  for RaytracingPass:=Low(TpvScene3DPlanet.TVolumeRender.TRaytracingPass) to High(TpvScene3DPlanet.TVolumeRender.TRaytracingPass) do begin
+   AddShader(VolumeRaytracingShaderNames[RaytracingPass]);
+   fRaytracingStreams[Index]:=fStreams[length(fStreams)-1];
+   SetLength(fStreams,length(fStreams)-1);
+   inc(Index);
+  end;
+ end;
  inherited Create(false);
 end;
 
@@ -7360,6 +8511,10 @@ begin
   FreeAndNil(fCullStreams[Index]);
  end;
  fCullStreams:=nil;
+ for Index:=0 to length(fRaytracingStreams)-1 do begin
+  FreeAndNil(fRaytracingStreams[Index]);
+ end;
+ fRaytracingStreams:=nil;
  inherited Destroy;
 end;
 
@@ -7459,6 +8614,15 @@ end;
 
 // The pipelines with the layout of the passes of the volume (see CreateStrokePasses), each made and freed again
 procedure TVolumePipelineWarmUp.Execute;
+begin
+ try
+  Compile;
+ finally
+  TPasMPInterlocked.Write(fCompleted,1);
+ end;
+end;
+
+procedure TVolumePipelineWarmUp.Compile;
 var DescriptorSetLayout:TpvVulkanDescriptorSetLayout;
     PipelineLayout:TpvVulkanPipelineLayout;
     ShaderModule:TpvVulkanShaderModule;
@@ -7519,6 +8683,10 @@ begin
   WarmUpCull(fCullStreams[1],false,false);
   WarmUpCull(fCullStreams[2],true,false);
   WarmUpCull(fCullStreams[3],false,true);
+  // The passes of the index ranges of the cave tiles, with a layout of their own (push constants only)
+  for Index:=0 to length(fRaytracingStreams)-1 do begin
+   WarmUpOwnLayout(fRaytracingStreams[Index],SizeOf(TpvScene3DPlanet.TVolumeRender.TRaytracingPushConstants));
+  end;
  except
   on e:Exception do begin
    pvApplication.Log(LOG_ERROR,'TVolumePipelineWarmUp.Execute',e.Message);
@@ -9630,7 +10798,8 @@ begin
 
    fPhysicsMeshVertexBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                     fPlanet.fTileMapResolution*fPlanet.fTileMapResolution*fPlanet.fPhysicsTileResolution*fPlanet.fPhysicsTileResolution*2*SizeOf(TpvVector4),
-                                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR), // read by the physics pass of the volume
                                                     fPlanet.fGlobalBufferSharingMode,
                                                     fPlanet.fGlobalBufferQueueFamilyIndices,
                                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -14002,6 +15171,8 @@ begin
   fMaskMapData.SetSize(0);
  end;
 
+ fPlanet.WriteVolumeSave(fVolumeData);
+ (*
  // The volume from its CPU side mirror; nothing where the planet has none, so that a planet without volume saves
  // exactly as before
  fVolumeData.SetSize(0);
@@ -14011,12 +15182,15 @@ begin
    // Saved data of another grid not converted yet (see ConvertPendingVolume) is saved again as it was loaded
    fPlanet.fPendingVolumeData.Seek(0,soBeginning);
    fVolumeData.CopyFrom(fPlanet.fPendingVolumeData,fPlanet.fPendingVolumeData.Size);
-  end else if assigned(fPlanet.fVolume) and fPlanet.fVolume.HasContent then begin
-   fPlanet.fVolume.SaveToStream(fVolumeData);
+  end else if assigned(fPlanet.fVolume) and (fPlanet.fVolume.HasContent or not fPlanet.fVolumeHistory.IsInitial) then begin
+// fPlanet.fVolume.SaveToStream(fVolumeData);
+   // With its history behind it, where it has one
+   fPlanet.WriteVolumeWithHistory(fVolumeData);
   end;
  finally
   fPlanet.fVolumeLock.Release;
  end;
+ *)
 
  if fPrecipitationMapData.Size<>(fPrecipitationMapResolution*fPrecipitationMapResolution*SizeOf(TpvInt8)) then begin
   fPrecipitationMapData.SetSize(fPrecipitationMapResolution*fPrecipitationMapResolution*SizeOf(TpvInt8));
@@ -15522,10 +16696,14 @@ begin
   // none; a planet that never had volume gets none. Saved data of another grid waits until the height map just
   // uploaded is processed on the GPU, and is converted with the ground the GPU makes pages from (see
   // ConvertPendingVolume); until then the volume is empty and the saved data is what is saved again.
+  fPlanet.ReadVolumeSave(fVolumeData);
+  {
   if fVolumeData.Size>0 then begin
    fPlanet.GetVolume;
    fPlanet.fVolumeLock.Acquire;
    try
+    fPlanet.ReplaceVolumeLocked(0,fVolumeData);
+    (*
     fPlanet.EndVolumeGeneration;
     FreeAndNil(fPlanet.fPendingVolumeData);
     fVolumeData.Seek(0,soBeginning);
@@ -15533,8 +16711,19 @@ begin
      fPlanet.fVolume.Clear;
      fPlanet.fPendingVolumeData:=TMemoryStream.Create;
      fPlanet.fPendingVolumeData.CopyFrom(fVolumeData,fVolumeData.Size);
+     fPlanet.fVolumeHistory.Clear;
     end else begin
-     fPlanet.fVolume.LoadFromStream(fVolumeData);
+     //fPlanet.fVolume.LoadFromStream(fVolumeData);
+     //fPlanet.ReadVolumeHistory(fVolumeData,false);
+     fPlanet.LoadVolumeNative(fVolumeData);
+    end;
+    *)
+    fPlanet.fVolumeQueries.NoteChange;
+    // Another world: the collision meshes of the volume of the old one go at once and the builds running now are not
+    // taken any more (see TpvScene3DPlanetVolumePhysicsTiles.Reset); the tiles of the new volume are noted when its
+    // clear count is seen (TpvScene3DPlanet.DispatchVolumePhysics)
+    if assigned(fPlanet.fVolumePhysicsTiles) then begin
+     fPlanet.fVolumePhysicsTiles.Reset;
     end;
    finally
     fPlanet.fVolumeLock.Release;
@@ -15545,11 +16734,17 @@ begin
     fPlanet.EndVolumeGeneration;
     FreeAndNil(fPlanet.fPendingVolumeData);
     fPlanet.fVolume.Clear;
+    fPlanet.fVolumeHistory.Clear;
+    fPlanet.fVolumeQueries.NoteChange;
+    if assigned(fPlanet.fVolumePhysicsTiles) then begin
+     fPlanet.fVolumePhysicsTiles.Reset;
+    end;
    finally
     fPlanet.fVolumeLock.Release;
    end;
   end;
 
+  }
   if (fPrecipitationMapData.Size=(fPrecipitationMapResolution*fPrecipitationMapResolution*SizeOf(TpvInt8))) and
      (fPlanet.fPrecipitationMapResolution=fPrecipitationMapResolution) then begin
 
@@ -19187,6 +20382,12 @@ begin
                                   TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                   [],
                                   0);
+  fDescriptorSetLayout.AddBinding(2,
+                                  TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                  1,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  [],
+                                  0);
   fDescriptorSetLayout.Initialize;
 
   fPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
@@ -19201,6 +20402,7 @@ begin
                                                   1);
   fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),1);
   fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),16);
+  fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),1);
   fDescriptorPool.Initialize;
 
   fVulkanDevice.DebugUtils.SetObjectName(fDescriptorPool.Handle,VK_OBJECT_TYPE_DESCRIPTOR_POOL,'TpvScene3DPlanet.TGrassMapModification.fDescriptorPool');
@@ -19224,6 +20426,16 @@ begin
                                       [],
                                       [],
                                       false);
+  fDescriptorSet.WriteToDescriptorSet(2,
+                                      0,
+                                      1,
+                                      TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                      [TVkDescriptorImageInfo.Create(TpvScene3D(fPlanet.fScene3D).GeneralNearestSampler.Handle,
+                                                                     fPlanet.fData.fMaskMapImage.VulkanImageView.Handle,
+                                                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                      [],
+                                      [],
+                                      false);
   fDescriptorSet.Flush;
 
   fPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
@@ -19238,6 +20450,7 @@ begin
   fPushConstants.InnerRadiusValueMinMax:=TpvVector4.Create(0.0,0.0,0.0,0.0);
   fPushConstants.BrushIndex:=0;
   fPushConstants.BrushRotation:=0.0;
+  fPushConstants.MaskBits:=0;
 
  end;
 
@@ -19308,6 +20521,7 @@ begin
  fPushConstants.PositionRadius:=aGrassMapModificationItem.PositionRadius;
  fPushConstants.BrushIndex:=aGrassMapModificationItem.BrushIndex;
  fPushConstants.BrushRotation:=aGrassMapModificationItem.BrushRotation*TwoPI;
+ fPushConstants.MaskBits:=aGrassMapModificationItem.MaskBits;
 
  aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
@@ -21356,6 +22570,32 @@ begin
  fData:=aData;
  fClearCount:=aData.ClearCount;
 
+ // The changes of the strokes for the history (set by the planet)
+ fRecordChanges:=false;
+ fBatchChanges:=nil;
+ fCountBatchChanges:=0;
+ fBatchChangedPages:=nil;
+ fCountBatchChangedPages:=0;
+ fBatchChangesStroke:=-1;
+
+ // The markers of the passes, told when the device is found lost
+ fMarkerLock:=TPasMPCriticalSection.Create;
+ fMarkerSerial:=0;
+ for Index:=0 to 1 do begin
+  fMarkerNames[Index]:=nil;
+  fCountMarkerNames[Index]:=0;
+ end;
+ fMarkersAvailable:=assigned(fVulkanDevice) and
+                    (fVulkanDevice.EnabledExtensionNames.IndexOf(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)>=0);
+ if fMarkersAvailable then begin
+  fMarkerBuffer:=CreateHostBuffer(4*SizeOf(TpvUInt32),
+                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                  'TpvScene3DPlanet.TVolumeUpdate.fMarkerBuffer');
+  fVulkanDevice.AddDeviceLostTracer(TraceMarkers);
+ end else begin
+  fMarkerBuffer:=nil;
+ end;
+
  fPageBlocks:=nil;
  fColorPageBlocks:=nil;
  fTableBlocks:=nil;
@@ -21384,7 +22624,9 @@ begin
  fInfo.PagesPerTileAxis:=fData.PagesPerTileAxis;
  fInfo.PageLayers:=fData.PageLayers;
  fInfo.TileMapResolution:=fData.TileMapResolution;
- fInfo.EntriesPerTile:=fData.EntriesPerTile;
+ // One additional plane of entries gives the lowest stored page of each column of pages.
+ //fInfo.EntriesPerTile:=fData.EntriesPerTile;
+ fInfo.EntriesPerTile:=fData.EntriesPerTile+sqr(fData.PagesPerTileAxis);
  fInfo.BandSample:=fData.BandSample;
  fInfo.HeightMapResolution:=fPlanet.fHeightMapResolution;
  fInfo.BlendMapResolution:=fPlanet.fBlendMapResolution;
@@ -21567,6 +22809,67 @@ begin
   fCellPipelines[Index]:=nil;
  end;
 
+ // The physics mesh: its grid and buffers with the first tile to make (see CreatePhysics), its tiles from nought
+ fPhysicsMesher:=nil;
+ FillChar(fPhysicsMeshInfo,SizeOf(TMeshInfo),#0);
+ fPhysicsMeshInfoBuffer:=nil;
+ fPhysicsMeshInfoChanged:=false;
+ fPhysicsSquareDirectoryBuffer:=nil;
+ fPhysicsSquareTableBlocks:=nil;
+ fPhysicsCountClearedSquareTableBlocks:=0;
+ fPhysicsTileSquareSlots:=nil;
+ fPhysicsCountSquareSlots:=0;
+ fPhysicsSquaresPerTile:=0;
+ fPhysicsCutMaskBuffer:=nil;
+ fPhysicsTileCutCountsBuffer:=nil;
+ fPhysicsCutMaskCleared:=false;
+ fPhysicsCellBlocksBuffer:=nil;
+ fPhysicsOutputBuffer:=nil;
+ fPhysicsCutMaskHostBuffer:=nil;
+ fPhysicsCapacity:=0;
+ fPhysicsMaximumCapacity:=MaximumPhysicsCapacity;
+ fPhysicsShaderModule:=nil;
+ fPhysicsShaderStage:=nil;
+ fPhysicsPipeline:=nil;
+ fPhysicsTileBlocks:=nil;
+ SetLength(fPhysicsTileBlocks,fData.TileMapResolution*fData.TileMapResolution);
+ fPhysicsTileBlockCounts:=nil;
+ SetLength(fPhysicsTileBlockCounts,fData.TileMapResolution*fData.TileMapResolution);
+ for Index:=0 to length(fPhysicsTileBlockCounts)-1 do begin
+  fPhysicsTileBlockCounts[Index]:=0;
+ end;
+ fPhysicsJobTiles:=nil;
+ fPhysicsJobSerials:=nil;
+ fPhysicsJobRevisions:=nil;
+ fPhysicsJobHeightStamps:=nil;
+ fCountPhysicsJobs:=0;
+ fPhysicsBatchTiles:=nil;
+ fPhysicsBatchSerials:=nil;
+ fPhysicsBatchRevisions:=nil;
+ fPhysicsBatchHeightStamps:=nil;
+ fCountPhysicsBatchTiles:=0;
+ fPhysicsBlockKeys:=nil;
+ fCountPhysicsBlockKeys:=0;
+ fPhysicsBlockListOffset:=0;
+ fPhysicsSquareKeys:=nil;
+ fCountPhysicsSquareKeys:=0;
+ fPhysicsSquareListOffset:=0;
+ fPhysicsCornerKeys:=nil;
+ fCountPhysicsCornerKeys:=0;
+ fPhysicsRecorded:=false;
+ fPhysicsInBatch:=false;
+ fPhysicsCut.Mask:=nil;
+ fPhysicsCut.TileCutCounts:=nil;
+ fPhysicsCut.FineResolution:=fData.ColumnResolution;
+ fPhysicsCut.Step:=1;
+ fPhysicsCut.SurfaceResolution:=fData.ColumnResolution;
+ fPhysicsTimerQuery:=nil;
+ fPhysicsTimerQueryStarted:=false;
+ fPhysicsGPUTimeLast:=0.0;
+ fPhysicsGPUTimeTotal:=0.0;
+ fPhysicsGPUTimeMaximum:=0.0;
+ fPhysicsGPUBatches:=0;
+
  // The block directory (one address per tile, zero for none) and the sizes of the block tables; the pool of meshlets
  // comes with the first block to mesh
  fMeshInfo.BlocksPerTileAxis:=Max(1,fMeshInfo.TileColumns div (TpvScene3DPlanetVolumeMesher.BlockCells*fMesher.Step));
@@ -21596,6 +22899,10 @@ begin
  fOldMeshletPoolBuffer:=nil;
  fOldMeshletControlBuffer:=nil;
  fOldMeshletCapacity:=0;
+ fMeshletPoolRan:=false;
+ fOldMeshletPoolRan:=false;
+ fMeshletPoolRecorded:=false;
+ fMeshletFaultsRebuildRequested:=false;
  fMeshletLiveBuffer:=nil;
  fMeshletRetiredBuffer:=nil;
  fOldMeshletLiveBuffer:=nil;
@@ -21606,10 +22913,14 @@ begin
  fReleasePipeline:=nil;
  fMeshChunkBlocks:=0;
  fSnapshotSlot:=-1;
+ fSnapshotQueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
  fLastBatchOverflow:=0;
  fLastBatchBlockKeys:=nil;
  fCountLastBatchBlockKeys:=0;
  fPendingMeshBlockKeys:=nil;
+ fLastTakenMeshBlockKey:=0;
+ fMeshTakeStarted:=false;
+ fRaytracingTileStamps:=nil;
  fCountPendingMeshBlockKeys:=0;
  fRenderPageChanges:=nil;
  fCountRenderPageChanges:=0;
@@ -21659,6 +22970,11 @@ destructor TpvScene3DPlanet.TVolumeUpdate.Destroy;
 var Index:TpvSizeInt;
     StrokePipeline:TStrokePipeline;
 begin
+ if fMarkersAvailable and assigned(fVulkanDevice) then begin
+  fVulkanDevice.RemoveDeviceLostTracer(TraceMarkers);
+ end;
+ FreeAndNil(fMarkerBuffer);
+ FreeAndNil(fMarkerLock);
  for Index:=0 to CountCellPasses-1 do begin
   FreeAndNil(fCellPipelines[Index]);
   FreeAndNil(fCellShaderStages[Index]);
@@ -21667,6 +22983,25 @@ begin
  FreeAndNil(fReleasePipeline);
  FreeAndNil(fReleaseShaderStage);
  FreeAndNil(fReleaseShaderModule);
+ // The builds of the collision mesh not done given back to the tiles of the planet (made again, by whoever makes them
+ // then)
+ AbandonPhysicsJobs;
+ FreeAndNil(fPhysicsPipeline);
+ FreeAndNil(fPhysicsShaderStage);
+ FreeAndNil(fPhysicsShaderModule);
+ FreeAndNil(fPhysicsTimerQuery);
+ for Index:=0 to length(fPhysicsSquareTableBlocks)-1 do begin
+  FreeAndNil(fPhysicsSquareTableBlocks[Index]);
+ end;
+ fPhysicsSquareTableBlocks:=nil;
+ FreeAndNil(fPhysicsSquareDirectoryBuffer);
+ FreeAndNil(fPhysicsCutMaskBuffer);
+ FreeAndNil(fPhysicsTileCutCountsBuffer);
+ FreeAndNil(fPhysicsCellBlocksBuffer);
+ FreeAndNil(fPhysicsOutputBuffer);
+ FreeAndNil(fPhysicsCutMaskHostBuffer);
+ FreeAndNil(fPhysicsMeshInfoBuffer);
+ FreeAndNil(fPhysicsMesher);
  FreeAndNil(fCellBlocksBuffer);
  FreeAndNil(fMeshletStatusBuffer);
  FreeAndNil(fOldMeshletControlBuffer);
@@ -21840,20 +23175,38 @@ end;
 
 // Stages bytes and notes their copy into a buffer at an offset
 procedure TpvScene3DPlanet.TVolumeUpdate.AddUpload(const aBuffer:TpvVulkanBuffer;const aDestinationOffset:TVkDeviceSize;const aData;const aSize:TpvSizeInt);
-var Index:TpvSizeInt;
+var Index,CopyIndex:TpvSizeInt;
     Upload,Candidate:PUpload;
     Offset:TpvSizeInt;
     BufferCopy:PVkBufferCopy;
 begin
  Offset:=Stage(aData,aSize);
+ // The last group of copies into this buffer, unless one of its copies writes bytes this one writes as well (the
+ // regions of one copy command must not overlap, and the later write has to win): then a new group after it, which
+ // the recording orders after the first by a barrier
  Upload:=nil;
+ for Index:=fCountUploads-1 downto 0 do begin
+  Candidate:=@fUploads[Index];
+  if Candidate^.Buffer=aBuffer then begin
+   Upload:=Candidate;
+   for CopyIndex:=0 to Upload^.CountCopies-1 do begin
+    if (Upload^.Copies[CopyIndex].dstOffset<(aDestinationOffset+TVkDeviceSize(aSize))) and
+       (aDestinationOffset<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size)) then begin
+     Upload:=nil;
+     break;
+    end;
+   end;
+   break;
+  end;
+ end;
+ { Upload:=nil;
  for Index:=0 to fCountUploads-1 do begin
   Candidate:=@fUploads[Index];
   if Candidate^.Buffer=aBuffer then begin
    Upload:=Candidate;
    break;
   end;
- end;
+ end; }
  if not assigned(Upload) then begin
   if length(fUploads)<=fCountUploads then begin
    SetLength(fUploads,(fCountUploads*2)+16);
@@ -21991,6 +23344,11 @@ begin
   exit;
  end;
  fBatchRan:=true;
+ // The current pool of meshlets is one a batch ran with, where this batch recorded cells with it
+ if fMeshletPoolRecorded then begin
+  fMeshletPoolRecorded:=false;
+  fMeshletPoolRan:=true;
+ end;
  // The blocks it recorded are meshed
  fCountRecordedMeshBlockKeys:=0;
  Kept:=0;
@@ -22214,7 +23572,8 @@ end;
 // The offset of a table in its table block
 function TpvScene3DPlanet.TVolumeUpdate.TableBlockOffset(const aSlot:TpvSizeInt):TVkDeviceSize;
 begin
- result:=TVkDeviceSize(aSlot mod TablesPerBlock)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+ //result:=TVkDeviceSize(aSlot mod TablesPerBlock)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+ result:=TVkDeviceSize(aSlot mod TablesPerBlock)*TVkDeviceSize(fInfo.EntriesPerTile)*SizeOf(TpvUInt32);
 end;
 
 // The device address of a table
@@ -22234,7 +23593,7 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.UploadTile(const aTileIndex:TpvInt32);
 type TEntryWords=array of TpvUInt32;
 var Table:TpvScene3DPlanetVolumeData.PTileTable;
-    Slot,Index,First:TpvSizeInt;
+    Slot,Index,First,Area,BaseIndex:TpvSizeInt;
     Address:TVkDeviceAddress;
     Words:TEntryWords;
     Block:TpvVulkanBuffer;
@@ -22267,7 +23626,8 @@ begin
   Slot:=fCountTableSlots;
   while length(fTableBlocks)<=(Slot div TablesPerBlock) do begin
    Index:=length(fTableBlocks);
-   Block:=CreateDeviceBuffer(TVkDeviceSize(TablesPerBlock)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32),
+   //Block:=CreateDeviceBuffer(TVkDeviceSize(TablesPerBlock)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32),
+   Block:=CreateDeviceBuffer(TVkDeviceSize(TablesPerBlock)*TVkDeviceSize(fInfo.EntriesPerTile)*SizeOf(TpvUInt32),
                              'TpvScene3DPlanet.TVolumeUpdate.fTableBlocks['+IntToStr(Index)+']');
    try
     SetLength(fTableBlocks,Index+1);
@@ -22295,12 +23655,21 @@ begin
 
  // All entries, without the flags of the CPU side
  Words:=nil;
- SetLength(Words,fData.EntriesPerTile);
+ //SetLength(Words,fData.EntriesPerTile);
+ SetLength(Words,fInfo.EntriesPerTile);
+ Area:=sqr(fData.PagesPerTileAxis);
  for Index:=0 to fData.EntriesPerTile-1 do begin
   Words[Index]:=Table^.Entries[Index] and not TpvScene3DPlanetVolumeData.EntryFlagsMask;
+  if Words[Index]>=TpvScene3DPlanetVolumeData.EntryFirstPage then begin
+   BaseIndex:=fData.EntriesPerTile+(Index mod Area);
+   if Words[BaseIndex]=0 then begin
+    Words[BaseIndex]:=Words[Index];
+   end;
+  end;
  end;
  AddUpload(fTableBlocks[Slot div TablesPerBlock],TableBlockOffset(Slot),Words[0],
-           fData.EntriesPerTile*SizeOf(TpvUInt32));
+           //fData.EntriesPerTile*SizeOf(TpvUInt32));
+           fInfo.EntriesPerTile*SizeOf(TpvUInt32));
 end;
 
 // Forgets the tables after the data was cleared: every directory entry zero again
@@ -22347,6 +23716,27 @@ begin
  fMeshletControlCleared:=false;
  fCountMeshedBlockKeys:=0;
  fCountPendingMeshBlockKeys:=0;
+
+ // The square tables of the physics mesh likewise, its cut mask cleared again, and every tile it made or has blocks in
+ // made anew (without volume, if none comes back)
+ if assigned(fPhysicsMesher) then begin
+  for Index:=0 to length(fPhysicsTileSquareSlots)-1 do begin
+   fPhysicsTileSquareSlots[Index]:=-1;
+  end;
+  fPhysicsCountSquareSlots:=0;
+  fPhysicsCountClearedSquareTableBlocks:=0;
+  AddUpload(fPhysicsSquareDirectoryBuffer,0,Zeros[0],length(Zeros)*SizeOf(TVkDeviceAddress));
+  fPhysicsCutMaskCleared:=false;
+ end;
+ for Index:=0 to length(fPhysicsTileBlockCounts)-1 do begin
+  if fPhysicsTileBlockCounts[Index]>0 then begin
+   AddPhysicsDirtyTile(Index);
+  end;
+ end;
+ if assigned(fPlanet.fVolumePhysicsTiles) then begin
+  // Also the builds running, whose results belong to the old state (see Invalidate)
+  fPlanet.fVolumePhysicsTiles.Invalidate;
+ end;
 end;
 
 // The device address of a square table
@@ -22441,6 +23831,37 @@ begin
  end;
 end;
 
+// The height map changed under a tile: the squares (their bands and special flags read the height map) and the blocks
+// (their field composes with it) of every page of the tile that is not untouched listed again, as for a changed page,
+// with the same margins (so that the squares and blocks of the neighbouring tiles at its edges and over the folds come
+// along), the data of the pages unchanged; nothing for a tile without volume
+procedure TpvScene3DPlanet.TVolumeUpdate.AddHeightChangedTile(const aTileIndex:TpvInt32);
+var TileTable:TpvScene3DPlanetVolumeData.PTileTable;
+    PagesPerTileAxis,TileX,TileY,EntryIndex,LocalX,LocalY,PageZ:TpvInt32;
+    Key:TpvUInt32;
+begin
+ if (aTileIndex<0) or (aTileIndex>=(fData.TileMapResolution*fData.TileMapResolution)) then begin
+  exit;
+ end;
+ TileTable:=fData.GetTileTableByIndex(aTileIndex);
+ if not assigned(TileTable) then begin
+  exit;
+ end;
+ PagesPerTileAxis:=fData.PagesPerTileAxis;
+ TileX:=aTileIndex mod fData.TileMapResolution;
+ TileY:=aTileIndex div fData.TileMapResolution;
+ for EntryIndex:=0 to length(TileTable^.Entries)-1 do begin
+  if (TileTable^.Entries[EntryIndex] and TpvScene3DPlanetVolumeData.EntryPageMask)<>TpvScene3DPlanetVolumeData.EntryUntouched then begin
+   LocalX:=EntryIndex mod PagesPerTileAxis;
+   LocalY:=(EntryIndex div PagesPerTileAxis) mod PagesPerTileAxis;
+   PageZ:=EntryIndex div (PagesPerTileAxis*PagesPerTileAxis);
+   Key:=fData.PageKey((TileX*PagesPerTileAxis)+LocalX,(TileY*PagesPerTileAxis)+LocalY,PageZ);
+   AddSquaresOfPage(Key);
+   AddDirtyBlocksOfPage(Key);
+  end;
+ end;
+end;
+
 // Lists the corners of the squares the columns of a page can change
 procedure TpvScene3DPlanet.TVolumeUpdate.AddSquaresOfPage(const aKey:TpvUInt32);
 var PageX,PageY,PageZ:TpvInt32;
@@ -22493,7 +23914,7 @@ end;
 
 // Lists a block of the meshing grid for the cell pass of the batch
 procedure TpvScene3DPlanet.TVolumeUpdate.AddMeshBlock(const aBlockKey:TpvUInt32);
-var BlocksPerAxis,BlockX,BlockY:TpvInt32;
+var BlocksPerAxis,BlockX,BlockY,TileIndex:TpvInt32;
 begin
 {if length(fMeshBlockKeys)<=fCountMeshBlockKeys then begin
   SetLength(fMeshBlockKeys,(fCountMeshBlockKeys*2)+16);
@@ -22503,17 +23924,35 @@ begin
  BlocksPerAxis:=fMesher.BlocksPerAxis;
  BlockX:=TpvInt32(aBlockKey mod TpvUInt32(BlocksPerAxis));
  BlockY:=TpvInt32((aBlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
- EnsureBlockTable(((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis));}
+ TileIndex:=((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis);
+ EnsureBlockTable(TileIndex);
+ StampRaytracingTile(TileIndex);}
  // Its block table and the room first, then it is listed (nothing listed where either fails)
  BlocksPerAxis:=fMesher.BlocksPerAxis;
  BlockX:=TpvInt32(aBlockKey mod TpvUInt32(BlocksPerAxis));
  BlockY:=TpvInt32((aBlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
- EnsureBlockTable(((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis));
+ TileIndex:=((BlockY div fMeshInfo.BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div fMeshInfo.BlocksPerTileAxis);
+ EnsureBlockTable(TileIndex);
  if length(fMeshBlockKeys)<=fCountMeshBlockKeys then begin
   SetLength(fMeshBlockKeys,(fCountMeshBlockKeys*2)+16);
  end;
+ StampRaytracingTile(TileIndex);
  fMeshBlockKeys[fCountMeshBlockKeys]:=aBlockKey;
  inc(fCountMeshBlockKeys);
+end;
+
+// A new change stamp for a tile of the ray tracing of the caves (see fRaytracingTileStamps)
+procedure TpvScene3DPlanet.TVolumeUpdate.StampRaytracingTile(const aTileIndex:TpvInt32);
+begin
+ if length(fRaytracingTileStamps)<>(fData.TileMapResolution*fData.TileMapResolution) then begin
+  fRaytracingTileStamps:=nil;
+  SetLength(fRaytracingTileStamps,fData.TileMapResolution*fData.TileMapResolution);
+  FillChar(fRaytracingTileStamps[0],length(fRaytracingTileStamps)*SizeOf(TpvUInt64),#0);
+ end;
+ if (aTileIndex>=0) and (aTileIndex<length(fRaytracingTileStamps)) then begin
+  inc(fPlanet.fVolumeRaytracingStamp);
+  fRaytracingTileStamps[aTileIndex]:=fPlanet.fVolumeRaytracingStamp;
+ end;
 end;
 
 // The device address of a block table
@@ -22619,6 +24058,9 @@ begin
  if fMesher.FieldOfParts then begin
   fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagFieldOfParts;
  end;
+ if fMesher.CellGradientNormals then begin
+  fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCellGradientNormals;
+ end;
  case fMesher.CrossingInterpolation of
   TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.CatmullRom:begin
    fMeshInfo.Flags:=fMeshInfo.Flags or MeshFlagCrossingCatmullRom;
@@ -22640,6 +24082,7 @@ begin
  fMesher.FoldSampling:=aParameters.FoldSampling;
  fMesher.CrossingInterpolation:=aParameters.CrossingInterpolation;
  fMesher.FieldOfParts:=aParameters.FieldOfParts;
+ fMesher.CellGradientNormals:=aParameters.CellGradientNormals;
  UpdateMeshInfoParameters;
  fMeshInfoChanged:=true;
  QueueAllMeshedBlocks;
@@ -22654,6 +24097,7 @@ begin
  result.FoldSampling:=fMesher.FoldSampling;
  result.CrossingInterpolation:=fMesher.CrossingInterpolation;
  result.FieldOfParts:=fMesher.FieldOfParts;
+ result.CellGradientNormals:=fMesher.CellGradientNormals;
 end;
 
 {procedure TpvScene3DPlanet.TVolumeUpdate.PutBackMeshBlocks;
@@ -22779,33 +24223,80 @@ begin
    AddPendingMeshBlock(BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis)));
   end;
  end;
+
+ // The same for the physics mesh, on its own grid (where the physics pass makes it)
+ if fPlanet.fConfiguration.VolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU then begin
+  AddPhysicsBlocksOfPage(aKey);
+ end;
 end;
 
-// Lists up to aBudget of the pending blocks for the cell pass of the batch, the rest stay pending
-// (all of them or none: where taking one fails, as when its block table cannot be made, the batch lists those it had
-// before again, and all stay pending)
+// Lists up to aBudget of the pending blocks for the cell pass of the batch, the rest stay pending: round the keys from
+// the one after the last block taken before, wrapping around, so that blocks made pending again all the time (where
+// the volume keeps changing) cannot starve the others, which taking the lowest keys first would (all of them or none:
+// where taking one fails, as when its block table cannot be made, the batch lists those it had before again, and all
+// stay pending)
 function TpvScene3DPlanet.TVolumeUpdate.TakePendingMeshBlocks(const aBudget:TpvSizeInt):TpvSizeInt;
-var Index,CountBefore:TpvSizeInt;
+var Index,First,Low,High,Middle,Kept,CountBefore:TpvSizeInt;
 begin
  fCountPendingMeshBlockKeys:=SortUniqueKeys(fPendingMeshBlockKeys,fCountPendingMeshBlockKeys);
  result:=Min(aBudget,fCountPendingMeshBlockKeys);
-{for Index:=0 to result-1 do begin
-  AddMeshBlock(fPendingMeshBlockKeys[Index]);
- end;}
+ if result<=0 then begin
+  result:=0;
+  exit;
+ end;
+ // The first key after the last block taken (the keys are sorted), or the first of all past the end
+ First:=0;
+ if fMeshTakeStarted then begin
+  Low:=0;
+  High:=fCountPendingMeshBlockKeys;
+  while Low<High do begin
+   Middle:=(Low+High) shr 1;
+   if fPendingMeshBlockKeys[Middle]<=fLastTakenMeshBlockKey then begin
+    Low:=Middle+1;
+   end else begin
+    High:=Middle;
+   end;
+  end;
+  First:=Low;
+  if First>=fCountPendingMeshBlockKeys then begin
+   First:=0;
+  end;
+ end;
+ // The blocks from there on, wrapping around
  CountBefore:=fCountMeshBlockKeys;
  try
   for Index:=0 to result-1 do begin
-   AddMeshBlock(fPendingMeshBlockKeys[Index]);
+   AddMeshBlock(fPendingMeshBlockKeys[(First+Index) mod fCountPendingMeshBlockKeys]);
   end;
  except
   fCountMeshBlockKeys:=CountBefore;
   raise;
  end;
+ fLastTakenMeshBlockKey:=fPendingMeshBlockKeys[(First+result-1) mod fCountPendingMeshBlockKeys];
+ fMeshTakeStarted:=true;
+ // The rest kept in their order (the taken ones are a run from First, perhaps wrapped around to the beginning)
+ Kept:=0;
+ for Index:=0 to fCountPendingMeshBlockKeys-1 do begin
+  if ((Index-First+fCountPendingMeshBlockKeys) mod fCountPendingMeshBlockKeys)>=result then begin
+   fPendingMeshBlockKeys[Kept]:=fPendingMeshBlockKeys[Index];
+   inc(Kept);
+  end;
+ end;
+ fCountPendingMeshBlockKeys:=Kept;
+end;
+{function TpvScene3DPlanet.TVolumeUpdate.TakePendingMeshBlocks(const aBudget:TpvSizeInt):TpvSizeInt;
+var Index:TpvSizeInt;
+begin
+ fCountPendingMeshBlockKeys:=SortUniqueKeys(fPendingMeshBlockKeys,fCountPendingMeshBlockKeys);
+ result:=Min(aBudget,fCountPendingMeshBlockKeys);
+ for Index:=0 to result-1 do begin
+  AddMeshBlock(fPendingMeshBlockKeys[Index]);
+ end;
  for Index:=result to fCountPendingMeshBlockKeys-1 do begin
   fPendingMeshBlockKeys[Index-result]:=fPendingMeshBlockKeys[Index];
  end;
  dec(fCountPendingMeshBlockKeys,result);
-end;
+end;}
 
 // Every block ever meshed pending again
 procedure TpvScene3DPlanet.TVolumeUpdate.QueueAllMeshedBlocks;
@@ -22861,10 +24352,13 @@ begin
  NewStatusBuffer:=nil;
  try
   // The vertex buffer and the index buffer of the vertex path of the volume as well
+  // Also an input of the builds of the acceleration structures where the ray tracing is on (the vertices of the volume
+  // of the cave tiles, see TVolumeRender.RecordRaytracingFill)
   NewPoolBuffer:=CreateDeviceBuffer(TVkDeviceSize(aCapacity)*MeshletBytes,
                                     'TpvScene3DPlanet.TVolumeUpdate.fMeshletPoolBuffer',
                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or
-                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT));
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT) or
+                                    TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
   NewControlBuffer:=CreateDeviceBuffer((MeshletControlWords+TVkDeviceSize(aCapacity))*SizeOf(TpvUInt32),
                                        'TpvScene3DPlanet.TVolumeUpdate.fMeshletControlBuffer');
   // A failure the self test injects here (a batch of the meshing)
@@ -22919,7 +24413,8 @@ begin
    FreeAndNil(fMeshletLiveBuffer);
    FreeAndNil(fMeshletRetiredBuffer);
   end else begin
-   // The current pool (one a batch ran with) becomes the one copied from
+   // The current pool becomes the one copied from (where a batch ran with it, see fMeshletPoolRan)
+   fOldMeshletPoolRan:=fMeshletPoolRan;
    fOldMeshletPoolBuffer:=fMeshletPoolBuffer;
    fOldMeshletControlBuffer:=fMeshletControlBuffer;
    fOldMeshletLiveBuffer:=fMeshletLiveBuffer;
@@ -22933,6 +24428,7 @@ begin
  end;
  fMeshletCapacity:=aCapacity;
  fMeshletPoolBuffer:=NewPoolBuffer;
+ fMeshletPoolRan:=false;
  fMeshletControlBuffer:=NewControlBuffer;
  fMeshletLiveBuffer:=NewLiveBuffer;
  fMeshletRetiredBuffer:=NewRetiredBuffer;
@@ -22975,10 +24471,13 @@ begin
  end;
  fMeshletCapacity:=aCapacity;
  // The vertex buffer and the index buffer of the vertex path of the volume as well
+ // Also an input of the builds of the acceleration structures where the ray tracing is on (the vertices of the volume
+ // of the cave tiles, see TVolumeRender.RecordRaytracingFill)
  fMeshletPoolBuffer:=CreateDeviceBuffer(TVkDeviceSize(fMeshletCapacity)*MeshletBytes,
                                         'TpvScene3DPlanet.TVolumeUpdate.fMeshletPoolBuffer',
                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) or
-                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT));
+                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT) or
+                                        TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
  fMeshletControlBuffer:=CreateDeviceBuffer((MeshletControlWords+TVkDeviceSize(fMeshletCapacity))*SizeOf(TpvUInt32),
                                            'TpvScene3DPlanet.TVolumeUpdate.fMeshletControlBuffer');
  fMeshletLiveBuffer:=CreateDeviceBuffer(MeshletLiveBytes(fMeshletCapacity),
@@ -23035,6 +24534,43 @@ begin
    if (Words^[MeshletControlOverflow] and MeshletOverflowCells)<>0 then begin
     inc(fMeshletStatus.CellOverflows);
    end;
+   // The counts against the capacity the CPU gave the pool, in 64 bits (after a finished batch every meshlet handed
+   // out is in exactly one of the chains of the blocks, the retired chains or the free list, so that the three add up
+   // to those handed out: fewer is a meshlet lost, more one counted twice): where they do not add up, a fault of
+   // their own
+   if (Words^[MeshletControlCapacity]<>fMeshletCapacity) or
+      (Words^[MeshletControlHighWater]>fMeshletCapacity) or
+      (Words^[MeshletControlFree]>Words^[MeshletControlHighWater]) or
+      ((TpvUInt64(Words^[MeshletControlLive])+TpvUInt64(Words^[MeshletControlRetired])+TpvUInt64(Words^[MeshletControlFree]))<>
+       TpvUInt64(Words^[MeshletControlHighWater])) then begin
+   { if (Words^[MeshletControlCapacity]<>fMeshletCapacity) or
+      (Words^[MeshletControlHighWater]>fMeshletCapacity) or
+      (Words^[MeshletControlFree]>Words^[MeshletControlHighWater]) or
+      ((TpvUInt64(Words^[MeshletControlLive])+TpvUInt64(Words^[MeshletControlRetired])+TpvUInt64(Words^[MeshletControlFree]))>
+       TpvUInt64(Words^[MeshletControlHighWater])) then begin }
+    if (fMeshletStatus.Faults and MeshletFaultCounts)=0 then begin
+     if assigned(pvApplication) then begin
+      pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus',
+                        'The counts of the meshlet pool do not add up (capacity '+IntToStr(Words^[MeshletControlCapacity])+
+                        ' of '+IntToStr(fMeshletCapacity)+', handed out '+IntToStr(Words^[MeshletControlHighWater])+
+                        ', of blocks '+IntToStr(Words^[MeshletControlLive])+', retired '+IntToStr(Words^[MeshletControlRetired])+
+                        ', free '+IntToStr(Words^[MeshletControlFree])+')');
+     end;
+    end;
+    fMeshletStatus.Faults:=fMeshletStatus.Faults or MeshletFaultCounts;
+   end;
+   // A fault the guards of the pool met, logged once per new kind (it stays set on the GPU)
+   if (Words^[MeshletControlFaults] and not fMeshletStatus.Faults)<>0 then begin
+    if assigned(pvApplication) then begin
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus',
+                       'The meshlet pool broke an invariant (faults $'+IntToHex(Words^[MeshletControlFaults],2)+
+                       ': 1 a chain longer than the pool or out of it, 2 the free list beyond the pool, 4 the retired chains '+
+                       'beyond the pool, 8 more free meshlets than the pool, 16 another capacity in the counts, 32 a broken '+
+                       'entry of the free list, 64 a meshlet given back twice), cut short on the GPU; nothing published from '+
+                       'it any more');
+    end;
+   end;
+   fMeshletStatus.Faults:=fMeshletStatus.Faults or Words^[MeshletControlFaults];
    fMeshletStatus.Valid:=true;
   finally
    fMeshletStatusBuffer.Memory.UnmapMemory;
@@ -23069,9 +24605,11 @@ begin
  if assigned(fMeshletPoolBuffer) then begin
   BufferCopy.srcOffset:=0;
   BufferCopy.dstOffset:=0;
-  BufferCopy.size:=fMeshletPoolBuffer.Size;
+  // The sizes the buffers were made with (the size of a buffer object can be that of its memory, rounded up by the
+  // device, which the host buffers made with the same request need not have)
+  BufferCopy.size:=TVkDeviceSize(fMeshletCapacity)*MeshletBytes;
   aCommandBuffer.CmdCopyBuffer(fMeshletPoolBuffer.Handle,aPool.Handle,1,@BufferCopy);
-  BufferCopy.size:=fMeshletControlBuffer.Size;
+  BufferCopy.size:=(MeshletControlWords+TVkDeviceSize(fMeshletCapacity))*SizeOf(TpvUInt32);
   aCommandBuffer.CmdCopyBuffer(fMeshletControlBuffer.Handle,aControl.Handle,1,@BufferCopy);
  end;
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
@@ -23205,12 +24743,14 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,                             
                                     CellBlockTriangles,                               // count: the triangles
                                     CellBlockTriangles,                               // order: the triangles
                                     CellBlockSubBlocks,                               // meshlets: the sub-blocks
-                                    1);                                               // blocks: the block
+                                    1,                                                // blocks: the block
+                                    CellBlockVertices);                               // normals: the vertices
 var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
-    Pass,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
+    Pass,OrderIndex,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
     BufferCopy:TVkBufferCopy;
     Keys:TReadbackKeys;
+    Marker:TpvInt32;
 begin
  if fCountMeshBlockKeys=0 then begin
   exit;
@@ -23224,7 +24764,17 @@ begin
   aCommandBuffer.CmdFillBuffer(fBlockTableBuffers[fCountClearedBlockTableBuffers].Handle,0,VK_WHOLE_SIZE,0);
   inc(fCountClearedBlockTableBuffers);
  end;
+ // The cells recorded with the current pool (it counts as one a batch ran with once this batch ran)
+ fMeshletPoolRecorded:=true;
  if assigned(fOldMeshletPoolBuffer) and fMeshletControlCleared then begin
+  // Copied only from a pool a batch ran with: the counts, the free list and the retired chains of any other are never
+  // written, and the passes would take whatever the memory holds for them; a broken invariant where not: the batch is
+  // given up before it is submitted, and as the meshlets the block tables refer to are in no pool a batch could copy
+  // from, the GPU side is made anew from this side (see ProcessVolumeModifications)
+  if not fOldMeshletPoolRan then begin
+   fPlanet.fVolumeUpdateRebuild:=true;
+   raise EpvScene3DPlanetVolumeInvariant.Create('Planet volume pool of meshlets copied from a pool no batch ran with');
+  end;
   // A pool of another capacity: the meshlets and the counts with the free list copied over (as far as both hold
   // them; never fewer than were handed out), then the new capacity
   BufferCopy.srcOffset:=0;
@@ -23254,9 +24804,15 @@ begin
   // The old pool given up once a batch with the copy ran (see FinishBatch)
   fMeshletPoolCopyRecorded:=true;
  end else if not fMeshletControlCleared then begin
-  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,0,MeshletControlWords*SizeOf(TpvUInt32),0);
+  // The counts cleared and the capacity written to words that do not overlap (two transfer writes to the same bytes
+  // without a dependency between them may land in any order)
+  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,(MeshletControlCapacity+1)*SizeOf(TpvUInt32),
+                               (MeshletControlWords-(MeshletControlCapacity+1))*SizeOf(TpvUInt32),0);
   aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlCapacity*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
                                fMeshletCapacity);
+  { aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,0,MeshletControlWords*SizeOf(TpvUInt32),0);
+  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlCapacity*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
+                               fMeshletCapacity); }
   aCommandBuffer.CmdFillBuffer(fMeshletLiveBuffer.Handle,0,VK_WHOLE_SIZE,0);
   aCommandBuffer.CmdFillBuffer(fMeshletRetiredBuffer.Handle,0,MeshletRetiredHeaderWords*SizeOf(TpvUInt32),0);
   fMeshletControlCleared:=true;
@@ -23278,7 +24834,9 @@ begin
  aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
                                       0,1,@fStrokeDescriptorSet.Handle,0,nil);
  // The retired meshlets no frame can draw any more back to the pool, before the passes hand out new ones
+ Marker:=MarkBegin(aCommandBuffer,'release of the retired meshlets');
  RecordRelease(aCommandBuffer);
+ MarkEnd(aCommandBuffer,Marker);
 
  FillChar(PushConstants,SizeOf(TCellsPushConstants),#0);
  PushConstants.Info:=fInfoBuffer.DeviceAddress;
@@ -23307,10 +24865,13 @@ begin
   PushConstants.BlockList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fMeshBlockListOffset)+
                            (TVkDeviceAddress(FirstBlock)*SizeOf(TpvUInt32));
   PushConstants.CountBlocks:=CountChunkBlocks;
-  for Pass:=0 to CountCellPasses-1 do begin
+  for OrderIndex:=0 to CountCellPasses-1 do begin
+   Pass:=CellPassOrder[OrderIndex];
    if fSquareTimerQueryStarted then begin
     fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeCells'+IntToStr(Pass));
    end;
+   Marker:=MarkBegin(aCommandBuffer,'cell pass '+IntToStr(Pass)+' of the blocks '+IntToStr(FirstBlock)+' to '+
+                     IntToStr((FirstBlock+CountChunkBlocks)-1)+' of '+IntToStr(fCountMeshBlockKeys));
    aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fCellPipelines[Pass].Handle);
    aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                    0,SizeOf(TCellsPushConstants),@PushConstants);
@@ -23322,11 +24883,29 @@ begin
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                      0,1,@MemoryBarrier,0,nil,0,nil);
+   MarkEnd(aCommandBuffer,Marker);
    if fSquareTimerQueryStarted then begin
     fSquareTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
    end;
   end;
   inc(FirstBlock,CountChunkBlocks);
+ end;
+
+ // A fault the self test injects here, as the guards of the pool would note it (only the word of the faults written,
+ // with a bit of its own, MeshletFaultInjected, so that nothing of the pool itself is broken), in a batch with a
+ // snapshot of the render data (which is then not to be published)
+ if (fFaultInjection=TVolumeFaultInjection.MeshletFault) and (fSnapshotSlot>=0) then begin
+  fFaultInjection:=TVolumeFaultInjection.None;
+  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlFaults*SizeOf(TpvUInt32),SizeOf(TpvUInt32),
+                               MeshletFaultInjected);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
  end;
 
  // The counts of the pool copied back for the CPU to read after the batch without waiting (see ReadMeshletStatus),
@@ -23354,7 +24933,9 @@ begin
  fMeshletStatusCopied:=true;
 
  // The snapshot of the render data, where the batch takes one
+ Marker:=MarkBegin(aCommandBuffer,'snapshot');
  RecordSnapshot(aCommandBuffer);
+ MarkEnd(aCommandBuffer,Marker);
 
 //fCountMeshBlockKeys:=0;
  // The blocks recorded, held by the batch until it ran (exchanged, so that this needs no memory)
@@ -23364,6 +24945,956 @@ begin
  fCountRecordedMeshBlockKeys:=fCountMeshBlockKeys;
  fCountMeshBlockKeys:=0;
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+end;
+
+// The physics mesh of the volume the first time it is needed: its grid (the fine columns, whatever grid the meshing of
+// the frames has, with the parameters of the meshing at the defaults of the mesher, whatever they are for the frames,
+// and the vertices of the surface on the physics mesh of the surface), its mesh info, its square directory, cut mask and
+// cut counts, its work buffer of the cell pass (at most MaximumPhysicsCellBytes), its output and the copy of its cut
+// mask; their sizes into the log
+procedure TpvScene3DPlanet.TVolumeUpdate.CreatePhysics;
+var Index:TpvSizeInt;
+    CutMaskBytes,OutputBytes:TVkDeviceSize;
+    LimitValue:TpvInt64;
+begin
+ if assigned(fPhysicsMesher) then begin
+  exit;
+ end;
+ fPhysicsMesher:=TpvScene3DPlanetVolumeMesher.Create(fData,1,fData.ColumnResolution);
+ FillChar(fPhysicsMeshInfo,SizeOf(TMeshInfo),#0);
+ fPhysicsMeshInfo.CountMergedPairs:=Min(fPhysicsMesher.CountMergedPairs,MaximumMergedPairs);
+ for Index:=0 to fPhysicsMeshInfo.CountMergedPairs-1 do begin
+  fPhysicsMesher.GetMergedPair(Index,
+                               fPhysicsMeshInfo.MergedPairs[(Index*4)+0],
+                               fPhysicsMeshInfo.MergedPairs[(Index*4)+1],
+                               fPhysicsMeshInfo.MergedPairs[(Index*4)+2],
+                               fPhysicsMeshInfo.MergedPairs[(Index*4)+3]);
+ end;
+ fPhysicsMeshInfo.CountFineMergedPairs:=Min(fPhysicsMesher.FineGrid.CountMergedPairs,MaximumMergedPairs);
+ for Index:=0 to fPhysicsMeshInfo.CountFineMergedPairs-1 do begin
+  fPhysicsMesher.FineGrid.GetMergedPair(Index,
+                                        fPhysicsMeshInfo.FineMergedPairs[(Index*4)+0],
+                                        fPhysicsMeshInfo.FineMergedPairs[(Index*4)+1],
+                                        fPhysicsMeshInfo.FineMergedPairs[(Index*4)+2],
+                                        fPhysicsMeshInfo.FineMergedPairs[(Index*4)+3]);
+ end;
+ fPhysicsMeshInfo.Step:=fPhysicsMesher.Step;
+ fPhysicsMeshInfo.Resolution:=fPhysicsMesher.Resolution;
+ fPhysicsMeshInfo.FineResolution:=fData.ColumnResolution;
+ fPhysicsMeshInfo.SurfaceResolution:=fPhysicsMesher.SurfaceResolution;
+ fPhysicsMeshInfo.SurfaceSub:=fPhysicsMesher.SurfaceSub;
+ fPhysicsMeshInfo.CountCells:=fPhysicsMesher.CountCells;
+ // The flags of the defaults of the mesher (as UpdateMeshInfoParameters takes them from the mesher of the frames)
+ fPhysicsMeshInfo.Flags:=MeshFlagPhysicsSurface;
+ if fPhysicsMesher.FoldSampling=TpvScene3DPlanetVolumeMesher.TFoldSampling.Physical then begin
+  fPhysicsMeshInfo.Flags:=fPhysicsMeshInfo.Flags or MeshFlagPhysicalSampling;
+ end;
+ if fPhysicsMesher.SurfaceProjection then begin
+  fPhysicsMeshInfo.Flags:=fPhysicsMeshInfo.Flags or MeshFlagSurfaceProjection;
+ end;
+ if fPhysicsMesher.SharpFeatures then begin
+  fPhysicsMeshInfo.Flags:=fPhysicsMeshInfo.Flags or MeshFlagSharpFeatures;
+ end;
+ if fPhysicsMesher.FieldOfParts then begin
+  fPhysicsMeshInfo.Flags:=fPhysicsMeshInfo.Flags or MeshFlagFieldOfParts;
+ end;
+ case fPhysicsMesher.CrossingInterpolation of
+  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.CatmullRom:begin
+   fPhysicsMeshInfo.Flags:=fPhysicsMeshInfo.Flags or MeshFlagCrossingCatmullRom;
+  end;
+  TpvScene3DPlanetVolumeMesher.TCrossingInterpolation.MonotoneHermite:begin
+   fPhysicsMeshInfo.Flags:=fPhysicsMeshInfo.Flags or MeshFlagCrossingMonotone;
+  end;
+  else begin
+  end;
+ end;
+ fPhysicsMeshInfo.SmoothSheetCosine:=fPhysicsMesher.SmoothSheetCosine;
+ fPhysicsMeshInfo.EditThreshold:=TpvScene3DPlanetVolumeMesher.EditThreshold;
+ fPhysicsMeshInfo.TileColumns:=fData.ColumnResolution div fData.TileMapResolution;
+ fPhysicsMeshInfo.SquaresPerTileAxis:=Max(1,fPhysicsMeshInfo.TileColumns div fPhysicsMesher.Step);
+ fPhysicsMeshInfo.BlocksPerTileAxis:=Max(1,fPhysicsMeshInfo.TileColumns div (TpvScene3DPlanetVolumeMesher.BlockCells*fPhysicsMesher.Step));
+ fPhysicsMeshInfo.BlockLayers:=fPhysicsMesher.BlockLayers;
+ fPhysicsMeshInfo.PhysicsResolution:=fPlanet.fPhysicsResolution;
+ fPhysicsMeshInfo.PhysicsTileResolution:=fPlanet.fPhysicsTileResolution;
+ fPhysicsMeshInfo.PhysicsTileMapResolution:=fPlanet.fTileMapResolution;
+ // The vertices of the physics of the surface the GPU made (of which the CPU has its copy, see GetPhysicsVertex): the
+ // vertices of the surface and the ground heights of the columns without a page from them, as on the CPU
+ if assigned(fPlanet.fData.fPhysicsMeshVertexBuffer) then begin
+  fPhysicsMeshInfo.PhysicsVertices:=fPlanet.fData.fPhysicsMeshVertexBuffer.DeviceAddress;
+ end else begin
+  fPhysicsMeshInfo.PhysicsVertices:=0;
+ end;
+ fPhysicsSquaresPerTile:=sqr(fPhysicsMeshInfo.SquaresPerTileAxis);
+
+ // The square directory, the cut mask and the cut counts of the tiles (cleared before their first use), the work
+ // buffer, the output and the copy of the cut mask
+ fPhysicsSquareTableBlocks:=nil;
+ fPhysicsCountClearedSquareTableBlocks:=0;
+ fPhysicsTileSquareSlots:=nil;
+ SetLength(fPhysicsTileSquareSlots,fData.TileMapResolution*fData.TileMapResolution);
+ for Index:=0 to length(fPhysicsTileSquareSlots)-1 do begin
+  fPhysicsTileSquareSlots[Index]:=-1;
+ end;
+ fPhysicsCountSquareSlots:=0;
+ fPhysicsSquareDirectoryBuffer:=CreateDeviceBuffer(TVkDeviceSize(length(fPhysicsTileSquareSlots))*SizeOf(TVkDeviceAddress),
+                                                   'TpvScene3DPlanet.TVolumeUpdate.fPhysicsSquareDirectoryBuffer');
+ CutMaskBytes:=((TVkDeviceSize(fData.ColumnResolution)*TVkDeviceSize(fData.ColumnResolution))+31) shr 3;
+ fPhysicsCutMaskBuffer:=CreateDeviceBuffer(CutMaskBytes,'TpvScene3DPlanet.TVolumeUpdate.fPhysicsCutMaskBuffer');
+ fPhysicsTileCutCountsBuffer:=CreateDeviceBuffer(TVkDeviceSize(length(fPhysicsTileSquareSlots))*SizeOf(TpvUInt32),
+                                                 'TpvScene3DPlanet.TVolumeUpdate.fPhysicsTileCutCountsBuffer');
+ fPhysicsCutMaskCleared:=false;
+ fPhysicsCellBlocksBuffer:=CreateDeviceBuffer(TVkDeviceSize(PhysicsCellChunkBlocks)*TVkDeviceSize(CellBlockBytes),
+                                              'TpvScene3DPlanet.TVolumeUpdate.fPhysicsCellBlocksBuffer');
+ fPhysicsCutMaskHostBuffer:=CreateHostBuffer(CutMaskBytes,
+                                             TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                             'TpvScene3DPlanet.TVolumeUpdate.fPhysicsCutMaskHostBuffer');
+ // The limits of the output and of the triangles of a block, lowered for tests by the environment variables
+ // PASVULKAN_SCENE3D_PLANET_PHYSICS_MAXIMUM_TRIANGLES and PASVULKAN_SCENE3D_PLANET_PHYSICS_BLOCK_TRIANGLES (where set to
+ // a number above zero), so that the overflows and their builds on the CPU instead can be forced
+ fPhysicsMaximumCapacity:=MaximumPhysicsCapacity;
+ LimitValue:=StrToIntDef(GetEnvironmentVariable('PASVULKAN_SCENE3D_PLANET_PHYSICS_MAXIMUM_TRIANGLES'),0);
+ if (LimitValue>0) and (LimitValue<MaximumPhysicsCapacity) then begin
+  fPhysicsMaximumCapacity:=LimitValue;
+ end;
+ LimitValue:=StrToIntDef(GetEnvironmentVariable('PASVULKAN_SCENE3D_PLANET_PHYSICS_BLOCK_TRIANGLES'),0);
+ if LimitValue>0 then begin
+  fPhysicsMeshInfo.PhysicsBlockTriangleLimit:=LimitValue;
+ end;
+ if (fPhysicsMaximumCapacity<>MaximumPhysicsCapacity) or (fPhysicsMeshInfo.PhysicsBlockTriangleLimit<>0) then begin
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.CreatePhysics',
+                    'Test limits of the physics pass: at most '+IntToStr(fPhysicsMaximumCapacity)+' triangles in its output, '+
+                    IntToStr(fPhysicsMeshInfo.PhysicsBlockTriangleLimit)+' triangles per block (zero for none)');
+ end;
+ fPhysicsCapacity:=Min(InitialPhysicsCapacity,fPhysicsMaximumCapacity);
+ OutputBytes:=PhysicsOutputHeadBytes+(TVkDeviceSize(fPhysicsCapacity)*PhysicsTriangleWords*SizeOf(TpvUInt32));
+ fPhysicsOutputBuffer:=CreateHostBuffer(OutputBytes,
+                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                        TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                        'TpvScene3DPlanet.TVolumeUpdate.fPhysicsOutputBuffer');
+ fPhysicsMeshInfo.SquareDirectory:=fPhysicsSquareDirectoryBuffer.DeviceAddress;
+ fPhysicsMeshInfo.CutMask:=fPhysicsCutMaskBuffer.DeviceAddress;
+ fPhysicsMeshInfo.TileCutCounts:=fPhysicsTileCutCountsBuffer.DeviceAddress;
+ fPhysicsMeshInfo.PhysicsOutput:=fPhysicsOutputBuffer.DeviceAddress;
+ fPhysicsMeshInfo.PhysicsCapacity:=fPhysicsCapacity;
+ fPhysicsMeshInfoBuffer:=CreateDeviceBuffer(SizeOf(TMeshInfo),'TpvScene3DPlanet.TVolumeUpdate.fPhysicsMeshInfoBuffer');
+ fPhysicsMeshInfoChanged:=true;
+ SetLength(fPhysicsCut.Mask,CutMaskBytes shr 2);
+ pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.CreatePhysics',
+                   'Physics mesh of the volume: grid '+IntToStr(fPhysicsMesher.Resolution)+' x '+IntToStr(fPhysicsMesher.CountCells)+
+                   ' cells, physics surface '+IntToStr(fPlanet.fPhysicsResolution)+
+                   ', work buffer '+IntToStr(fPhysicsCellBlocksBuffer.Size)+' bytes ('+IntToStr(PhysicsCellChunkBlocks)+' blocks per chunk)'+
+                   ', cut mask '+IntToStr(CutMaskBytes)+' bytes on the device and as many on the host'+
+                   ', output '+IntToStr(OutputBytes)+' bytes on the host ('+IntToStr(fPhysicsCapacity)+' triangles, at most '+
+                   IntToStr(MaximumPhysicsCapacity)+'), square tables '+IntToStr(TpvInt64(SquareTablesPerBlock)*fPhysicsSquaresPerTile*SizeOf(TpvUInt32))+
+                   ' bytes per block of '+IntToStr(SquareTablesPerBlock)+' tiles');
+end;
+
+// Gives a tile its square table of the physics grid where it has none (see EnsureSquareTable)
+procedure TpvScene3DPlanet.TVolumeUpdate.EnsurePhysicsSquareTable(const aTileIndex:TpvInt32);
+var Slot,First,Index:TpvSizeInt;
+    Address:TVkDeviceAddress;
+begin
+ if fPhysicsTileSquareSlots[aTileIndex]>=0 then begin
+  exit;
+ end;
+ Slot:=fPhysicsCountSquareSlots;
+ inc(fPhysicsCountSquareSlots);
+ fPhysicsTileSquareSlots[aTileIndex]:=Slot;
+ First:=length(fPhysicsSquareTableBlocks);
+ if First<=(Slot div SquareTablesPerBlock) then begin
+  SetLength(fPhysicsSquareTableBlocks,(Slot div SquareTablesPerBlock)+1);
+  for Index:=First to length(fPhysicsSquareTableBlocks)-1 do begin
+   fPhysicsSquareTableBlocks[Index]:=CreateDeviceBuffer(TVkDeviceSize(SquareTablesPerBlock)*TVkDeviceSize(fPhysicsSquaresPerTile)*
+                                                        SizeOf(TpvUInt32),
+                                                        'TpvScene3DPlanet.TVolumeUpdate.fPhysicsSquareTableBlocks['+IntToStr(Index)+']');
+  end;
+ end;
+ Address:=fPhysicsSquareTableBlocks[Slot div SquareTablesPerBlock].DeviceAddress+
+          (TVkDeviceAddress(Slot mod SquareTablesPerBlock)*TVkDeviceAddress(fPhysicsSquaresPerTile)*SizeOf(TpvUInt32));
+ AddUpload(fPhysicsSquareDirectoryBuffer,TVkDeviceSize(aTileIndex)*SizeOf(TVkDeviceAddress),Address,SizeOf(TVkDeviceAddress));
+end;
+
+// A tile whose physics mesh is to be made anew, noted with the tiles of the collision mesh of the planet (which hand
+// its build to the physics pass or to the CPU, see TpvScene3DPlanet.DispatchVolumePhysics)
+procedure TpvScene3DPlanet.TVolumeUpdate.AddPhysicsDirtyTile(const aTileIndex:TpvInt32);
+begin
+ if (aTileIndex>=0) and (aTileIndex<length(fPhysicsTileBlocks)) and assigned(fPlanet.fVolumePhysicsTiles) then begin
+  fPlanet.fVolumePhysicsTiles.MarkDirty(aTileIndex);
+ end;
+end;
+
+// A build of a tile for the physics pass, see the declaration
+procedure TpvScene3DPlanet.TVolumeUpdate.AddPhysicsJob(const aTileIndex:TpvInt32;const aSerial,aRevision,aHeightStamp:TpvUInt64);
+begin
+ if length(fPhysicsJobTiles)<=fCountPhysicsJobs then begin
+  SetLength(fPhysicsJobTiles,(fCountPhysicsJobs*2)+16);
+  SetLength(fPhysicsJobSerials,length(fPhysicsJobTiles));
+  SetLength(fPhysicsJobRevisions,length(fPhysicsJobTiles));
+  SetLength(fPhysicsJobHeightStamps,length(fPhysicsJobTiles));
+ end;
+ fPhysicsJobTiles[fCountPhysicsJobs]:=TpvUInt32(aTileIndex);
+ fPhysicsJobSerials[fCountPhysicsJobs]:=aSerial;
+ fPhysicsJobRevisions[fCountPhysicsJobs]:=aRevision;
+ fPhysicsJobHeightStamps[fCountPhysicsJobs]:=aHeightStamp;
+ inc(fCountPhysicsJobs);
+end;
+
+// The builds of the batch back to the front of the builds to do (the batch did not record the physics pass for them,
+// or its output ran out)
+procedure TpvScene3DPlanet.TVolumeUpdate.RequeuePhysicsBatch;
+var Index:TpvSizeInt;
+begin
+ if fCountPhysicsBatchTiles=0 then begin
+  exit;
+ end;
+ if length(fPhysicsJobTiles)<(fCountPhysicsJobs+fCountPhysicsBatchTiles) then begin
+  SetLength(fPhysicsJobTiles,((fCountPhysicsJobs+fCountPhysicsBatchTiles)*2)+16);
+  SetLength(fPhysicsJobSerials,length(fPhysicsJobTiles));
+  SetLength(fPhysicsJobRevisions,length(fPhysicsJobTiles));
+  SetLength(fPhysicsJobHeightStamps,length(fPhysicsJobTiles));
+ end;
+ for Index:=fCountPhysicsJobs-1 downto 0 do begin
+  fPhysicsJobTiles[Index+fCountPhysicsBatchTiles]:=fPhysicsJobTiles[Index];
+  fPhysicsJobSerials[Index+fCountPhysicsBatchTiles]:=fPhysicsJobSerials[Index];
+  fPhysicsJobRevisions[Index+fCountPhysicsBatchTiles]:=fPhysicsJobRevisions[Index];
+  fPhysicsJobHeightStamps[Index+fCountPhysicsBatchTiles]:=fPhysicsJobHeightStamps[Index];
+ end;
+ for Index:=0 to fCountPhysicsBatchTiles-1 do begin
+  fPhysicsJobTiles[Index]:=fPhysicsBatchTiles[Index];
+  fPhysicsJobSerials[Index]:=fPhysicsBatchSerials[Index];
+  fPhysicsJobRevisions[Index]:=fPhysicsBatchRevisions[Index];
+  fPhysicsJobHeightStamps[Index]:=fPhysicsBatchHeightStamps[Index];
+ end;
+ inc(fCountPhysicsJobs,fCountPhysicsBatchTiles);
+ fCountPhysicsBatchTiles:=0;
+end;
+
+// Every build not done given back to the tiles of the planet, which note their tiles as changed again
+procedure TpvScene3DPlanet.TVolumeUpdate.AbandonPhysicsJobs;
+var Index:TpvSizeInt;
+begin
+ RequeuePhysicsBatch;
+ if assigned(fPlanet.fVolumePhysicsTiles) then begin
+  for Index:=0 to fCountPhysicsJobs-1 do begin
+   fPlanet.fVolumePhysicsTiles.Abandon(TpvInt32(fPhysicsJobTiles[Index]),fPhysicsJobSerials[Index]);
+  end;
+ end;
+ fCountPhysicsJobs:=0;
+end;
+
+// The blocks of the physics grid whose mesh a changed page can change, by the rules of AddDirtyBlocksOfPage on that
+// grid, each into the blocks of its tile (each once), and their tiles to be made anew
+procedure TpvScene3DPlanet.TVolumeUpdate.AddPhysicsBlocksOfPage(const aKey:TpvUInt32);
+const SquareMargin=3;
+      CellMargin=2;
+var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,BlocksPerTileAxis,X,Y,Z,
+    CountSquares,SquareIndex,SquareX,SquareY,TileIndex,Step:TpvInt32;
+    BlockColumns:TReadbackKeys;
+    CountBlockColumns,Index,Other,Low,High,Middle,Count:TpvSizeInt;
+    Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
+    Column,BlockKey:TpvUInt32;
+    Known:Boolean;
+begin
+ CreatePhysics;
+ fData.KeyToPage(aKey,PageX,PageY,PageZ);
+ Step:=fPhysicsMesher.Step;
+ Resolution:=fPhysicsMesher.Resolution;
+ BlocksPerAxis:=fPhysicsMesher.BlocksPerAxis;
+ BlocksPerTileAxis:=fPhysicsMeshInfo.BlocksPerTileAxis;
+ FirstX:=((PageX shl TpvScene3DPlanetVolumeData.PageShift) div Step)-SquareMargin;
+ FirstY:=((PageY shl TpvScene3DPlanetVolumeData.PageShift) div Step)-SquareMargin;
+ LastX:=(((PageX+1) shl TpvScene3DPlanetVolumeData.PageShift) div Step)+SquareMargin;
+ LastY:=(((PageY+1) shl TpvScene3DPlanetVolumeData.PageShift) div Step)+SquareMargin;
+ FirstZ:=Min(Max(((PageZ shl TpvScene3DPlanetVolumeData.PageShift) div Step)-CellMargin,0),fPhysicsMesher.CountCells-1) div
+         TpvScene3DPlanetVolumeMesher.BlockCells;
+ LastZ:=Min(Max((((PageZ+1) shl TpvScene3DPlanetVolumeData.PageShift) div Step)+CellMargin,0),fPhysicsMesher.CountCells-1) div
+        TpvScene3DPlanetVolumeMesher.BlockCells;
+
+ // The columns of blocks: directly within the map, else through the squares around the canonical corners
+ BlockColumns:=nil;
+ CountBlockColumns:=0;
+ if (FirstX>=2) and (FirstY>=2) and (LastX<=(Resolution-3)) and (LastY<=(Resolution-3)) then begin
+  SetLength(BlockColumns,(((LastX div TpvScene3DPlanetVolumeMesher.BlockCells)-(FirstX div TpvScene3DPlanetVolumeMesher.BlockCells))+1)*
+                         (((LastY div TpvScene3DPlanetVolumeMesher.BlockCells)-(FirstY div TpvScene3DPlanetVolumeMesher.BlockCells))+1));
+  for Y:=FirstY div TpvScene3DPlanetVolumeMesher.BlockCells to LastY div TpvScene3DPlanetVolumeMesher.BlockCells do begin
+   for X:=FirstX div TpvScene3DPlanetVolumeMesher.BlockCells to LastX div TpvScene3DPlanetVolumeMesher.BlockCells do begin
+    BlockColumns[CountBlockColumns]:=TpvUInt32((Y*BlocksPerAxis)+X);
+    inc(CountBlockColumns);
+   end;
+  end;
+ end else begin
+  Squares:=nil;
+  for Y:=FirstY to LastY+1 do begin
+   for X:=FirstX to LastX+1 do begin
+    CountSquares:=fPhysicsMesher.SquaresAroundCorner(fPhysicsMesher.CornerKey(X,Y),Squares);
+    for SquareIndex:=0 to CountSquares-1 do begin
+     SquareX:=TpvInt32(Squares[SquareIndex] mod TpvUInt32(Resolution));
+     SquareY:=TpvInt32(Squares[SquareIndex] div TpvUInt32(Resolution));
+     Column:=TpvUInt32(((SquareY div TpvScene3DPlanetVolumeMesher.BlockCells)*BlocksPerAxis)+
+                       (SquareX div TpvScene3DPlanetVolumeMesher.BlockCells));
+     Known:=false;
+     for Other:=0 to CountBlockColumns-1 do begin
+      if BlockColumns[Other]=Column then begin
+       Known:=true;
+       break;
+      end;
+     end;
+     if not Known then begin
+      if length(BlockColumns)<=CountBlockColumns then begin
+       SetLength(BlockColumns,(CountBlockColumns*2)+16);
+      end;
+      BlockColumns[CountBlockColumns]:=Column;
+      inc(CountBlockColumns);
+     end;
+    end;
+   end;
+  end;
+ end;
+
+ // Each column of blocks over the levels into the sorted blocks of its tile, where not there yet
+ for Index:=0 to CountBlockColumns-1 do begin
+  X:=TpvInt32(BlockColumns[Index] mod TpvUInt32(BlocksPerAxis));
+  Y:=TpvInt32(BlockColumns[Index] div TpvUInt32(BlocksPerAxis));
+  TileIndex:=((Y div BlocksPerTileAxis)*fData.TileMapResolution)+(X div BlocksPerTileAxis);
+  if (TileIndex<0) or (TileIndex>=length(fPhysicsTileBlocks)) then begin
+   continue;
+  end;
+  AddPhysicsDirtyTile(TileIndex);
+  for Z:=FirstZ to LastZ do begin
+   BlockKey:=BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis));
+   Count:=fPhysicsTileBlockCounts[TileIndex];
+   Low:=0;
+   High:=Count;
+   while Low<High do begin
+    Middle:=(Low+High) shr 1;
+    if fPhysicsTileBlocks[TileIndex][Middle]<BlockKey then begin
+     Low:=Middle+1;
+    end else begin
+     High:=Middle;
+    end;
+   end;
+   if (Low<Count) and (fPhysicsTileBlocks[TileIndex][Low]=BlockKey) then begin
+    continue;
+   end;
+   if length(fPhysicsTileBlocks[TileIndex])<=Count then begin
+    SetLength(fPhysicsTileBlocks[TileIndex],(Count*2)+16);
+   end;
+   for Other:=Count downto Low+1 do begin
+    fPhysicsTileBlocks[TileIndex][Other]:=fPhysicsTileBlocks[TileIndex][Other-1];
+   end;
+   fPhysicsTileBlocks[TileIndex][Low]:=BlockKey;
+   fPhysicsTileBlockCounts[TileIndex]:=Count+1;
+  end;
+ end;
+end;
+
+// The tiles whose physics mesh is made in this batch: in the order they became dirty, as many as PhysicsBlocksPerBatch
+// blocks hold (at least one), all of their blocks, and the squares of their columns with two corners of margin (as
+// AddCornersOfColumns lists them for the blocks of the frames), each once, staged for the square pass and the cell pass
+// of the physics; the mesh info where it changed
+procedure TpvScene3DPlanet.TVolumeUpdate.PreparePhysics;
+var Taken,Index,BlockIndex,Kept:TpvSizeInt;
+    TileIndex,TileX,TileY,TileColumns,FirstX,FirstY,LastX,LastY,CountSquares,SquareIndex,SquareX,
+    SquareY,Resolution,PhysicsSub,Band,MirrorFirst,MirrorLast:TpvInt32;
+    Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
+
+ // The corners within a range of the grid (which may reach over the folds)
+ procedure AddCorners(const aFirstX,aFirstY,aLastX,aLastY:TpvInt32);
+ var CornerX,CornerY:TpvInt32;
+ begin
+  if (aLastX<aFirstX) or (aLastY<aFirstY) then begin
+   exit;
+  end;
+  if length(fPhysicsCornerKeys)<(fCountPhysicsCornerKeys+(((aLastX-aFirstX)+1)*((aLastY-aFirstY)+1))) then begin
+   SetLength(fPhysicsCornerKeys,((fCountPhysicsCornerKeys+(((aLastX-aFirstX)+1)*((aLastY-aFirstY)+1)))*2)+16);
+  end;
+  for CornerY:=aFirstY to aLastY do begin
+   for CornerX:=aFirstX to aLastX do begin
+    fPhysicsCornerKeys[fCountPhysicsCornerKeys]:=fPhysicsMesher.CornerKey(CornerX,CornerY);
+    inc(fCountPhysicsCornerKeys);
+   end;
+  end;
+ end;
+
+begin
+ // Tiles of a batch prepared but never recorded wait for the next one
+ if not fPhysicsRecorded then begin
+  RequeuePhysicsBatch;
+ end;
+ fCountPhysicsBatchTiles:=0;
+ fCountPhysicsBlockKeys:=0;
+ fCountPhysicsSquareKeys:=0;
+ fCountPhysicsCornerKeys:=0;
+ if (fCountPhysicsJobs=0) or not fPhysicsInBatch then begin
+  exit;
+ end;
+ CreatePhysics;
+ TileColumns:=fPhysicsMeshInfo.TileColumns;
+ Resolution:=fPhysicsMesher.Resolution;
+
+ // The tiles and their blocks
+ Taken:=0;
+ while Taken<fCountPhysicsJobs do begin
+  TileIndex:=TpvInt32(fPhysicsJobTiles[Taken]);
+  if (fCountPhysicsBatchTiles>0) and ((fCountPhysicsBlockKeys+fPhysicsTileBlockCounts[TileIndex])>PhysicsBlocksPerBatch) then begin
+   break;
+  end;
+  if length(fPhysicsBatchTiles)<=fCountPhysicsBatchTiles then begin
+   SetLength(fPhysicsBatchTiles,(fCountPhysicsBatchTiles*2)+16);
+   SetLength(fPhysicsBatchSerials,length(fPhysicsBatchTiles));
+   SetLength(fPhysicsBatchRevisions,length(fPhysicsBatchTiles));
+   SetLength(fPhysicsBatchHeightStamps,length(fPhysicsBatchTiles));
+  end;
+  fPhysicsBatchTiles[fCountPhysicsBatchTiles]:=TpvUInt32(TileIndex);
+  fPhysicsBatchSerials[fCountPhysicsBatchTiles]:=fPhysicsJobSerials[Taken];
+  fPhysicsBatchRevisions[fCountPhysicsBatchTiles]:=fPhysicsJobRevisions[Taken];
+  fPhysicsBatchHeightStamps[fCountPhysicsBatchTiles]:=fPhysicsJobHeightStamps[Taken];
+  inc(fCountPhysicsBatchTiles);
+  if length(fPhysicsBlockKeys)<(fCountPhysicsBlockKeys+fPhysicsTileBlockCounts[TileIndex]) then begin
+   SetLength(fPhysicsBlockKeys,((fCountPhysicsBlockKeys+fPhysicsTileBlockCounts[TileIndex])*2)+16);
+  end;
+  for BlockIndex:=0 to fPhysicsTileBlockCounts[TileIndex]-1 do begin
+   fPhysicsBlockKeys[fCountPhysicsBlockKeys]:=fPhysicsTileBlocks[TileIndex][BlockIndex];
+   inc(fCountPhysicsBlockKeys);
+  end;
+  // The corners of the columns of the tile with two corners of margin
+  TileX:=TileIndex mod fData.TileMapResolution;
+  TileY:=TileIndex div fData.TileMapResolution;
+  FirstX:=((TileX*TileColumns) div fPhysicsMesher.Step)-2;
+  FirstY:=((TileY*TileColumns) div fPhysicsMesher.Step)-2;
+  LastX:=(((TileX+1)*TileColumns) div fPhysicsMesher.Step)+2;
+  LastY:=(((TileY+1)*TileColumns) div fPhysicsMesher.Step)+2;
+  AddCorners(FirstX,FirstY,LastX,LastY);
+  // In the last column (row) of tiles also the band over the fold from the mirrored side, whose squares of the
+  // surface the seam of the tile takes (see TpvScene3DPlanetVolumePhysicsTileBuilder.BuildSeam), with a square of the
+  // physics of margin
+  PhysicsSub:=Max(1,Resolution div fPlanet.fPhysicsResolution);
+  Band:=Max(1,(3*PhysicsSub) div 2);
+  MirrorFirst:=(((fPlanet.fPhysicsResolution-2)-((TileY+1)*fPlanet.fPhysicsTileResolution))*PhysicsSub)-(2*PhysicsSub);
+  MirrorLast:=(((fPlanet.fPhysicsResolution-2)-(TileY*fPlanet.fPhysicsTileResolution))*PhysicsSub)+(3*PhysicsSub);
+  if TileX=(fData.TileMapResolution-1) then begin
+   AddCorners(Resolution-(Band+2),Max(MirrorFirst,-2),Resolution+1,Min(MirrorLast,Resolution+1));
+  end;
+  MirrorFirst:=(((fPlanet.fPhysicsResolution-2)-((TileX+1)*fPlanet.fPhysicsTileResolution))*PhysicsSub)-(2*PhysicsSub);
+  MirrorLast:=(((fPlanet.fPhysicsResolution-2)-(TileX*fPlanet.fPhysicsTileResolution))*PhysicsSub)+(3*PhysicsSub);
+  if TileY=(fData.TileMapResolution-1) then begin
+   AddCorners(Max(MirrorFirst,-2),Resolution-(Band+2),Min(MirrorLast,Resolution+1),Resolution+1);
+  end;
+  inc(Taken);
+ end;
+ Kept:=0;
+ for Index:=Taken to fCountPhysicsJobs-1 do begin
+  fPhysicsJobTiles[Kept]:=fPhysicsJobTiles[Index];
+  fPhysicsJobSerials[Kept]:=fPhysicsJobSerials[Index];
+  fPhysicsJobRevisions[Kept]:=fPhysicsJobRevisions[Index];
+  fPhysicsJobHeightStamps[Kept]:=fPhysicsJobHeightStamps[Index];
+  inc(Kept);
+ end;
+ fCountPhysicsJobs:=Kept;
+
+ // The squares around the corners, each corner once, with square tables for their tiles
+ fCountPhysicsCornerKeys:=SortUniqueKeys(fPhysicsCornerKeys,fCountPhysicsCornerKeys);
+ Squares:=nil;
+ for Index:=0 to fCountPhysicsCornerKeys-1 do begin
+  CountSquares:=fPhysicsMesher.SquaresAroundCorner(fPhysicsCornerKeys[Index],Squares);
+  for SquareIndex:=0 to CountSquares-1 do begin
+   SquareX:=TpvInt32(Squares[SquareIndex] mod TpvUInt32(Resolution));
+   SquareY:=TpvInt32(Squares[SquareIndex] div TpvUInt32(Resolution));
+   EnsurePhysicsSquareTable(((((SquareY*fPhysicsMesher.Step) div TileColumns)*fData.TileMapResolution)+
+                             ((SquareX*fPhysicsMesher.Step) div TileColumns)));
+   if length(fPhysicsSquareKeys)<=fCountPhysicsSquareKeys then begin
+    SetLength(fPhysicsSquareKeys,(fCountPhysicsSquareKeys*2)+16);
+   end;
+   fPhysicsSquareKeys[fCountPhysicsSquareKeys]:=Squares[SquareIndex];
+   inc(fCountPhysicsSquareKeys);
+  end;
+ end;
+ fCountPhysicsCornerKeys:=0;
+
+ // Both lists, each once, staged
+ fCountPhysicsSquareKeys:=SortUniqueKeys(fPhysicsSquareKeys,fCountPhysicsSquareKeys);
+ if fCountPhysicsSquareKeys>0 then begin
+  fPhysicsSquareListOffset:=Stage(fPhysicsSquareKeys[0],fCountPhysicsSquareKeys*SizeOf(TpvUInt32));
+ end;
+ fCountPhysicsBlockKeys:=SortUniqueKeys(fPhysicsBlockKeys,fCountPhysicsBlockKeys);
+ if fCountPhysicsBlockKeys>0 then begin
+  fPhysicsBlockListOffset:=Stage(fPhysicsBlockKeys[0],fCountPhysicsBlockKeys*SizeOf(TpvUInt32));
+ end;
+ if fPhysicsMeshInfoChanged then begin
+  fPhysicsMeshInfoChanged:=false;
+  AddUpload(fPhysicsMeshInfoBuffer,0,fPhysicsMeshInfo,SizeOf(TMeshInfo));
+ end;
+end;
+
+// Records the physics pass for the tiles of the batch, after the cell pass of the frames (whose work buffer it does not
+// share): the clears its buffers need, the square pass on the physics grid, the cell pass on it in chunks of its own
+// work buffer up to the polygons (the gradient normals and the passes of the meshlets left out), the physics pass that
+// writes the triangles into the output, and the copy of the cut mask; each with the barrier the next step needs, the
+// output and the copy with the one the host needs after the batch
+procedure TpvScene3DPlanet.TVolumeUpdate.RecordPhysics(const aCommandBuffer:TpvVulkanCommandBuffer);
+type TCellPassItems=array[0..CountCellPasses-1] of TpvInt32;
+     // The items of a block each pass goes over (as RecordCells has them)
+const CellPassItems:TCellPassItems=(CellBlockSlots,
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*
+                                    TpvScene3DPlanetVolumeMesher.BlockCells,
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*
+                                    TpvScene3DPlanetVolumeMesher.BlockCells*8,
+                                    CellBlockSlots,
+                                    CellBlockOwnedEdges,
+                                    CellBlockCells,
+                                    CellBlockCells*CellBlockCellEdges,
+                                    CellBlockCells,
+                                    CellBlockVertices*2,
+                                    CellBlockOwnedEdges,
+                                    CellBlockTriangles,
+                                    CellBlockTriangles,
+                                    CellBlockSubBlocks,
+                                    1,
+                                    CellBlockVertices);
+var SquaresPushConstants:TSquaresPushConstants;
+    CellsPushConstants:TCellsPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    BufferCopy:TVkBufferCopy;
+    Phase:TpvUInt32;
+    Pass,OrderIndex,FirstBlock,CountChunkBlocks:TpvSizeInt;
+    Stream:TStream;
+    Marker:TpvInt32;
+begin
+ fPhysicsRecorded:=false;
+ if fCountPhysicsBatchTiles=0 then begin
+  exit;
+ end;
+ CreateMeshPasses;
+ if not assigned(fPhysicsPipeline) then begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeCellPhysicsShaderName);
+  try
+   fPhysicsShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  fVulkanDevice.DebugUtils.SetObjectName(fPhysicsShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                         'TpvScene3DPlanet.TVolumeUpdate.fPhysicsShaderModule');
+  fPhysicsShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fPhysicsShaderModule,'main');
+  fPhysicsPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                    pvApplication.VulkanPipelineCache,
+                                                    TVkPipelineCreateFlags(0),
+                                                    fPhysicsShaderStage,
+                                                    fStrokePipelineLayout,
+                                                    nil,
+                                                    0);
+ end;
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumePhysics',[0.25,0.25,0.5,1.0]);
+ Marker:=MarkBegin(aCommandBuffer,'physics of '+IntToStr(fCountPhysicsBatchTiles)+' tiles, '+IntToStr(fCountPhysicsBlockKeys)+
+                   ' blocks, '+IntToStr(fCountPhysicsSquareKeys)+' squares');
+
+ // The GPU time, where asked for
+ fPhysicsTimerQueryStarted:=false;
+ if fGPUTimingEnabled then begin
+  if not assigned(fPhysicsTimerQuery) then begin
+   fPhysicsTimerQuery:=TpvTimerQuery.Create(fVulkanDevice,1);
+  end;
+  fPhysicsTimerQuery.Reset;
+  if fPhysicsTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumePhysics')>=0 then begin
+   fPhysicsTimerQueryStarted:=true;
+  end;
+ end;
+
+ // The clears: the cut mask and the counts at the first time, new square table blocks, the head of the output
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+ if not fPhysicsCutMaskCleared then begin
+  aCommandBuffer.CmdFillBuffer(fPhysicsCutMaskBuffer.Handle,0,VK_WHOLE_SIZE,0);
+  aCommandBuffer.CmdFillBuffer(fPhysicsTileCutCountsBuffer.Handle,0,VK_WHOLE_SIZE,0);
+  fPhysicsCutMaskCleared:=true;
+ end;
+ while fPhysicsCountClearedSquareTableBlocks<length(fPhysicsSquareTableBlocks) do begin
+  aCommandBuffer.CmdFillBuffer(fPhysicsSquareTableBlocks[fPhysicsCountClearedSquareTableBlocks].Handle,0,VK_WHOLE_SIZE,0);
+  inc(fPhysicsCountClearedSquareTableBlocks);
+ end;
+ aCommandBuffer.CmdFillBuffer(fPhysicsOutputBuffer.Handle,0,PhysicsOutputHeadBytes,0);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
+                                      0,1,@fStrokeDescriptorSet.Handle,0,nil);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+
+ // The square pass on the physics grid, both phases
+ if fCountPhysicsSquareKeys>0 then begin
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fSquarePipeline.Handle);
+  FillChar(SquaresPushConstants,SizeOf(TSquaresPushConstants),#0);
+  SquaresPushConstants.Info:=fInfoBuffer.DeviceAddress;
+  SquaresPushConstants.MeshInfo:=fPhysicsMeshInfoBuffer.DeviceAddress;
+  SquaresPushConstants.SquareList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fPhysicsSquareListOffset);
+  SquaresPushConstants.CountSquares:=fCountPhysicsSquareKeys;
+  for Phase:=0 to 1 do begin
+   SquaresPushConstants.Phase:=Phase;
+   aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TSquaresPushConstants),@SquaresPushConstants);
+   aCommandBuffer.CmdDispatch(Max(1,Min(TpvInt64(fCountPhysicsSquareKeys),
+                                        TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]))),
+                              1,
+                              1);
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                     0,1,@MemoryBarrier,0,nil,0,nil);
+  end;
+ end;
+
+ // The cell pass on the physics grid in chunks, each up to the polygons, then the physics pass
+ FillChar(CellsPushConstants,SizeOf(TCellsPushConstants),#0);
+ CellsPushConstants.Info:=fInfoBuffer.DeviceAddress;
+ CellsPushConstants.MeshInfo:=fPhysicsMeshInfoBuffer.DeviceAddress;
+ CellsPushConstants.CellBlocks:=fPhysicsCellBlocksBuffer.DeviceAddress;
+ FirstBlock:=0;
+ while FirstBlock<fCountPhysicsBlockKeys do begin
+  CountChunkBlocks:=Min(PhysicsCellChunkBlocks,fCountPhysicsBlockKeys-FirstBlock);
+  CellsPushConstants.BlockList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fPhysicsBlockListOffset)+
+                                (TVkDeviceAddress(FirstBlock)*SizeOf(TpvUInt32));
+  CellsPushConstants.CountBlocks:=CountChunkBlocks;
+  for OrderIndex:=0 to CountCellPasses do begin
+   if OrderIndex<CountCellPasses then begin
+    Pass:=CellPassOrder[OrderIndex];
+    // The pass of the normals (the finish pass keeps all normals of the physics mesh, see there) and the passes of
+    // the meshlets left out
+    if Pass>=10 then begin
+     continue;
+    end;
+    aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fCellPipelines[Pass].Handle);
+   end else begin
+    Pass:=PhysicsCellPass;
+    aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPhysicsPipeline.Handle);
+   end;
+   aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TCellsPushConstants),@CellsPushConstants);
+   if Pass=PhysicsCellPass then begin
+    aCommandBuffer.CmdDispatch(Max(1,Min(TpvInt64(CountChunkBlocks),
+                                         TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]))),
+                               (CellBlockTriangles+(CellPassItemsPerChunk-1)) div CellPassItemsPerChunk,
+                               1);
+   end else begin
+    aCommandBuffer.CmdDispatch(Max(1,Min(TpvInt64(CountChunkBlocks),
+                                         TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]))),
+                               (CellPassItems[Pass]+(CellPassItemsPerChunk-1)) div CellPassItemsPerChunk,
+                               1);
+   end;
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                     0,1,@MemoryBarrier,0,nil,0,nil);
+  end;
+  inc(FirstBlock,CountChunkBlocks);
+ end;
+
+ // The cut mask of the physics for the host, then the output and it for the host after the batch
+ BufferCopy.srcOffset:=0;
+ BufferCopy.dstOffset:=0;
+ BufferCopy.size:=fPhysicsCutMaskBuffer.Size;
+ aCommandBuffer.CmdCopyBuffer(fPhysicsCutMaskBuffer.Handle,fPhysicsCutMaskHostBuffer.Handle,1,@BufferCopy);
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                        TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+
+ if fPhysicsTimerQueryStarted then begin
+  fPhysicsTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
+ end;
+ MarkEnd(aCommandBuffer,Marker);
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+ fPhysicsRecorded:=true;
+end;
+
+// A vertex of the physics of the surface as the planet has it on the CPU, planet-local (for the seams of the tiles)
+function TpvScene3DPlanet.TVolumeUpdate.PhysicsVertex(const aX,aY:TpvInt32):TpvVector3D;
+begin
+ result:=fPlanet.VolumePhysicsVertex(aX,aY);
+end;
+
+// Whether a triangle of a square of the fine grid is cut as the physics pass left the cut (only a square drawn)
+function TpvScene3DPlanet.TVolumeUpdate.PhysicsCutTriangle(const aX,aY:TpvInt32;const aSecond:Boolean):Boolean;
+begin
+ result:=TpvScene3DPlanetSurfaceGrid.SquareDrawn(aX,aY,1,fData.ColumnResolution) and fPhysicsCut.Triangle(aX,aY,aSecond);
+end;
+
+// After the batch: the physics meshes of its tiles from the output and the copy of the cut mask. Where the output ran
+// out, its tiles are made again with a larger one (up to MaximumPhysicsCapacity); else per tile the triangles of its
+// blocks and its seam, as the CPU makes them (TpvScene3DPlanetVolumePhysicsTileBuilder: the vertices of the surface
+// anew on the surface of the physics as the CPU has it, the cut rounded up to the squares of the physics with the
+// squares of the fine grid not cut within them), published with the tiles of the collision mesh of the planet
+procedure TpvScene3DPlanet.TVolumeUpdate.FinishPhysics;
+type TTileVertices=array of TpvVector3DynamicArray;
+     TTileCounts=array of TpvInt32;
+     TTileBuilders=array of TpvScene3DPlanetVolumePhysicsTileBuilder;
+var Index,TileSlot,CountTriangles,TriangleIndex,Corner,Base:TpvSizeInt;
+    Head:PpvUInt32Array;
+    Words:PpvUInt32Array;
+    MappedPointer:Pointer;
+    CapacityNeeded,SurfaceIndex,BlockKey:TpvUInt32;
+    TileIndex,BlocksPerAxis,BlocksPerTileAxis,BlockX,BlockY,SurfaceResolution:TpvInt32;
+    TileSlots:TPhysicsTileCounts;
+    TileVertices:TTileVertices;
+    TileCounts:TTileCounts;
+    TileBuilders:TTileBuilders;
+    Position,Normal:TpvVector3D;
+    CutTriangles:TpvScene3DPlanetVolumePhysicsWords;
+    OverflowText:TpvUTF8String;
+    OverflowAll:Boolean;
+    TileOverflowed:array of Boolean;
+
+ // Appends a vertex to the triangles of a tile
+ procedure AddVertex(const aSlot:TpvSizeInt;const aPosition:TpvVector3D);
+ begin
+  if length(TileVertices[aSlot])<=TileCounts[aSlot] then begin
+   SetLength(TileVertices[aSlot],(TileCounts[aSlot]*2)+48);
+  end;
+  TileVertices[aSlot][TileCounts[aSlot]]:=TpvVector3.InlineableCreate(aPosition.x,aPosition.y,aPosition.z);
+  inc(TileCounts[aSlot]);
+ end;
+
+begin
+ if fCountPhysicsBatchTiles=0 then begin
+  fPhysicsRecorded:=false;
+  exit;
+ end;
+ // Tiles of a batch that did not record the physics pass are made in a later one
+ if not fPhysicsRecorded then begin
+  RequeuePhysicsBatch;
+  exit;
+ end;
+ fPhysicsRecorded:=false;
+
+ // The GPU time
+ if fPhysicsTimerQueryStarted then begin
+  fPhysicsTimerQueryStarted:=false;
+  if fPhysicsTimerQuery.Update and (fPhysicsTimerQuery.Results.Count>=1) and fPhysicsTimerQuery.Results[0].Valid then begin
+   fPhysicsGPUTimeLast:=fPhysicsTimerQuery.Results[0].Duration;
+   fPhysicsGPUTimeTotal:=fPhysicsGPUTimeTotal+fPhysicsGPUTimeLast;
+   if fPhysicsGPUTimeMaximum<fPhysicsGPUTimeLast then begin
+    fPhysicsGPUTimeMaximum:=fPhysicsGPUTimeLast;
+   end;
+   inc(fPhysicsGPUBatches);
+  end;
+ end;
+
+ SurfaceResolution:=fData.ColumnResolution;
+ BlocksPerAxis:=fPhysicsMesher.BlocksPerAxis;
+ BlocksPerTileAxis:=fPhysicsMeshInfo.BlocksPerTileAxis;
+ TileBuilders:=nil;
+ OverflowAll:=false;
+ TileOverflowed:=nil;
+
+ MappedPointer:=fPhysicsOutputBuffer.Memory.MapMemory;
+ if not assigned(MappedPointer) then begin
+  raise EpvScene3DPlanet.Create('Planet volume physics output cannot be mapped');
+ end;
+ try
+  fPhysicsOutputBuffer.Invalidate(MappedPointer,0,fPhysicsOutputBuffer.Size);
+  Head:=MappedPointer;
+  CountTriangles:=Head^[0];
+
+  // The output ran out: its tiles again with a larger one
+  if (TpvUInt32(CountTriangles)>fPhysicsCapacity) and (fPhysicsCapacity<fPhysicsMaximumCapacity) then begin
+   CapacityNeeded:=fPhysicsCapacity;
+   while (CapacityNeeded<TpvUInt32(CountTriangles)) and (CapacityNeeded<fPhysicsMaximumCapacity) do begin
+    CapacityNeeded:=CapacityNeeded*2;
+   end;
+   CapacityNeeded:=Min(CapacityNeeded,fPhysicsMaximumCapacity);
+   pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.FinishPhysics',
+                     'The output of the physics pass ran out ('+IntToStr(CountTriangles)+' triangles for '+IntToStr(fPhysicsCapacity)+
+                     '), grown to '+IntToStr(CapacityNeeded)+' triangles ('+
+                     IntToStr(PhysicsOutputHeadBytes+(TpvInt64(CapacityNeeded)*PhysicsTriangleWords*SizeOf(TpvUInt32)))+' bytes), '+
+                     IntToStr(fCountPhysicsBatchTiles)+' tiles made again');
+   fPhysicsCapacity:=CapacityNeeded;
+   RequeuePhysicsBatch;
+   CountTriangles:=-1;
+  end else if TpvUInt32(CountTriangles)>fPhysicsCapacity then begin
+   // At its largest: which tiles lost triangles is unknown, so none of the batch is published from it, all are made on
+   // the CPU instead (their published meshes, complete, stay until then)
+   pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.FinishPhysics',
+                     'The output of the physics pass ran out at its largest ('+IntToStr(CountTriangles)+' triangles for '+
+                     IntToStr(fPhysicsCapacity)+'), its '+IntToStr(fCountPhysicsBatchTiles)+' tiles are made on the CPU instead');
+   CountTriangles:=fPhysicsCapacity;
+   OverflowAll:=true;
+  end;
+
+  if CountTriangles>=0 then begin
+
+   // The slots of the tiles of the batch
+   TileSlots:=nil;
+   SetLength(TileSlots,fData.TileMapResolution*fData.TileMapResolution);
+   for Index:=0 to length(TileSlots)-1 do begin
+    TileSlots[Index]:=-1;
+   end;
+   for Index:=0 to fCountPhysicsBatchTiles-1 do begin
+    TileSlots[fPhysicsBatchTiles[Index]]:=Index;
+   end;
+   TileOverflowed:=nil;
+   SetLength(TileOverflowed,fCountPhysicsBatchTiles);
+   for Index:=0 to fCountPhysicsBatchTiles-1 do begin
+    TileOverflowed[Index]:=OverflowAll;
+   end;
+
+   // Blocks whose table overflowed: their tiles (all of the batch where more overflowed than are listed) are made on
+   // the CPU instead, nothing of them published from the output
+   if Head^[1]<>0 then begin
+    OverflowText:='';
+    for Index:=0 to Min(TpvSizeInt(Head^[1]),PhysicsOutputOverflowKeys)-1 do begin
+     BlockKey:=Head^[4+Index];
+     OverflowText:=OverflowText+' '+IntToStr(BlockKey);
+     BlockX:=TpvInt32(BlockKey mod TpvUInt32(BlocksPerAxis));
+     BlockY:=TpvInt32((BlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
+     TileIndex:=((BlockY div BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div BlocksPerTileAxis);
+     if (TileIndex>=0) and (TileIndex<length(TileSlots)) and (TileSlots[TileIndex]>=0) then begin
+      TileOverflowed[TileSlots[TileIndex]]:=true;
+     end;
+    end;
+    if TpvSizeInt(Head^[1])>PhysicsOutputOverflowKeys then begin
+     for Index:=0 to fCountPhysicsBatchTiles-1 do begin
+      TileOverflowed[Index]:=true;
+     end;
+    end;
+    pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.FinishPhysics',
+                      IntToStr(Head^[1])+' blocks of the physics overflowed their cell tables, their tiles are made on the CPU instead:'+OverflowText);
+   end;
+   TileVertices:=nil;
+   SetLength(TileVertices,fCountPhysicsBatchTiles);
+   TileCounts:=nil;
+   SetLength(TileCounts,fCountPhysicsBatchTiles);
+   for Index:=0 to fCountPhysicsBatchTiles-1 do begin
+    TileCounts[Index]:=0;
+   end;
+   // Per tile the vertices of the physics around it, for the vertices of the surface and the seam
+   SetLength(TileBuilders,fCountPhysicsBatchTiles);
+   for Index:=0 to fCountPhysicsBatchTiles-1 do begin
+    TileBuilders[Index]:=TpvScene3DPlanetVolumePhysicsTileBuilder.CreateSeam(SurfaceResolution,
+                                                                             fData.TileMapResolution,
+                                                                             TpvInt32(fPhysicsBatchTiles[Index]),
+                                                                             fPlanet.fPhysicsTileResolution,
+                                                                             PhysicsVertex);
+   end;
+
+   // The triangles of the blocks
+   Words:=Pointer(TpvPtrUInt(TpvPtrUInt(MappedPointer)+PhysicsOutputHeadBytes));
+   for TriangleIndex:=0 to CountTriangles-1 do begin
+    Base:=TriangleIndex*PhysicsTriangleWords;
+    BlockKey:=Words^[Base];
+    BlockX:=TpvInt32(BlockKey mod TpvUInt32(BlocksPerAxis));
+    BlockY:=TpvInt32((BlockKey div TpvUInt32(BlocksPerAxis)) mod TpvUInt32(BlocksPerAxis));
+    TileIndex:=((BlockY div BlocksPerTileAxis)*fData.TileMapResolution)+(BlockX div BlocksPerTileAxis);
+    if (TileIndex<0) or (TileIndex>=length(TileSlots)) or (TileSlots[TileIndex]<0) then begin
+     continue;
+    end;
+    TileSlot:=TileSlots[TileIndex];
+    for Corner:=0 to 2 do begin
+     SurfaceIndex:=Words^[Base+1+Corner];
+     if SurfaceIndex<>0 then begin
+      dec(SurfaceIndex);
+      TileBuilders[TileSlot].SurfaceVertex(TpvInt32(SurfaceIndex mod TpvUInt32(SurfaceResolution)),
+                                           TpvInt32(SurfaceIndex div TpvUInt32(SurfaceResolution)),
+                                           Position,
+                                           Normal);
+     end else begin
+      Position:=TpvVector3D.Create(PpvFloat(@Words^[Base+((1+Corner)*4)+0])^,
+                                   PpvFloat(@Words^[Base+((1+Corner)*4)+1])^,
+                                   PpvFloat(@Words^[Base+((1+Corner)*4)+2])^);
+     end;
+     AddVertex(TileSlot,Position);
+    end;
+   end;
+
+  end;
+
+ finally
+  fPhysicsOutputBuffer.Memory.UnmapMemory;
+ end;
+
+ // The output grown where it ran out (a new buffer, the batch that used the old one is done)
+ if CountTriangles<0 then begin
+  FreeAndNil(fPhysicsOutputBuffer);
+  fPhysicsOutputBuffer:=CreateHostBuffer(PhysicsOutputHeadBytes+(TVkDeviceSize(fPhysicsCapacity)*PhysicsTriangleWords*SizeOf(TpvUInt32)),
+                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                         'TpvScene3DPlanet.TVolumeUpdate.fPhysicsOutputBuffer');
+  fPhysicsMeshInfo.PhysicsOutput:=fPhysicsOutputBuffer.DeviceAddress;
+  fPhysicsMeshInfo.PhysicsCapacity:=fPhysicsCapacity;
+  fPhysicsMeshInfoChanged:=true;
+  exit;
+ end;
+
+ // The cut mask of the physics as the batch left it
+ MappedPointer:=fPhysicsCutMaskHostBuffer.Memory.MapMemory;
+ if not assigned(MappedPointer) then begin
+  raise EpvScene3DPlanet.Create('Planet volume physics cut mask cannot be mapped');
+ end;
+ try
+  fPhysicsCutMaskHostBuffer.Invalidate(MappedPointer,0,fPhysicsCutMaskHostBuffer.Size);
+  Move(MappedPointer^,fPhysicsCut.Mask[0],length(fPhysicsCut.Mask)*SizeOf(TpvUInt32));
+ finally
+  fPhysicsCutMaskHostBuffer.Memory.UnmapMemory;
+ end;
+
+ // Per tile its seam by the cut of the physics pass (after the triangles of its blocks), then published with the
+ // serial, the revision and the stamp of the heights of its build; a tile without triangles and without a cut has no
+ // volume. A tile whose output overflowed is made on the CPU instead (nothing of it published from here), and one
+ // whose heights changed since its build was asked for is built again (the physics pass may have read other heights
+ // than the vertices of the physics on the CPU have now)
+ for TileSlot:=0 to fCountPhysicsBatchTiles-1 do begin
+  try
+   if TileOverflowed[TileSlot] then begin
+    fPlanet.HandVolumePhysicsToCPU(TpvInt32(fPhysicsBatchTiles[TileSlot]),fPhysicsBatchSerials[TileSlot],fPhysicsBatchRevisions[TileSlot]);
+    continue;
+   end;
+   if assigned(fPlanet.fVolumePhysicsTiles) and
+      (fPlanet.VolumePhysicsHeightStamp(TpvInt32(fPhysicsBatchTiles[TileSlot]))<>fPhysicsBatchHeightStamps[TileSlot]) then begin
+    fPlanet.fVolumePhysicsTiles.Abandon(TpvInt32(fPhysicsBatchTiles[TileSlot]),fPhysicsBatchSerials[TileSlot]);
+    continue;
+   end;
+   TileBuilders[TileSlot].BuildSeam(PhysicsCutTriangle,CutTriangles,TileVertices[TileSlot],TileCounts[TileSlot]);
+   SetLength(TileVertices[TileSlot],TileCounts[TileSlot]);
+   TpvScene3DPlanetVolumePhysicsTileBuilder.RemoveFacingPairs(TileVertices[TileSlot],TileCounts[TileSlot],0);
+   SetLength(TileVertices[TileSlot],TileCounts[TileSlot]);
+   if assigned(fPlanet.fVolumePhysicsTiles) then begin
+    fPlanet.fVolumePhysicsTiles.Publish(TpvInt32(fPhysicsBatchTiles[TileSlot]),
+                                        fPhysicsBatchSerials[TileSlot],
+                                        fPhysicsBatchRevisions[TileSlot],
+                                        CutTriangles,
+                                        TileVertices[TileSlot],
+                                        fPhysicsBatchHeightStamps[TileSlot]);
+   end;
+  finally
+   FreeAndNil(TileBuilders[TileSlot]);
+  end;
+ end;
+ TileBuilders:=nil;
+ fCountPhysicsBatchTiles:=0;
+end;
+
+// The tiles whose physics mesh is still to be made
+function TpvScene3DPlanet.TVolumeUpdate.CountPendingPhysicsTiles:TpvSizeInt;
+begin
+ result:=fCountPhysicsJobs+fCountPhysicsBatchTiles;
 end;
 
 // Records the release pass: the retired chains whose number the safe number has reached back to the pool, with the
@@ -23443,8 +25974,10 @@ begin
  for Index:=0 to Snapshot^.CountTableTiles-1 do begin
   Slot:=fTileTableSlots[Snapshot^.TableTiles[Index]];
   BufferCopy.srcOffset:=TableBlockOffset(Slot);
-  BufferCopy.dstOffset:=TVkDeviceSize(Index)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
-  BufferCopy.size:=TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+  //BufferCopy.dstOffset:=TVkDeviceSize(Index)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+  //BufferCopy.size:=TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+  BufferCopy.dstOffset:=TVkDeviceSize(Index)*TVkDeviceSize(fInfo.EntriesPerTile)*SizeOf(TpvUInt32);
+  BufferCopy.size:=TVkDeviceSize(fInfo.EntriesPerTile)*SizeOf(TpvUInt32);
   aCommandBuffer.CmdCopyBuffer(fTableBlocks[Slot div TablesPerBlock].Handle,Snapshot^.Tables.Handle,1,@BufferCopy);
  end;
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
@@ -23457,6 +25990,11 @@ begin
                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ // With the ray tracing on, the counts of the cave tiles from the copies of the snapshot, taken over after the batch
+ if TpvScene3D(fPlanet.fScene3D).RaytracingActive then begin
+  fPlanet.fVolumeRender.RecordRaytracingCounts(aCommandBuffer,fSnapshotSlot,fMesher.BlocksPerAxis,
+                                               TpvUInt32(Max(1,fMeshInfo.BlocksPerTileAxis)));
+ end;
 end;
 
 // The most tiles that can be cut (see the declaration)
@@ -23491,7 +26029,8 @@ var Index,Slot:TpvSizeInt;
     MemoryBarrier:TVkMemoryBarrier;
     TableBytes:TVkDeviceSize;
 begin
- TableBytes:=TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+ //TableBytes:=TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+ TableBytes:=TVkDeviceSize(fInfo.EntriesPerTile)*SizeOf(TpvUInt32);
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
@@ -23564,7 +26103,11 @@ begin
                                                       fMeshletCapacity);
  result:=fSnapshotSlot>=0;
  if result then begin
+  // The revision of the queries now, see FinishBatch
+  fSnapshotQueryRevision:=fPlanet.fVolumeQueries.Revision;
   TakeRenderChanges(fSnapshotSlot);
+  // The change stamps of the tiles as of this snapshot (the blocks of this batch included)
+  fPlanet.fVolumeRender.Snapshot(fSnapshotSlot)^.RaytracingTileStamps:=Copy(fRaytracingTileStamps);
  end;
 end;
 
@@ -23642,6 +26185,10 @@ begin
  fData.KeyToPage(aKey,PageX,PageY,PageZ);
  AddRenderChange(fRenderTileChanges,fCountRenderTileChanges,
                  TpvUInt32(((PageY div fData.PagesPerTileAxis)*fData.TileMapResolution)+(PageX div fData.PagesPerTileAxis)));
+ // The cut of the tile follows its pages
+ StampRaytracingTile(((PageY div fData.PagesPerTileAxis)*fData.TileMapResolution)+(PageX div fData.PagesPerTileAxis));
+ // And so does its collision mesh, with those of its neighbors
+ fPlanet.MarkVolumePhysicsTile(((PageY div fData.PagesPerTileAxis)*fData.TileMapResolution)+(PageX div fData.PagesPerTileAxis));
 end;
 
 // The changes for the page mirror into a snapshot (after PrepareBatch, whose uploads the tables of the CPU side match,
@@ -23726,7 +26273,8 @@ begin
 
  fPlanet.fVolumeRender.EnsureSnapshotPages(aSnapshotSlot,
                                            TVkDeviceSize(Snapshot^.CountPageSlots)*SizeOf(TpvScene3DPlanetVolumeData.TPage),
-                                           TVkDeviceSize(Snapshot^.CountTableTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32));
+                                           //TVkDeviceSize(Snapshot^.CountTableTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32));
+                                           TVkDeviceSize(Snapshot^.CountTableTiles)*TVkDeviceSize(fInfo.EntriesPerTile)*SizeOf(TpvUInt32));
 end;
 
 // Records a copy of the cell tables of the first blocks of the last cell pass into the given buffer (for the self
@@ -23945,6 +26493,7 @@ procedure TpvScene3DPlanet.TVolumeUpdate.CreateMeshPasses;
 var Stream:TStream;
     Pass:TpvSizeInt;
     StartTime:TpvHighResolutionTime;
+    CellPipelineFlags:TVkPipelineCreateFlags;
 begin
  if assigned(fSquarePipeline) then begin
   exit;
@@ -23993,9 +26542,20 @@ begin
   fVulkanDevice.DebugUtils.SetObjectName(fCellShaderModules[Pass].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
                                          'TpvScene3DPlanet.TVolumeUpdate.fCellShaderModules['+IntToStr(Pass)+']');
   fCellShaderStages[Pass]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fCellShaderModules[Pass],'main');
+  // On RADV the finish pass (8) and the pass of the normals (14) without the optimizations of the driver: RADV/ACO
+  // (Mesa 26.2.7) miscompiles them otherwise (wrong normals of the samples of a cell, CellNormal, also in the small
+  // pass of their own; vertices of the physics mesh at the middle of the planet; each fixed by ACO_DEBUG=nosched
+  // alone); in the self test their time stays about what the two took with the optimizations (a few milliseconds per
+  // batch). Not limited to one version of Mesa, as long as the first one without the error is not known.
+  if ((Pass=8) or (Pass=14)) and
+     (fVulkanDevice.PhysicalDevice.Vulkan12Properties.driverID=VK_DRIVER_ID_MESA_RADV) then begin
+   CellPipelineFlags:=TVkPipelineCreateFlags(VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT);
+  end else begin
+   CellPipelineFlags:=TVkPipelineCreateFlags(0);
+  end;
   fCellPipelines[Pass]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
                                                         pvApplication.VulkanPipelineCache,
-                                                        TVkPipelineCreateFlags(0),
+                                                        CellPipelineFlags,
                                                         fCellShaderStages[Pass],
                                                         fStrokePipelineLayout,
                                                         nil,
@@ -24047,6 +26607,7 @@ end;
 // GPU is to initialize; then fills the staging buffer, which may be replaced as it grows
 procedure TpvScene3DPlanet.TVolumeUpdate.Prepare;
 var Tiles:TpvScene3DPlanetVolumeData.TTileIndices;
+    UploadedTiles:array of Boolean;
     Pages:TpvScene3DPlanetVolumeData.TDirtyPages;
     Initializations:TpvScene3DPlanetVolumeData.TGPUInitializations;
     Index,TileIndex:TpvSizeInt;
@@ -24060,6 +26621,7 @@ var Tiles:TpvScene3DPlanetVolumeData.TTileIndices;
     Gap,Other,EntryIndex:TpvSizeInt;
     DirtyPage:TpvScene3DPlanetVolumeData.PDirtyPage;
     GPUInitialization:TpvScene3DPlanetVolumeData.PGPUInitialization;
+    StagedStroke:PStroke;
 begin
  fCountInitializations:=0;
  fBatchPrepared:=true;
@@ -24076,6 +26638,9 @@ begin
 
  EnsureBlocks;
 
+ // Publish changed entries and their base slots in one table copy per tile.
+ UploadedTiles:=nil;
+ SetLength(UploadedTiles,fData.TileMapResolution*fData.TileMapResolution);
  // At first every table the CPU side has, a zeroed directory under it
  if fUploadAllTables then begin
   fUploadAllTables:=false;
@@ -24083,6 +26648,7 @@ begin
   for TileIndex:=0 to (fData.TileMapResolution*fData.TileMapResolution)-1 do begin
    if assigned(fData.GetTileTableByIndex(TileIndex)) then begin
     UploadTile(TileIndex);
+    UploadedTiles[TileIndex]:=true;
    end;
   end;
   // Everything the volume holds meshed (a new GPU side: the volume loaded, or a new planet at another graphics level)
@@ -24100,7 +26666,11 @@ begin
   fBatchDirtyTiles[Other+Index]:=Tiles[Index];
  end;
  for Index:=0 to length(Tiles)-1 do begin
-  UploadTile(Tiles[Index]);
+  //UploadTile(Tiles[Index]);
+  if not UploadedTiles[Tiles[Index]] then begin
+   UploadTile(Tiles[Index]);
+   UploadedTiles[Tiles[Index]]:=true;
+  end;
  end;
 {Other:=length(fBatchDirtyTiles);
  SetLength(fBatchDirtyTiles,Other+length(Tiles));
@@ -24119,7 +26689,11 @@ begin
   inc(fCountBatchDirtyKeys);
   fData.KeyToPage(DirtyPage^.Key,PageX,PageY,PageZ);
   TileIndex:=((PageY div fData.PagesPerTileAxis)*fData.TileMapResolution)+(PageX div fData.PagesPerTileAxis);
-  Slot:=fTileTableSlots[TileIndex];
+  if not UploadedTiles[TileIndex] then begin
+   UploadTile(TileIndex);
+   UploadedTiles[TileIndex]:=true;
+  end;
+  {Slot:=fTileTableSlots[TileIndex];
   if Slot<0 then begin
    UploadTile(TileIndex);
    Slot:=fTileTableSlots[TileIndex];
@@ -24132,7 +26706,7 @@ begin
              TableBlockOffset(Slot)+(TVkDeviceSize(EntryIndex)*SizeOf(TpvUInt32)),
              Entry,
              SizeOf(TpvUInt32));
-  end;
+  end;}
   AddSquaresOfPage(DirtyPage^.Key);
   AddChangedPage(DirtyPage^.Key);
   if DirtyPage^.WithData then begin
@@ -24159,7 +26733,11 @@ begin
    Item.Slot:=GPUInitialization^.Slot;
    Item.Key:=GPUInitialization^.Key;
    Item.Previous:=GPUInitialization^.Previous;
-   Item.Unused0:=0;
+   if GPUInitialization^.Source=TpvUInt32($ffffffff) then begin
+    Item.Source:=0;
+   end else begin
+    Item.Source:=GPUInitialization^.Source+1;
+   end;
    AddSquaresOfPage(GPUInitialization^.Key);
    AddChangedPage(GPUInitialization^.Key);
    if Index=0 then begin
@@ -24171,9 +26749,11 @@ begin
   end;
  end;
 
- // The blocks to mesh (which list their squares), then the squares whose states may have changed
+ // The blocks to mesh (which list their squares), then the squares whose states may have changed, then the tiles of
+ // the physics mesh to make anew
  PrepareCells;
  PrepareSquares;
+ PreparePhysics;
 
  // The info last, as the addresses above may have changed it
  if fInfoChanged then begin
@@ -24225,9 +26805,20 @@ begin
    FreeAndNil(fStagingBuffer);
    fStagingBuffer:=CreateHostBuffer(Max(TpvInt64(fCountStagingBytes)*2,TpvInt64(1) shl 20),
                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
                                     'TpvScene3DPlanet.TVolumeUpdate.fStagingBuffer');
+  end;
+  // The buffer address is known only after the staging buffer has grown.
+  for Index:=0 to fCountBatchStrokes-1 do begin
+   StagedStroke:=@fStagingBytes[fBatchStrokes[Index].StrokeOffset];
+   StagedStroke^.EventInputs:=0;
+   StagedStroke^.CountInputs:=0;
+   if fReplayInputs then begin
+    StagedStroke^.EventInputs:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fColumnInputOffset);
+    StagedStroke^.CountInputs:=length(fColumnInputs);
+   end;
   end;
   MappedPointer:=fStagingBuffer.Memory.MapMemory;
   Uploaded:=assigned(MappedPointer);
@@ -24248,10 +26839,7 @@ end;
 // Records the copies of what Prepare staged, then the initialization of the new pages, each with the barrier the
 // next step needs
 procedure TpvScene3DPlanet.TVolumeUpdate.RecordUploadAndInitialization(const aCommandBuffer:TpvVulkanCommandBuffer);
-var Index,RunStart,CopyIndex,Other:TpvSizeInt;
-    RunLow,RunHigh:TVkDeviceSize;
-    Overlap:Boolean;
-    RunBarrier:TVkMemoryBarrier;
+var Index,OtherIndex:TpvSizeInt;
     MemoryBarrier:TVkMemoryBarrier;
     PushConstants:TInitializationPushConstants;
     Upload:PUpload;
@@ -24340,54 +26928,23 @@ begin
                                     1,@MemoryBarrier,
                                     0,nil,
                                     0,nil);
-  // The copies into a buffer in runs whose targets do not overlap (the regions of one copy command have no order), a
-  // later run after the earlier ones (as a whole directory zeroed and then an entry of it written)
   for Index:=0 to fCountUploads-1 do begin
    Upload:=@fUploads[Index];
-// aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies,@Upload^.Copies[0]);
-   RunStart:=0;
-   if Upload^.CountCopies>0 then begin
-    RunLow:=Upload^.Copies[0].dstOffset;
-    RunHigh:=Upload^.Copies[0].dstOffset+Upload^.Copies[0].size;
-   end else begin
-    RunLow:=0;
-    RunHigh:=0;
-   end;
-   for CopyIndex:=1 to Upload^.CountCopies-1 do begin
-    Overlap:=false;
-    // Only where it reaches into the span of the run so far, the copies of the run one by one
-    if (RunLow<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size)) and
-       (Upload^.Copies[CopyIndex].dstOffset<RunHigh) then begin
-     for Other:=RunStart to CopyIndex-1 do begin
-      if (Upload^.Copies[Other].dstOffset<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size)) and
-         (Upload^.Copies[CopyIndex].dstOffset<(Upload^.Copies[Other].dstOffset+Upload^.Copies[Other].size)) then begin
-       Overlap:=true;
-       break;
-      end;
-     end;
-    end;
-    if Overlap then begin
-     aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,CopyIndex-RunStart,@Upload^.Copies[RunStart]);
-     RunBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
-                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+   // A later group into a buffer an earlier group wrote (see AddUpload): after the copies before it
+   for OtherIndex:=0 to Index-1 do begin
+    if fUploads[OtherIndex].Buffer=Upload^.Buffer then begin
+     MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                            TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
      aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                        TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                       0,1,@RunBarrier,0,nil,0,nil);
-     RunStart:=CopyIndex;
-     RunLow:=Upload^.Copies[CopyIndex].dstOffset;
-     RunHigh:=Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size;
-    end else begin
-     if RunLow>Upload^.Copies[CopyIndex].dstOffset then begin
-      RunLow:=Upload^.Copies[CopyIndex].dstOffset;
-     end;
-     if RunHigh<(Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size) then begin
-      RunHigh:=Upload^.Copies[CopyIndex].dstOffset+Upload^.Copies[CopyIndex].size;
-     end;
+                                       0,
+                                       1,@MemoryBarrier,
+                                       0,nil,
+                                       0,nil);
+     break;
     end;
    end;
-   if RunStart<Upload^.CountCopies then begin
-    aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies-RunStart,@Upload^.Copies[RunStart]);
-   end;
+   aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,Upload^.Buffer.Handle,Upload^.CountCopies,@Upload^.Copies[0]);
   end;
   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
@@ -24576,14 +27133,14 @@ begin
 
  // The pipelines
  for StrokePipeline:=Low(TStrokePipeline) to High(TStrokePipeline) do begin
-  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeStrokeShaderNames[StrokePipeline]);
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeStrokeShaderName(StrokePipeline,fPlanet.VolumeInt64Native));
   try
    fStrokeShaderModules[StrokePipeline]:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
   finally
    FreeAndNil(Stream);
   end;
   fVulkanDevice.DebugUtils.SetObjectName(fStrokeShaderModules[StrokePipeline].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
-                                         'TpvScene3DPlanet.TVolumeUpdate.'+VolumeStrokeShaderNames[StrokePipeline]);
+                                         'TpvScene3DPlanet.TVolumeUpdate.'+VolumeStrokeShaderName(StrokePipeline,fPlanet.VolumeInt64Native));
   fStrokeShaderStages[StrokePipeline]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,
                                                                            fStrokeShaderModules[StrokePipeline],'main');
   fStrokePipelines[StrokePipeline]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
@@ -24647,6 +27204,8 @@ begin
  fBatchStart.CountClearedBlockTableBuffers:=fCountClearedBlockTableBuffers;
  fBatchStart.MeshletControlCleared:=fMeshletControlCleared;
  fBatchStart.CountSnapshots:=fCountSnapshots;
+ fNextPress.Keys:=nil;
+ fNextPress.Pages:=nil;
  fBatchStart.ClearSnapshotMap:=fClearSnapshotMap;
  fBatchStart.RestoreFlattenTable:=fRestoreFlattenTable;
  fCountBatchUploadedTiles:=0;
@@ -24660,6 +27219,7 @@ begin
  fBatchStart.SmoothPressEnded:=fSmoothPressEnded;
  fSnapshotCopyRecorded:=false;
  fMeshletPoolCopyRecorded:=false;
+ fMeshletPoolRecorded:=false;
  fRestoreFlattenTableRecorded:=false;
  fCountBatchDirtyKeys:=0;
  fBatchDirtyTiles:=nil;
@@ -24668,6 +27228,11 @@ begin
  fClearFlattenTableRecorded:=false;
  fFlattenTableBackedUp:=false;
  fBatchSmooth:=false;
+ fColumnInputs:=nil;
+ fBeforeBases:=nil;
+ fBeforeExceptions:=nil;
+ fReplayInputs:=false;
+ fCountInputKeys:=0;
  fCountStagingBytes:=0;
  fCountUploads:=0;
  fCountBatchStrokes:=0;
@@ -24677,14 +27242,19 @@ begin
  fCountJournalPages:=0;
 end;
 
+{$i PasVulkan.Scene3D.Planet.VolumePlayerGestures.inc}
+{$i PasVulkan.Scene3D.Planet.VolumeGestureSnapshot.inc}
+
 // Adds a stroke with its plan to the batch: its record, its pages (with their snapshot indices for a smoothing) and
 // its columns into the staging bytes
 procedure TpvScene3DPlanet.TVolumeUpdate.AddStroke(const aStroke:TpvScene3DPlanetVolumeStroke;const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan);
 var Stroke:TStroke;
+    Place:TpvVector3D;
     BatchStroke:PBatchStroke;
-    Index,OldLength,FillIndex:TpvSizeInt;
+    Index{,OldLength,FillIndex}:TpvSizeInt;
     Item:TPageListItem;
     Columns:TColumnListItems;
+    Kept:TpvScene3DPlanetVolumeStrokes.TFlattenColumns;
     Column:PColumnListItem;
     Restart:Boolean;
     PlanPage:TpvScene3DPlanetVolumeStrokes.PPlanPage;
@@ -24738,16 +27308,43 @@ begin
  Stroke.AxisX:=TpvVector4.InlineableCreate(aStroke.AxisX.x,aStroke.AxisX.y,aStroke.AxisX.z,0.0);
  Stroke.AxisY:=TpvVector4.InlineableCreate(aStroke.AxisY.x,aStroke.AxisY.y,aStroke.AxisY.z,0.0);
  Stroke.AxisZ:=TpvVector4.InlineableCreate(aStroke.AxisZ.x,aStroke.AxisZ.y,aStroke.AxisZ.z,0.0);
- Stroke.FormSize:=TpvVector4.InlineableCreate(aStroke.FormSize.x,aStroke.FormSize.y,aStroke.FormSize.z,0.0);
+ // The discrete counts come from the same layout as the field, before rounding the dimensions to single precision.
+ //Stroke.FormSize:=TpvVector4.InlineableCreate(aStroke.FormSize.x,aStroke.FormSize.y,aStroke.FormSize.z,0.0);
+ Stroke.FormSize:=TpvVector4.InlineableCreate(aStroke.FormSize.x,aStroke.FormSize.y,aStroke.FormSize.z,aPlan.Layout.StepsPerTurn);
  Stroke.CenterReach:=TpvVector4.InlineableCreate(aPlan.HullCenter.x,aPlan.HullCenter.y,aPlan.HullCenter.z,aPlan.HullReach);
  Stroke.KindFlagsMaskShape[0]:=TpvUInt32(Ord(aStroke.Kind));
  Stroke.KindFlagsMaskShape[1]:=aStroke.Flags;
  Stroke.KindFlagsMaskShape[2]:=aStroke.MaskBits;
- Stroke.KindFlagsMaskShape[3]:=TpvUInt32(Max(aStroke.Shape,0));
+ //Stroke.KindFlagsMaskShape[3]:=TpvUInt32(Max(aStroke.Shape,0));
+ Stroke.KindFlagsMaskShape[3]:=TpvUInt32(aStroke.Shape);
  Stroke.StrokeFormSteps[0]:=aStroke.StrokeID;
  Stroke.StrokeFormSteps[1]:=TpvUInt32(Ord(aStroke.Form));
- Stroke.StrokeFormSteps[2]:=TpvUInt32(Max(aStroke.FormSteps,0));
+ //Stroke.StrokeFormSteps[2]:=TpvUInt32(Max(aStroke.FormSteps,0));
+ Stroke.StrokeFormSteps[2]:=TpvUInt32(aPlan.Layout.Count);
  Stroke.SmoothBlur:=TpvVector4.InlineableCreate(aPlan.SmoothBlur.x,aPlan.SmoothBlur.y,aPlan.SmoothBlur.z,aPlan.SmoothBlur.w);
+ // The way, as many places as it has
+ Stroke.StrokeFormSteps[3]:=TpvUInt32(TpvScene3DPlanetVolumeStrokes.WayCount(aStroke)-2);
+ for Index:=0 to TpvSizeInt(Stroke.StrokeFormSteps[3])-1 do begin
+  Stroke.Way[Index]:=TpvVector4.InlineableCreate(aStroke.Way[Index].x,aStroke.Way[Index].y,aStroke.Way[Index].z,0.0);
+ end;
+ // The same in micrometers for the integer arithmetic, every place of the way in order
+ Assert(SizeOf(TVCBrush)=496);
+ Stroke.VC:=aPlan.VC;
+ Stroke.Micrometers[0]:=TpvScene3DPlanetVolumeStrokes.Micrometers(aStroke.Radius);
+ Stroke.Micrometers[1]:=fData.BandMicrometers;
+ Stroke.Micrometers[2]:=fData.BottomMicrometers;
+ Stroke.Micrometers[3]:=fData.SpanMicrometers;
+ Stroke.MicrometerLevels[0]:=fData.CountLevels-1;
+ Stroke.MicrometerLevels[1]:=0;
+ Stroke.MicrometerLevels[2]:=0;
+ Stroke.MicrometerLevels[3]:=0;
+ for Index:=0 to TpvScene3DPlanetVolumeStrokes.WayCount(aStroke)-1 do begin
+  Place:=TpvScene3DPlanetVolumeStrokes.WayPlace(aStroke,Index);
+  Stroke.PlacesMicrometers[Index][0]:=TpvScene3DPlanetVolumeStrokes.Micrometers(Place.x);
+  Stroke.PlacesMicrometers[Index][1]:=TpvScene3DPlanetVolumeStrokes.Micrometers(Place.y);
+  Stroke.PlacesMicrometers[Index][2]:=TpvScene3DPlanetVolumeStrokes.Micrometers(Place.z);
+  Stroke.PlacesMicrometers[Index][3]:=0;
+ end;
 
  if length(fBatchStrokes)<=fCountBatchStrokes then begin
   SetLength(fBatchStrokes,(fCountBatchStrokes*2)+16);
@@ -24755,6 +27352,10 @@ begin
  BatchStroke:=@fBatchStrokes[fCountBatchStrokes];
  inc(fCountBatchStrokes);
  BatchStroke^.Kind:=aStroke.Kind;
+ BatchStroke^.FlattenOffset:=-1;
+ BatchStroke^.PressMapOffset:=-1;
+ BatchStroke^.PressOffset:=-1;
+ BatchStroke^.PressInputSize:=0;
  BatchStroke^.StrokeOffset:=Stage(Stroke,SizeOf(TStroke));
  BatchStroke^.WallCells:=aPlan.WallCells;
  BatchStroke^.JournalID:=aStroke.JournalID;
@@ -24773,8 +27374,11 @@ begin
   Item.SnapshotIndex:=TpvUInt32($ffffffff);
   Item.ColumnMaskLow:=TpvUInt32(PlanPage^.ColumnMask and $ffffffff);
   Item.ColumnMaskHigh:=TpvUInt32(PlanPage^.ColumnMask shr 32);
-  Item.Unused0:=0;
-  Item.Unused1:=0;
+  //Item.Unused0:=0;
+  //Item.Unused1:=0;
+  Item.Unused0:=PlanPage^.GroupIndex;
+  Item.Unused1:=ord(PlanPage^.GroupLeader);
+{$if false}
   if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth then begin
    if length(fSnapshotIndices)<=TpvSizeInt(Item.Slot) then begin
     OldLength:=length(fSnapshotIndices);
@@ -24808,6 +27412,7 @@ begin
     fBatchMaxSnapshotIndex:=Item.SnapshotIndex;
    end;
   end;
+{$ifend}
   if Index=0 then begin
    BatchStroke^.PageListOffset:=Stage(Item,SizeOf(TPageListItem));
   end else begin
@@ -24821,21 +27426,45 @@ begin
   inc(fCountTouchedKeys);
  end;
 
+ if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth then begin
+  StagePress(aPlan,BatchStroke,Restart);
+ end;
+
  // The columns, staged as one block, as each staging is aligned to 16 bytes and an item has only 8
  BatchStroke^.ColumnListOffset:=-1;
  if aPlan.CountColumns>0 then begin
   Columns:=nil;
   SetLength(Columns,aPlan.CountColumns);
+  if length(fInputKeys)<(fCountInputKeys+aPlan.CountColumns) then begin
+   SetLength(fInputKeys,fCountInputKeys+aPlan.CountColumns);
+  end;
   for Index:=0 to aPlan.CountColumns-1 do begin
    PlanColumn:=@aPlan.Columns[Index];
    Column:=@Columns[Index];
    Column^.ColumnX:=PlanColumn^.ColumnX;
    Column^.ColumnY:=PlanColumn^.ColumnY;
+   fInputKeys[fCountInputKeys]:=fData.PageKey(Column^.ColumnX shr 3,Column^.ColumnY shr 3,0);
+   inc(fCountInputKeys);
   end;
   BatchStroke^.ColumnListOffset:=Stage(Columns[0],aPlan.CountColumns*SizeOf(TColumnListItem));
+  if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Flatten then begin
+   Kept:=nil;
+   SetLength(Kept,aPlan.CountColumns);
+   for Index:=0 to aPlan.CountColumns-1 do begin
+    Kept[Index]:=fPlanet.fVolumeStrokes.GetFlattenColumn(Columns[Index].ColumnX,Columns[Index].ColumnY);
+   end;
+   BatchStroke^.FlattenOffset:=Stage(Kept[0],aPlan.CountColumns*SizeOf(Kept[0]));
+  end;
+ end;
+ if length(aPlan.Ranges)>0 then begin
+  BatchStroke^.ColumnListOffset:=Stage(aPlan.Ranges[0],length(aPlan.Ranges)*SizeOf(aPlan.Ranges[0]));
  end;
 
- if aStroke.JournalID<>0 then begin
+{if aStroke.JournalID<>0 then begin
+  inc(fCountJournalPages,aPlan.CountPages);
+ end;}
+ BatchStroke^.RecordChanges:=(aStroke.JournalID<>0) or fRecordChanges;
+ if BatchStroke^.RecordChanges then begin
   inc(fCountJournalPages,aPlan.CountPages);
  end;
 end;
@@ -24975,6 +27604,11 @@ begin
  fCountJournalPages:=0;
  fCountNormalsPages:=0;
  fCountReadbackKeys:=0;
+ fCountBatchChanges:=0;
+ fCountBatchChangedPages:=0;
+ fBatchChangesStroke:=-1;
+ // The event of its stroke, without changes, into the history
+ fPlanet.TakeVolumeBatchEvent(true);
  CompleteBatchOperations(TpvScene3DPlanetVolumeOperationState.Done);
 end;
 
@@ -24983,6 +27617,7 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.EndGestures;
 var Index:TpvSizeInt;
 begin
+ fPressResident:=false;
  for Index:=0 to length(fSnapshotIndices)-1 do begin
   fSnapshotIndices[Index]:=-1;
  end;
@@ -25010,6 +27645,7 @@ var HostBuffers:THostBuffers;
     Words:TWords;
     Sources:array[0..5] of TpvVulkanBuffer;
     Index,TileIndex,EntryIndex,CountTiles,CountSlots,SampleIndex,Errors:TpvSizeInt;
+    Area,BlockIndex,Layer:TpvSizeInt;
     Slots,Tiles:TVolumeWords;
     Table:TpvScene3DPlanetVolumeData.PTileTable;
     Entry:TpvUInt32;
@@ -25083,7 +27719,8 @@ begin
  Sizes[4]:=TVkDeviceSize(length(fColorPageBlocks))*SizeOf(TVkDeviceAddress);
  Sizes[5]:=SizeOf(TInfo);
  Sizes[6]:=TVkDeviceSize(CountSlots)*SizeOf(TpvScene3DPlanetVolumeData.TPage);
- Sizes[7]:=TVkDeviceSize(CountTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+ //Sizes[7]:=TVkDeviceSize(CountTiles)*TVkDeviceSize(fData.EntriesPerTile)*SizeOf(TpvUInt32);
+ Sizes[7]:=TVkDeviceSize(CountTiles)*TVkDeviceSize(fInfo.EntriesPerTile)*SizeOf(TpvUInt32);
  for Index:=0 to CountBuffers-1 do begin
   HostBuffers[Index]:=nil;
   Words[Index]:=nil;
@@ -25201,11 +27838,27 @@ begin
 
  // The tables and the fields of the stored pages
  if CheckData then begin
+  Area:=sqr(fData.PagesPerTileAxis);
   for Index:=0 to CountTiles-1 do begin
    Table:=fData.GetTileTableByIndex(Tiles[Index]);
    for EntryIndex:=0 to fData.EntriesPerTile-1 do begin
-    if Words[7][(Index*fData.EntriesPerTile)+EntryIndex]<>(Table^.Entries[EntryIndex] and not TpvScene3DPlanetVolumeData.EntryFlagsMask) then begin
+    //if Words[7][(Index*fData.EntriesPerTile)+EntryIndex]<>(Table^.Entries[EntryIndex] and not TpvScene3DPlanetVolumeData.EntryFlagsMask) then begin
+    if Words[7][(Index*fInfo.EntriesPerTile)+EntryIndex]<>(Table^.Entries[EntryIndex] and not TpvScene3DPlanetVolumeData.EntryFlagsMask) then begin
      Note('table of tile '+IntToStr(Tiles[Index])+' at entry '+IntToStr(EntryIndex));
+     break;
+    end;
+   end;
+   for BlockIndex:=0 to Area-1 do begin
+    Entry:=TpvScene3DPlanetVolumeData.EntryUntouched;
+    for Layer:=0 to fData.PageLayers-1 do begin
+     EntryIndex:=(Layer*Area)+BlockIndex;
+     if (Table^.Entries[EntryIndex] and TpvScene3DPlanetVolumeData.EntryPageMask)>=TpvScene3DPlanetVolumeData.EntryFirstPage then begin
+      Entry:=Table^.Entries[EntryIndex] and TpvScene3DPlanetVolumeData.EntryPageMask;
+      break;
+     end;
+    end;
+    if Words[7][(Index*fInfo.EntriesPerTile)+fData.EntriesPerTile+BlockIndex]<>Entry then begin
+     Note('base slot of tile '+IntToStr(Tiles[Index])+' at block '+IntToStr(BlockIndex));
      break;
     end;
    end;
@@ -25213,6 +27866,11 @@ begin
   for Index:=0 to CountSlots-1 do begin
    GPUPage:=Pointer(TpvPtrUInt(TpvPtrUInt(@Words[6][0])+(TpvPtrUInt(Index)*SizeOf(TpvScene3DPlanetVolumeData.TPage))));
    CPUPage:=fData.GetSlotPage(Slots[Index]);
+   if (GPUPage^.Reserved[0]<>CPUPage^.Reserved[0]) or (GPUPage^.Reserved[1]<>CPUPage^.Reserved[1]) or
+      not CompareMem(@GPUPage^.Heights,@CPUPage^.Heights,SizeOf(CPUPage^.Heights)) or
+      not CompareMem(@GPUPage^.Materials,@CPUPage^.Materials,SizeOf(CPUPage^.Materials)) then begin
+    Note('column basis of page in slot '+IntToStr(Slots[Index]));
+   end;
    for SampleIndex:=0 to TpvScene3DPlanetVolumeData.PageSamples-1 do begin
     if (GPUPage^.Carve[SampleIndex]<>CPUPage^.Carve[SampleIndex]) or
        (GPUPage^.Fill[SampleIndex]<>CPUPage^.Fill[SampleIndex]) or
@@ -25618,6 +28276,13 @@ begin
  // GPU, and waiting for their results would wait for ever)
  fSquareTimerQueryStarted:=false;
  fStrokeTimerQueryStarted:=false;
+ fPhysicsTimerQueryStarted:=false;
+
+ // The builds of the collision mesh the batch was to make, back to the front of the builds to do (nothing of the
+ // output of the physics pass is taken over; where the GPU side is made anew, its destruction gives them back to the
+ // tiles of the planet)
+ fPhysicsRecorded:=false;
+ RequeuePhysicsBatch;
 
  // The pages the GPU may have changed, as the CPU side holds them (the pages made for the batch are given up below),
  // and what Prepare took, noted again (both harmless where the GPU did not change them or took them already)
@@ -25670,6 +28335,7 @@ begin
    fRestoreFlattenTableRecorded:=false;
    fSnapshotCopyRecorded:=false;
    fMeshletPoolCopyRecorded:=false;
+   fMeshletPoolRecorded:=false;
    // The counts of the pool it was to copy back not taken over; the blocks it was to mesh (those it recorded and
    // those it took and did not record yet) pending again, for a later batch of the meshing (which publishes them)
    fMeshletStatusCopied:=false;
@@ -25711,6 +28377,10 @@ begin
    end;
    if fBatchSnapshotRestart then begin
     // A press of a smoothing the batch began is gone with the press before it
+    fPressResident:=false;
+    fPlanet.fVolumeGestures[fPlanet.fVolumePlayerIndex].SmoothOpen:=false;
+    fPlanet.fVolumeGestures[fPlanet.fVolumePlayerIndex].Keys:=nil;
+    fPlanet.fVolumeGestures[fPlanet.fVolumePlayerIndex].Pages:=nil;
     EndSmoothPress;
    end else if fSnapshotsBackedUp then begin
     // A press it went on with: the snapshots back from their copy by the next batch (the targets it worked out and
@@ -25737,6 +28407,16 @@ begin
    fClearFlattenTable:=true;
    fRestoreFlattenTable:=false;
    EndSmoothPress;
+   // An indeterminate submission terminates the gestures on both sides. A mere
+   // rebuild of the device buffers, by contrast, can reuse confirmed pictures.
+   // A transaction or a replay restores its confirmed state around the whole attempt.
+   // Only a lasting end of the presses belongs in the history.
+   if not fPlanet.fVolumeGestureRollback then begin
+    fPlanet.fVolumeHistory.CloseOpenGestures;
+   end;
+   fPlanet.DropVolumeBatchGesture;
+   fPlanet.fVolumeStrokes.EndAllGestures;
+   fPlanet.fVolumeGestures:=nil;
    fPlanet.fVolumeUpdateRebuild:=true;
    // The blocks it recorded need nothing more (the new GPU side meshes everything)
    fCountRecordedMeshBlockKeys:=0;
@@ -25885,12 +28565,157 @@ end;
 // Before the update command buffer is begun: the undo entries and the list of pages whose normals are made anew (the
 // pages the batch changes and their existing neighbors) staged, the buffers the passes need made large enough, then
 // the uploads, initializations and the readback of Prepare
+// Capture the state to restore before the operation. The map input is a separate array, filled by the GPU
+// even for columns which currently use a stored basis. Replay can make them first writes.
+procedure TpvScene3DPlanet.TVolumeUpdate.PrepareColumnInputs;
+var Keys:TpvScene3DPlanetVolumeData.TPageKeys;
+    Previous:TpvScene3DPlanetVolumeData.TColumnBases;
+    Index,Other,Current:TpvSizeInt;
+    ExceptionMasks:array of TpvUInt64;
+    Column,SampleIndex:TpvInt32;
+    Page:TpvScene3DPlanetVolumeData.PPage;
+    PageX,PageY,PageZ,OffsetX,OffsetY,ColumnX,ColumnY,Border:TpvInt32;
+    Key:TpvUInt32;
+begin
+ if ((fCountTouchedKeys=0) and (fCountInputKeys=0)) or ((fCountBatchStrokes=0) and (fCountUndoItems=0)) then begin
+  exit;
+ end;
+ Assert(SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis)=195*SizeOf(TpvUInt32));
+ Keys:=nil;
+ SetLength(Keys,fCountTouchedKeys);
+ if fCountTouchedKeys>0 then begin
+  Move(fTouchedKeys[0],Keys[0],fCountTouchedKeys*SizeOf(TpvUInt32));
+ end;
+ fData.CaptureColumnBases(Keys,fCountTouchedKeys,fBeforeBases);
+ fData.CaptureColumnExceptions(fBeforeBases,fBeforeExceptions);
+ Previous:=nil;
+ if fPlanet.fVolumeEventPending and (fPlanet.fVolumeEventReplayIndex>=0) then begin
+  Previous:=fPlanet.fVolumeHistory.Events[fPlanet.fVolumeEventReplayIndex]^.Inputs;
+ end;
+ fReplayInputs:=length(Previous)>0;
+ // A neighbor used only for reading needs its historical map too. Keep earlier inputs even if a replay
+ // writes fewer pages, so another undo later can use the original map throughout.
+ Border:=0;
+ if (fCountBatchStrokes>0) and (fBatchStrokes[0].Kind in [TpvScene3DPlanetVolumeStrokeKind.Push,
+                                                          TpvScene3DPlanetVolumeStrokeKind.Smooth,
+                                                          TpvScene3DPlanetVolumeStrokeKind.Wall]) then begin
+  Border:=1;
+ end;
+ SetLength(fInputKeys,fCountInputKeys+length(Previous)+(length(fBeforeBases)*sqr(1+(2*Border))));
+ for Index:=0 to length(Previous)-1 do begin
+  fInputKeys[fCountInputKeys]:=Previous[Index].Key;
+  inc(fCountInputKeys);
+ end;
+ for Index:=0 to length(fBeforeBases)-1 do begin
+  // Changing the basis also changes the composition and normals of distant pages in the same column.
+  fData.KeyToPage(fBeforeBases[Index].Key,PageX,PageY,PageZ);
+  for OffsetY:=-Border to Border do begin
+   for OffsetX:=-Border to Border do begin
+    TpvScene3DPlanetVolumeData.WrapColumn((PageX+OffsetX)*8,(PageY+OffsetY)*8,fData.ColumnResolution,ColumnX,ColumnY);
+    fInputKeys[fCountInputKeys]:=fData.PageKey(ColumnX shr 3,ColumnY shr 3,0);
+    inc(fCountInputKeys);
+   end;
+  end;
+  for PageZ:=0 to fData.PageLayers-1 do begin
+   if assigned(fData.FindPage(PageX,PageY,PageZ)) then begin
+    if length(fTouchedKeys)<=fCountTouchedKeys then begin
+     SetLength(fTouchedKeys,(fCountTouchedKeys*2)+16);
+    end;
+    fTouchedKeys[fCountTouchedKeys]:=fData.PageKey(PageX,PageY,PageZ);
+    inc(fCountTouchedKeys);
+   end;
+  end;
+ end;
+ fCountTouchedKeys:=SortUniqueKeys(fTouchedKeys,fCountTouchedKeys);
+ fCountInputKeys:=SortUniqueKeys(fInputKeys,fCountInputKeys);
+ SetLength(fColumnInputs,fCountInputKeys);
+ Current:=0;
+ Other:=0;
+ for Index:=0 to fCountInputKeys-1 do begin
+  Key:=fInputKeys[Index];
+  fColumnInputs[Index].Key:=Key;
+  if (Other<length(Previous)) and (Previous[Other].Key=Key) then begin
+   fColumnInputs[Index]:=Previous[Other];
+   inc(Other);
+  end;
+  if (Current<length(fBeforeBases)) and (fBeforeBases[Current].Key=Key) then begin
+   inc(Current);
+  end else begin
+   // Cleared by the input pass. These columns are read only, including columns without any page.
+   fColumnInputs[Index].Key:=Key or TpvUInt32($80000000);
+  end;
+ end;
+ if length(fColumnInputs)>0 then begin
+  fColumnInputOffset:=Stage(fColumnInputs[0],length(fColumnInputs)*SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis));
+ end;
+ // Only exceptions that held a value on this page before the stroke can expire afterwards.
+ fExceptionOffset:=0;
+ if length(fBeforeExceptions)>0 then begin
+  ExceptionMasks:=nil;
+  SetLength(ExceptionMasks,fCountInputKeys*fData.PageLayers);
+  Current:=0;
+  for Index:=0 to length(fBeforeExceptions)-1 do begin
+   fData.KeyToPage(fBeforeExceptions[Index].Key,PageX,PageY,PageZ);
+   Key:=fData.PageKey(PageX,PageY,0);
+   while (Current<fCountInputKeys) and (fInputKeys[Current]<Key) do begin
+    inc(Current);
+   end;
+   Assert((Current<fCountInputKeys) and (fInputKeys[Current]=Key));
+   Page:=fData.FindPage(PageX,PageY,PageZ);
+   for Column:=0 to TpvScene3DPlanetVolumeData.PageColumns-1 do begin
+    if (fBeforeExceptions[Index].Valid and (TpvUInt64(1) shl Column))<>0 then begin
+     SampleIndex:=Column;
+     while SampleIndex<TpvScene3DPlanetVolumeData.PageSamples do begin
+      if (Page^.Carve[SampleIndex]<>TpvScene3DPlanetVolumeData.SampleNever) or
+         (Page^.Fill[SampleIndex]<>TpvScene3DPlanetVolumeData.SampleNever) or (Page^.Delta[SampleIndex]<>0) then begin
+       Other:=(Current*fData.PageLayers)+PageZ;
+       ExceptionMasks[Other]:=ExceptionMasks[Other] or (TpvUInt64(1) shl Column);
+       break;
+      end;
+      inc(SampleIndex,TpvScene3DPlanetVolumeData.PageColumns);
+     end;
+    end;
+   end;
+  end;
+  fExceptionOffset:=Stage(ExceptionMasks[0],length(ExceptionMasks)*SizeOf(TpvUInt64));
+ end;
+end;
+
+// Undo restores pages on the host. A column which became empty sees the live fine map again.
+// Refresh its normals on the GPU before publishing the upload, even where no replay follows.
+function TpvScene3DPlanet.TVolumeUpdate.RestoreSamples(const aSamples:TpvScene3DPlanetVolumeData.TUndoSamples;const aCount:TpvSizeInt;
+                                                      const aBases,aExceptions:TpvScene3DPlanetVolumeData.TColumnBases):TpvSizeInt;
+var Blocks:TReadbackKeys;
+    Index,Count:TpvSizeInt;
+begin
+ Count:=length(fRestoredBlocks);
+ Blocks:=Copy(fRestoredBlocks,0,Count);
+ SetLength(Blocks,Count+length(aBases)+aCount);
+ for Index:=0 to length(aBases)-1 do begin
+  Blocks[Count]:=aBases[Index].Key;
+  inc(Count);
+ end;
+ // Earlier histories need not have stored a basis.
+ for Index:=0 to aCount-1 do begin
+  if (Index=0) or (aSamples[Index].Key<>aSamples[Index-1].Key) then begin
+   Blocks[Count]:=aSamples[Index].Key and TpvUInt32($00ffffff);
+   inc(Count);
+  end;
+ end;
+ Count:=SortUniqueKeys(Blocks,Count);
+ SetLength(Blocks,Count);
+ result:=fData.WriteSamplesWithBases(aSamples,aCount,aBases,aExceptions);
+ if result>=0 then begin
+  fRestoredBlocks:=Blocks;
+ end;
+end;
+
 procedure TpvScene3DPlanet.TVolumeUpdate.PrepareBatch;
 type TNormalsKeys=array of TpvUInt32;
 var Index,Other,Gap,CountNormalsKeys,MaximumPhasePages,MaximumWallCells,CountKeys:TpvSizeInt;
     NormalsKeys:TNormalsKeys;
     Key:TpvUInt32;
-    PageX,PageY,PageZ,OffsetX,OffsetY,OffsetZ,ColumnX,ColumnY:TpvInt32;
+    PageX,PageY,PageZ,OffsetX,OffsetY,OffsetZ,ColumnX,ColumnY,FirstZ,LastZ:TpvInt32;
     Item:TPageListItem;
     MapValue:TpvUInt32;
     NeedSnapshots,NeedFlattenTable:Boolean;
@@ -25905,11 +28730,30 @@ begin
  end;
 
  // The pages whose normals change: the touched pages and their existing neighbors, each once
+ PrepareColumnInputs;
  NormalsKeys:=nil;
  CountNormalsKeys:=0;
- for Index:=0 to fCountTouchedKeys-1 do begin
-  fData.KeyToPage(fTouchedKeys[Index],PageX,PageY,PageZ);
-  for OffsetZ:=-1 to 1 do begin
+ // A distant neighbor can read the basis through a uniform page or even a missing entry.
+ CountKeys:=fCountTouchedKeys;
+ if length(fBeforeBases)>0 then begin
+  CountKeys:=length(fBeforeBases);
+ end;
+ for Index:=0 to (CountKeys+length(fRestoredBlocks))-1 do begin
+  if (Index>=CountKeys) or (length(fBeforeBases)>0) then begin
+   if Index>=CountKeys then begin
+    fData.KeyToPage(fRestoredBlocks[Index-CountKeys],PageX,PageY,PageZ);
+   end else begin
+    fData.KeyToPage(fBeforeBases[Index].Key,PageX,PageY,PageZ);
+   end;
+   FirstZ:=0;
+   LastZ:=fData.PageLayers-1;
+  end else begin
+   fData.KeyToPage(fTouchedKeys[Index],PageX,PageY,PageZ);
+   FirstZ:=-1;
+   LastZ:=1;
+  end;
+  //for OffsetZ:=-1 to 1 do begin
+  for OffsetZ:=FirstZ to LastZ do begin
    for OffsetY:=-1 to 1 do begin
     for OffsetX:=-1 to 1 do begin
      TpvScene3DPlanetVolumeData.WrapColumn((PageX+OffsetX) shl TpvScene3DPlanetVolumeData.PageShift,
@@ -25982,11 +28826,17 @@ begin
  // The sizes the passes need
  MaximumPhasePages:=0;
  MaximumWallCells:=0;
- NeedSnapshots:=fClearSnapshotMap;
- NeedFlattenTable:=fClearFlattenTable;
+ //NeedSnapshots:=fClearSnapshotMap;
+ //NeedFlattenTable:=fClearFlattenTable;
+ NeedSnapshots:=false;
+ NeedFlattenTable:=false;
  for Index:=0 to fCountBatchStrokes-1 do begin
   BatchStroke:=@fBatchStrokes[Index];
   case BatchStroke^.Kind of
+   TpvScene3DPlanetVolumeStrokeKind.Dig,
+   TpvScene3DPlanetVolumeStrokeKind.Fill,
+   TpvScene3DPlanetVolumeStrokeKind.Bore,
+   TpvScene3DPlanetVolumeStrokeKind.Form,
    TpvScene3DPlanetVolumeStrokeKind.Push:begin
     MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages);
    end;
@@ -25998,7 +28848,7 @@ begin
     MaximumWallCells:=Max(MaximumWallCells,sqr((BatchStroke^.WallCells*2)+1));
    end;
    TpvScene3DPlanetVolumeStrokeKind.Flatten:begin
-    NeedFlattenTable:=true;
+    //NeedFlattenTable:=true;
    end;
    else begin
    end;
@@ -26014,11 +28864,15 @@ begin
                    'TpvScene3DPlanet.TVolumeUpdate.fWallCellsBuffer');
  end;
  if NeedSnapshots then begin
+  // The press lookup is staged by logical page key. Only the data buffer persists on the GPU.
+  fClearSnapshotMap:=false;
+{$if false}
   if not assigned(fSnapshotMapBuffer) then begin
    fSnapshotMapBuffer:=CreateDeviceBuffer(TVkDeviceSize(fData.MaximumPages)*SizeOf(TpvUInt32),
                                           'TpvScene3DPlanet.TVolumeUpdate.fSnapshotMapBuffer');
    fClearSnapshotMap:=true;
   end;
+{$ifend}
 //if (not assigned(fSnapshotBuffer)) or
 //   (fSnapshotBuffer.Size<(TVkDeviceSize(Max(fCountSnapshots,1))*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvFloat))) then begin
   // (or grown twice as large where the self test forces it for a smoothing that goes on with a press while the
@@ -26143,6 +28997,123 @@ begin
  Prepare;
 end;
 
+// The markers of a new batch: its number, its names from nought (the names of the batch before kept, as it may still
+// be on the GPU while this one is recorded)
+procedure TpvScene3DPlanet.TVolumeUpdate.BeginMarkers;
+begin
+ if not fMarkersAvailable then begin
+  exit;
+ end;
+ fMarkerLock.Acquire;
+ try
+  fMarkerSerial:=(fMarkerSerial+1) and $fff;
+  fCountMarkerNames[fMarkerSerial and 1]:=0;
+ finally
+  fMarkerLock.Release;
+ end;
+end;
+
+// A pass of the batch begun: its name noted, its number written by the GPU when the pass reaches the top of the pipe
+// (after the barriers before it); its number, -1 without markers
+function TpvScene3DPlanet.TVolumeUpdate.MarkBegin(const aCommandBuffer:TpvVulkanCommandBuffer;const aName:TpvUTF8String):TpvInt32;
+var List:TpvSizeInt;
+begin
+ result:=-1;
+ if (not fMarkersAvailable) or (not assigned(fMarkerBuffer)) then begin
+  exit;
+ end;
+ fMarkerLock.Acquire;
+ try
+  List:=fMarkerSerial and 1;
+  if length(fMarkerNames[List])<=fCountMarkerNames[List] then begin
+   SetLength(fMarkerNames[List],(fCountMarkerNames[List]*2)+64);
+  end;
+  fMarkerNames[List][fCountMarkerNames[List]]:=aName;
+  result:=fCountMarkerNames[List];
+  inc(fCountMarkerNames[List]);
+ finally
+  fMarkerLock.Release;
+ end;
+ fVulkanDevice.Commands.CmdWriteBufferMarkerAMD(aCommandBuffer.Handle,
+                                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                               fMarkerBuffer.Handle,
+                                               0,
+                                               (fMarkerSerial shl 20) or (TpvUInt32(result+1) and $fffff));
+end;
+
+// A pass of the batch finished: its number written by the GPU once the work before has left the bottom of the pipe
+procedure TpvScene3DPlanet.TVolumeUpdate.MarkEnd(const aCommandBuffer:TpvVulkanCommandBuffer;const aIndex:TpvInt32);
+begin
+ if (aIndex<0) or (not fMarkersAvailable) or (not assigned(fMarkerBuffer)) then begin
+  exit;
+ end;
+ fVulkanDevice.Commands.CmdWriteBufferMarkerAMD(aCommandBuffer.Handle,
+                                               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                               fMarkerBuffer.Handle,
+                                               SizeOf(TpvUInt32),
+                                               (fMarkerSerial shl 20) or (TpvUInt32(aIndex+1) and $fffff));
+end;
+
+// The device lost: the last pass of the batches of the volume begun and the last one finished, into the log (called
+// once by the device, from the thread that found the loss)
+procedure TpvScene3DPlanet.TVolumeUpdate.TraceMarkers;
+var MappedPointer:Pointer;
+    Values:array[0..1] of TpvUInt32;
+    Index:TpvSizeInt;
+    Text:TpvUTF8String;
+ function Describe(const aValue:TpvUInt32):TpvUTF8String;
+ var Serial,Pass,List:TpvUInt32;
+ begin
+  if aValue=0 then begin
+   result:='none';
+   exit;
+  end;
+  Serial:=aValue shr 20;
+  Pass:=(aValue and $fffff);
+  List:=Serial and 1;
+  if (Pass>=1) and (TpvSizeInt(Pass)<=fCountMarkerNames[List]) and
+     ((Serial=fMarkerSerial) or (Serial=((fMarkerSerial+$fff) and $fff))) then begin
+   result:='batch '+IntToStr(Serial)+' pass '+IntToStr(Pass-1)+' "'+fMarkerNames[List][Pass-1]+'"';
+  end else begin
+   result:='batch '+IntToStr(Serial)+' pass '+IntToStr(TpvInt64(Pass)-1)+' (no longer named)';
+  end;
+ end;
+begin
+ if (not assigned(fMarkerBuffer)) or (not assigned(fMarkerLock)) then begin
+  exit;
+ end;
+ Values[0]:=0;
+ Values[1]:=0;
+ // Read as well as it goes on a lost device (mapping or invalidating may fail there too): a failure leaves the
+ // markers unknown, never raises out of the trace
+ try
+  MappedPointer:=fMarkerBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    fMarkerBuffer.Invalidate(MappedPointer,0,2*SizeOf(TpvUInt32));
+    for Index:=0 to 1 do begin
+     Values[Index]:=PpvUInt32(TpvPtrUInt(MappedPointer)+(TpvPtrUInt(Index)*SizeOf(TpvUInt32)))^;
+    end;
+   finally
+    fMarkerBuffer.Memory.UnmapMemory;
+   end;
+  end;
+ except
+  Values[0]:=0;
+  Values[1]:=0;
+ end;
+ fMarkerLock.Acquire;
+ try
+  Text:='Batches of the volume as the GPU reports them: last pass begun '+Describe(Values[0])+
+        ', last pass finished '+Describe(Values[1])+', batch recorded last '+IntToStr(fMarkerSerial);
+ finally
+  fMarkerLock.Release;
+ end;
+ if assigned(pvApplication) then begin
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.TraceMarkers',Text);
+ end;
+end;
+
 // Records the batch: uploads and initializations, the clears, then each stroke with its passes in order, the undo,
 // the normals and the readback, with the barriers between them
 procedure TpvScene3DPlanet.TVolumeUpdate.RecordBatch(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -26158,6 +29129,7 @@ var Index,PageIndex,JournalPage:TpvSizeInt;
     Slot:TpvUInt32;
     Phase:TpvUInt32;
     MaximumGroups,PieceStart,PieceCount:TpvInt64;
+    Marker:TpvInt32;
 
  // A barrier between two steps, compute, transfer and host stages only
  procedure Barrier(const aSourceStages,aDestinationStages:TVkPipelineStageFlags;const aSourceAccess,aDestinationAccess:TVkAccessFlags);
@@ -26179,18 +29151,75 @@ var Index,PageIndex,JournalPage:TpvSizeInt;
  // The pages pass of the current stroke in one phase, a work group per page, in pieces of at most the work groups a
  // dispatch may have: each piece from its own start in the page list and in the scratch values (which the shader
  // indexes by the place in the list), all pieces of a phase before the next phase (the caller's barrier)
+ // Both before and after the samples, one work group owns a whole column block across all levels.
+ procedure DispatchBases(const aPhase:TpvUInt32);
+ var Constants:TInitializationPushConstants;
+     First,Count:TpvInt64;
+ begin
+  if length(fColumnInputs)=0 then begin
+   exit;
+  end;
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fInitializationPipeline.Handle);
+  aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fInitializationPipelineLayout.Handle,
+                                       0,1,@fInitializationDescriptorSet.Handle,0,nil);
+  FillChar(Constants,SizeOf(TInitializationPushConstants),#0);
+  Constants.Info:=fInfoBuffer.DeviceAddress;
+  Constants.Unused0:=aPhase;
+  First:=0;
+  while First<length(fColumnInputs) do begin
+   Count:=Min(TpvInt64(length(fColumnInputs))-First,MaximumGroups);
+   Constants.Initializations:=StagingAddress+TVkDeviceAddress(fColumnInputOffset)+
+                              (TVkDeviceAddress(First)*SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis));
+   if fExceptionOffset>0 then begin
+    Constants.Unused1:=TpvUInt32(((fExceptionOffset-fColumnInputOffset)+(First*((fData.PageLayers*SizeOf(TpvUInt64))-
+                                    TpvInt64(SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis))))) div SizeOf(TpvUInt32));
+   end;
+   Constants.Count:=TpvUInt32(Count);
+   aCommandBuffer.CmdPushConstants(fInitializationPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(Constants),@Constants);
+   aCommandBuffer.CmdDispatch(Count,1,1);
+   inc(First,Count);
+  end;
+  Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+          TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+          TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+          TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelineLayout.Handle,
+                                       0,1,@fStrokeDescriptorSet.Handle,0,nil);
+ end;
+
  procedure DispatchPages(const aPhase:TpvUInt32);
  var Pieces:TPagesPushConstants;
      Start,Count:TpvInt64;
+     Pipeline:TStrokePipeline;
  begin
-  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Pages].Handle);
+  //aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Pages].Handle);
+  case BatchStroke^.Kind of
+   TpvScene3DPlanetVolumeStrokeKind.Wall:begin
+    Pipeline:=TStrokePipeline.PagesWall;
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Smooth:begin
+    Pipeline:=TStrokePipeline.PagesSmooth;
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Push:begin
+    Pipeline:=TStrokePipeline.PagesPush;
+   end;
+   else begin
+    Pipeline:=TStrokePipeline.Pages;
+   end;
+  end;
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[Pipeline].Handle);
   Start:=0;
   while Start<BatchStroke^.CountPages do begin
    Count:=Min(TpvInt64(BatchStroke^.CountPages)-Start,MaximumGroups);
    Pieces:=PagesPushConstants;
    Pieces.Phase:=aPhase;
    Pieces.PageList:=PagesPushConstants.PageList+(TVkDeviceAddress(Start)*SizeOf(TPageListItem));
-   if Pieces.Scratch<>0 then begin
+   // The column decisions are shared by all pages of a group, including those in another dispatch.
+   //if Pieces.Scratch<>0 then begin
+   if (Pieces.Scratch<>0) and (BatchStroke^.Kind in [TpvScene3DPlanetVolumeStrokeKind.Push,TpvScene3DPlanetVolumeStrokeKind.Smooth]) then begin
     Pieces.Scratch:=PagesPushConstants.Scratch+(TVkDeviceAddress(Start)*TpvScene3DPlanetVolumeData.PageSamples*SizeOf(TpvFloat));
    end;
    Pieces.CountPages:=TpvUInt32(Count);
@@ -26224,17 +29253,26 @@ begin
   raise EpvScene3DPlanetVolumeFault.Create('Planet volume failure injected before the batch is submitted');
  end;}
 
+ BeginMarkers;
+ Marker:=MarkBegin(aCommandBuffer,'uploads and initializations');
  RecordUploadAndInitialization(aCommandBuffer);
+ MarkEnd(aCommandBuffer,Marker);
  if (fCountBatchStrokes=0) and (fCountUndoItems=0) and (fCountNormalsPages=0) then begin
+  Marker:=MarkBegin(aCommandBuffer,'squares');
   RecordSquares(aCommandBuffer);
+  MarkEnd(aCommandBuffer,Marker);
   RecordCells(aCommandBuffer);
+  RecordPhysics(aCommandBuffer);
+  Marker:=MarkBegin(aCommandBuffer,'readback');
   RecordReadback(aCommandBuffer);
+  MarkEnd(aCommandBuffer,Marker);
   InjectBeforeSubmit;
   exit;
  end;
 
  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeStrokes',[0.5,0.25,0.0,1.0]);
  StagingAddress:=fStagingBuffer.DeviceAddress;
+ DispatchBases(1+ord(fReplayInputs));
 
  // The clears and the snapshots of the press carried over into a larger buffer
  Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
@@ -26365,7 +29403,7 @@ begin
   BatchStroke:=@fBatchStrokes[Index];
 
   // The pages of a journaled stroke as they are before it
-  if (BatchStroke^.JournalID<>0) and (BatchStroke^.CountPages>0) and assigned(fJournalBuffer) then begin
+  if BatchStroke^.RecordChanges and (BatchStroke^.CountPages>0) and assigned(fJournalBuffer) then begin
    Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
            TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
            TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
@@ -26406,20 +29444,27 @@ begin
   if assigned(fSnapshotBuffer) then begin
    PagesPushConstants.Snapshots:=fSnapshotBuffer.DeviceAddress;
   end;
-  if assigned(fSnapshotMapBuffer) then begin
-   PagesPushConstants.SnapshotMap:=fSnapshotMapBuffer.DeviceAddress;
+  //if assigned(fSnapshotMapBuffer) then begin
+  // PagesPushConstants.SnapshotMap:=fSnapshotMapBuffer.DeviceAddress;
+  if BatchStroke^.PressMapOffset>=0 then begin
+   PagesPushConstants.SnapshotMap:=StagingAddress+TVkDeviceAddress(BatchStroke^.PressMapOffset);
   end;
   PagesPushConstants.StrokeIndex:=0;
   PagesPushConstants.CountPages:=BatchStroke^.CountPages;
   PagesPushConstants.WallCellCount:=BatchStroke^.WallCells;
 
+  Marker:=MarkBegin(aCommandBuffer,'stroke '+IntToStr(Index)+' of kind '+IntToStr(Ord(BatchStroke^.Kind))+', '+
+                    IntToStr(BatchStroke^.CountPages)+' pages, '+IntToStr(BatchStroke^.CountColumns)+' columns');
   case BatchStroke^.Kind of
    TpvScene3DPlanetVolumeStrokeKind.Dig,
    TpvScene3DPlanetVolumeStrokeKind.Fill,
    TpvScene3DPlanetVolumeStrokeKind.Bore,
    TpvScene3DPlanetVolumeStrokeKind.Form:begin
     if BatchStroke^.CountPages>0 then begin
+     PagesPushConstants.WallCells:=StagingAddress+TVkDeviceAddress(BatchStroke^.ColumnListOffset);
      DispatchPages(0);
+     ComputeBarrier;
+     DispatchPages(1);
     end;
    end;
    TpvScene3DPlanetVolumeStrokeKind.Wall:begin
@@ -26454,12 +29499,39 @@ begin
    end;
    TpvScene3DPlanetVolumeStrokeKind.Smooth:begin
     if BatchStroke^.CountPages>0 then begin
+     if BatchStroke^.PressInputSize>0 then begin
+      // The backup and a possible buffer growth precede the switch of player.
+      Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+              TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+              TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+              TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+      BufferCopy.srcOffset:=BatchStroke^.PressOffset;
+      BufferCopy.dstOffset:=0;
+      BufferCopy.size:=BatchStroke^.PressInputSize;
+      aCommandBuffer.CmdCopyBuffer(fStagingBuffer.Handle,fSnapshotBuffer.Handle,1,@BufferCopy);
+      Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+              TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+              TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+              TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+     end;
      for Phase:=0 to 2 do begin
       if Phase>0 then begin
        ComputeBarrier;
       end;
       DispatchPages(Phase);
      end;
+     Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+             TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+             TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+             TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+     BufferCopy.srcOffset:=0;
+     BufferCopy.dstOffset:=BatchStroke^.PressOffset;
+     BufferCopy.size:=TVkDeviceSize(length(fNextPress.Pages))*SizeOf(TVolumePressPage);
+     aCommandBuffer.CmdCopyBuffer(fSnapshotBuffer.Handle,fStagingBuffer.Handle,1,@BufferCopy);
+     Barrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+             TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+             TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+             TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
     end;
    end;
    TpvScene3DPlanetVolumeStrokeKind.Flatten,
@@ -26468,11 +29540,12 @@ begin
      ColumnsPushConstants.Info:=fInfoBuffer.DeviceAddress;
      ColumnsPushConstants.Strokes:=PagesPushConstants.Strokes;
      ColumnsPushConstants.ColumnList:=StagingAddress+TVkDeviceAddress(BatchStroke^.ColumnListOffset);
-     if assigned(fFlattenTableBuffer) then begin
+     {if assigned(fFlattenTableBuffer) then begin
       ColumnsPushConstants.FlattenTable:=fFlattenTableBuffer.DeviceAddress;
      end else begin
       ColumnsPushConstants.FlattenTable:=0;
-     end;
+     end;}
+     ColumnsPushConstants.FlattenTable:=0;
      ColumnsPushConstants.StrokeIndex:=0;
      ColumnsPushConstants.FlattenTableMask:=FlattenTableSlots-1;
      ColumnsPushConstants.Unused0:=0;
@@ -26484,6 +29557,10 @@ begin
       PieceCount:=Min(TpvInt64(BatchStroke^.CountColumns)-PieceStart,MaximumGroups*64);
       ColumnsPushConstants.ColumnList:=StagingAddress+TVkDeviceAddress(BatchStroke^.ColumnListOffset)+
                                        (TVkDeviceAddress(PieceStart)*SizeOf(TColumnListItem));
+      if BatchStroke^.FlattenOffset>=0 then begin
+       ColumnsPushConstants.FlattenTable:=StagingAddress+TVkDeviceAddress(BatchStroke^.FlattenOffset)+
+                                         (TVkDeviceAddress(PieceStart)*SizeOf(TpvScene3DPlanetVolumeStrokes.TFlattenColumn));
+      end;
       ColumnsPushConstants.CountColumns:=TpvUInt32(PieceCount);
       aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                       0,SizeOf(TColumnsPushConstants),@ColumnsPushConstants);
@@ -26494,10 +29571,12 @@ begin
    end;
   end;
   ComputeBarrier;
+  MarkEnd(aCommandBuffer,Marker);
  end;
 
  // The undo entries (64 to a work group, independent of each other, so the pieces need no barrier between them)
  if fCountUndoItems>0 then begin
+  Marker:=MarkBegin(aCommandBuffer,'undo of '+IntToStr(fCountUndoItems)+' entries');
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Undo].Handle);
   PieceStart:=0;
   while PieceStart<fCountUndoItems do begin
@@ -26514,6 +29593,7 @@ begin
    inc(PieceStart,PieceCount);
   end;
   ComputeBarrier;
+  MarkEnd(aCommandBuffer,Marker);
  end;
 
  if fStrokeTimerQueryStarted then begin
@@ -26521,9 +29601,12 @@ begin
   fStrokeTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeNormals');
  end;
 
+ DispatchBases(3);
+
  // The normals of the changed pages and their neighbors (a work group to a page, each page writing its own normals
  // only, so the pieces need no barrier between them)
  if fCountNormalsPages>0 then begin
+  Marker:=MarkBegin(aCommandBuffer,'normals of '+IntToStr(fCountNormalsPages)+' pages');
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Normals].Handle);
   PieceStart:=0;
   while PieceStart<fCountNormalsPages do begin
@@ -26540,6 +29623,7 @@ begin
    inc(PieceStart,PieceCount);
   end;
   ComputeBarrier;
+  MarkEnd(aCommandBuffer,Marker);
  end;
 
  if fStrokeTimerQueryStarted then begin
@@ -26549,10 +29633,15 @@ begin
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
  // The states of the squares the batch can have changed, then the cells of the blocks to mesh
+ Marker:=MarkBegin(aCommandBuffer,'squares');
  RecordSquares(aCommandBuffer);
+ MarkEnd(aCommandBuffer,Marker);
  RecordCells(aCommandBuffer);
+ RecordPhysics(aCommandBuffer);
 
+ Marker:=MarkBegin(aCommandBuffer,'readback');
  RecordReadback(aCommandBuffer);
+ MarkEnd(aCommandBuffer,Marker);
  InjectBeforeSubmit;
 end;
 
@@ -26560,6 +29649,7 @@ end;
 // after, then the readback into the CPU side, and the old snapshot buffer given up
 procedure TpvScene3DPlanet.TVolumeUpdate.FinishBatch;
 var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
+    InputPointer:Pointer;
     BatchStroke:PBatchStroke;
     JournalPointer,ReadbackPointer:Pointer;
     Before,After:TpvScene3DPlanetVolumeData.PPage;
@@ -26567,6 +29657,8 @@ var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
     BeforeSample,AfterSample:TpvScene3DPlanetVolumeData.TSample;
     Duration:TpvDouble;
     Section,ResultIndex:TpvSizeInt;
+    QueryRevision:TpvUInt64;
+    SnapshotCurrent:Boolean;
 begin
  // The GPU time of the square pass of the batch, where measured
  if fSquareTimerQueryStarted then begin
@@ -26578,7 +29670,7 @@ begin
     if ResultIndex<FirstCellTimingSection then begin
      Section:=ResultIndex;
     end else begin
-     Section:=FirstCellTimingSection+((ResultIndex-FirstCellTimingSection) mod CountCellPasses);
+     Section:=FirstCellTimingSection+CellPassOrder[(ResultIndex-FirstCellTimingSection) mod CountCellPasses];
     end;
     if fSquareTimerQuery.Results[ResultIndex].Valid then begin
      fGPUTimingSections[Section]:=fGPUTimingSections[Section]+fSquareTimerQuery.Results[ResultIndex].Duration;
@@ -26633,6 +29725,22 @@ begin
   fOldMeshletCapacity:=0;
  end;
 
+ // A pool whose guards met a fault (or whose counts do not add up): the batch itself ran and is finished as such (its
+ // pages and journals are checked and taken over below), nothing of this GPU side is meshed or published any more (its
+ // snapshot is dropped below, the render data stays the last one published), and it is made anew from the confirmed
+ // state of this side once (see ProcessVolumeModifications); the faults counted at the planet across the GPU sides made
+ // anew, for the self test
+ if fMeshletStatus.Faults<>0 then begin
+  fPlanet.fVolumeMeshletFaults:=fPlanet.fVolumeMeshletFaults or fMeshletStatus.Faults;
+  if not fMeshletFaultsRebuildRequested then begin
+   fMeshletFaultsRebuildRequested:=true;
+   inc(fPlanet.fVolumeMeshletFaultRebuilds);
+   fPlanet.fVolumeUpdateRebuild:=true;
+   pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.FinishBatch','The meshlet pool met faults $'+IntToHex(fMeshletStatus.Faults,3)+
+                               '; the GPU side is made anew from this side, the render data stays the last one published');
+  end;
+ end;
+
  // The buffers read back into, mapped once for the check and the take-over (a mapping that fails counts as a mismatch)
  ReadbackPointer:=nil;
  JournalPointer:=nil;
@@ -26650,6 +29758,24 @@ begin
    end;
   end;
 
+  if length(fColumnInputs)>0 then begin
+   InputPointer:=fStagingBuffer.Memory.MapMemory;
+   if not assigned(InputPointer) then begin
+    AbortBatch(TVolumeBatchExecution.Ran);
+    exit;
+   end;
+   try
+    fStagingBuffer.Invalidate(InputPointer,0,fColumnInputOffset+(length(fColumnInputs)*SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis)));
+    ReadGesture(InputPointer);
+    Move(Pointer(TpvPtrUInt(InputPointer)+TpvPtrUInt(fColumnInputOffset))^,fColumnInputs[0],
+         length(fColumnInputs)*SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis));
+    for Index:=0 to length(fColumnInputs)-1 do begin
+     fColumnInputs[Index].Key:=fColumnInputs[Index].Key and TpvUInt32($00ffffff);
+    end;
+   finally
+    fStagingBuffer.Memory.UnmapMemory;
+   end;
+  end;
   // What the batch read back checked before anything of it is taken over or published: where it is incomplete or not
   // as expected, the batch is given up and both sides brought back to the state before it (see AbortBatch)
   if not ValidateBatch(ReadbackPointer,JournalPointer) then begin
@@ -26658,8 +29784,13 @@ begin
    exit;
   end;
 
+  // The pages of the snapshot are the state of the CPU side after this take-over, where nothing else was taken over
+  // since the snapshot was taken (else of a revision not known, whose rays of the GPU never count)
+  SnapshotCurrent:=(fSnapshotSlot>=0) and (fPlanet.fVolumeQueries.Revision=fSnapshotQueryRevision);
+
   // Taken over as a whole or not at all (where it raises, nothing of it stays, and the caller gives the batch up)
   TakeOverBatch(ReadbackPointer,JournalPointer);
+  fRestoredBlocks:=nil;
 
  finally
   if assigned(JournalPointer) then begin
@@ -26670,7 +29801,10 @@ begin
   end;
  end;
 
- // Published only now: the snapshot of the batch ready, or dropped where the batch ran out of meshlets (its blocks then
+ // The collision mesh the batch made, published
+ FinishPhysics;
+
+{// Published only now: the snapshot of the batch ready, or dropped where the batch ran out of meshlets (its blocks then
  // kept their previous meshes and are meshed again with a larger pool; a block whose cell table overflowed keeps its
  // previous mesh for good, which meshing it again would not change)
  if fSnapshotSlot>=0 then begin
@@ -26678,6 +29812,28 @@ begin
    fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
   end else begin
    fPlanet.fVolumeRender.SetSnapshotReady(fSnapshotSlot);
+  end;
+  fSnapshotSlot:=-1;
+ end;}
+ // Published only now: the snapshot of the batch ready (with the counts of the ray tracing of the caves taken over
+ // before, so that it is published only with them, and the revision of the queries of its state), or dropped where the
+ // batch ran out of meshlets (its blocks then kept their previous meshes and are meshed again with a larger pool; a
+ // block whose cell table overflowed keeps its previous mesh for good, which meshing it again would not change) or
+ // where the guards of the pool met a fault (or its counts do not add up: the render data stays the last one published
+ // before, see ReadMeshletStatus, ProcessVolumeMeshing)
+ if fSnapshotSlot>=0 then begin
+  if ((fLastBatchOverflow and MeshletOverflowPool)<>0) or (fMeshletStatus.Faults<>0) then begin
+   fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
+  end else begin
+   if TpvScene3D(fPlanet.fScene3D).RaytracingActive then begin
+    fPlanet.fVolumeRender.TakeRaytracingCounts(fSnapshotSlot);
+   end;
+   if SnapshotCurrent then begin
+    QueryRevision:=fPlanet.fVolumeQueries.Revision;
+   end else begin
+    QueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
+   end;
+   fPlanet.fVolumeRender.SetSnapshotReady(fSnapshotSlot,QueryRevision);
   end;
   fSnapshotSlot:=-1;
  end;
@@ -26695,6 +29851,8 @@ begin
   fUndoSamples:=nil;
   fCountUndoSamples:=0;
  end;
+ // The event of its stroke with the samples it changed into the history
+ fPlanet.TakeVolumeBatchEvent(false);
  CompleteBatchOperations(TpvScene3DPlanetVolumeOperationState.Done);
 
 (*// The counts of the pool of meshlets the batch copied back; the old pool it copied from goes to the render data
@@ -26722,11 +29880,20 @@ begin
  // The snapshot of the batch ready to be published, or dropped where the batch ran out of meshlets (its blocks then
  // kept their previous meshes and are meshed again with a larger pool; a block whose cell table overflowed keeps its
  // previous mesh for good, which meshing it again would not change)
+ // A pool whose guards met a fault (or whose counts do not add up) publishes nothing any more: the render data stays
+ // the last one published before (see ReadMeshletStatus, ProcessVolumeMeshing)
+ // A snapshot to publish is set ready only after the readback below, with the revision of the queries of that state
+ ReadySnapshotSlot:=-1;
  if fSnapshotSlot>=0 then begin
-  if (fLastBatchOverflow and MeshletOverflowPool)<>0 then begin
+  if ((fLastBatchOverflow and MeshletOverflowPool)<>0) or (fMeshletStatus.Faults<>0) then begin
    fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
   end else begin
-   fPlanet.fVolumeRender.SetSnapshotReady(fSnapshotSlot);
+   // The counts of the ray tracing of the caves taken over before the snapshot is ready, so that it is published
+   // only with them
+   if TpvScene3D(fPlanet.fScene3D).RaytracingActive then begin
+    fPlanet.fVolumeRender.TakeRaytracingCounts(fSnapshotSlot);
+   end;
+   ReadySnapshotSlot:=fSnapshotSlot;
   end;
   fSnapshotSlot:=-1;
  end;
@@ -26790,7 +29957,19 @@ begin
    fJournalBuffer.Memory.UnmapMemory;
   end;
  end;
+ FinishPhysics;
+ // The pages of the snapshot are the state of the CPU side after this readback, where nothing else was taken over
+ // since the snapshot was taken (else of a revision not known, whose rays of the GPU never count)
+ SnapshotCurrent:=(ReadySnapshotSlot>=0) and (fPlanet.fVolumeQueries.Revision=fSnapshotQueryRevision);
  FinishReadback;
+ if SnapshotCurrent then begin
+  QueryRevision:=fPlanet.fVolumeQueries.Revision;
+ end else begin
+  QueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
+ end;
+ if ReadySnapshotSlot>=0 then begin
+  fPlanet.fVolumeRender.SetSnapshotReady(ReadySnapshotSlot,QueryRevision);
+ end;
  FreeAndNil(fOldSnapshotBuffer);
  fCountBatchStrokes:=0;
  fCountUndoItems:=0;
@@ -26823,18 +30002,37 @@ var Index,PageIndex,JournalPage,ReadbackIndex,Lower,Upper,Middle:TpvSizeInt;
     PageX,PageY,PageZ:TpvInt32;
     Slot:TpvUInt32;
     Injected:Boolean;
+    Change:PpvScene3DPlanetVolumeSampleChange;
 begin
  Injected:=fCountBatchOperations>0;
+ fCountBatchChanges:=0;
+ fCountBatchChangedPages:=0;
+ fBatchChangesStroke:=-1;
  fData.BeginTransaction;
  try
 
-  // The journals of the journaled strokes
+  // The changes of the strokes whose pages were copied before them: into the history (one such stroke per batch, the
+  // pages after it are those read back), else into the journal of a journaled stroke
   if (fCountJournalPages>0) and assigned(aJournalPointer) and assigned(aReadbackPointer) then begin
    JournalPage:=0;
    for Index:=0 to fCountBatchStrokes-1 do begin
     BatchStroke:=@fBatchStrokes[Index];
-    if (BatchStroke^.JournalID=0) or (BatchStroke^.CountPages=0) then begin
+//  if (BatchStroke^.JournalID=0) or (BatchStroke^.CountPages=0) then begin
+    if (not BatchStroke^.RecordChanges) or (BatchStroke^.CountPages=0) then begin
      continue;
+    end;
+    if fRecordChanges then begin
+     if fBatchChangesStroke>=0 then begin
+      raise EpvScene3DPlanetVolumeInvariant.Create('Planet volume batch with more than one stroke whose changes are recorded');
+     end;
+     fBatchChangesStroke:=Index;
+     if length(fBatchChangedPages)<BatchStroke^.CountPages then begin
+      SetLength(fBatchChangedPages,BatchStroke^.CountPages);
+     end;
+     for PageIndex:=0 to BatchStroke^.CountPages-1 do begin
+      fBatchChangedPages[PageIndex]:=BatchStroke^.Keys[PageIndex];
+     end;
+     fCountBatchChangedPages:=BatchStroke^.CountPages;
     end;
     for PageIndex:=0 to BatchStroke^.CountPages-1 do begin
      // The page after the batch, by its key among the sorted keys read back
@@ -26870,7 +30068,24 @@ begin
        AfterSample.Carve:=After^.Carve[SampleIndex];
        AfterSample.Fill:=After^.Fill[SampleIndex];
        AfterSample.Delta:=After^.Delta[SampleIndex];
-       fData.AddJournalEntry(BatchStroke^.JournalID,BatchStroke^.Keys[PageIndex],SampleIndex,BeforeSample,AfterSample);
+//     fData.AddJournalEntry(BatchStroke^.JournalID,BatchStroke^.Keys[PageIndex],SampleIndex,BeforeSample,AfterSample);
+       if fRecordChanges then begin
+        if length(fBatchChanges)<=fCountBatchChanges then begin
+         SetLength(fBatchChanges,(fCountBatchChanges*2)+256);
+        end;
+        Change:=@fBatchChanges[fCountBatchChanges];
+        inc(fCountBatchChanges);
+        Change^.Key:=BatchStroke^.Keys[PageIndex];
+        Change^.SampleIndex:=SampleIndex;
+        Change^.Before[0]:=BeforeSample.Carve;
+        Change^.Before[1]:=BeforeSample.Fill;
+        Change^.Before[2]:=BeforeSample.Delta;
+        Change^.After[0]:=AfterSample.Carve;
+        Change^.After[1]:=AfterSample.Fill;
+        Change^.After[2]:=AfterSample.Delta;
+       end else begin
+        fData.AddJournalEntry(BatchStroke^.JournalID,BatchStroke^.Keys[PageIndex],SampleIndex,BeforeSample,AfterSample);
+       end;
        // A failure the self test injects after the first entry
        if Injected and (fFaultInjection=TVolumeFaultInjection.AfterFirstJournalEntry) then begin
         fFaultInjection:=TVolumeFaultInjection.None;
@@ -26920,6 +30135,11 @@ begin
    inc(fCountPendingSnapshotClears);
   end;
  end;
+ // A consistent state of the CPU side taken over (under the lock of the volume): the answers of the queries from now
+ // on belong to a new revision
+ if fCountReadbackKeys>0 then begin
+  fPlanet.fVolumeQueries.NoteChange;
+ end;
  fCountReadbackKeys:=0;
 end;
 
@@ -26927,7 +30147,7 @@ end;
 function TpvScene3DPlanet.TVolumeUpdate.HasWork:Boolean;
 begin
  result:=(fCountUploads>0) or (fCountInitializations>0) or (fCountReadbackKeys>0) or (fCountSquareKeys>0) or
-         (fCountMeshBlockKeys>0);
+         (fCountMeshBlockKeys>0) or (fCountPhysicsBatchTiles>0) or (length(fColumnInputs)>0);
 end;
 
 // After the update command buffer has completed: the pages read back into the CPU side, which gives up those that
@@ -26968,11 +30188,16 @@ begin
   fReadbackBuffer.Memory.UnmapMemory;
  end;
  fCountReadbackKeys:=0;
+ // A consistent state of the CPU side taken over (under the lock of the volume): the answers of the queries from now
+ // on belong to a new revision
+ fPlanet.fVolumeQueries.NoteChange;
 end;
 
 { TpvScene3DPlanet.TVolumeRender }
 
 constructor TpvScene3DPlanet.TVolumeRender.Create(const aPlanet:TpvScene3DPlanet);
+var RaytracingPass:TRaytracingPass;
+    Index:TpvSizeInt;
 begin
  inherited Create;
  fPlanet:=aPlanet;
@@ -26984,7 +30209,10 @@ begin
  fSafeNumber:=0;
  FillChar(fPublications,SizeOf(TPublications),#0);
  fCountPublications:=0;
+ fCountPublished:=0;
+ fCountDropped:=0;
  fPublishedNumber:=0;
+ fPublishedQueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
  fCutMask:=nil;
  fTileCutCounts:=nil;
  fLive:=nil;
@@ -27008,6 +30236,44 @@ begin
  fTileCommands:=nil;
  fTileGroups:=nil;
  fCountCutSlots:=0;
+ for RaytracingPass:=Low(TRaytracingPass) to High(TRaytracingPass) do begin
+  fRaytracingShaderModules[RaytracingPass]:=nil;
+  fRaytracingShaderStages[RaytracingPass]:=nil;
+  fRaytracingPipelines[RaytracingPass]:=nil;
+ end;
+ fRaytracingPipelineLayout:=nil;
+ fRaytracingTileGroups:=nil;
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fRaytracingGenerations[Index]:=nil;
+ end;
+ fRaytracingGenerationWords:=nil;
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fRaytracingGenerationDirty[Index]:=nil;
+  // fRaytracingGenerationChanges[Index]:=nil;
+  fRaytracingCountGenerationChanges[Index]:=0;
+ end;
+ fRaytracingSurfaceChanged:=nil;
+ fRaytracingFillAll:=true;
+ // fRaytracingRanges:=nil;
+ fRaytracingTargets:=nil;
+ fRaytracingFillTiles:=nil;
+ fRaytracingState.Generation:=0;
+ fRaytracingRefresh:=false;
+ fRaytracingTestFlags:=0;
+ fRaytracingExcludedTile:=-1;
+ fRaytracingLoggedCapacity:=0;
+ fRaytracingState.Counts:=nil;
+ fRaytracingState.BuildRanges:=nil;
+ fRaytracingState.Pool:=nil;
+ fRaytracingState.Capacity:=0;
+ fRaytracingState.Places:=nil;
+ fRaytracingState.FilledTiles:=nil;
+ fRaytracingState.Tiles:=nil;
+ { fRaytracingState.Indices:=nil;
+ fRaytracingState.Vertices:=nil;
+ fRaytracingState.Meshlets:=0;
+ fRaytracingState.TileCounts:=nil;
+ fRaytracingState.TileFirsts:=nil; }
  fMirrorPageBlocks:=nil;
  fMirrorPageBlockAddresses:=nil;
  fMirrorTableBlocks:=nil;
@@ -27034,6 +30300,7 @@ end;
 // the last references to them
 destructor TpvScene3DPlanet.TVolumeRender.Destroy;
 var Index:TpvSizeInt;
+    RaytracingPass:TRaytracingPass;
 begin
  FreeAndNil(fBorderPipeline);
  FreeAndNil(fBorderPipelineLayout);
@@ -27047,7 +30314,37 @@ begin
  FreeAndNil(fCutGroups);
  FreeAndNil(fTileCommands);
  FreeAndNil(fTileGroups);
+ for RaytracingPass:=Low(TRaytracingPass) to High(TRaytracingPass) do begin
+  FreeAndNil(fRaytracingPipelines[RaytracingPass]);
+  FreeAndNil(fRaytracingShaderStages[RaytracingPass]);
+  FreeAndNil(fRaytracingShaderModules[RaytracingPass]);
+ end;
+ FreeAndNil(fRaytracingPipelineLayout);
+ FreeAndNil(fRaytracingTileGroups);
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fRaytracingGenerations[Index]);
+ end;
+ fRaytracingGenerationWords:=nil;
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fRaytracingGenerationDirty[Index]:=nil;
+  // fRaytracingGenerationChanges[Index]:=nil;
+ end;
+ fRaytracingSurfaceChanged:=nil;
+ // FreeAndNil(fRaytracingRanges);
+ FreeAndNil(fRaytracingTargets);
+ FreeAndNil(fRaytracingFillTiles);
+ for Index:=0 to length(fRaytracingState.Tiles)-1 do begin
+  FreeAndNil(fRaytracingState.Tiles[Index].Indices);
+  FreeAndNil(fRaytracingState.Tiles[Index].Vertices);
+  fRaytracingState.Tiles[Index].BuildRanges:=nil;
+ end;
+ fRaytracingState.Tiles:=nil;
+ { FreeAndNil(fRaytracingState.Indices);
+ FreeAndNil(fRaytracingState.Vertices); }
+ FreeAndNil(fRaytracingState.BuildRanges);
  for Index:=0 to SnapshotSlots-1 do begin
+  FreeAndNil(fSnapshots[Index].RaytracingCounts);
+  FreeAndNil(fSnapshots[Index].RaytracingPlaces);
   FreeAndNil(fSnapshots[Index].CutMask);
   FreeAndNil(fSnapshots[Index].TileCutCounts);
   FreeAndNil(fSnapshots[Index].Live);
@@ -27349,6 +30646,29 @@ begin
  end;
 end;
 
+procedure TpvScene3DPlanet.TVolumeRender.GetMirror(const aInFlightFrameIndex:TpvSizeInt;out aInfo,aMeshInfo:TVkDeviceAddress;
+                                                   out aQueryRevision:TpvUInt64);
+var FrameState:PFrameState;
+begin
+ aInfo:=0;
+ aMeshInfo:=0;
+ aQueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
+ if (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) then begin
+  exit;
+ end;
+ fLock.Acquire;
+ try
+  FrameState:=@fFrameStates[aInFlightFrameIndex];
+  if FrameState^.HasRenderData and assigned(FrameState^.MirrorInfo) and assigned(FrameState^.MeshInfo) then begin
+   aInfo:=FrameState^.MirrorInfo.DeviceAddress;
+   aMeshInfo:=FrameState^.MeshInfo.DeviceAddress;
+   aQueryRevision:=FrameState^.QueryRevision;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
 procedure TpvScene3DPlanet.TVolumeRender.GetRender(const aInFlightFrameIndex:TpvSizeInt;out aInfo,aMeshInfo,aPool,aLive:TVkDeviceAddress;
                                                    out aCapacity:TpvUInt32);
 var FrameState:PFrameState;
@@ -27418,6 +30738,953 @@ begin
  fLock.Acquire;
  try
   result:=fFrameStates[aInFlightFrameIndex].DrawReady;
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.RaytracingGenerationsAddress(const aInFlightFrameIndex:TpvSizeInt):TVkDeviceAddress;
+begin
+ fLock.Acquire;
+ try
+  if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) and
+     assigned(fRaytracingGenerations[aInFlightFrameIndex]) then begin
+   result:=fRaytracingGenerations[aInFlightFrameIndex].DeviceAddress;
+  end else begin
+   result:=0;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.RequestRaytracingRefresh(const aTiles:TVolumeWords);
+var Index:TpvSizeInt;
+    TileMapResolution,TileX,TileY,NeighbourX,NeighbourY,WrappedX,WrappedY:TpvInt32;
+    Tile:TpvUInt32;
+begin
+ TileMapResolution:=fPlanet.fTileMapResolution;
+ fLock.Acquire;
+ try
+  if length(fRaytracingSurfaceChanged)<>(TileMapResolution*TileMapResolution) then begin
+   fRaytracingSurfaceChanged:=nil;
+   SetLength(fRaytracingSurfaceChanged,TileMapResolution*TileMapResolution);
+   FillChar(fRaytracingSurfaceChanged[0],length(fRaytracingSurfaceChanged)*SizeOf(TpvUInt32),#0);
+  end;
+  // Each tile changed and its neighbours (whose border vertices at the shared edges and corners follow its heights),
+  // over the fold of the octahedral map as the height map wraps
+  for Index:=0 to length(aTiles)-1 do begin
+   Tile:=aTiles[Index];
+   if Tile<TpvUInt32(length(fRaytracingSurfaceChanged)) then begin
+    TileX:=TpvSizeInt(Tile) mod TileMapResolution;
+    TileY:=TpvSizeInt(Tile) div TileMapResolution;
+    for NeighbourY:=TileY-1 to TileY+1 do begin
+     for NeighbourX:=TileX-1 to TileX+1 do begin
+      WrapOctahedralTexelCoordinatesEx(NeighbourX,NeighbourY,TileMapResolution,TileMapResolution,WrappedX,WrappedY);
+      fRaytracingSurfaceChanged[(WrappedY*TileMapResolution)+WrappedX]:=1;
+     end;
+    end;
+   end;
+  end;
+  fRaytracingRefresh:=true;
+ finally
+  fLock.Release;
+ end;
+end;
+{ procedure TpvScene3DPlanet.TVolumeRender.RequestRaytracingRefresh;
+begin
+ fLock.Acquire;
+ try
+  fRaytracingRefresh:=true;
+ finally
+  fLock.Release;
+ end;
+end; }
+
+procedure TpvScene3DPlanet.TVolumeRender.RequestRaytracingTestFlags(const aFlags:TpvUInt32);
+begin
+ fLock.Acquire;
+ try
+  fRaytracingTestFlags:=aFlags;
+  // A fill of every tile with the next frame (from the snapshot it draws), so that the flags are taken by a fill that
+  // runs the passes whatever changed
+  if aFlags<>0 then begin
+   fRaytracingFillAll:=true;
+   fRaytracingRefresh:=true;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// The tile left out of the fills from now on (but those of all tiles), -1 for none again (for the self test)
+procedure TpvScene3DPlanet.TVolumeRender.RequestRaytracingExcludedTile(const aTileIndex:TpvSizeInt);
+begin
+ fLock.Acquire;
+ try
+  fRaytracingExcludedTile:=aTileIndex;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.GetRaytracingState(out aState:TRaytracingState);
+begin
+ fLock.Acquire;
+ try
+  aState.Generation:=fRaytracingState.Generation;
+  aState.Counts:=fRaytracingState.Counts;
+  aState.BuildRanges:=fRaytracingState.BuildRanges;
+  aState.Pool:=fRaytracingState.Pool;
+  aState.Capacity:=fRaytracingState.Capacity;
+  aState.Places:=fRaytracingState.Places;
+  // Copies, as the fills change them in place under the lock
+  aState.FilledTiles:=Copy(fRaytracingState.FilledTiles);
+  aState.Tiles:=Copy(fRaytracingState.Tiles);
+  { aState.Indices:=fRaytracingState.Indices;
+  aState.Vertices:=fRaytracingState.Vertices;
+  aState.Meshlets:=fRaytracingState.Meshlets;
+  aState.TileCounts:=Copy(fRaytracingState.TileCounts);
+  aState.TileFirsts:=Copy(fRaytracingState.TileFirsts); }
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TVolumeRender.RaytracingGeneration:TpvUInt64;
+begin
+ fLock.Acquire;
+ try
+  result:=fRaytracingState.Generation;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// A host visible storage buffer with a device address, for what the CPU writes or reads of the ray tracing of the
+// caves
+function TpvScene3DPlanet.TVolumeRender.CreateRaytracingHostBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;const aExtraUsage:TVkBufferUsageFlags):TpvVulkanBuffer;
+begin
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                Max(aSize,16),
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR) or
+                                aExtraUsage,
+                                fPlanet.fGlobalBufferSharingMode,
+                                fPlanet.fGlobalBufferQueueFamilyIndices,
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                0,
+                                pvAllocationGroupIDScene3DPlanetStatic,
+                                aName);
+ fVulkanDevice.DebugUtils.SetObjectName(result.Handle,VK_OBJECT_TYPE_BUFFER,aName);
+end;
+
+// Writes words into a host visible buffer from its beginning
+procedure TpvScene3DPlanet.TVolumeRender.WriteRaytracingHostWords(const aBuffer:TpvVulkanBuffer;const aWords:TVolumeWords);
+var MappedPointer:Pointer;
+begin
+ if length(aWords)=0 then begin
+  exit;
+ end;
+ MappedPointer:=aBuffer.Memory.MapMemory;
+ if not assigned(MappedPointer) then begin
+  raise EpvScene3DPlanet.Create('A buffer of the ray tracing of the caves could not be mapped');
+ end;
+ try
+  Move(aWords[0],MappedPointer^,length(aWords)*SizeOf(TpvUInt32));
+  aBuffer.Flush(MappedPointer,0,length(aWords)*SizeOf(TpvUInt32));
+ finally
+  aBuffer.Memory.UnmapMemory;
+ end;
+end;
+
+// The passes of the ray tracing of the caves: their pipelines with push constants only, and the index groups of the
+// tiles (host visible, written once); called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.CreateRaytracingPasses;
+var RaytracingPass:TRaytracingPass;
+    Stream:TStream;
+    TileMapSize,TileIndex,CoarsestBase,Index:TpvSizeInt;
+    TileGroupWords:TVolumeWords;
+    Group:TpvScene3DPlanet.PTiledMeshIndexGroup;
+begin
+ if assigned(fRaytracingPipelineLayout) then begin
+  exit;
+ end;
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+ fRaytracingPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fRaytracingPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TRaytracingPushConstants));
+ fRaytracingPipelineLayout.Initialize;
+ for RaytracingPass:=Low(TRaytracingPass) to High(TRaytracingPass) do begin
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeRaytracingShaderNames[RaytracingPass]);
+  try
+   fRaytracingShaderModules[RaytracingPass]:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  fVulkanDevice.DebugUtils.SetObjectName(fRaytracingShaderModules[RaytracingPass].Handle,VK_OBJECT_TYPE_SHADER_MODULE,
+                                         'TpvScene3DPlanet.TVolumeRender.fRaytracingShaderModules['+VolumeRaytracingShaderNames[RaytracingPass]+']');
+  fRaytracingShaderStages[RaytracingPass]:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fRaytracingShaderModules[RaytracingPass],'main');
+  fRaytracingPipelines[RaytracingPass]:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                                                         pvApplication.VulkanPipelineCache,
+                                                                         TVkPipelineCreateFlags(0),
+                                                                         fRaytracingShaderStages[RaytracingPass],
+                                                                         fRaytracingPipelineLayout,
+                                                                         nil,
+                                                                         0);
+ end;
+ TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+ TileGroupWords:=nil;
+ SetLength(TileGroupWords,TileMapSize*4);
+ CoarsestBase:=(Max(1,fPlanet.fCountVisualMeshLODLevels)-1)*TileMapSize;
+ for TileIndex:=0 to TileMapSize-1 do begin
+  Group:=@fPlanet.fTiledVisualMeshIndexGroups.ItemArray[TileIndex];
+  TileGroupWords[(TileIndex*4)+0]:=Group^.FirstIndex;
+  TileGroupWords[(TileIndex*4)+1]:=Group^.CountIndices;
+  Group:=@fPlanet.fTiledVisualMeshIndexGroups.ItemArray[CoarsestBase+TileIndex];
+  TileGroupWords[(TileIndex*4)+2]:=Group^.FirstIndex;
+  TileGroupWords[(TileIndex*4)+3]:=Group^.CountIndices;
+ end;
+ fRaytracingTileGroups:=CreateRaytracingHostBuffer(TVkDeviceSize(TileMapSize)*4*SizeOf(TpvUInt32),
+                                                   'TpvScene3DPlanet.TVolumeRender.fRaytracingTileGroups');
+ WriteRaytracingHostWords(fRaytracingTileGroups,TileGroupWords);
+ // The generation slots of every tile, all empty, and a table of them per frame in flight (no frame reads them yet),
+ // nothing changed since
+ fRaytracingGenerationWords:=nil;
+ SetLength(fRaytracingGenerationWords,TileMapSize*RaytracingCaveGenerations*4);
+ FillChar(fRaytracingGenerationWords[0],length(fRaytracingGenerationWords)*SizeOf(TpvUInt32),#0);
+ for Index:=0 to MaxInFlightFrames-1 do begin
+  fRaytracingGenerations[Index]:=CreateRaytracingHostBuffer(TVkDeviceSize(length(fRaytracingGenerationWords))*SizeOf(TpvUInt32),
+                                                            'TpvScene3DPlanet.TVolumeRender.fRaytracingGenerations['+IntToStr(Index)+']');
+  WriteRaytracingHostWords(fRaytracingGenerations[Index],fRaytracingGenerationWords);
+  fRaytracingGenerationDirty[Index]:=nil;
+  SetLength(fRaytracingGenerationDirty[Index],((TileMapSize*RaytracingCaveGenerations)+31) shr 5);
+  FillChar(fRaytracingGenerationDirty[Index][0],length(fRaytracingGenerationDirty[Index])*SizeOf(TpvUInt32),#0);
+  fRaytracingCountGenerationChanges[Index]:=0;
+ end;
+end;
+
+// The push constants of the passes of the ray tracing of the caves common to all of them
+procedure TpvScene3DPlanet.TVolumeRender.RaytracingPushConstants(out aPushConstants:TRaytracingPushConstants);
+begin
+ FillChar(aPushConstants,SizeOf(TRaytracingPushConstants),#0);
+ aPushConstants.TileGroups:=fRaytracingTileGroups.DeviceAddress;
+ aPushConstants.SurfaceIndices:=fPlanet.fData.fVisualMeshIndexBuffer.DeviceAddress;
+ aPushConstants.TileResolution:=fPlanet.fVisualTileResolution;
+ aPushConstants.TileMapResolution:=fPlanet.fTileMapResolution;
+end;
+
+// The count passes for a snapshot after its copies (the cut mask, the cut counts, the live bits) were made, reading
+// those copies and its pool: the counts cleared, the meshlets counted per tile with their places, then the surfaces
+// of the tiles; made visible to the host, which takes them over after the batch (TakeRaytracingCounts)
+procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingCounts(const aCommandBuffer:TpvVulkanCommandBuffer;const aSlot:TpvSizeInt;
+                                                               const aBlocksPerAxis,aBlocksPerTileAxis:TpvUInt32);
+var Snapshot:PSnapshot;
+    TileMapSize:TpvSizeInt;
+    PushConstants:TRaytracingPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ fLock.Acquire;
+ try
+  CreateRaytracingPasses;
+  Snapshot:=@fSnapshots[aSlot];
+  TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+  // The header, per tile its two counts, then per tile its meshlets
+  if (not assigned(Snapshot^.RaytracingCounts)) or
+     (Snapshot^.RaytracingCounts.Size<(TVkDeviceSize(RaytracingCountsHeaderWords+(TileMapSize*3))*SizeOf(TpvUInt32))) then begin
+   FreeAndNil(Snapshot^.RaytracingCounts);
+   Snapshot^.RaytracingCounts:=CreateRaytracingHostBuffer(TVkDeviceSize(RaytracingCountsHeaderWords+(TileMapSize*3))*SizeOf(TpvUInt32),
+                                                          'TpvScene3DPlanet.TVolumeRender.Snapshot.RaytracingCounts');
+  end;
+  // Per meshlet its place among the triangles of its tile, then per meshlet its place among the meshlets of its tile
+  // (two words per meshlet of the capacity)
+  if (not assigned(Snapshot^.RaytracingPlaces)) or
+     (Snapshot^.RaytracingPlaces.Size<(TVkDeviceSize(Max(1,Snapshot^.Capacity))*2*SizeOf(TpvUInt32))) then begin
+   FreeAndNil(Snapshot^.RaytracingPlaces);
+   Snapshot^.RaytracingPlaces:=CreateBuffer(TVkDeviceSize(Max(1,Snapshot^.Capacity))*2*SizeOf(TpvUInt32),
+                                            'TpvScene3DPlanet.TVolumeRender.Snapshot.RaytracingPlaces');
+  end;
+  Snapshot^.RaytracingReady:=false;
+
+  RaytracingPushConstants(PushConstants);
+  PushConstants.CutMask:=Snapshot^.CutMask.DeviceAddress;
+  PushConstants.TileCutCounts:=Snapshot^.TileCutCounts.DeviceAddress;
+  PushConstants.Live:=Snapshot^.Live.DeviceAddress;
+  PushConstants.Pool:=Snapshot^.Pool.DeviceAddress;
+  PushConstants.Counts:=Snapshot^.RaytracingCounts.DeviceAddress;
+  PushConstants.MeshletPlaces:=Snapshot^.RaytracingPlaces.DeviceAddress;
+  PushConstants.CutResolution:=Snapshot^.CutResolution;
+  PushConstants.CutStep:=Snapshot^.CutStep;
+  PushConstants.Capacity:=Snapshot^.Capacity;
+  PushConstants.BlocksPerAxis:=aBlocksPerAxis;
+  PushConstants.BlocksPerTileAxis:=aBlocksPerTileAxis;
+  Snapshot^.RaytracingBlocksPerAxis:=aBlocksPerAxis;
+  Snapshot^.RaytracingBlocksPerTileAxis:=aBlocksPerTileAxis;
+
+  // The counts cleared, behind the copies of the snapshot and every writer before
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdFillBuffer(Snapshot^.RaytracingCounts.Handle,0,VK_WHOLE_SIZE,0);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+
+  // The meshlets (one per invocation, 256 per workgroup), then the surfaces (which read how many triangles of
+  // meshlets each tile has)
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.VolumeCount].Handle);
+  aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TRaytracingPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(Max(1,(Snapshot^.Capacity+255) shr 8),1,1);
+  // aCommandBuffer.CmdDispatch(1,1,1);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.SurfaceCount].Handle);
+  aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TRaytracingPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(TileMapSize,1,1);
+
+  // For the host after the batch, and for the fill passes at the publication
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// The slots of the generations changed since the table of a frame was written last, into it (its 16 bytes each); called
+// with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.WriteRaytracingGenerationChanges(const aInFlightFrameIndex:TpvSizeInt);
+var MappedPointer:Pointer;
+    WordIndex,Bit:TpvSizeInt;
+    Bits:TpvUInt32;
+    Slot:TpvSizeInt;
+begin
+ if fRaytracingCountGenerationChanges[aInFlightFrameIndex]=0 then begin
+  exit;
+ end;
+ MappedPointer:=fRaytracingGenerations[aInFlightFrameIndex].Memory.MapMemory;
+ if not assigned(MappedPointer) then begin
+  raise EpvScene3DPlanet.Create('A table of the generations of the ray tracing of the caves could not be mapped');
+ end;
+ try
+  // Each slot whose bit is set, the bits cleared
+  for WordIndex:=0 to length(fRaytracingGenerationDirty[aInFlightFrameIndex])-1 do begin
+   Bits:=fRaytracingGenerationDirty[aInFlightFrameIndex][WordIndex];
+   if Bits<>0 then begin
+    for Bit:=0 to 31 do begin
+     if (Bits and (TpvUInt32(1) shl Bit))<>0 then begin
+      Slot:=(WordIndex shl 5)+Bit;
+      if ((Slot*4)+3)<length(fRaytracingGenerationWords) then begin
+       Move(fRaytracingGenerationWords[Slot*4],PpvUInt32(TpvPtrUInt(MappedPointer)+(TpvPtrUInt(Slot)*4*SizeOf(TpvUInt32)))^,4*SizeOf(TpvUInt32));
+      end;
+     end;
+    end;
+    fRaytracingGenerationDirty[aInFlightFrameIndex][WordIndex]:=0;
+   end;
+  end;
+  { for Index:=0 to fRaytracingCountGenerationChanges[aInFlightFrameIndex]-1 do begin
+   Slot:=fRaytracingGenerationChanges[aInFlightFrameIndex][Index];
+   if ((TpvSizeInt(Slot)*4)+3)<length(fRaytracingGenerationWords) then begin
+    Move(fRaytracingGenerationWords[Slot*4],PpvUInt32(TpvPtrUInt(MappedPointer)+(TpvPtrUInt(Slot)*4*SizeOf(TpvUInt32)))^,4*SizeOf(TpvUInt32));
+   end;
+  end; }
+  fRaytracingGenerations[aInFlightFrameIndex].Flush(MappedPointer,0,TVkDeviceSize(length(fRaytracingGenerationWords))*SizeOf(TpvUInt32));
+ finally
+  fRaytracingGenerations[aInFlightFrameIndex].Memory.UnmapMemory;
+ end;
+ fRaytracingCountGenerationChanges[aInFlightFrameIndex]:=0;
+end;
+
+// A new generation of a cave tile of the ray tracing of the caves with its indices and vertices (nil for none): its
+// slot in the table of the generations set on the CPU and noted for every table of the frames (see
+// fRaytracingGenerationDirty); called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.SetRaytracingTileGeneration(const aTileIndex:TpvSizeInt;const aIndices,aVertices:TpvVulkanBuffer);
+var TileState:PRaytracingTileState;
+    Slot,Word,FrameIndex:TpvSizeInt;
+    Address:TVkDeviceAddress;
+begin
+ TileState:=@fRaytracingState.Tiles[aTileIndex];
+ inc(TileState^.Generation);
+ Slot:=(aTileIndex*RaytracingCaveGenerations)+TpvSizeInt(TileState^.Generation and (RaytracingCaveGenerations-1));
+ Word:=Slot*4;
+ if (Word+3)>=length(fRaytracingGenerationWords) then begin
+  exit;
+ end;
+ if assigned(aIndices) then begin
+  Address:=aIndices.DeviceAddress;
+ end else begin
+  Address:=0;
+ end;
+ fRaytracingGenerationWords[Word+0]:=TpvUInt32(Address and $ffffffff);
+ fRaytracingGenerationWords[Word+1]:=TpvUInt32(Address shr 32);
+ if assigned(aVertices) then begin
+  Address:=aVertices.DeviceAddress;
+ end else begin
+  Address:=0;
+ end;
+ fRaytracingGenerationWords[Word+2]:=TpvUInt32(Address and $ffffffff);
+ fRaytracingGenerationWords[Word+3]:=TpvUInt32(Address shr 32);
+ // Its bit in the table of every frame, each slot counted once until the table is written
+ for FrameIndex:=0 to MaxInFlightFrames-1 do begin
+  if (Slot shr 5)<length(fRaytracingGenerationDirty[FrameIndex]) then begin
+   if (fRaytracingGenerationDirty[FrameIndex][Slot shr 5] and (TpvUInt32(1) shl (Slot and 31)))=0 then begin
+    fRaytracingGenerationDirty[FrameIndex][Slot shr 5]:=fRaytracingGenerationDirty[FrameIndex][Slot shr 5] or (TpvUInt32(1) shl (Slot and 31));
+    inc(fRaytracingCountGenerationChanges[FrameIndex]);
+   end;
+  end;
+ end;
+ { for FrameIndex:=0 to MaxInFlightFrames-1 do begin
+  if length(fRaytracingGenerationChanges[FrameIndex])<=fRaytracingCountGenerationChanges[FrameIndex] then begin
+   SetLength(fRaytracingGenerationChanges[FrameIndex],(fRaytracingCountGenerationChanges[FrameIndex]*2)+64);
+  end;
+  fRaytracingGenerationChanges[FrameIndex][fRaytracingCountGenerationChanges[FrameIndex]]:=Slot;
+  inc(fRaytracingCountGenerationChanges[FrameIndex]);
+ end; }
+end;
+
+// The ray tracing of a cave tile let go: its buffers freed once the frames that may still read them are done, and a
+// new generation without them (so that its acceleration structure goes, and an empty cave tile is told from a tile
+// that is none); called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.ReleaseRaytracingTile(const aTileIndex:TpvSizeInt);
+var TileState:PRaytracingTileState;
+begin
+ TileState:=@fRaytracingState.Tiles[aTileIndex];
+ AddGarbage(TileState^.Indices,0,fFrameCounter+MaxInFlightFrames+1);
+ AddGarbage(TileState^.Vertices,0,fFrameCounter+MaxInFlightFrames+1);
+ TileState^.Indices:=nil;
+ TileState^.Vertices:=nil;
+ TileState^.BuildRanges:=nil;
+ TileState^.BuildRangesOffset:=0;
+ SetRaytracingTileGeneration(aTileIndex,nil,nil);
+end;
+
+// The cave tiles changed since they were filled last, from a snapshot just published or taken again for a changed
+// surface (after the border pass, so that the builds after see its vertices): a tile is filled anew where the change
+// stamp of its blocks differs from the one it was filled with, where the surface under it changed, where its counts
+// differ, or where everything is to be filled anew; each such cave tile with its own new buffers of indices and dense
+// vertices by the counts of the snapshot (the old ones freed once the frames that may still read them are done) and a
+// new generation, filled by the fill passes from the buffers of the snapshot (only these tiles), then made visible to
+// the builds of the acceleration structures and to the shaders; a tile no longer a cave tile, or without triangles,
+// let go; the state of the ray tracing of the caves with a new generation where any tile changed; called with the
+// lock held
+procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
+var TileMapSize,TileIndex,CountFill,FillIndex:TpvSizeInt;
+    SurfaceCount,SurfaceTriangles,MeshletTriangles,Meshlets:TpvUInt32;
+    Stamp,DenseBytes:TpvUInt64;
+    Changed,AnyChanged:Boolean;
+    FillTiles,TargetWords:TVolumeWords;
+    TileState:PRaytracingTileState;
+    PushConstants:TRaytracingPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    Address:TVkDeviceAddress;
+begin
+ CreateRaytracingPasses;
+ TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+ if (length(aSnapshot^.RaytracingTileCounts)<(TileMapSize*2)) or (length(aSnapshot^.RaytracingTileMeshlets)<TileMapSize) then begin
+  exit;
+ end;
+
+ // The states of the tiles (all of them anew where the tile map changed), the tiles of a changed surface
+ if length(fRaytracingState.Tiles)<>TileMapSize then begin
+  for TileIndex:=0 to length(fRaytracingState.Tiles)-1 do begin
+   AddGarbage(fRaytracingState.Tiles[TileIndex].Indices,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(fRaytracingState.Tiles[TileIndex].Vertices,0,fFrameCounter+MaxInFlightFrames+1);
+  end;
+  fRaytracingState.Tiles:=nil;
+  SetLength(fRaytracingState.Tiles,TileMapSize);
+  FillChar(fRaytracingState.Tiles[0],TileMapSize*SizeOf(TRaytracingTileState),#0);
+  fRaytracingFillAll:=true;
+ end;
+ if length(fRaytracingSurfaceChanged)<>TileMapSize then begin
+  fRaytracingSurfaceChanged:=nil;
+  SetLength(fRaytracingSurfaceChanged,TileMapSize);
+  FillChar(fRaytracingSurfaceChanged[0],TileMapSize*SizeOf(TpvUInt32),#0);
+ end;
+
+ // The ranges of the geometries of the last fill and the targets and tiles of the last fill to the garbage (the
+ // builds of the frames before may still read them); the tiles of the last fill that are not filled again let go of
+ // those ranges first (they point into them, and the buffer goes once its frames are done), so that a later build of
+ // such a tile without ranges of its own is a direct one
+ for TileIndex:=0 to length(fRaytracingState.Tiles)-1 do begin
+  if assigned(fRaytracingState.BuildRanges) and (fRaytracingState.Tiles[TileIndex].BuildRanges=fRaytracingState.BuildRanges) then begin
+   fRaytracingState.Tiles[TileIndex].BuildRanges:=nil;
+   fRaytracingState.Tiles[TileIndex].BuildRangesOffset:=0;
+  end;
+ end;
+ AddGarbage(fRaytracingState.BuildRanges,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingState.BuildRanges:=nil;
+ AddGarbage(fRaytracingTargets,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingTargets:=nil;
+ AddGarbage(fRaytracingFillTiles,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingFillTiles:=nil;
+
+ // The tiles to fill: their own new buffers, the tiles left without anything let go
+ FillTiles:=nil;
+ SetLength(FillTiles,TileMapSize);
+ CountFill:=0;
+ AnyChanged:=false;
+ for TileIndex:=0 to TileMapSize-1 do begin
+  TileState:=@fRaytracingState.Tiles[TileIndex];
+  SurfaceCount:=aSnapshot^.RaytracingTileCounts[TileIndex*2];
+  MeshletTriangles:=aSnapshot^.RaytracingTileCounts[(TileIndex*2)+1];
+  Meshlets:=aSnapshot^.RaytracingTileMeshlets[TileIndex];
+  if TileIndex<length(aSnapshot^.RaytracingTileStamps) then begin
+   Stamp:=aSnapshot^.RaytracingTileStamps[TileIndex];
+  end else begin
+   Stamp:=0;
+  end;
+  Changed:=fRaytracingFillAll or
+           (Stamp<>TileState^.Stamp) or
+           (fRaytracingSurfaceChanged[TileIndex]<>0) or
+           (SurfaceCount<>TileState^.SurfaceCount) or
+           (MeshletTriangles<>TileState^.MeshletTriangles) or
+           (Meshlets<>TileState^.Meshlets);
+  // The tile the self test leaves out of every fill but one of all (see RequestRaytracingExcludedTile): kept as it
+  // is, whatever changed
+  if (TileIndex=fRaytracingExcludedTile) and not fRaytracingFillAll then begin
+   Changed:=false;
+  end;
+  if not Changed then begin
+   continue;
+  end;
+  if (SurfaceCount and RaytracingTileCave)<>0 then begin
+   SurfaceTriangles:=SurfaceCount and RaytracingTileCountMask;
+  end else begin
+   SurfaceTriangles:=0;
+  end;
+  if ((SurfaceCount and RaytracingTileCave)=0) or ((TpvUInt64(SurfaceTriangles)+MeshletTriangles)=0) then begin
+   // Nothing to trace in it (any more): let go, with a new generation where it had anything
+   if assigned(TileState^.Indices) or assigned(TileState^.Vertices) or (TileState^.SurfaceCount<>SurfaceCount) then begin
+    ReleaseRaytracingTile(TileIndex);
+    AnyChanged:=true;
+   end;
+  end else begin
+   if ((TpvUInt64(SurfaceTriangles)+MeshletTriangles)*3*SizeOf(TpvUInt32))>TpvUInt64($ffffffff) then begin
+    raise EpvScene3DPlanet.Create('The indices of a cave tile of the ray tracing of the caves exceed 32 bits');
+   end;
+   AddGarbage(TileState^.Indices,0,fFrameCounter+MaxInFlightFrames+1);
+   AddGarbage(TileState^.Vertices,0,fFrameCounter+MaxInFlightFrames+1);
+   TileState^.Indices:=CreateBuffer((TpvUInt64(SurfaceTriangles)+MeshletTriangles)*3*SizeOf(TpvUInt32),
+                                    'TpvScene3DPlanet.TVolumeRender.fRaytracingState.Tiles['+IntToStr(TileIndex)+'].Indices',
+                                    TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
+   if MeshletTriangles>0 then begin
+    // Dense: the vertices of the live meshlets of the tile one after the other, then per meshlet its meshlet in the
+    // pool (see the fill pass of the volume)
+    TileState^.Vertices:=CreateBuffer(TVkDeviceSize(Max(1,Meshlets))*(RaytracingDenseMeshletBytes+SizeOf(TpvUInt32)),
+                                      'TpvScene3DPlanet.TVolumeRender.fRaytracingState.Tiles['+IntToStr(TileIndex)+'].Vertices',
+                                      TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
+   end else begin
+    TileState^.Vertices:=nil;
+   end;
+   TileState^.BuildRanges:=nil;
+   TileState^.BuildRangesOffset:=0;
+   SetRaytracingTileGeneration(TileIndex,TileState^.Indices,TileState^.Vertices);
+   FillTiles[CountFill]:=TileIndex;
+   inc(CountFill);
+   AnyChanged:=true;
+  end;
+  TileState^.Stamp:=Stamp;
+  TileState^.SurfaceCount:=SurfaceCount;
+  TileState^.MeshletTriangles:=MeshletTriangles;
+  TileState^.Meshlets:=Meshlets;
+ end;
+ SetLength(FillTiles,CountFill);
+ fRaytracingFillAll:=false;
+ FillChar(fRaytracingSurfaceChanged[0],TileMapSize*SizeOf(TpvUInt32),#0);
+
+ // The size of the dense vertices of all cave tiles, logged where the capacity of the pool changed (each tile keeps
+ // its vertices, those of a tile filled anew live on until the frames that may still read them are done)
+ if (aSnapshot^.Capacity>0) and (fRaytracingLoggedCapacity<>aSnapshot^.Capacity) then begin
+  fRaytracingLoggedCapacity:=aSnapshot^.Capacity;
+  if assigned(pvApplication) then begin
+   DenseBytes:=0;
+   for TileIndex:=0 to TileMapSize-1 do begin
+    if assigned(fRaytracingState.Tiles[TileIndex].Vertices) then begin
+     inc(DenseBytes,fRaytracingState.Tiles[TileIndex].Vertices.Size);
+    end;
+   end;
+   pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill',
+                     'Vertices of the ray tracing of the caves: '+IntToStr(DenseBytes shr 20)+' MiB for '+
+                     IntToStr(aSnapshot^.RaytracingMeshlets)+' live meshlets of a pool of '+IntToStr(aSnapshot^.Capacity)+
+                     ', '+IntToStr(CountFill)+' tiles filled anew');
+  end;
+ end;
+
+ if CountFill>0 then begin
+
+  // Per tile the addresses of its indices and vertices (nought for a tile not filled), the tiles filled, and the
+  // ranges of their geometries as the fill pass of the surface writes them (for the indirect builds, which read them,
+  // and for the self test, which compares them with the ranges set on the host)
+  TargetWords:=nil;
+  SetLength(TargetWords,TileMapSize*4);
+  FillChar(TargetWords[0],TileMapSize*4*SizeOf(TpvUInt32),#0);
+  for FillIndex:=0 to CountFill-1 do begin
+   TileIndex:=FillTiles[FillIndex];
+   TileState:=@fRaytracingState.Tiles[TileIndex];
+   Address:=TileState^.Indices.DeviceAddress;
+   TargetWords[(TileIndex*4)+0]:=TpvUInt32(Address and $ffffffff);
+   TargetWords[(TileIndex*4)+1]:=TpvUInt32(Address shr 32);
+   if assigned(TileState^.Vertices) then begin
+    Address:=TileState^.Vertices.DeviceAddress;
+    TargetWords[(TileIndex*4)+2]:=TpvUInt32(Address and $ffffffff);
+    TargetWords[(TileIndex*4)+3]:=TpvUInt32(Address shr 32);
+   end;
+  end;
+  fRaytracingTargets:=CreateRaytracingHostBuffer(TVkDeviceSize(TileMapSize)*4*SizeOf(TpvUInt32),
+                                                 'TpvScene3DPlanet.TVolumeRender.fRaytracingTargets');
+  WriteRaytracingHostWords(fRaytracingTargets,TargetWords);
+  fRaytracingFillTiles:=CreateRaytracingHostBuffer(TVkDeviceSize(CountFill)*SizeOf(TpvUInt32),
+                                                   'TpvScene3DPlanet.TVolumeRender.fRaytracingFillTiles');
+  WriteRaytracingHostWords(fRaytracingFillTiles,FillTiles);
+  if TpvScene3D(fPlanet.fScene3D).RaytracingIndirectBuild or fPlanet.fRaytracingCaveCheckEnabled then begin
+   fRaytracingState.BuildRanges:=CreateRaytracingHostBuffer(TVkDeviceSize(CountFill)*2*SizeOf(TVkAccelerationStructureBuildRangeInfoKHR),
+                                                            'TpvScene3DPlanet.TVolumeRender.fRaytracingState.BuildRanges',
+                                                            TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
+   for FillIndex:=0 to CountFill-1 do begin
+    TileState:=@fRaytracingState.Tiles[FillTiles[FillIndex]];
+    TileState^.BuildRanges:=fRaytracingState.BuildRanges;
+    TileState^.BuildRangesOffset:=TVkDeviceSize(FillIndex)*2*SizeOf(TVkAccelerationStructureBuildRangeInfoKHR);
+   end;
+  end;
+
+  RaytracingPushConstants(PushConstants);
+  PushConstants.CutMask:=aSnapshot^.CutMask.DeviceAddress;
+  PushConstants.TileCutCounts:=aSnapshot^.TileCutCounts.DeviceAddress;
+  PushConstants.Live:=aSnapshot^.Live.DeviceAddress;
+  PushConstants.Pool:=aSnapshot^.Pool.DeviceAddress;
+  PushConstants.Counts:=aSnapshot^.RaytracingCounts.DeviceAddress;
+  PushConstants.MeshletPlaces:=aSnapshot^.RaytracingPlaces.DeviceAddress;
+  PushConstants.Targets:=fRaytracingTargets.DeviceAddress;
+  PushConstants.FillTiles:=fRaytracingFillTiles.DeviceAddress;
+  PushConstants.CutResolution:=aSnapshot^.CutResolution;
+  PushConstants.CutStep:=aSnapshot^.CutStep;
+  PushConstants.Capacity:=aSnapshot^.Capacity;
+  PushConstants.BlocksPerAxis:=aSnapshot^.RaytracingBlocksPerAxis;
+  PushConstants.BlocksPerTileAxis:=aSnapshot^.RaytracingBlocksPerTileAxis;
+  PushConstants.TestFlags:=fRaytracingTestFlags;
+  fRaytracingTestFlags:=0;
+  if assigned(fRaytracingState.BuildRanges) then begin
+   PushConstants.BuildRanges:=fRaytracingState.BuildRanges.DeviceAddress;
+  end;
+
+  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeRaytracingFill',[0.25,0.5,0.75,1.0]);
+  // The mismatches of these fill passes counted from nought (the same snapshot may be filled again, see
+  // RequestRaytracingRefresh), after every reader and writer before
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdFillBuffer(aSnapshot^.RaytracingCounts.Handle,0,SizeOf(TpvUInt32),0);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.SurfaceFill].Handle);
+  aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TRaytracingPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(CountFill,1,1);
+  if aSnapshot^.Capacity>0 then begin
+   // Every meshlet of the pool, those of the tiles filled only writing
+   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.VolumeFill].Handle);
+   aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TRaytracingPushConstants),@PushConstants);
+   aCommandBuffer.CmdDispatch((aSnapshot^.Capacity+63) shr 6,1,1);
+  end;
+  // Before the builds of the acceleration structures (which read them as indices and vertices) and the shaders of the
+  // hits, and the mismatches the fill passes counted in the header of the counts before the host (which reads them
+  // back for the self test)
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+ end;
+
+ if AnyChanged then begin
+  inc(fRaytracingState.Generation);
+ end;
+ fRaytracingState.Counts:=aSnapshot^.RaytracingCounts;
+ fRaytracingState.Pool:=aSnapshot^.Pool;
+ fRaytracingState.Capacity:=aSnapshot^.Capacity;
+ fRaytracingState.Places:=aSnapshot^.RaytracingPlaces;
+ fRaytracingState.FilledTiles:=FillTiles;
+end;
+
+(*
+// The index ranges of the cave tiles from a snapshot just published (after the border pass, so that the builds after
+// see its vertices): every cave tile its range by the counts of the snapshot, in a new buffer (the old one freed once
+// the frames that may still read it are done), filled by the fill passes from the buffers of the snapshot, then made
+// visible to the builds of the acceleration structures and to the shaders; the state of the ray tracing of the caves
+// with a new generation; called with the lock held
+procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
+var TileMapSize,TileIndex:TpvSizeInt;
+    Total:TpvUInt64;
+    SurfaceTriangles,MeshletTriangles:TpvUInt32;
+    TileFirsts:TVolumeWords;
+    PushConstants:TRaytracingPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    Slot:TpvSizeInt;
+    Address:TVkDeviceAddress;
+begin
+ CreateRaytracingPasses;
+ TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+
+ // The ranges: the cave tiles one after the other, the surface of each before its meshlets
+ TileFirsts:=nil;
+ SetLength(TileFirsts,TileMapSize);
+ Total:=0;
+ for TileIndex:=0 to TileMapSize-1 do begin
+  if (aSnapshot^.RaytracingTileCounts[TileIndex*2] and RaytracingTileCave)<>0 then begin
+   SurfaceTriangles:=aSnapshot^.RaytracingTileCounts[TileIndex*2] and RaytracingTileCountMask;
+   MeshletTriangles:=aSnapshot^.RaytracingTileCounts[(TileIndex*2)+1];
+   if (TpvUInt64(SurfaceTriangles)+MeshletTriangles)=0 then begin
+    TileFirsts[TileIndex]:=RaytracingNoRange;
+   end else begin
+    TileFirsts[TileIndex]:=Total;
+    inc(Total,(TpvUInt64(SurfaceTriangles)+MeshletTriangles)*3);
+    // Their byte offsets go into the builds as 32 bits
+    if (Total*SizeOf(TpvUInt32))>TpvUInt64($ffffffff) then begin
+     raise EpvScene3DPlanet.Create('The index ranges of the ray tracing of the caves exceed 32 bits');
+    end;
+   end;
+  end else begin
+   TileFirsts[TileIndex]:=RaytracingNoRange;
+  end;
+ end;
+
+ // The old buffers to the garbage, the frames before may still read them (the acceleration structures of the cave
+ // tiles built from them are replaced at the latest with the update of the ray tracing of the next frame, see
+ // TpvScene3DPlanet.UpdateRaytracingCaves, and their generation slot is not reused for RaytracingCaveGenerations
+ // publications)
+ AddGarbage(fRaytracingState.Indices,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingState.Indices:=nil;
+ AddGarbage(fRaytracingState.Vertices,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingState.Vertices:=nil;
+ AddGarbage(fRaytracingRanges,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingRanges:=nil;
+ AddGarbage(fRaytracingState.BuildRanges,0,fFrameCounter+MaxInFlightFrames+1);
+ fRaytracingState.BuildRanges:=nil;
+
+ if Total>0 then begin
+  // The ranges of the geometries per tile as the fill pass of the surface writes them, for the indirect builds (the
+  // device reads them) and for the self test (which compares them with the ranges set on the host)
+  if TpvScene3D(fPlanet.fScene3D).RaytracingIndirectBuild or fPlanet.fRaytracingCaveCheckEnabled then begin
+   fRaytracingState.BuildRanges:=CreateRaytracingHostBuffer(TVkDeviceSize(TileMapSize)*2*SizeOf(TVkAccelerationStructureBuildRangeInfoKHR),
+                                                            'TpvScene3DPlanet.TVolumeRender.fRaytracingState.BuildRanges',
+                                                            TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
+  end;
+  fRaytracingState.Indices:=CreateBuffer(Total*SizeOf(TpvUInt32),
+                                         'TpvScene3DPlanet.TVolumeRender.fRaytracingState.Indices',
+                                         TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
+  fRaytracingRanges:=CreateRaytracingHostBuffer(TVkDeviceSize(TileMapSize)*SizeOf(TpvUInt32),
+                                                'TpvScene3DPlanet.TVolumeRender.fRaytracingRanges');
+  WriteRaytracingHostWords(fRaytracingRanges,TileFirsts);
+  if aSnapshot^.Capacity>0 then begin
+   // The size of the copy of a generation, logged where the capacity of the pool changed (with the generations that
+   // may live at once until their frames are done, for the peak of the memory they take)
+   if fRaytracingLoggedCapacity<>aSnapshot^.Capacity then begin
+    fRaytracingLoggedCapacity:=aSnapshot^.Capacity;
+    if assigned(pvApplication) then begin
+     pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill',
+                       'Vertices of the ray tracing of the caves per generation: '+
+                       IntToStr((TpvUInt64(Max(1,aSnapshot^.RaytracingMeshlets))*RaytracingDenseMeshletBytes) shr 20)+' MiB for '+
+                       IntToStr(aSnapshot^.RaytracingMeshlets)+' live meshlets of a pool of '+IntToStr(aSnapshot^.Capacity)+
+                       ', at most '+IntToStr(MaxInFlightFrames+2)+' generations at once');
+    end;
+   end;
+   // Dense: the vertices of the live meshlets of the cave tiles one after the other (see the fill pass of the volume)
+   fRaytracingState.Vertices:=CreateBuffer(TVkDeviceSize(Max(1,aSnapshot^.RaytracingMeshlets))*RaytracingDenseMeshletBytes,
+                                           'TpvScene3DPlanet.TVolumeRender.fRaytracingState.Vertices',
+                                           TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags);
+   { fRaytracingState.Vertices:=CreateBuffer(TVkDeviceSize(aSnapshot^.Capacity)*TVolumeUpdate.MeshletBytes,
+                                           'TpvScene3DPlanet.TVolumeRender.fRaytracingState.Vertices',
+                                           TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags); }
+  end;
+
+  RaytracingPushConstants(PushConstants);
+  PushConstants.CutMask:=aSnapshot^.CutMask.DeviceAddress;
+  PushConstants.TileCutCounts:=aSnapshot^.TileCutCounts.DeviceAddress;
+  PushConstants.Live:=aSnapshot^.Live.DeviceAddress;
+  PushConstants.Pool:=aSnapshot^.Pool.DeviceAddress;
+  PushConstants.Counts:=aSnapshot^.RaytracingCounts.DeviceAddress;
+  PushConstants.MeshletPlaces:=aSnapshot^.RaytracingPlaces.DeviceAddress;
+  PushConstants.Ranges:=fRaytracingRanges.DeviceAddress;
+  PushConstants.Indices:=fRaytracingState.Indices.DeviceAddress;
+  PushConstants.CutResolution:=aSnapshot^.CutResolution;
+  PushConstants.CutStep:=aSnapshot^.CutStep;
+  PushConstants.Capacity:=aSnapshot^.Capacity;
+  PushConstants.BlocksPerAxis:=aSnapshot^.RaytracingBlocksPerAxis;
+  PushConstants.BlocksPerTileAxis:=aSnapshot^.RaytracingBlocksPerTileAxis;
+  PushConstants.TestFlags:=fRaytracingTestFlags;
+  fRaytracingTestFlags:=0;
+
+  if assigned(fRaytracingState.Vertices) then begin
+   PushConstants.Vertices:=fRaytracingState.Vertices.DeviceAddress;
+  end;
+  if assigned(fRaytracingState.BuildRanges) then begin
+   PushConstants.BuildRanges:=fRaytracingState.BuildRanges.DeviceAddress;
+  end;
+
+  fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet VolumeRaytracingFill',[0.25,0.5,0.75,1.0]);
+  // The mismatches of these fill passes counted from nought (the same snapshot may be filled again, see
+  // RequestRaytracingRefresh), after every reader and writer before
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdFillBuffer(aSnapshot^.RaytracingCounts.Handle,0,SizeOf(TpvUInt32),0);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) or
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.SurfaceFill].Handle);
+  aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  0,SizeOf(TRaytracingPushConstants),@PushConstants);
+  aCommandBuffer.CmdDispatch(TileMapSize,1,1);
+  if (aSnapshot^.Capacity>0) and assigned(fRaytracingState.Vertices) then begin
+   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.VolumeFill].Handle);
+   aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                   0,SizeOf(TRaytracingPushConstants),@PushConstants);
+   aCommandBuffer.CmdDispatch((aSnapshot^.Capacity+63) shr 6,1,1);
+  end;
+  // Before the builds of the acceleration structures (which read them as indices and vertices) and the shaders of the
+  // hits, and the mismatches the fill passes counted in the header of the counts before the host (which reads them
+  // back for the self test)
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    0,1,@MemoryBarrier,0,nil,0,nil);
+  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+ end;
+
+ inc(fRaytracingState.Generation);
+ // Its slot (the generations a slot held before are long out of every frame): its index ranges and its vertices, on
+ // the CPU (the table of each frame takes them over when the frame is recorded, see RecordFrame)
+ if length(fRaytracingGenerationWords)=(RaytracingCaveGenerations*4) then begin
+  Slot:=(fRaytracingState.Generation and (RaytracingCaveGenerations-1))*4;
+  if assigned(fRaytracingState.Indices) then begin
+   Address:=fRaytracingState.Indices.DeviceAddress;
+  end else begin
+   Address:=0;
+  end;
+  fRaytracingGenerationWords[Slot+0]:=TpvUInt32(Address and $ffffffff);
+  fRaytracingGenerationWords[Slot+1]:=TpvUInt32(Address shr 32);
+  if assigned(fRaytracingState.Vertices) then begin
+   Address:=fRaytracingState.Vertices.DeviceAddress;
+  end else begin
+   Address:=0;
+  end;
+  fRaytracingGenerationWords[Slot+2]:=TpvUInt32(Address and $ffffffff);
+  fRaytracingGenerationWords[Slot+3]:=TpvUInt32(Address shr 32);
+ end;
+ fRaytracingState.Counts:=aSnapshot^.RaytracingCounts;
+ fRaytracingState.Pool:=aSnapshot^.Pool;
+ fRaytracingState.Capacity:=aSnapshot^.Capacity;
+ fRaytracingState.Meshlets:=aSnapshot^.RaytracingMeshlets;
+ fRaytracingState.Places:=aSnapshot^.RaytracingPlaces;
+ fRaytracingState.TileCounts:=Copy(aSnapshot^.RaytracingTileCounts);
+ fRaytracingState.TileFirsts:=TileFirsts;
+end;
+*)
+
+// The counts of the ray tracing of a snapshot taken over after its batch completed (its fence signalled): copied to
+// the CPU side of the snapshot, which may be published with them from now on
+procedure TpvScene3DPlanet.TVolumeRender.TakeRaytracingCounts(const aSlot:TpvSizeInt);
+var Snapshot:PSnapshot;
+    TileMapSize:TpvSizeInt;
+    MappedPointer:Pointer;
+begin
+ fLock.Acquire;
+ try
+  Snapshot:=@fSnapshots[aSlot];
+  if not assigned(Snapshot^.RaytracingCounts) then begin
+   exit;
+  end;
+  TileMapSize:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+  MappedPointer:=Snapshot^.RaytracingCounts.Memory.MapMemory;
+  if not assigned(MappedPointer) then begin
+   raise EpvScene3DPlanet.Create('The counts of the ray tracing of the caves could not be mapped');
+  end;
+  try
+   Snapshot^.RaytracingCounts.Invalidate(MappedPointer,0,TVkDeviceSize(RaytracingCountsHeaderWords+(TileMapSize*3))*SizeOf(TpvUInt32));
+   Snapshot^.RaytracingTileCounts:=nil;
+   SetLength(Snapshot^.RaytracingTileCounts,TileMapSize*2);
+   Move(PpvUInt32(TpvPtrUInt(MappedPointer)+(RaytracingCountsHeaderWords*SizeOf(TpvUInt32)))^,
+        Snapshot^.RaytracingTileCounts[0],
+        TileMapSize*2*SizeOf(TpvUInt32));
+   // Per tile its live meshlets, the meshlets of its dense vertices
+   Snapshot^.RaytracingTileMeshlets:=nil;
+   SetLength(Snapshot^.RaytracingTileMeshlets,TileMapSize);
+   Move(PpvUInt32(TpvPtrUInt(MappedPointer)+((RaytracingCountsHeaderWords+(TileMapSize*2))*SizeOf(TpvUInt32)))^,
+        Snapshot^.RaytracingTileMeshlets[0],
+        TileMapSize*SizeOf(TpvUInt32));
+   // The live meshlets of the cave tiles (word 1 of the header)
+   Snapshot^.RaytracingMeshlets:=PpvUInt32(TpvPtrUInt(MappedPointer)+SizeOf(TpvUInt32))^;
+  finally
+   Snapshot^.RaytracingCounts.Memory.UnmapMemory;
+  end;
+  Snapshot^.RaytracingReady:=true;
  finally
   fLock.Release;
  end;
@@ -27687,8 +31954,31 @@ begin
  end;
 end;
 
-// Whether a snapshot slot is free: one that is free, whose snapshot was passed over by a newer publication (no frame
-// reads it), or whose publication has run
+// Whether a snapshot slot may be taken for a new snapshot (called with the lock held): one that is free, whose
+// snapshot was passed over by a newer publication (no frame reads it), or whose publication has run; with ray tracing
+// never the snapshot the frames draw (the ray tracing of the caves is published anew from it when the surface changes,
+// see RequestRaytracingRefresh), and a snapshot read by such a publication only once the frames since are done (its
+// PublishFrame is the frame of its last fill)
+function TpvScene3DPlanet.TVolumeRender.SnapshotSlotUsable(const aSnapshot:PSnapshot):Boolean;
+begin
+ case aSnapshot^.State of
+  TSnapshotState.Free:begin
+   result:=true;
+  end;
+  TSnapshotState.Ready:begin
+   result:=aSnapshot^.Number<fPublishedNumber;
+  end;
+  TSnapshotState.Published:begin
+   result:=(fFrameCounter>=(aSnapshot^.PublishFrame+MaxInFlightFrames+1)) and
+           ((aSnapshot^.Number<>fPublishedNumber) or not TpvScene3D(fPlanet.fScene3D).RaytracingActive);
+  end;
+  else begin
+   result:=false;
+  end;
+ end;
+end;
+
+// Whether a snapshot slot is free (see SnapshotSlotUsable)
 function TpvScene3DPlanet.TVolumeRender.SnapshotSlotAvailable:Boolean;
 var Index:TpvSizeInt;
     Snapshot:PSnapshot;
@@ -27698,7 +31988,7 @@ begin
  try
   for Index:=0 to SnapshotSlots-1 do begin
    Snapshot:=@fSnapshots[Index];
-   case Snapshot^.State of
+{  case Snapshot^.State of
     TSnapshotState.Free:begin
      result:=true;
     end;
@@ -27710,7 +32000,8 @@ begin
     end;
     else begin
     end;
-   end;
+   end;}
+   result:=SnapshotSlotUsable(Snapshot);
    if result then begin
     break;
    end;
@@ -27733,7 +32024,7 @@ begin
  try
   for Index:=0 to SnapshotSlots-1 do begin
    Snapshot:=@fSnapshots[Index];
-   case Snapshot^.State of
+{  case Snapshot^.State of
     TSnapshotState.Free:begin
      Usable:=true;
     end;
@@ -27746,7 +32037,8 @@ begin
     else begin
      Usable:=false;
     end;
-   end;
+   end;}
+   Usable:=SnapshotSlotUsable(Snapshot);
    if Usable then begin
     EnsureBuffer(Snapshot^.CutMask,aCutMaskSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].CutMask',false);
     EnsureBuffer(Snapshot^.TileCutCounts,aTileCutCountsSize,'TpvScene3DPlanet.TVolumeRender.fSnapshots['+IntToStr(Index)+'].TileCutCounts',false);
@@ -27759,8 +32051,13 @@ begin
     Snapshot^.CountCutSlots:=aCountCutSlots;
     Snapshot^.Number:=fNextNumber;
     inc(fNextNumber);
+    Snapshot^.QueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
     Snapshot^.Pool:=aPool;
     Snapshot^.Capacity:=aCapacity;
+    Snapshot^.RaytracingReady:=false;
+    Snapshot^.RaytracingTileCounts:=nil;
+    Snapshot^.RaytracingBlocksPerAxis:=0;
+    Snapshot^.RaytracingBlocksPerTileAxis:=0;
     Snapshot^.State:=TSnapshotState.Written;
     Snapshot^.PublishFrame:=0;
     result:=Index;
@@ -27772,11 +32069,12 @@ begin
  end;
 end;
 
-procedure TpvScene3DPlanet.TVolumeRender.SetSnapshotReady(const aSlot:TpvSizeInt);
+procedure TpvScene3DPlanet.TVolumeRender.SetSnapshotReady(const aSlot:TpvSizeInt;const aQueryRevision:TpvUInt64);
 begin
  fLock.Acquire;
  try
   if (aSlot>=0) and (aSlot<SnapshotSlots) and (fSnapshots[aSlot].State=TSnapshotState.Written) then begin
+   fSnapshots[aSlot].QueryRevision:=aQueryRevision;
    fSnapshots[aSlot].State:=TSnapshotState.Ready;
   end;
  finally
@@ -27791,7 +32089,19 @@ begin
   if (aSlot>=0) and (aSlot<SnapshotSlots) and (fSnapshots[aSlot].State in [TSnapshotState.Written,TSnapshotState.Ready]) then begin
    fSnapshots[aSlot].State:=TSnapshotState.Free;
    fSnapshots[aSlot].Pool:=nil;
+   inc(fCountDropped);
   end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TVolumeRender.GetSnapshotCounts(out aPublished,aDropped:TpvInt64);
+begin
+ fLock.Acquire;
+ try
+  aPublished:=fCountPublished;
+  aDropped:=fCountDropped;
  finally
   fLock.Release;
  end;
@@ -27860,17 +32170,20 @@ end;
 procedure TpvScene3DPlanet.TVolumeRender.RecordFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
                                                      const aSurfaceVertices:TVkDeviceAddress;const aDrawReady:Boolean);
 var Index,NewestIndex,CountKept:TpvSizeInt;
-    Snapshot:PSnapshot;
+    RaytracingCleared:Boolean;
+    Snapshot,RaytracingSnapshot:PSnapshot;
     BufferCopy:TVkBufferCopy;
     MemoryBarrier:TVkMemoryBarrier;
     BorderPushConstants:TBorderPushConstants;
     FrameState:PFrameState;
-    MirrorTimed:Boolean;
+    MirrorTimed,Raytracing:Boolean;
 begin
  fLock.Acquire;
  try
 
   inc(fFrameCounter);
+  Raytracing:=TpvScene3D(fPlanet.fScene3D).RaytracingActive;
+  RaytracingSnapshot:=nil;
 
   // The copy into the page mirror the frame of this slot measured before, done by now (the frame waits for its slot)
   if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) and fMirrorTimerQueryStarted[aInFlightFrameIndex] then begin
@@ -27919,7 +32232,71 @@ begin
    fCutResolution:=0;
    fCutStep:=1;
    fPublishedNumber:=0;
+   fPublishedQueryRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
    ClearMirror;
+   // The ray tracing of the caves empty: every tile that had anything let go with a new generation of its own (so that
+   // the cave tiles go back to their levels of detail), its buffers freed once the frames recorded so far are done,
+   // the borrowed buffers of the snapshot let go, every tile filled anew with the next fill
+   RaytracingCleared:=false;
+   for Index:=0 to length(fRaytracingState.Tiles)-1 do begin
+    if assigned(fRaytracingState.Tiles[Index].Indices) or assigned(fRaytracingState.Tiles[Index].Vertices) or
+       (fRaytracingState.Tiles[Index].SurfaceCount<>0) then begin
+     ReleaseRaytracingTile(Index);
+     RaytracingCleared:=true;
+    end;
+    fRaytracingState.Tiles[Index].Stamp:=0;
+    fRaytracingState.Tiles[Index].SurfaceCount:=0;
+    fRaytracingState.Tiles[Index].MeshletTriangles:=0;
+    fRaytracingState.Tiles[Index].Meshlets:=0;
+   end;
+   AddGarbage(fRaytracingState.BuildRanges,0,fFrameCounter+MaxInFlightFrames+1);
+   fRaytracingState.BuildRanges:=nil;
+   AddGarbage(fRaytracingTargets,0,fFrameCounter+MaxInFlightFrames+1);
+   fRaytracingTargets:=nil;
+   AddGarbage(fRaytracingFillTiles,0,fFrameCounter+MaxInFlightFrames+1);
+   fRaytracingFillTiles:=nil;
+   if RaytracingCleared then begin
+    inc(fRaytracingState.Generation);
+   end;
+   fRaytracingState.FilledTiles:=nil;
+   fRaytracingFillAll:=true;
+   if length(fRaytracingSurfaceChanged)>0 then begin
+    FillChar(fRaytracingSurfaceChanged[0],length(fRaytracingSurfaceChanged)*SizeOf(TpvUInt32),#0);
+   end;
+   fRaytracingState.Counts:=nil;
+   fRaytracingState.Pool:=nil;
+   fRaytracingState.Capacity:=0;
+   fRaytracingState.Places:=nil;
+   (*
+   // The ray tracing of the caves empty as a generation of its own (so that the cave tiles go back to their levels of
+   // detail), its buffers freed once the frames recorded so far are done, the borrowed buffers of the snapshot let go
+   if assigned(fRaytracingState.Indices) or assigned(fRaytracingState.Vertices) or (length(fRaytracingState.TileFirsts)>0) then begin
+    AddGarbage(fRaytracingState.Indices,0,fFrameCounter+MaxInFlightFrames+1);
+    AddGarbage(fRaytracingState.Vertices,0,fFrameCounter+MaxInFlightFrames+1);
+    AddGarbage(fRaytracingState.BuildRanges,0,fFrameCounter+MaxInFlightFrames+1);
+    AddGarbage(fRaytracingRanges,0,fFrameCounter+MaxInFlightFrames+1);
+    fRaytracingState.Indices:=nil;
+    fRaytracingState.Vertices:=nil;
+    fRaytracingState.BuildRanges:=nil;
+    fRaytracingRanges:=nil;
+    inc(fRaytracingState.Generation);
+    if length(fRaytracingGenerationWords)=(RaytracingCaveGenerations*4) then begin
+     Index:=(fRaytracingState.Generation and (RaytracingCaveGenerations-1))*4;
+     fRaytracingGenerationWords[Index+0]:=0;
+     fRaytracingGenerationWords[Index+1]:=0;
+     fRaytracingGenerationWords[Index+2]:=0;
+     fRaytracingGenerationWords[Index+3]:=0;
+    end;
+   end;
+   fRaytracingState.Counts:=nil;
+   fRaytracingState.Pool:=nil;
+   fRaytracingState.Capacity:=0;
+   fRaytracingState.Meshlets:=0;
+   fRaytracingState.Places:=nil;
+   fRaytracingState.TileCounts:=nil;
+   fRaytracingState.TileFirsts:=nil;
+   *)
+   fRaytracingRefresh:=false;
    for Index:=0 to fCountGarbage-1 do begin
     if (fGarbage[Index].FreeNumber=0) and (fGarbage[Index].FreeFrame=0) then begin
      fGarbage[Index].FreeFrame:=fFrameCounter+MaxInFlightFrames+1;
@@ -27946,11 +32323,14 @@ begin
   end;
   fCountGarbage:=CountKept;
 
-  // The newest ready snapshot published (unless publishing is held); older ready ones are passed over
+  // The newest ready snapshot published (unless publishing is held); older ready ones are passed over. With the ray
+  // tracing on only one with its counts taken over, so that the ray tracing switches with the frames to the same
+  // state (the counts of a ready snapshot always are, see TVolumeUpdate.FinishBatch)
   NewestIndex:=-1;
   if not fHoldPublication then begin
    for Index:=0 to SnapshotSlots-1 do begin
     if (fSnapshots[Index].State=TSnapshotState.Ready) and
+       ((not Raytracing) or fSnapshots[Index].RaytracingReady) and
        ((NewestIndex<0) or (fSnapshots[Index].Number>fSnapshots[NewestIndex].Number)) then begin
      NewestIndex:=Index;
     end;
@@ -28014,6 +32394,11 @@ begin
    fPool:=Snapshot^.Pool;
    fCapacity:=Snapshot^.Capacity;
    fPublishedNumber:=Snapshot^.Number;
+   inc(fCountPublished);
+   fPublishedQueryRevision:=Snapshot^.QueryRevision;
+   if Raytracing then begin
+    RaytracingSnapshot:=Snapshot;
+   end;
    Snapshot^.State:=TSnapshotState.Published;
    Snapshot^.PublishFrame:=fFrameCounter;
    if fCountPublications>=SnapshotSlots then begin
@@ -28066,6 +32451,35 @@ begin
    fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
   end;
 
+  // A changed surface without a new snapshot: the ray tracing of the caves anew from the snapshot this frame draws
+  // (its border vertices follow the surface), the request kept until there is one
+  if Raytracing and fRaytracingRefresh then begin
+   if assigned(RaytracingSnapshot) then begin
+    fRaytracingRefresh:=false;
+   end else begin
+    for Index:=0 to SnapshotSlots-1 do begin
+     Snapshot:=@fSnapshots[Index];
+     if (Snapshot^.State=TSnapshotState.Published) and (Snapshot^.Number=fPublishedNumber) and Snapshot^.RaytracingReady then begin
+      RaytracingSnapshot:=Snapshot;
+      fRaytracingRefresh:=false;
+      // Its buffers read by this frame again: kept until the frames since are done (see SnapshotSlotUsable)
+      Snapshot^.PublishFrame:=fFrameCounter;
+      break;
+     end;
+    end;
+    if fPublishedNumber=0 then begin
+     fRaytracingRefresh:=false;
+    end;
+   end;
+  end;
+
+  // The index ranges of the cave tiles for the ray tracing from the snapshot published by this frame (or published
+  // before and taken again for a changed surface), after the border vertices, before the builds of the ray tracing of
+  // this frame
+  if assigned(RaytracingSnapshot) then begin
+   RecordRaytracingFill(aCommandBuffer,RaytracingSnapshot);
+  end;
+
   // What this frame draws; the volume only once its pipelines are ready in every render pass, and the cut of the
   // surface with it
   fDrawReady:=aDrawReady and (fPublishedNumber<>0) and assigned(fPool) and assigned(fLive) and (fCapacity>0) and
@@ -28086,7 +32500,18 @@ begin
    FrameState^.TileCommands:=fTileCommands;
    FrameState^.MirrorInfo:=fMirrorInfo;
    FrameState^.MeshInfo:=fMirrorMeshInfo;
+   FrameState^.QueryRevision:=fPublishedQueryRevision;
    FrameState^.FrameCounter:=fFrameCounter;
+   // The generation slots as this frame reads them (its table, which no frame before reads any more, as the frame
+   // is recorded only once the one in its place before is done): the slots changed since it was written last
+   if assigned(fRaytracingGenerations[aInFlightFrameIndex]) and
+      (TVkDeviceSize(length(fRaytracingGenerationWords))*SizeOf(TpvUInt32)<=fRaytracingGenerations[aInFlightFrameIndex].Size) then begin
+    WriteRaytracingGenerationChanges(aInFlightFrameIndex);
+   end;
+   { if assigned(fRaytracingGenerations[aInFlightFrameIndex]) and
+      (length(fRaytracingGenerationWords)=(RaytracingCaveGenerations*4)) then begin
+    WriteRaytracingHostWords(fRaytracingGenerations[aInFlightFrameIndex],fRaytracingGenerationWords);
+   end; }
   end;
 
  finally
@@ -43656,6 +48081,10 @@ begin
 
  fRaytracingBLASGeometryInfoBufferItemIndex:=-1;
 
+ fCaveBLAS:=nil;
+
+ fCaveEmpty:=false;
+
  fLODLevels:=TLODLevels.Create(true);
 
  for LODLevelIndex:=0 to fPlanet.fCountVisualMeshLODLevels-1 do begin
@@ -43674,6 +48103,8 @@ begin
  FreeAndNil(fBLASBuffer);
 
  FreeAndNil(fBLASGeometry);}
+
+ FreeAndNil(fCaveBLAS);
 
  FreeAndNil(fLODLevels);
 
@@ -43728,6 +48159,7 @@ function TpvScene3DPlanet.TRaytracingTile.UpdateTransform(const aInFlightFrameIn
 var MustBeUpdated:Boolean;
     LODLevelIndex:TpvSizeInt;
     LODLevel:TLODLevel;
+    Matrix:TpvMatrix4x4;
 begin
 
  result:=false;
@@ -43742,6 +48174,53 @@ begin
 
  end;
 
+ if assigned(fCaveBLAS) and (fCaveBLAS.BottomLevelAccelerationStructureInstanceList.Count>0) then begin
+  Matrix:=TpvScene3D(fPlanet.fScene3D).TransformOrigin(fPlanet.fData.ModelMatrix,aInFlightFrameIndex,false);
+  if not fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.CompareTransform(Matrix) then begin
+   fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.Transform:=Matrix;
+   fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].NewGeneration;
+   result:=true;
+  end;
+ end;
+
+end;
+
+// The acceleration structure of the tile as a cave tile replaced by aBLAS (nil: no cave tile any more, or an empty one
+// with aEmpty), the old one freed (the manager of the ray tracing keeps it until the frames that may still trace it
+// are done); the cave tile active instead of every level of detail, an empty cave tile with nothing active, the level
+// of detail chosen active again otherwise
+procedure TpvScene3DPlanet.TRaytracingTile.SetCaveBLAS(const aInFlightFrameIndex:TpvSizeInt;const aBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;const aEmpty:Boolean);
+var Empty:Boolean;
+begin
+ Empty:=aEmpty and not assigned(aBLAS);
+ if (fCaveBLAS=aBLAS) and (fCaveEmpty=Empty) then begin
+  exit;
+ end;
+ if fCaveBLAS<>aBLAS then begin
+  FreeAndNil(fCaveBLAS);
+  fCaveBLAS:=aBLAS;
+ end;
+ fCaveEmpty:=Empty;
+ if fCaveEmpty then begin
+  if fActiveLODLevelIndex>=0 then begin
+   fLODLevels[fActiveLODLevelIndex].SetActive(aInFlightFrameIndex,false);
+   fActiveLODLevelIndex:=-1;
+  end;
+ end else if assigned(fCaveBLAS) then begin
+  if fActiveLODLevelIndex>=0 then begin
+   fLODLevels[fActiveLODLevelIndex].SetActive(aInFlightFrameIndex,false);
+   fActiveLODLevelIndex:=-1;
+  end;
+  if fCaveBLAS.BottomLevelAccelerationStructureInstanceList.Count=0 then begin
+   fCaveBLAS.AcquireInstance(TpvScene3D(fPlanet.fScene3D).TransformOrigin(fPlanet.fData.ModelMatrix,aInFlightFrameIndex,false),
+                             -1,
+                             $ff,
+                             0,
+                             0);
+  end;
+ end else begin
+  UpdateLOD(aInFlightFrameIndex);
+ end;
 end;
 
 function TpvScene3DPlanet.TRaytracingTile.UpdateLOD(const aInFlightFrameIndex:TpvSizeInt;const aLODLevelIndex:TpvSizeInt=-1):Boolean;
@@ -43749,6 +48228,11 @@ var ActiveLODLevelIndex:TpvSizeInt;
 begin
 
  result:=true;
+
+ // A cave tile traces its acceleration structure as a cave tile, an empty one nothing, no level of detail
+ if assigned(fCaveBLAS) or fCaveEmpty then begin
+  exit;
+ end;
 
  if aLODLevelIndex<0 then begin
   ActiveLODLevelIndex:=fPlanet.fPerInFlightFrameTileLODLevels.RawItems[aInFlightFrameIndex].ItemArray[fTileIndex];
@@ -43973,9 +48457,358 @@ begin
                                    1,@BufferMemoryBarrier,
                                    1,@ImageMemoryBarrier);
 
- fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);                                  
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
 end;
+
+{ TpvScene3DPlanet.TVolumeRayCast }
+
+// The pipeline of the volume ray, a descriptor set per in-flight frame with the height map of that frame, and a small
+// host visible result buffer per in-flight frame (32 bytes each)
+constructor TpvScene3DPlanet.TVolumeRayCast.Create(const aPlanet:TpvScene3DPlanet);
+var Stream:TStream;
+    InFlightFrameIndex:TpvSizeInt;
+    MappedPointer:Pointer;
+begin
+
+ inherited Create;
+
+ fPlanet:=aPlanet;
+
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+
+ fLock:=TPasMPCriticalSection.Create;
+
+ fRequests:=TpvScene3DPlanetVolumeRayRequests.Create;
+ FillChar(fRecorded,SizeOf(TRequests),#0);
+
+ fComputeShaderModule:=nil;
+ fComputeShaderStage:=nil;
+ fPipeline:=nil;
+ fDescriptorSetLayout:=nil;
+ fDescriptorPool:=nil;
+ fPipelineLayout:=nil;
+ for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
+  fDescriptorSets[InFlightFrameIndex]:=nil;
+  fResultBuffers[InFlightFrameIndex]:=nil;
+ end;
+ fCountInFlightFrames:=0;
+
+ if assigned(fVulkanDevice) then begin
+
+  fCountInFlightFrames:=Min(TpvScene3D(fPlanet.fScene3D).CountInFlightFrames,MaxInFlightFrames);
+
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_ray_intersection_volume_comp.spv');
+  try
+   fComputeShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+
+  fVulkanDevice.DebugUtils.SetObjectName(fComputeShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TVolumeRayCast.fComputeShaderModule');
+
+  fComputeShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fComputeShaderModule,'main');
+
+  fDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fVulkanDevice);
+  fDescriptorSetLayout.AddBinding(0,
+                                  TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                  1,
+                                  TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                  [],
+                                  0);
+  fDescriptorSetLayout.Initialize;
+
+  fPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+  fPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants));
+  fPipelineLayout.AddDescriptorSetLayout(fDescriptorSetLayout);
+  fPipelineLayout.Initialize;
+
+  fDescriptorPool:=TpvVulkanDescriptorPool.Create(fVulkanDevice,
+                                                  TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
+                                                  Max(1,fCountInFlightFrames));
+  fDescriptorPool.AddDescriptorPoolSize(TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),Max(1,fCountInFlightFrames));
+  fDescriptorPool.Initialize;
+
+  for InFlightFrameIndex:=0 to fCountInFlightFrames-1 do begin
+
+   fDescriptorSets[InFlightFrameIndex]:=TpvVulkanDescriptorSet.Create(fDescriptorPool,fDescriptorSetLayout);
+   fDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(0,
+                                                            0,
+                                                            1,
+                                                            TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                                                            [TVkDescriptorImageInfo.Create(TpvScene3D(fPlanet.fScene3D).GeneralComputeSampler.Handle,
+                                                                                           fPlanet.fInFlightFrameDataList[InFlightFrameIndex].fHeightMapImage.VulkanImageView.Handle,
+                                                                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                                            [],
+                                                            [],
+                                                            false);
+   fDescriptorSets[InFlightFrameIndex].Flush;
+
+   fResultBuffers[InFlightFrameIndex]:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                                              SizeOf(TResult),
+                                                              TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                                              TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                                              fPlanet.fGlobalBufferSharingMode,
+                                                              fPlanet.fGlobalBufferQueueFamilyIndices,
+                                                              TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                                              TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                                              TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                                              0,
+                                                              TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                                              0,
+                                                              0,
+                                                              0,
+                                                              0,
+                                                              [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                                              0,
+                                                              pvAllocationGroupIDScene3DPlanetStatic,
+                                                              'TpvScene3DPlanet.TVolumeRayCast.fResultBuffers['+IntToStr(InFlightFrameIndex)+']');
+   MappedPointer:=fResultBuffers[InFlightFrameIndex].Memory.MapMemory;
+   if assigned(MappedPointer) then begin
+    try
+     FillChar(MappedPointer^,SizeOf(TResult),#0);
+     PResult(MappedPointer)^.PositionDistance.w:=-1.0;
+     fResultBuffers[InFlightFrameIndex].Flush(MappedPointer,0,SizeOf(TResult));
+    finally
+     fResultBuffers[InFlightFrameIndex].Memory.UnmapMemory;
+    end;
+   end;
+
+  end;
+
+  fPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                             pvApplication.VulkanPipelineCache,
+                                             TVkPipelineCreateFlags(0),
+                                             fComputeShaderStage,
+                                             fPipelineLayout,
+                                             nil,
+                                             0);
+
+ end;
+
+end;
+
+destructor TpvScene3DPlanet.TVolumeRayCast.Destroy;
+var InFlightFrameIndex:TpvSizeInt;
+begin
+ FreeAndNil(fPipeline);
+ for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
+  FreeAndNil(fDescriptorSets[InFlightFrameIndex]);
+  FreeAndNil(fResultBuffers[InFlightFrameIndex]);
+ end;
+ FreeAndNil(fDescriptorPool);
+ FreeAndNil(fPipelineLayout);
+ FreeAndNil(fDescriptorSetLayout);
+ FreeAndNil(fComputeShaderStage);
+ FreeAndNil(fComputeShaderModule);
+ FreeAndNil(fRequests);
+ FreeAndNil(fLock);
+ inherited Destroy;
+end;
+
+// The rays are asked for per consumer through Requests (TpvScene3DPlanetVolumeRayRequests) now, a single ray asked for
+// last took the answer of whatever ray was done before
+{procedure TpvScene3DPlanet.TVolumeRayCast.Request(const aOrigin,aDirection:TpvVector3D;const aMaximumDistance:TpvDouble;
+                                                 const aRevision,aID:TpvUInt64);
+begin
+ fLock.Acquire;
+ try
+  fPending.Valid:=true;
+  fPending.Origin:=aOrigin;
+  fPending.Direction:=aDirection;
+  fPending.MaximumDistance:=aMaximumDistance;
+  fPending.Revision:=aRevision;
+  fPending.ID:=aID;
+ finally
+  fLock.Release;
+ end;
+end;}
+
+// Decode the shader result before the request can be consumed by a query.
+class procedure TpvScene3DPlanet.TVolumeRayCast.DeliverResult(const aRequests:TpvScene3DPlanetVolumeRayRequests;
+                                                              const aRequest:TRequest;const aResult:TResult);
+var Found:Boolean;
+    Hit:TpvScene3DPlanetVolumeQueries.TRayHit;
+    Square:TpvDouble;
+    PreviousMode:TFPURoundingMode;
+begin
+ FillChar(Hit,SizeOf(TpvScene3DPlanetVolumeQueries.TRayHit),#0);
+ Found:=aResult.PositionDistance.w>=0.0;
+ if Found then begin
+  Hit.Distance:=aResult.PositionDistance.w;
+  Hit.Position:=TpvVector3D.Create(aResult.PositionDistance.x,aResult.PositionDistance.y,aResult.PositionDistance.z);
+  Hit.Normal:=TpvVector3D.Create(aResult.NormalSource.x,aResult.NormalSource.y,aResult.NormalSource.z);
+  // The shader rounded each component to single precision. Restore unit length
+  // in double precision before the direction can be rounded to Q30.
+  Square:=Hit.Normal.SquaredLength;
+  if IsNaN(Square) or IsInfinite(Square) or (Square<=0.0) then begin
+   aRequests.Abandon(aRequest);
+   exit;
+  end;
+  PreviousMode:=GetRoundMode;
+  if PreviousMode<>rmNearest then begin
+   SetRoundMode(rmNearest);
+  end;
+  try
+   Hit.Normal:=Hit.Normal.Normalize;
+  finally
+   if PreviousMode<>rmNearest then begin
+    SetRoundMode(PreviousMode);
+   end;
+  end;
+  if aResult.NormalSource.w>0.5 then begin
+   Hit.Source:=TpvScene3DPlanetVolumeQueries.SourceVolume;
+  end else begin
+   Hit.Source:=TpvScene3DPlanetVolumeQueries.SourceHeightMap;
+  end;
+ end;
+ aRequests.Deliver(aRequest,Found,Hit);
+end;
+
+// Into the preparation of a frame: first the result of the ray this in-flight frame recorded the last time it came
+// round taken over (that frame is done, as the frame was waited for before it is recorded again), then the ray asked
+// for since, against the page mirror and the mesh info this frame draws (the height map alone without them). The answer
+// goes back to the consumer of its ray (Requests); the next ray is the one of the next consumer that waits, recorded
+// with the revision of the queries at this time where it can be read without waiting (else of unknown revision, an
+// answer that never counts)
+procedure TpvScene3DPlanet.TVolumeRayCast.RecordFrame(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+var Request:TRequest;
+    MappedPointer:Pointer;
+    RayResult:TResult;
+    PushConstants:TPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    //Found,HasResult:Boolean;
+    //Hit:TpvScene3DPlanetVolumeQueries.TRayHit;
+    BoundRevision:TpvUInt64;
+    MirrorInfo,MirrorMeshInfo:TVkDeviceAddress;
+begin
+ if (not assigned(fPipeline)) or (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=fCountInFlightFrames) or
+    (not assigned(fResultBuffers[aInFlightFrameIndex])) then begin
+  exit;
+ end;
+
+ fLock.Acquire;
+ try
+  if fRecorded[aInFlightFrameIndex].Valid then begin
+   //HasResult:=false;
+   //Found:=false;
+   //FillChar(Hit,SizeOf(TpvScene3DPlanetVolumeQueries.TRayHit),#0);
+   MappedPointer:=fResultBuffers[aInFlightFrameIndex].Memory.MapMemory;
+   if assigned(MappedPointer) then begin
+    try
+     fResultBuffers[aInFlightFrameIndex].Invalidate(MappedPointer,0,SizeOf(TResult));
+     RayResult:=PResult(MappedPointer)^;
+    finally
+     fResultBuffers[aInFlightFrameIndex].Memory.UnmapMemory;
+    end;
+    DeliverResult(fRequests,fRecorded[aInFlightFrameIndex],RayResult);
+    (*
+    HasResult:=true;
+    Found:=RayResult.PositionDistance.w>=0.0;
+    if Found then begin
+     Hit.Distance:=RayResult.PositionDistance.w;
+     Hit.Position:=TpvVector3D.Create(RayResult.PositionDistance.x,RayResult.PositionDistance.y,RayResult.PositionDistance.z);
+     Hit.Normal:=TpvVector3D.Create(RayResult.NormalSource.x,RayResult.NormalSource.y,RayResult.NormalSource.z);
+     if RayResult.NormalSource.w>0.5 then begin
+      Hit.Source:=TpvScene3DPlanetVolumeQueries.SourceVolume;
+     end else begin
+      Hit.Source:=TpvScene3DPlanetVolumeQueries.SourceHeightMap;
+     end;
+    end;
+   end;
+   if HasResult then begin
+    fRequests.Deliver(fRecorded[aInFlightFrameIndex],Found,Hit);
+    *)
+   end else begin
+    fRequests.Abandon(fRecorded[aInFlightFrameIndex]);
+   end;
+   fRecorded[aInFlightFrameIndex].Valid:=false;
+  end;
+  // The page mirror this frame took over and the revision of the queries its pages are the state of (published
+  // with its snapshot, see TVolumeRender.TSnapshot.QueryRevision; unknown where it is not known or there is none):
+  // the state the ray is cast against. The revision of the queries now would be that of a state the mirror may
+  // not have yet (a snapshot held back while the meshing lags behind).
+  {BoundRevision:=TpvScene3DPlanetVolumeRayRequests.UnknownRevision;
+  if fPlanet.fVolumeLock.TryEnter then begin
+   try
+    BoundRevision:=fPlanet.fVolumeQueries.Revision;
+   finally
+    fPlanet.fVolumeLock.Leave;
+   end;
+  end;}
+  fPlanet.fVolumeRender.GetMirror(aInFlightFrameIndex,MirrorInfo,MirrorMeshInfo,BoundRevision);
+  if fRequests.TakeNext(BoundRevision,Request) then begin
+   fRecorded[aInFlightFrameIndex]:=Request;
+  end else begin
+   Request.Valid:=false;
+  end;
+ finally
+  fLock.Release;
+ end;
+
+ if not Request.Valid then begin
+  exit;
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TVolumeRayCast.RecordFrame',[0.75,0.5,0.75,1.0]);
+
+ PushConstants.RayOriginMaximumDistance:=TpvVector4.InlineableCreate(Request.Origin.x,Request.Origin.y,Request.Origin.z,Request.MaximumDistance);
+ PushConstants.RayDirection:=TpvVector4.InlineableCreate(Request.Direction.x,Request.Direction.y,Request.Direction.z,0.0);
+ PushConstants.Radii:=TpvVector4.InlineableCreate(fPlanet.fBottomRadius,fPlanet.fTopRadius,0.0,0.0);
+ // The page mirror the frame took over, also before the pipelines of the volume in the render passes are ready (the
+ // frames do not draw the volume yet then, the ray does not need them)
+ PushConstants.Info:=MirrorInfo;
+ PushConstants.MeshInfo:=MirrorMeshInfo;
+ PushConstants.Result:=fResultBuffers[aInFlightFrameIndex].DeviceAddress;
+ PushConstants.Unused:=0;
+
+ // What the frame wrote before (the page mirror, the mesh info) before the ray reads it
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+
+ aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPipeline.Handle);
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      fPipelineLayout.Handle,
+                                      0,
+                                      1,
+                                      @fDescriptorSets[aInFlightFrameIndex].Handle,
+                                      0,
+                                      nil);
+ aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
+                                 TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                 0,
+                                 SizeOf(TPushConstants),
+                                 @PushConstants);
+ aCommandBuffer.CmdDispatch(1,1,1);
+
+ // The result for the host once the frame is done
+ MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+
+end;
+
+// The last answers are per consumer in Requests now (Latest, Answer), see above
+{function TpvScene3DPlanet.TVolumeRayCast.GetLatest(out aRequest:TRequest;out aFound:Boolean;
+                                                   out aHit:TpvScene3DPlanetVolumeQueries.TRayHit):Boolean;
+begin
+ fLock.Acquire;
+ try
+  aRequest:=fLatest;
+  aFound:=fLatestFound;
+  aHit:=fLatestHit;
+  result:=fLatest.Valid;
+ finally
+  fLock.Release;
+ end;
+end;}
 
 { TpvScene3DPlanet.TCullPass }
 
@@ -52403,7 +57236,9 @@ constructor TpvScene3DPlanet.Create(const aScene3D:TObject;
                                     const aUseHeightMapSmoothing:Boolean;
                                     const aWaterMetricCompensation:Boolean;
                                     const aWaterSimulationPrecisionMode:TpvScene3DPlanetWaterSimulationPrecisionMode;
-                                    const aMaskMapResolution:TpvInt32);
+                                    //const aMaskMapResolution:TpvInt32);
+                                    const aMaskMapResolution:TpvInt32;
+                                    const aVolumeInt64Mode:TVolumeInt64Mode);
 var InFlightFrameIndex,Index,Resolution,x,y,CountUsedBrushes:TpvSizeInt;
     Pixel:TpvUInt32;
     BrushUsed:Boolean;
@@ -52471,6 +57306,7 @@ begin
   end; 
  end;
 //CountUsedBrushes:=Min(Max(RoundUpToPowerOfTwo(CountUsedBrushes),4),TpvScene3DPlanet.CountBrushes);
+ fVolumeBrushCount:=CountUsedBrushes;
 
  fHeightMapResolution:=RoundUpToPowerOfTwo(Min(Max(aHeightMapResolution,128),8192));
 
@@ -52509,8 +57345,17 @@ begin
  fVolume:=nil;
  fVolumeLock:=TPasMPCriticalSection.Create;
  fVolumeUpdate:=nil;
+ fVolumeRaytracingStamp:=0;
+ fVolumeMeshWaitSeconds:=0.0;
+ fVolumeMeshFinishSeconds:=0.0;
+ fVolumeMeshWaitBatches:=0;
+ fVolumeHeightTileFlags:=nil;
+ fVolumeHeightTiles:=nil;
+ fCountVolumeHeightTiles:=0;
  fVolumeRender:=TVolumeRender.Create(self);
  fPendingVolumeData:=nil;
+ fPendingVolumeRestart:=false;
+ fVolumeGestureRollback:=false;
  fPendingVolumeHeights:=nil;
  fVolumeMeshingInFrame:=false;
  fVolumeNormalMode:=TVolumeNormalMode.Screen;
@@ -52518,6 +57363,15 @@ begin
  fVolumeMeshCommandPoolInFrame:=false;
  fVolumeGPUTimingEnabled:=false;
  fVolumeStrokes:=nil;
+ fConfiguration:=TConfiguration.Create;
+ fConfiguration.VolumeInt64Mode:=aVolumeInt64Mode;
+ fVolumePhysicsTiles:=nil; // made with the tile map, see below
+ fVolumePhysicsWorker:=nil;
+ fVolumePhysicsClearCount:=0;
+ fVolumePhysicsRevision:=0;
+ fVolumePhysicsModeLogged:=false;
+ fVolumePhysicsFallback:=nil;
+ fCountVolumePhysicsFallback:=0;
 {fVolumeOperationLock:=TPasMPCriticalSection.Create;
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fVolumeOperations[InFlightFrameIndex]:=nil;
@@ -52525,6 +57379,29 @@ begin
  end;
  fVolumeProcessOperations:=nil;}
  fVolumeQueue:=TpvScene3DPlanetVolumeOperationQueue.Create(MaxInFlightFrames);
+ fVolumeQueue.OnFinished:=FinishVolumeOperation;
+ fVolumeHistory:=TpvScene3DPlanetVolumeHistory.Create;
+ fVolumeEventPending:=false;
+ fVolumeEventReplayIndex:=-1;
+ fVolumeEventInCommit:=false;
+ fVolumeEventTaken:=false;
+ fVolumeLastFlushSucceeded:=false;
+ fVolumeAnswers:=nil;
+ fCountVolumeAnswers:=0;
+ fVolumeRequestSerials:=nil;
+ fCountVolumeRequestSerials:=0;
+ fVolumeKeptResults:=nil;
+ fCountVolumeKeptResults:=0;
+ // The radii follow at every view (they are set below and by a loading); the revision begins at the time of the planet,
+ // so that no answer of a planet before it carries a revision of this one
+ fVolumeQueries:=TpvScene3DPlanetVolumeQueries.Create(fVolumeLock,0.0,0.0);
+ fVolumeQueries.OnHeight:=VolumeQueryHeight;
+ fVolumeQueries.OnMask:=VolumeQueryMask;
+ if assigned(pvApplication) then begin
+  fVolumeQueries.SeedRevision(TpvUInt64(pvApplication.HighResolutionTimer.GetTime));
+ end;
+ fVolumeQueryHeightStamp:=0;
+ fVolumeRayCast:=nil;
 
  for InFlightFrameIndex:=0 to MaxInFlightFrames-1 do begin
   fMaskMapModificationItems[InFlightFrameIndex]:=nil;
@@ -52684,6 +57561,8 @@ begin
  fTileMapShift:=IntLog2(fHeightMapResolution)-IntLog2(fTileMapResolution);
 
  fTileMapBits:=IntLog2(fTileMapResolution);
+
+ fVolumePhysicsTiles:=TpvScene3DPlanetVolumePhysicsTiles.Create(fTileMapResolution);
 
  fTileResolution:=Max(1,RoundUpToPowerOfTwo(fHeightMapResolution) div fTileMapResolution);
 
@@ -53029,7 +57908,7 @@ begin
   fVulkanDevice.DebugUtils.SetObjectName(fVulkanUpdateFence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.fVulkanUpdateFence');
 
   // The pipelines of the volume made once in the background, so that its first stroke does not wait for the driver
-  fVolumePipelineWarmUp:=TVolumePipelineWarmUp.Create(fVulkanDevice);
+  fVolumePipelineWarmUp:=TVolumePipelineWarmUp.Create(fVulkanDevice,TpvScene3D(fScene3D).RaytracingActive,VolumeInt64Native);
 
   for Index:=0 to 1 do begin
    fVulkanTransferDataCommandBuffers[Index]:=TpvVulkanCommandBuffer.Create(fVulkanUpdateCommandPool);
@@ -53365,6 +58244,8 @@ begin
 
  fRayIntersection:=TRayIntersection.Create(self);
 
+ fVolumeRayCast:=TVolumeRayCast.Create(self);
+
  fCommandBufferLevel:=0;
 
  fCommandBufferLock:=0;
@@ -53589,6 +58470,22 @@ begin
 
   fRaytracingTileNextQueue:=fRaytracingTileQueues[1];
 
+  fRaytracingCaveGeneration:=0;
+
+  fRaytracingCaveTileGenerations:=nil;
+
+  fRaytracingCaveRebuilt:=0;
+
+  fRaytracingCaveKept:=0;
+
+  fRaytracingCaveUpdates:=0;
+
+  fRaytracingCaveCheckEnabled:=false;
+
+  fRaytracingObjectIndex:=-1;
+
+  fRaytracingCaveCheck.Valid:=false;
+
  end else begin
 
   fRaytracingLock:=nil;
@@ -53711,6 +58608,8 @@ begin
 
  FreeAndNil(fRayIntersection);
 
+ FreeAndNil(fVolumeRayCast);
+
  FreeAndNil(fWaterSimulation);
 
  FreeAndNil(fVulkanMemoryStagingQueue);
@@ -53812,6 +58711,12 @@ begin
 
  FreeAndNil(fMaskMapDataLock);
 
+ if assigned(fVolumePhysicsWorker) then begin
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.Destroy','Stopping the builds of the collision mesh of the volume');
+  FreeAndNil(fVolumePhysicsWorker);
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.Destroy','The builds of the collision mesh of the volume stopped');
+ end;
+
  WaitVolumeMeshBatch;
  FreeAndNil(fVolumeUpdate);
  FreeAndNil(fVolumeRender);
@@ -53821,10 +58726,15 @@ begin
  FreeAndNil(fVolumeStrokes);
  FreeAndNil(fPendingVolumeData);
  fPendingVolumeHeights:=nil;
+ FreeAndNil(fVolumeQueries);
+ // The tiles of the collision mesh of the volume after the GPU side, which gives up the builds it took
+ FreeAndNil(fVolumePhysicsTiles);
+ FreeAndNil(fConfiguration);
  FreeAndNil(fVolume);
  FreeAndNil(fVolumeLock);
 //FreeAndNil(fVolumeOperationLock);
  FreeAndNil(fVolumeQueue);
+ FreeAndNil(fVolumeHistory);
  FreeAndNil(fVolumeBatchGesture.FlattenTable);
  FreeAndNil(fVolumeBatchGesture.SmoothTable);
  fVolumeBatchGestureTaken:=false;
@@ -54874,23 +59784,94 @@ begin
 
   fVulkanUpdateQueue.Submit(1,@SubmitInfo,aFence);
   if aWaitOnHost then begin
-   aFence.WaitFor;
-   aFence.Reset;
+   WaitUpdateFence(aFence,'a submit waiting on '+IntToStr(CountWaitSemaphores)+' semaphores');
+   { aFence.WaitFor;
+   aFence.Reset; }
   end;
 
  end else begin
 
+  // Submitted without the wait of Execute, so that the wait below tells the passes the GPU is at
   aCommandBuffer.Execute(fVulkanUpdateQueue,
                          TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                          nil,
                          nil,
                          aFence,
-                         aWaitOnHost);
+                         false);
+  if aWaitOnHost and assigned(aFence) then begin
+   WaitUpdateFence(aFence,'a submit without semaphores');
+  end;
+  { aCommandBuffer.Execute(fVulkanUpdateQueue,
+                         TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                         nil,
+                         nil,
+                         aFence,
+                         aWaitOnHost); }
 
  end;
 
  Scene3D.AddPlanetUpdateSubmitWaitTicks(pvApplication.HighResolutionTimer.GetTime-StartWaitTime);
 
+end;
+
+// Waits for a fence of a submit on the update queue and resets it: in steps, the passes of the batches of the volume
+// the GPU is at told once the wait takes longer than a second (before the kernel gives the queue up); a failure of the
+// wait (the device lost) raised by the fence itself (see TpvVulkanFence.WaitFor)
+procedure TpvScene3DPlanet.WaitUpdateFence(const aFence:TpvVulkanFence;const aWhat:TpvUTF8String);
+const WaitStepNanoseconds=100000000;
+var Steps:TpvSizeInt;
+    StartTime:TpvHighResolutionTime;
+    Callers:TpvUTF8String;
+{$ifdef fpc}
+    Frame,CallerFrame,CallerAddress:Pointer;
+    Level:TpvSizeInt;
+{$endif}
+begin
+ StartTime:=pvApplication.HighResolutionTimer.GetTime;
+ Steps:=0;
+ while aFence.WaitFor(WaitStepNanoseconds)=VK_TIMEOUT do begin
+  inc(Steps);
+  // While the fence is still open only what the CPU knows (the GPU markers are read only once the device is lost,
+  // see TpvVulkanDevice.TraceDeviceLost), so that the diagnosis never leaves the wait for work still running
+  if (Steps=10) and assigned(fVolumeUpdate) then begin
+   pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.WaitUpdateFence',
+                     'A submit on the update queue for '+aWhat+' has not finished after a second (thread '+
+                     IntToStr(TpvPtrUInt(GetCurrentThreadID))+', batch of the volume recorded last '+
+                     IntToStr(fVolumeUpdate.fMarkerSerial)+'), waiting on');
+  end;
+  { if (Steps=10) and assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.TraceMarkers;
+  end; }
+ end;
+ // A wait longer than a second told with what it waited for (near the limit the kernel gives a queue), and where
+ // from (the callers on the stack, where the compiler can walk it)
+ if Steps>=10 then begin
+  Callers:='';
+{$ifdef fpc}
+  Frame:=get_frame;
+  CallerFrame:=nil;
+  for Level:=1 to 10 do begin
+   if not assigned(Frame) then begin
+    break;
+   end;
+   CallerAddress:=get_caller_addr(Frame);
+   CallerFrame:=get_caller_frame(Frame);
+   if not assigned(CallerAddress) then begin
+    break;
+   end;
+   Callers:=Callers+' <-'+BackTraceStrFunc(CallerAddress);
+   if (not assigned(CallerFrame)) or (TpvPtrUInt(CallerFrame)<=TpvPtrUInt(Frame)) then begin
+    break;
+   end;
+   Frame:=CallerFrame;
+  end;
+{$endif}
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.WaitUpdateFence',
+                    'The submit on the update queue for '+aWhat+' took '+
+                    FloatToStrF(pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-StartTime),ffFixed,8,3)+' s'+
+                    ' (thread '+IntToStr(TpvPtrUInt(GetCurrentThreadID))+')'+Callers);
+ end;
+ aFence.Reset;
 end;
 
 procedure TpvScene3DPlanet.SubmitUpdateCommandBuffer;
@@ -55258,11 +60239,13 @@ var QueueTileIndex,Steps:TpvSizeInt;
     UpdatedHeightMap,UpdatedBlendMap,UpdatedGrass,UpdatedPrecipitation,UpdatedAtmosphere:Boolean;
     RaytracingTile:TRaytracingTile;
     CurrentRaytracingTileQueue:TRaytracingTiles;
+    RaytracingSurfaceTiles:TVolumeWords;
     GrassMapModificationItem:TGrassMapModificationItem;
     GrassAgeMapModificationItem:TGrassAgeMapModificationItem;
     GrassFlagsMapModificationItem:TGrassFlagsMapModificationItem;
     NowTime:TpvHighResolutionTime;
     BufferMemoryBarrier:TVkBufferMemoryBarrier;
+    PhysicsHostBarrier:TVkMemoryBarrier;
 begin
 
  fData.fCountDirtyTiles:=0;
@@ -55844,6 +60827,18 @@ begin
 
      fPhysicsMeshSlopeGeneration.Execute(fVulkanUpdateCommandBuffer);
 
+     // The vertices and slopes of the physics read by the host after the fence (from their mapped memory where it is
+     // visible to the host, else by a download): the writes of the shaders made available to the host domain, without
+     // which the host may read a part of them from before (where the memory is device local and visible to the host,
+     // as with a resizable BAR, the caches of the GPU need not have written them back by the fence alone)
+     PhysicsHostBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                 TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
+                                                 TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+     fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                   0,1,@PhysicsHostBarrier,0,nil,0,nil);
+
      fData.fVisualMeshVertexBufferNextRenderIndex:=fData.fVisualMeshVertexBufferUpdateIndex and 1;
 
      fData.fVisualMeshVertexBufferUpdateIndex:=(fData.fVisualMeshVertexBufferUpdateIndex+1) and 1;
@@ -55937,6 +60932,25 @@ begin
 
     fRaytracingTileNextQueue:=CurrentRaytracingTileQueue;
 
+    // The ray tracing of the caves anew with the changed surface (the cut surface and the border vertices of the
+    // volume follow it), for the tiles changed
+    if (fData.fCountDirtyTiles>0) and assigned(fRaytracingTiles) and assigned(fVolumeRender) then begin
+     RaytracingSurfaceTiles:=nil;
+     SetLength(RaytracingSurfaceTiles,fData.fCountDirtyTiles);
+     for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
+      RaytracingSurfaceTiles[QueueTileIndex]:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
+     end;
+     fVolumeRender.RequestRaytracingRefresh(RaytracingSurfaceTiles);
+    end;
+
+    // The volume under the changed surface: its squares and blocks listed again in the next frame (see
+    // AddVolumeHeightTile)
+    if (fData.fCountDirtyTiles>0) and assigned(fVolume) then begin
+     for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
+      AddVolumeHeightTile(fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex]);
+     end;
+    end;
+
     fRaytracingTileQueueUpdateIndex:=(fRaytracingTileQueueUpdateIndex+1) and 1;
 
     if fData.fCountDirtyTiles=(fTileMapResolution*fTileMapResolution) then begin
@@ -55965,7 +60979,10 @@ begin
       Source:=fData.fPhysicsMeshVertexBuffer.Memory.MapMemory;
       if assigned(Source) then begin
        try
-        fData.fPhysicsMeshVertexBuffer.Flush(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
+        // Read by the host: the mapped range invalidated (written by the GPU), not flushed (which is for writes of the
+        // host)
+        //fData.fPhysicsMeshVertexBuffer.Flush(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
+        fData.fPhysicsMeshVertexBuffer.Invalidate(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
         for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
          TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
          Move(Pointer(TpvPtrUInt(TpvPtrUInt(Source)+TpvPtrUInt(TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex))))^,
@@ -55982,7 +60999,8 @@ begin
       Source:=fData.fPhysicsMeshSlopeBuffer.Memory.MapMemory;
       if assigned(Source) then begin
        try
-        fData.fPhysicsMeshSlopeBuffer.Flush(Source,0,fData.fPhysicsMeshSlopeBuffer.Size);
+        //fData.fPhysicsMeshSlopeBuffer.Flush(Source,0,fData.fPhysicsMeshSlopeBuffer.Size);
+        fData.fPhysicsMeshSlopeBuffer.Invalidate(Source,0,fData.fPhysicsMeshSlopeBuffer.Size);
         for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
          TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
          Move(Pointer(TpvPtrUInt(TpvPtrUInt(Source)+TpvPtrUInt(TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope))))^,
@@ -56020,6 +61038,12 @@ begin
 
      end;
 
+    end;
+
+    // The physics vertices of the height map changed on the CPU side: the queries of the volume answer from a new
+    // revision (see BeginVolumeQueries)
+    if fData.fCountDirtyTiles>0 then begin
+     inc(fVolumeQueryHeightStamp);
     end;
 
    end;
@@ -56090,6 +61114,10 @@ begin
    EndUpdate;
   end;
  end;}
+
+ // The collision mesh of the volume of the tiles changed by the volume and the height map of this frame, now that
+ // both are on the CPU side
+ DispatchVolumePhysics;
 
 end;
 
@@ -57243,7 +62271,7 @@ begin
  end;
 end;
 
-procedure TpvScene3DPlanet.EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean);
+procedure TpvScene3DPlanet.EnqueueGrassMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar;const aOnlyIfEmpty:Boolean;const aMaskBits:TpvUInt32);
 var GrassMapModificationItem:TGrassMapModificationItem;
 begin
  if aInFlightFrameIndex>=0 then begin
@@ -57253,6 +62281,11 @@ begin
    GrassMapModificationItem.Value:=aValue;
    GrassMapModificationItem.BrushIndex:=fData.fSelectedBrush;
    GrassMapModificationItem.BrushRotation:=fData.fBrushRotation;
+   if fMaskMapResolution>0 then begin
+    GrassMapModificationItem.MaskBits:=aMaskBits;
+   end else begin
+    GrassMapModificationItem.MaskBits:=0;
+   end;
    fGrassMapModificationPerInFlightFrameItems[aInFlightFrameIndex].Enqueue(GrassMapModificationItem);
   end;
  end;
@@ -57582,6 +62615,20 @@ begin
  end;
 end;
 
+// Queues letting a journal go for the in-flight frame
+procedure TpvScene3DPlanet.EnqueueVolumeForgetJournal(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64);
+begin
+ if not assigned(fVolume) then begin
+  exit;
+ end;
+ fVolumeOperationLock.Acquire;
+ try
+  AddVolumeOperation(aInFlightFrameIndex,TVolumeOperationKind.ForgetJournal)^.JournalID:=aJournalID;
+ finally
+  fVolumeOperationLock.Release;
+ end;
+end;
+
 // Queues forgetting the floor levels of the columns of the last flatten stroke for the in-flight frame
 procedure TpvScene3DPlanet.EnqueueVolumeForgetFlatten(const aInFlightFrameIndex:TpvSizeInt);
 begin
@@ -57597,16 +62644,595 @@ begin
 end;
 }
 
+function TpvScene3DPlanet.ValidVolumeStroke(const aStroke:TpvScene3DPlanetVolumeCanonicalStroke):Boolean;
+begin
+ result:=TpvScene3DPlanetVolumeStrokes.ValidCanonical(aStroke,fVolume,fVolumeBrushCount);
+end;
+
 // Queues an operation on the volume for the in-flight frame; the number its result is told under
 function TpvScene3DPlanet.EnqueueVolumeOperation(const aInFlightFrameIndex:TpvSizeInt;const aKind:TpvScene3DPlanetVolumeOperationKind;
-                                                 const aStroke:TpvScene3DPlanetVolumeStroke;const aJournalID:TpvUInt64):TpvUInt64;
+                                                 const aStroke:TpvScene3DPlanetVolumeStroke;const aJournalID:TpvUInt64;const aLegacy:Boolean):TpvUInt64;
 var Operation:TpvScene3DPlanetVolumeOperation;
+    Canonical:TpvScene3DPlanetVolumeCanonicalStroke;
 begin
  FillChar(Operation,SizeOf(TpvScene3DPlanetVolumeOperation),#0);
  Operation.Kind:=aKind;
- Operation.Stroke:=aStroke;
+//Operation.Stroke:=aStroke;
+ // In canonical units, as every machine carries it out (see TpvScene3DPlanetVolumeCanonicalStroke)
+ //Operation.Stroke:=TpvScene3DPlanetVolumeStrokes.CanonicalStroke(aStroke);
+ if aKind=TpvScene3DPlanetVolumeOperationKind.Stroke then begin
+  Canonical:=TpvScene3DPlanetVolumeStrokes.StrokeToCanonical(aStroke);
+  if not ValidVolumeStroke(Canonical) then begin
+   result:=0;
+   exit;
+  end;
+  Operation.Stroke:=TpvScene3DPlanetVolumeStrokes.CanonicalToStroke(Canonical);
+ end;
  Operation.JournalID:=aJournalID;
- result:=fVolumeQueue.Enqueue(aInFlightFrameIndex,Operation);
+ Operation.Legacy:=aLegacy;
+ fVolumeLock.Acquire;
+ try
+  if assigned(fPendingVolumeData) then begin
+   result:=0;
+  end else begin
+   result:=fVolumeQueue.Enqueue(aInFlightFrameIndex,Operation);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// Queues making a journal permanent for the in-flight frame; zero, with nothing queued, for a planet without volume
+function TpvScene3DPlanet.EnqueueVolumeForgetJournal(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64;const aLegacy:Boolean):TpvUInt64;
+var Stroke:TpvScene3DPlanetVolumeStroke;
+begin
+ if not assigned(fVolume) then begin
+  result:=0;
+  exit;
+ end;
+ FillChar(Stroke,SizeOf(TpvScene3DPlanetVolumeStroke),#0);
+ result:=EnqueueVolumeOperation(aInFlightFrameIndex,TpvScene3DPlanetVolumeOperationKind.ForgetJournal,Stroke,aJournalID,aLegacy);
+end;
+
+function TpvScene3DPlanet.VolumeOperationSerial:TpvUInt64;
+begin
+ result:=fVolumeQueue.LastSerial;
+end;
+
+function TpvScene3DPlanet.VolumeOperationsPendingUpTo(const aSerial:TpvUInt64):Boolean;
+begin
+ result:=fVolumeQueue.PendingUpTo(aSerial);
+end;
+
+procedure TpvScene3DPlanet.SetVolumeOperationHoldFrom(const aSerial:TpvUInt64);
+begin
+ fVolumeQueue.SetHoldFrom(aSerial);
+end;
+
+function TpvScene3DPlanet.AllocateVolumeJournalID(out aID:TpvUInt64):Boolean;
+begin
+ // The volume made first, so that the counter is saved with it (a save without a volume holds no history)
+ GetVolume;
+ fVolumeLock.Acquire;
+ try
+  if assigned(fPendingVolumeData) then begin
+   aID:=0;
+   result:=false;
+   exit;
+  end;
+  result:=fVolumeHistory.AllocateJournalID(aID);
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The one door for requests: offered to the history (repeat protection, see TpvScene3DPlanetVolumeHistory.AcceptRequest);
+// an accepted one is queued as one operation (a door action with its parts), its serial noted for its answer
+function TpvScene3DPlanet.SubmitVolumeRequest(const aInFlightFrameIndex:TpvSizeInt;const aRequest:TpvScene3DPlanetVolumeRequest;
+                                              out aAnswer:TpvScene3DPlanetVolumeAnswer):TpvScene3DPlanetVolumeAcceptance;
+//var Valid:Boolean;
+//    Index:TpvSizeInt;
+begin
+ FillChar(aAnswer,SizeOf(TpvScene3DPlanetVolumeAnswer),#0);
+ (*
+ // The shape of the request: one part of its own kind, or a door action of parts that are not door actions
+ Valid:=length(aRequest.Parts)>0;
+ if Valid then begin
+  if aRequest.Kind=TpvScene3DPlanetVolumeRequestKind.Transaction then begin
+   // Only strokes and permanences: an undo (its taking back and running again of later strokes) and the forgetting of
+   // the flattenings change the state at once and could not be put back where a later part fails, so a door action
+   // holding them is refused before anything changes; they go as requests of their own
+   for Index:=0 to length(aRequest.Parts)-1 do begin
+    {if aRequest.Parts[Index].Kind in [TpvScene3DPlanetVolumeRequestKind.Transaction,TpvScene3DPlanetVolumeRequestKind.GestureEnd] then begin}
+    if not (aRequest.Parts[Index].Kind in [TpvScene3DPlanetVolumeRequestKind.Stroke,TpvScene3DPlanetVolumeRequestKind.ForgetJournal]) then begin
+     Valid:=false;
+    end;
+   end;
+  end else begin
+   Valid:=(length(aRequest.Parts)=1) and (aRequest.Parts[0].Kind=aRequest.Kind);
+  end;
+ end;
+ if not Valid then begin
+ *)
+ if not TpvScene3DPlanetVolumeHistory.ValidRequest(aRequest) or
+    (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) then begin
+  aAnswer.State:=TpvScene3DPlanetVolumeAnswerState.Rejected;
+  aAnswer.Refusal:=TpvScene3DPlanetVolumeRefusal.Invalid;
+  result:=TpvScene3DPlanetVolumeAcceptance.Refused;
+  exit;
+ end;
+ // The volume made before the request is accepted, whatever it begins with (a request accepted without a volume would
+ // wait for good, and the history it changes would not be saved)
+ {if aRequest.Parts[0].Kind=TpvScene3DPlanetVolumeRequestKind.Stroke then begin
+  GetVolume;
+ end;}
+ GetVolume;
+ fVolumeLock.Acquire;
+ try
+  // The bytes of a pending grid or a volume waiting for its base maps must remain a single snapshot.
+  if assigned(fPendingVolumeData) then begin
+   aAnswer.State:=TpvScene3DPlanetVolumeAnswerState.Rejected;
+   aAnswer.Refusal:=TpvScene3DPlanetVolumeRefusal.Busy;
+   result:=TpvScene3DPlanetVolumeAcceptance.Busy;
+   exit;
+  end;
+  if not TpvScene3DPlanetVolumeHistory.ValidRequest(aRequest,ValidVolumeStroke) then begin
+   aAnswer.State:=TpvScene3DPlanetVolumeAnswerState.Rejected;
+   aAnswer.Refusal:=TpvScene3DPlanetVolumeRefusal.Invalid;
+   result:=TpvScene3DPlanetVolumeAcceptance.Refused;
+   exit;
+  end;
+  // One capacity for all series together (repeats are answered before it is looked at): busy while as many requests
+  // are open as the queue of the protocol holds
+  result:=fVolumeHistory.AcceptRequest(aRequest,
+                                       fVolumeHistory.CountOpenReservations>=TpvScene3DPlanetVolumeHistory.QueueDepth,
+                                       aAnswer);
+  if result=TpvScene3DPlanetVolumeAcceptance.Refused then begin
+   // An immediate answer takes its number of the answer sequence (none for one sent again)
+   aAnswer.AnswerNumber:=fVolumeHistory.TakeAnswerNumber;
+  end;
+  if result<>TpvScene3DPlanetVolumeAcceptance.Accepted then begin
+   exit;
+  end;
+  try
+   EnqueueVolumeRequestOperation(aInFlightFrameIndex,aRequest);
+  except
+   fVolumeHistory.FinishRequest(aRequest.ID,TpvScene3DPlanetVolumeAnswerState.Failed,TpvScene3DPlanetVolumeRefusal.Failed,0,0);
+   raise;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// An accepted request queued as one operation (a door action with its parts), its serial noted for its answer; the
+// volume lock held
+procedure TpvScene3DPlanet.EnqueueVolumeRequestOperation(const aInFlightFrameIndex:TpvSizeInt;const aRequest:TpvScene3DPlanetVolumeRequest);
+var Operation:TpvScene3DPlanetVolumeOperation;
+    Part:PpvScene3DPlanetVolumeRequestPart;
+begin
+ begin
+  FillChar(Operation,SizeOf(TpvScene3DPlanetVolumeOperation),#0);
+  Operation.Request:=aRequest.ID;
+  Operation.Legacy:=false;
+  Operation.Transaction:=aRequest.TransactionID;
+  Part:=@aRequest.Parts[0];
+  Operation.Gesture:=Part^.Gesture;
+  Operation.JournalID:=Part^.JournalID;
+  Operation.PartIndex:=0;
+  Operation.CountParts:=length(aRequest.Parts);
+  case aRequest.Kind of
+   TpvScene3DPlanetVolumeRequestKind.Stroke:begin
+    Operation.Kind:=TpvScene3DPlanetVolumeOperationKind.Stroke;
+    Operation.Stroke:=TpvScene3DPlanetVolumeStrokes.CanonicalToStroke(Part^.Stroke);
+    Operation.JournalID:=Operation.Stroke.JournalID;
+   end;
+   TpvScene3DPlanetVolumeRequestKind.Undo:begin
+    Operation.Kind:=TpvScene3DPlanetVolumeOperationKind.Undo;
+   end;
+   TpvScene3DPlanetVolumeRequestKind.ForgetFlatten:begin
+    Operation.Kind:=TpvScene3DPlanetVolumeOperationKind.ForgetFlatten;
+   end;
+   TpvScene3DPlanetVolumeRequestKind.ForgetJournal:begin
+    Operation.Kind:=TpvScene3DPlanetVolumeOperationKind.ForgetJournal;
+   end;
+   TpvScene3DPlanetVolumeRequestKind.GestureEnd:begin
+    Operation.Kind:=TpvScene3DPlanetVolumeOperationKind.GestureEnd;
+   end;
+   else begin
+    Operation.Kind:=TpvScene3DPlanetVolumeOperationKind.Transaction;
+    Operation.Parts:=Copy(aRequest.Parts,0,length(aRequest.Parts));
+   end;
+  end;
+  if length(fVolumeRequestSerials)<=fCountVolumeRequestSerials then begin
+   SetLength(fVolumeRequestSerials,(fCountVolumeRequestSerials*2)+16);
+  end;
+  fVolumeRequestSerials[fCountVolumeRequestSerials].Serial:=fVolumeQueue.Enqueue(aInFlightFrameIndex,Operation);
+  fVolumeRequestSerials[fCountVolumeRequestSerials].ID:=aRequest.ID;
+  //fVolumeRequestSerials[fCountVolumeRequestSerials].GestureEnded:=false;
+  fVolumeRequestSerials[fCountVolumeRequestSerials].Refusal:=TpvScene3DPlanetVolumeRefusal.Invalid;
+  inc(fCountVolumeRequestSerials);
+ end;
+end;
+
+// The volume and its history loaded as a save or a late join brings them (as ReplaceVolume), then the requests still
+// open in it queued first, in their order of acceptance (a damaged one answered failed at its place, see
+// TpvScene3DPlanetVolumeHistory.TakeOpenReservations)
+procedure TpvScene3DPlanet.LoadVolumeSnapshot(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
+begin
+ //ReplaceVolume(aStream);
+ GetVolume;
+ fVolumeLock.Acquire;
+ try
+  //ReplaceVolumeLocked(aInFlightFrameIndex,aStream);
+  ReplaceVolumeLocked(aInFlightFrameIndex,aStream,true);
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.ResumeVolumeRequests(const aInFlightFrameIndex:TpvSizeInt);
+var Requests:TpvScene3DPlanetVolumeRequests;
+    Count,Index:TpvSizeInt;
+begin
+ //Count:=fVolumeHistory.TakeOpenReservations(Requests);
+ Count:=fVolumeHistory.TakeOpenReservations(Requests,ValidVolumeStroke);
+ for Index:=0 to Count-1 do begin
+  try
+   EnqueueVolumeRequestOperation(aInFlightFrameIndex,Requests[Index]);
+  except
+   fVolumeHistory.FinishRequest(Requests[Index].ID,TpvScene3DPlanetVolumeAnswerState.Failed,TpvScene3DPlanetVolumeRefusal.Failed,0,0);
+  end;
+ end;
+end;
+
+function TpvScene3DPlanet.DiscardVolumeRequest(const aID:TpvScene3DPlanetVolumeRequestID):Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=(not assigned(fPendingVolumeData)) and fVolumeHistory.DiscardRequest(aID);
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// Remember the decision while the state which led to it is still current, including intermediate
+// states of a transaction that will be rolled back before the queue reports the result.
+function TpvScene3DPlanet.RefuseVolumeOperation(const aOperation:TpvScene3DPlanetVolumeOperation;const aReason:TpvScene3DPlanetVolumeRefusal):TpvScene3DPlanetVolumeOperationState;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to fCountVolumeRequestSerials-1 do begin
+  if fVolumeRequestSerials[Index].Serial=aOperation.Serial then begin
+   fVolumeRequestSerials[Index].Refusal:=aReason;
+   break;
+  end;
+ end;
+ result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+end;
+
+// The volume and queue locks are held. Successful commits already closed their reservations.
+// FinishRequest only allocates an answer number if this serial still has an open reservation.
+procedure TpvScene3DPlanet.FinishVolumeOperation(const aResult:TpvScene3DPlanetVolumeOperationResult);
+var Index:TpvSizeInt;
+    State:TpvScene3DPlanetVolumeAnswerState;
+    Reason:TpvScene3DPlanetVolumeRefusal;
+begin
+ for Index:=0 to fCountVolumeRequestSerials-1 do begin
+  if fVolumeRequestSerials[Index].Serial=aResult.Serial then begin
+   case aResult.State of
+    TpvScene3DPlanetVolumeOperationState.Done:begin
+     State:=TpvScene3DPlanetVolumeAnswerState.Done;
+     Reason:=TpvScene3DPlanetVolumeRefusal.None;
+    end;
+    TpvScene3DPlanetVolumeOperationState.Rejected:begin
+     State:=TpvScene3DPlanetVolumeAnswerState.Rejected;
+     if aResult.MissingPages>0 then begin
+      Reason:=TpvScene3DPlanetVolumeRefusal.PagesLimit;
+     end else begin
+      Reason:=fVolumeRequestSerials[Index].Refusal;
+     end;
+    end;
+    TpvScene3DPlanetVolumeOperationState.Failed:begin
+     State:=TpvScene3DPlanetVolumeAnswerState.Failed;
+     Reason:=TpvScene3DPlanetVolumeRefusal.Failed;
+    end;
+    else begin
+     exit;
+    end;
+   end;
+   // Without a commit there was no revision, even if a different request just committed.
+   fVolumeHistory.FinishRequest(fVolumeRequestSerials[Index].ID,State,Reason,0,aResult.JournalID);
+   dec(fCountVolumeRequestSerials);
+   fVolumeRequestSerials[Index]:=fVolumeRequestSerials[fCountVolumeRequestSerials];
+   break;
+  end;
+ end;
+end;
+
+// Polling only transfers answers in their original order and retains the local results separately.
+procedure TpvScene3DPlanet.AnswerVolumeResults;
+var Results:TpvScene3DPlanetVolumeOperationResults;
+    Committed:TpvScene3DPlanetVolumeAnswerRecords;
+    Count,Index:TpvSizeInt;
+//  RequestIndex,Other:TpvSizeInt;
+//  Answer:TpvScene3DPlanetVolumeAnswer;
+begin
+ Count:=fVolumeHistory.TakeCommittedAnswers(Committed);
+ for Index:=0 to Count-1 do begin
+  if length(fVolumeAnswers)<=fCountVolumeAnswers then begin
+   SetLength(fVolumeAnswers,(fCountVolumeAnswers*2)+16);
+  end;
+  fVolumeAnswers[fCountVolumeAnswers]:=Committed[Index];
+  inc(fCountVolumeAnswers);
+  (*
+  Other:=0;
+  while Other<fCountVolumeRequestSerials do begin
+   if (fVolumeRequestSerials[Other].ID.Player=Committed[Index].ID.Player) and
+      (fVolumeRequestSerials[Other].ID.Series=Committed[Index].ID.Series) and
+      (fVolumeRequestSerials[Other].ID.Number=Committed[Index].ID.Number) then begin
+    for RequestIndex:=Other+1 to fCountVolumeRequestSerials-1 do begin
+     fVolumeRequestSerials[RequestIndex-1]:=fVolumeRequestSerials[RequestIndex];
+    end;
+    dec(fCountVolumeRequestSerials);
+   end else begin
+    inc(Other);
+   end;
+  end;
+  *)
+ end;
+ Count:=fVolumeQueue.TakeResults(Results);
+ if Count<=0 then begin
+  exit;
+ end;
+ if length(fVolumeKeptResults)<(fCountVolumeKeptResults+Count) then begin
+  SetLength(fVolumeKeptResults,((fCountVolumeKeptResults+Count)*2)+16);
+ end;
+ for Index:=0 to Count-1 do begin
+  fVolumeKeptResults[fCountVolumeKeptResults]:=Results[Index];
+  inc(fCountVolumeKeptResults);
+  (*
+  if Results[Index].State in [TpvScene3DPlanetVolumeOperationState.Deferred,TpvScene3DPlanetVolumeOperationState.Pending] then begin
+   continue;
+  end;
+  RequestIndex:=-1;
+  for Other:=0 to fCountVolumeRequestSerials-1 do begin
+   if fVolumeRequestSerials[Other].Serial=Results[Index].Serial then begin
+    RequestIndex:=Other;
+    break;
+   end;
+  end;
+  if RequestIndex<0 then begin
+   continue;
+  end;
+  FillChar(Answer,SizeOf(TpvScene3DPlanetVolumeAnswer),#0);
+  case Results[Index].State of
+   TpvScene3DPlanetVolumeOperationState.Done:begin
+    Answer.State:=TpvScene3DPlanetVolumeAnswerState.Done;
+    Answer.Revision:=fVolumeHistory.Revision;
+   end;
+   TpvScene3DPlanetVolumeOperationState.Rejected:begin
+    Answer.State:=TpvScene3DPlanetVolumeAnswerState.Rejected;
+    if Results[Index].MissingPages>0 then begin
+     Answer.Refusal:=TpvScene3DPlanetVolumeRefusal.PagesLimit;
+    end else if Results[Index].Kind=TpvScene3DPlanetVolumeOperationKind.Undo then begin
+     Answer.Refusal:=fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.Undo,Results[Index].JournalID,false);
+    end else if Results[Index].Kind=TpvScene3DPlanetVolumeOperationKind.ForgetJournal then begin
+     Answer.Refusal:=fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.ForgetJournal,Results[Index].JournalID,false);
+    end else if (Results[Index].Kind=TpvScene3DPlanetVolumeOperationKind.Stroke) and (Results[Index].JournalID<>0) and
+                (fVolumeHistory.CheckStrokeJournal(Results[Index].JournalID,false)<>TpvScene3DPlanetVolumeRefusal.None) then begin
+     Answer.Refusal:=fVolumeHistory.CheckStrokeJournal(Results[Index].JournalID,false);
+    end else if (Results[Index].Kind=TpvScene3DPlanetVolumeOperationKind.Stroke) or fVolumeRequestSerials[RequestIndex].GestureEnded then begin
+     Answer.Refusal:=TpvScene3DPlanetVolumeRefusal.GestureEnded;
+    end else begin
+     Answer.Refusal:=TpvScene3DPlanetVolumeRefusal.Invalid;
+    end;
+   end;
+   else begin
+    Answer.State:=TpvScene3DPlanetVolumeAnswerState.Failed;
+    Answer.Refusal:=TpvScene3DPlanetVolumeRefusal.Failed;
+   end;
+  end;
+  Answer.JournalID:=Results[Index].JournalID;
+  Answer.AnswerNumber:=fVolumeHistory.TakeAnswerNumber;
+  if fVolumeHistory.AnswerRequest(fVolumeRequestSerials[RequestIndex].ID,Answer) then begin
+   if length(fVolumeAnswers)<=fCountVolumeAnswers then begin
+    SetLength(fVolumeAnswers,(fCountVolumeAnswers*2)+16);
+   end;
+   fVolumeAnswers[fCountVolumeAnswers].ID:=fVolumeRequestSerials[RequestIndex].ID;
+   fVolumeAnswers[fCountVolumeAnswers].Answer:=Answer;
+   inc(fCountVolumeAnswers);
+  end;
+  for Other:=RequestIndex+1 to fCountVolumeRequestSerials-1 do begin
+   fVolumeRequestSerials[Other-1]:=fVolumeRequestSerials[Other];
+  end;
+  dec(fCountVolumeRequestSerials);
+  *)
+ end;
+end;
+
+function TpvScene3DPlanet.TakeVolumeAnswers(out aAnswers:TpvScene3DPlanetVolumeAnswerRecords):TpvSizeInt;
+begin
+ fVolumeLock.Acquire;
+ try
+  AnswerVolumeResults;
+  aAnswers:=Copy(fVolumeAnswers,0,fCountVolumeAnswers);
+  result:=fCountVolumeAnswers;
+  fCountVolumeAnswers:=0;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeHistory:TpvScene3DPlanetVolumeHistory;
+begin
+ result:=fVolumeHistory;
+end;
+
+// Only an ordinary save may omit the volume altogether. A recorded answer
+// already belongs to this world, even before its first edit of the terrain.
+procedure TpvScene3DPlanet.WriteVolumeSave(const aStream:TMemoryStream);
+begin
+ aStream.SetSize(0);
+ fVolumeLock.Acquire;
+ try
+  if assigned(fPendingVolumeData) or (assigned(fVolume) and fVolume.HasContent) or not fVolumeHistory.IsInitial then begin
+   WriteVolumeWithHistory(aStream);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.ReadVolumeSave(const aStream:TMemoryStream);
+begin
+ if aStream.Size>0 then begin
+  ReplaceVolume(aStream);
+  exit;
+ end;
+ // No volume chunk in this world. Retire the previous one, including any
+ // request series for which the previous world never allocated a volume.
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolume) or assigned(fPendingVolumeData) or not fVolumeHistory.IsInitial then begin
+   EndVolumeGeneration;
+   FreeAndNil(fPendingVolumeData);
+   if assigned(fVolume) then begin
+    fVolume.Clear;
+   end;
+   fVolumeHistory.Clear;
+   InvalidateVolumeWorld;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// A replacement can reuse the same volume object. Invalidate cached queries
+// and reject collision builds of the previous world even on the same grid.
+procedure TpvScene3DPlanet.InvalidateVolumeWorld;
+begin
+ fVolumeQueries.NoteChange;
+ if assigned(fVolumePhysicsTiles) then begin
+  fVolumePhysicsTiles.Reset;
+ end;
+end;
+
+// The volume with its history (see SaveVolumeHistory in the volume stream) and the mark of the revision and the answer
+// number, all under the lock of the volume
+procedure TpvScene3DPlanet.SaveVolumeSnapshot(const aStream:TStream;out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark);
+begin
+ fVolumeLock.Acquire;
+ try
+  aMark:=fVolumeHistory.Mark;
+  WriteVolumeGestures(aStream,aMark);
+  WriteVolumeWithHistory(aStream);
+  (*
+  if assigned(fPendingVolumeData) then begin
+   fPendingVolumeData.Seek(0,soBeginning);
+   aStream.CopyFrom(fPendingVolumeData,fPendingVolumeData.Size);
+  end else if assigned(fVolume) then begin
+   WriteVolumeWithHistory(aStream);
+  end;
+  *)
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The volume as saved: the first version where its history is initial (nothing but imported journals), else the second
+// version with the history behind it; the volume lock held
+procedure TpvScene3DPlanet.WriteVolumeWithHistory(const aStream:TStream);
+var Data,Empty:TpvScene3DPlanetVolumeData;
+begin
+ // Preserve the original bytes until conversion or restoration of column bases.
+ if assigned(fPendingVolumeData) then begin
+  fPendingVolumeData.Seek(0,soBeginning);
+  aStream.CopyFrom(fPendingVolumeData,fPendingVolumeData.Size);
+  exit;
+ end;
+ // Write a normal empty grid, without installing a volume or changing the
+ // state observed by local queries just because a snapshot was requested.
+ Empty:=nil;
+ try
+  Data:=fVolume;
+  if not assigned(Data) then begin
+   Empty:=TpvScene3DPlanetVolumeData.Create(VolumeColumnResolution,VolumeCountLevels,fTileMapResolution,fBottomRadius,fTopRadius);
+   Data:=Empty;
+  end;
+  if fVolumeHistory.IsInitial then begin
+   Data.SaveToStream(aStream,TpvScene3DPlanetVolumeData.StreamVersionPlain);
+  end else begin
+   Data.SaveToStream(aStream,TpvScene3DPlanetVolumeData.StreamVersionWithHistory);
+   fVolumeHistory.SaveToStream(aStream);
+  end;
+ finally
+  FreeAndNil(Empty);
+ end;
+ (*
+ if fVolumeHistory.IsInitial then begin
+  fVolume.SaveToStream(aStream,TpvScene3DPlanetVolumeData.StreamVersionPlain);
+ end else begin
+  fVolume.SaveToStream(aStream,TpvScene3DPlanetVolumeData.StreamVersionWithHistory);
+  fVolumeHistory.SaveToStream(aStream);
+ end;
+ *)
+end;
+
+// The history behind a volume just loaded from aStream (where there is one, else a new one), the journals of the
+// volume itself (of the first format) taken as imported ones; aConverted for a volume converted from another grid,
+// whose history (pages of the other grid) is not taken: only its journal ids stay handed out. The volume lock held.
+(*
+procedure TpvScene3DPlanet.ReadVolumeHistory(const aStream:TStream;const aConverted:Boolean);
+var Signature:array[0..3] of AnsiChar;
+    Position:TpvInt64;
+    Loaded:TpvScene3DPlanetVolumeHistory;
+    Index:TpvSizeInt;
+    NextJournalID:TpvUInt64;
+    Unused:TpvUInt64;
+begin
+ Loaded:=TpvScene3DPlanetVolumeHistory.Create;
+ try
+  // The second version of the volume has its history behind it, whole (its end checked by the history itself); the
+  // first version none
+  if assigned(aStream) then begin
+   Loaded.LoadBehindVolume(aStream,fVolume.LoadedStreamVersion>=TpvScene3DPlanetVolumeData.StreamVersionWithHistory);
+  end;
+  {if assigned(aStream) and ((aStream.Size-aStream.Position)>=SizeOf(Signature)) then begin
+   Position:=aStream.Position;
+   aStream.ReadBuffer(Signature,SizeOf(Signature));
+   aStream.Seek(Position,soBeginning);
+   if (Signature[0]='V') and (Signature[1]='H') and (Signature[2]='S') and (Signature[3]='T') then begin
+    Loaded.LoadFromStream(aStream);
+   end;
+  end;}
+  if aConverted then begin
+   // Only the ids handed out stay so, closed (a journal of the other grid was converted as an imported one), taken
+   // over in constant time
+   NextJournalID:=Loaded.NextJournalID;
+   Loaded.Clear;
+   Loaded.CloseJournalIDsBelow(NextJournalID);
+   {while Loaded.NextJournalID<NextJournalID do begin
+    if not Loaded.AllocateJournalID(Unused) then begin
+     break;
+    end;
+   end;}
+  end;
+  // The journals of the volume itself are imported ones
+  for Index:=0 to fVolume.CountJournals-1 do begin
+   Loaded.AddLegacyJournal(fVolume.JournalIDs[Index]);
+  end;
+  fVolumeHistory.Assign(Loaded);
+ finally
+  FreeAndNil(Loaded);
+ end;
+end;
+*)
+procedure TpvScene3DPlanet.ImportVolumeJournals;
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to fVolume.CountJournals-1 do begin
+  fVolumeHistory.AddLegacyJournal(fVolume.JournalIDs[Index]);
+ end;
 end;
 
 // Queues a stroke on the volume for the in-flight frame, creating the volume on its first use; a stroke with a journal
@@ -57620,7 +63246,7 @@ end;
 
 // Queues the undo of the strokes of a journal for the in-flight frame; zero, with nothing queued, for a planet without
 // volume, which has no journal
-function TpvScene3DPlanet.EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64):TpvUInt64;
+function TpvScene3DPlanet.EnqueueVolumeUndo(const aInFlightFrameIndex:TpvSizeInt;const aJournalID:TpvUInt64;const aLegacy:Boolean):TpvUInt64;
 var Stroke:TpvScene3DPlanetVolumeStroke;
 begin
  if not assigned(fVolume) then begin
@@ -57628,7 +63254,7 @@ begin
   exit;
  end;
  FillChar(Stroke,SizeOf(TpvScene3DPlanetVolumeStroke),#0);
- result:=EnqueueVolumeOperation(aInFlightFrameIndex,TpvScene3DPlanetVolumeOperationKind.Undo,Stroke,aJournalID);
+ result:=EnqueueVolumeOperation(aInFlightFrameIndex,TpvScene3DPlanetVolumeOperationKind.Undo,Stroke,aJournalID,aLegacy);
 end;
 
 // Queues forgetting the floor levels of the columns of the last flatten stroke for the in-flight frame; zero, with
@@ -57647,7 +63273,16 @@ end;
 // What became of the queued volume operations since the last call
 function TpvScene3DPlanet.TakeVolumeOperationResults(out aResults:TpvScene3DPlanetVolumeOperationResults):TpvSizeInt;
 begin
- result:=fVolumeQueue.TakeResults(aResults);
+//result:=fVolumeQueue.TakeResults(aResults);
+ fVolumeLock.Acquire;
+ try
+  AnswerVolumeResults;
+  aResults:=Copy(fVolumeKeptResults,0,fCountVolumeKeptResults);
+  result:=fCountVolumeKeptResults;
+  fCountVolumeKeptResults:=0;
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // The number of volume operations waiting for pages
@@ -57659,7 +63294,12 @@ end;
 // Refuses the volume operation waiting for pages at the front for good, without changing anything; the number refused
 function TpvScene3DPlanet.RejectWaitingVolumeOperation:TpvSizeInt;
 begin
- result:=fVolumeQueue.RejectHead;
+ fVolumeLock.Acquire;
+ try
+  result:=fVolumeQueue.RejectHead;
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // A failure injected into the next batch of the volume, for the self test (nothing where the GPU side is not made yet)
@@ -57741,6 +63381,32 @@ begin
  end;
 end;
 
+function TpvScene3DPlanet.VolumeMeshletFaults:TpvUInt32;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=fVolumeMeshletFaults;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.CountVolumeMeshletFaultRebuilds:TpvInt64;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=fVolumeMeshletFaultRebuilds;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// The snapshots of the render data of the volume published and dropped so far (for the self test)
+procedure TpvScene3DPlanet.GetVolumeSnapshotCounts(out aPublished,aDropped:TpvInt64);
+begin
+ fVolumeRender.GetSnapshotCounts(aPublished,aDropped);
+end;
+
 // The number of the render data of the volume published last (for the self test)
 function TpvScene3DPlanet.VolumePublishedNumber:TpvUInt64;
 begin
@@ -57794,10 +63460,13 @@ end;
 
 // Whether a smoothing has to begin a new press on the GPU side (for the self test)
 function TpvScene3DPlanet.VolumeSmoothPressEnded:Boolean;
+var Index:TpvSizeInt;
 begin
  fVolumeLock.Acquire;
  try
-  result:=assigned(fVolumeUpdate) and fVolumeUpdate.SmoothPressEnded;
+//result:=assigned(fVolumeUpdate) and fVolumeUpdate.SmoothPressEnded;
+  Index:=FindVolumeGesture(0,false);
+  result:=(Index<0) or not fVolumeGestures[Index].SmoothOpen;
  finally
   fVolumeLock.Release;
  end;
@@ -57831,6 +63500,114 @@ begin
  end;
 end;
 
+// Old uniform-only columns cannot be initialized while the maps being uploaded may still be from another world.
+// Load the history immediately, but hold edits and GPU publication until both maps can be sampled together.
+procedure TpvScene3DPlanet.LoadVolumeNative(const aStream:TStream);
+var Start:TpvInt64;
+begin
+ Start:=aStream.Position;
+ fVolume.LoadFromStream(aStream,true);
+ //ReadVolumeHistory(aStream,false);
+ if fVolume.NeedsColumnBases then begin
+  fPendingVolumeData:=TMemoryStream.Create;
+  //aStream.Seek(0,soBeginning);
+  //fPendingVolumeData.CopyFrom(aStream,aStream.Size);
+  aStream.Seek(Start,soBeginning);
+  fPendingVolumeData.CopyFrom(aStream,aStream.Size-Start);
+ end else begin
+  fVolume.KeepColumnBases;
+ end;
+end;
+
+// Read the entire history before retiring the old world. While waiting for the ground maps, its mark
+// belongs to exactly the bytes saved again. No request may get ahead of its open reservations.
+//procedure TpvScene3DPlanet.ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
+procedure TpvScene3DPlanet.ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aLive:Boolean);
+var Loaded:TpvScene3DPlanetVolumeHistory;
+    Mark:TpvScene3DPlanetVolumeHistory.TRevisionMark;
+    Players:TVolumePlayerGestures;
+    States:TpvScene3DPlanetVolumeStrokes.TGestureStates;
+    Start:TpvInt64;
+    Expected,Convert,WithGestures:Boolean;
+    Index:TpvSizeInt;
+begin
+ if (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) then begin
+  raise EpvScene3DPlanetVolume.Create('Invalid volume recovery frame');
+ end;
+ Loaded:=TpvScene3DPlanetVolumeHistory.Create;
+ States:=nil;
+ try
+  aStream.Seek(0,soBeginning);
+  WithGestures:=ReadVolumeGestures(aStream,Mark,Players,States);
+  Start:=aStream.Position;
+  Expected:=TpvScene3DPlanetVolumeData.SeekHistory(aStream);
+  Loaded.LoadBehindVolume(aStream,Expected);
+  if aStream.Position<>aStream.Size then begin
+   raise EpvScene3DPlanetVolume.Create('Unexpected data after a planet volume');
+  end;
+  if WithGestures and ((Mark.Revision<>Loaded.Revision) or (Mark.AnswerNumber<>Loaded.AnswerNumber)) then begin
+   raise EpvScene3DPlanetVolumeHistory.Create('Volume gesture snapshot and history marks differ');
+  end;
+  //aStream.Seek(0,soBeginning);
+  aStream.Seek(Start,soBeginning);
+  Convert:=fVolume.StreamNeedsConversion(aStream);
+  if Convert and WithGestures and aLive then begin
+   raise EpvScene3DPlanetVolumeHistory.Create('Active volume gestures require the original grid');
+  end;
+  if aLive and not (WithGestures or Convert) then begin
+   // An older live snapshot is safe only when no state would be lost. Check the
+   // detached history before taking down the current world or its queue.
+   Mark:=Loaded.Mark;
+   Loaded.CloseOpenGestures;
+   if Loaded.Revision<>Mark.Revision then begin
+    raise EpvScene3DPlanetVolumeHistory.Create('Missing active gestures in volume snapshot');
+   end;
+  end;
+  // Only a history of this grid can be replayed. Check every event before
+  // replacing the current world, including events that are not active now.
+  if not Convert then begin
+   for Index:=0 to Loaded.CountEvents-1 do begin
+    if (Loaded.Events[Index]^.Kind=TpvScene3DPlanetVolumeEventKind.Stroke) and
+       not ValidVolumeStroke(Loaded.Events[Index]^.Stroke) then begin
+     raise EpvScene3DPlanetVolumeHistory.Create('Saved volume stroke outside the limits of this grid or brush array');
+    end;
+   end;
+  end;
+  EndVolumeGeneration;
+  FreeAndNil(fPendingVolumeData);
+  fPendingVolumeFrame:=aInFlightFrameIndex;
+  fPendingVolumeRestart:=not aLive;
+  if Convert then begin
+   fVolume.Clear;
+   fPendingVolumeData:=TMemoryStream.Create;
+   //fPendingVolumeData.CopyFrom(aStream,aStream.Size);
+   fPendingVolumeData.CopyFrom(aStream,aStream.Size-Start);
+  end else begin
+   LoadVolumeNative(aStream);
+  end;
+  fVolumeHistory.TakeLoaded(Loaded);
+  if not Convert then begin
+   ImportVolumeJournals;
+   if aLive and WithGestures then begin
+    fVolumeStrokes.RestoreAllGestures(States);
+    fVolumeGestures:=Players;
+    fVolumePlayerIndex:=-1;
+   end;
+  end;
+  if not assigned(fPendingVolumeData) then begin
+   if fPendingVolumeRestart then begin
+    fVolumeHistory.CloseOpenGestures;
+    fPendingVolumeRestart:=false;
+   end;
+   ResumeVolumeRequests(aInFlightFrameIndex);
+  end;
+  InvalidateVolumeWorld;
+ finally
+  fVolumeStrokes.FreeAllGestures(States);
+  Loaded.Free;
+ end;
+end;
+
 // The volume replaced by aStream as loading a world replaces it (for the self test): the operations queued so far
 // refused, the gestures ended, the volume loaded (saved data of another grid waits for its conversion)
 procedure TpvScene3DPlanet.ReplaceVolume(const aStream:TStream);
@@ -57838,6 +63615,8 @@ begin
  GetVolume;
  fVolumeLock.Acquire;
  try
+  ReplaceVolumeLocked(0,aStream);
+  (*
   EndVolumeGeneration;
   FreeAndNil(fPendingVolumeData);
   aStream.Seek(0,soBeginning);
@@ -57845,13 +63624,94 @@ begin
    fVolume.Clear;
    fPendingVolumeData:=TMemoryStream.Create;
    fPendingVolumeData.CopyFrom(aStream,aStream.Size);
+   fVolumeHistory.Clear;
   end else begin
-   fVolume.LoadFromStream(aStream);
+   //fVolume.LoadFromStream(aStream);
+   //ReadVolumeHistory(aStream,false);
+   LoadVolumeNative(aStream);
+  end;
+  *)
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+{$ifdef DEBUG}
+{$i PasVulkan.Scene3D.Planet.VolumeTest.inc}
+
+//procedure TpvScene3DPlanet.InitVolumeTest;
+procedure TpvScene3DPlanet.InitVolumeTest(const aResolution:TpvInt32);
+begin
+ fVolumeBrushCount:=1;
+ fVolumeLock:=TPasMPCriticalSection.Create;
+ fVolumeQueue:=TpvScene3DPlanetVolumeOperationQueue.Create(MaxInFlightFrames);
+ fVolumeQueue.OnFinished:=FinishVolumeOperation;
+ fVolumeHistory:=TpvScene3DPlanetVolumeHistory.Create;
+ fVolumeQueries:=TpvScene3DPlanetVolumeQueries.Create(fVolumeLock,70.0,100.0);
+ //fVolume:=TpvScene3DPlanetVolumeData.Create(512,481,8,70.0,100.0);
+ //fVolume:=TpvScene3DPlanetVolumeData.Create(aResolution,481,Max(8,aResolution div 128),70.0,100.0);
+ fBottomRadius:=70.0;
+ fTopRadius:=100.0;
+ fTileMapResolution:=32;
+ if aResolution=0 then begin
+  // Keep the planet in the state before its first volume operation.
+  exit;
+ end;
+ fTileMapResolution:=Max(8,aResolution div 128);
+ if aResolution=VolumeColumnResolution then begin
+  fVolume:=TpvScene3DPlanetVolumeData.Create(aResolution,VolumeCountLevels,fTileMapResolution,fBottomRadius,fTopRadius);
+ end else begin
+  fVolume:=TpvScene3DPlanetVolumeData.Create(aResolution,481,fTileMapResolution,fBottomRadius,fTopRadius);
+ end;
+ fVolumeStrokes:=TpvScene3DPlanetVolumeStrokes.Create(fVolume);
+end;
+
+procedure TpvScene3DPlanet.SaveVolumeTest(const aStream:TMemoryStream);
+begin
+ WriteVolumeSave(aStream);
+end;
+
+procedure TpvScene3DPlanet.LoadVolumeTest(const aStream:TMemoryStream);
+begin
+ ReadVolumeSave(aStream);
+end;
+
+procedure TpvScene3DPlanet.DoneVolumeTest;
+begin
+ FreeAndNil(fPendingVolumeData);
+ FreeAndNil(fVolumeStrokes);
+ FreeAndNil(fVolume);
+ FreeAndNil(fVolumeQueries);
+ FreeAndNil(fVolumeQueue);
+ FreeAndNil(fVolumeHistory);
+ FreeAndNil(fVolumeLock);
+end;
+
+procedure TpvScene3DPlanet.ProcessVolumeTest(const aFrame:TpvSizeInt);
+begin
+ fVolumeLock.Acquire;
+ try
+  if not assigned(fPendingVolumeData) then begin
+   //fVolumeQueue.Process(aFrame,ExecuteVolumeOperation);
+   fVolumeQueue.Process(aFrame,ExecuteVolumeTestOperation);
   end;
  finally
   fVolumeLock.Release;
  end;
 end;
+
+procedure TpvScene3DPlanet.FinishVolumeTest;
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fPendingVolumeData) then begin
+   FinishPendingVolume;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+{$endif}
 
 // How often the GPU side of the volume was made anew after a batch whose execution is not known (for the self test)
 function TpvScene3DPlanet.CountVolumeRebuilds:TpvInt64;
@@ -57870,6 +63730,11 @@ begin
  fVolumeLock.Acquire;
  try
   EndVolumeGeneration;
+  if assigned(fPendingVolumeData) then begin
+   fPendingVolumeRestart:=true;
+  end else begin
+   fVolumeHistory.CloseOpenGestures;
+  end;
  finally
   fVolumeLock.Release;
  end;
@@ -57929,7 +63794,11 @@ begin
  Differing:='';
  Names:=nil;
  for StrokePipeline:=Low(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) to High(TpvScene3DPlanet.TVolumeUpdate.TStrokePipeline) do begin
-  AddName(VolumeStrokeShaderNames[StrokePipeline]);
+  //AddName(VolumeStrokeShaderNames[StrokePipeline]);
+  AddName(VolumeStrokeShaderName(StrokePipeline,true));
+  if VolumeStrokeShaderName(StrokePipeline,false)<>VolumeStrokeShaderName(StrokePipeline,true) then begin
+   AddName(VolumeStrokeShaderName(StrokePipeline,false));
+  end;
  end;
  AddName('planet_volume_init_comp.spv');
  AddName(VolumeSquareShaderName);
@@ -57939,6 +63808,9 @@ begin
  for Index:=0 to TpvScene3DPlanet.TVolumeUpdate.CountCellPasses-1 do begin
   AddName(VolumeCellShaderNames[Index]);
  end;
+ // Both translations of the integer arithmetic, whichever of them runs
+ AddName(VolumeInt64ShaderName('planet_volume_vc1_check',true));
+ AddName(VolumeInt64ShaderName('planet_volume_vc1_check',false));
  BuiltIn:=pvCreateBuiltInScene3DShaderVirtualFileSystem;
  try
   for Index:=0 to length(Names)-1 do begin
@@ -57955,6 +63827,11 @@ begin
  end;
  // Where the package was read from
  aMessage:=' package '+pvScene3DShaderPackageSource+';'+aMessage;
+ // A package asked for by PASVULKAN_SCENE3D_SHADER_PACKAGE and not read fails as well (the built-in one would compare
+ // equal to itself)
+ if pvScene3DShaderPackageRequestFailed then begin
+  Differing:=Differing+' (requested package not read)';
+ end;
  result:=length(Differing)=0;
  if not result then begin
   aMessage:='differing from the built-in package:'+Differing+';'+aMessage;
@@ -57963,23 +63840,38 @@ end;
 
 // Copies the height map image the GPU uses back to the CPU, waiting for it, for tests that compare against it
 procedure TpvScene3DPlanet.DownloadVolumeHeightMap(out aHeights:THeightMap);
+var Materials:TVolumeWords;
+begin
+ DownloadVolumeMap(false,aHeights,Materials);
+end;
+
+procedure TpvScene3DPlanet.DownloadVolumeMap(const aBlend:Boolean;out aHeights:THeightMap;out aMaterials:TVolumeWords);
 var Image:TVkImage;
     HostBuffer:TpvVulkanBuffer;
     ImageMemoryBarrier:TVkImageMemoryBarrier;
     Region:TVkBufferImageCopy;
     MappedPointer:Pointer;
     Size:TVkDeviceSize;
+    Resolution,Layers:TpvUInt32;
 begin
  aHeights:=nil;
+ aMaterials:=nil;
  if not assigned(fVulkanDevice) then begin
   exit;
  end;
- if fUseHeightMapSmoothing and assigned(fData.fHeightMapSmoothedImage) then begin
+ Resolution:=fHeightMapResolution;
+ Layers:=1;
+ if aBlend then begin
+  Resolution:=fBlendMapResolution;
+  Layers:=CountBlendMapLayers;
+  Image:=fData.fBlendMapImage.VulkanImage.Handle;
+ end else if fUseHeightMapSmoothing and assigned(fData.fHeightMapSmoothedImage) then begin
   Image:=fData.fHeightMapSmoothedImage.VulkanImage.Handle;
  end else begin
   Image:=fData.fHeightMapImage.VulkanImage.Handle;
  end;
- Size:=TVkDeviceSize(fHeightMapResolution)*TVkDeviceSize(fHeightMapResolution)*SizeOf(TpvFloat);
+ //Size:=TVkDeviceSize(fHeightMapResolution)*TVkDeviceSize(fHeightMapResolution)*SizeOf(TpvFloat);
+ Size:=TVkDeviceSize(Resolution)*TVkDeviceSize(Resolution)*Layers*SizeOf(TpvUInt32);
  HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
                                     Size,
                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
@@ -58009,7 +63901,8 @@ begin
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     Image,
-                                                    TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+                                                    //TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+                                                    TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,Layers));
    fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                                  TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                                  0,0,nil,0,nil,1,@ImageMemoryBarrier);
@@ -58017,9 +63910,12 @@ begin
    Region.imageSubresource.aspectMask:=TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT);
    Region.imageSubresource.mipLevel:=0;
    Region.imageSubresource.baseArrayLayer:=0;
-   Region.imageSubresource.layerCount:=1;
-   Region.imageExtent.width:=fHeightMapResolution;
-   Region.imageExtent.height:=fHeightMapResolution;
+   //Region.imageSubresource.layerCount:=1;
+   //Region.imageExtent.width:=fHeightMapResolution;
+   //Region.imageExtent.height:=fHeightMapResolution;
+   Region.imageSubresource.layerCount:=Layers;
+   Region.imageExtent.width:=Resolution;
+   Region.imageExtent.height:=Resolution;
    Region.imageExtent.depth:=1;
    fVulkanUpdateCommandBuffer.CmdCopyImageToBuffer(Image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                    HostBuffer.Handle,1,@Region);
@@ -58031,7 +63927,8 @@ begin
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     Image,
-                                                    TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+                                                    //TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1));
+                                                    TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,Layers));
    fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                                  TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
                                                  TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
@@ -58039,18 +63936,1751 @@ begin
   finally
    EndUpdate;
   end;
-  SetLength(aHeights,fHeightMapResolution*fHeightMapResolution);
+  //SetLength(aHeights,fHeightMapResolution*fHeightMapResolution);
   MappedPointer:=HostBuffer.Memory.MapMemory;
   if assigned(MappedPointer) then begin
    try
     HostBuffer.Invalidate(MappedPointer,0,Size);
-    Move(MappedPointer^,aHeights[0],Size);
+    if aBlend then begin
+     SetLength(aMaterials,Size div SizeOf(TpvUInt32));
+     Move(MappedPointer^,aMaterials[0],Size);
+    end else begin
+     SetLength(aHeights,Resolution*Resolution);
+     Move(MappedPointer^,aHeights[0],Size);
+    end;
    finally
     HostBuffer.Memory.UnmapMemory;
    end;
   end;
  finally
   FreeAndNil(HostBuffer);
+ end;
+end;
+
+function TpvScene3DPlanet.UpdateRaytracingCaves(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+var State:TVolumeRender.TRaytracingState;
+    TileIndex,GeometryIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    TileState:TVolumeRender.TRaytracingTileState;
+    BLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+    SurfaceVertexBuffer:TpvVulkanBuffer;
+    SurfaceTriangles,MeshletTriangles:TpvUInt32;
+    GeometryInfo:PpvRaytracingBLASGeometryInfoBufferItem;
+    Item:TpvRaytracingBLASGeometryInfoBufferItem;
+    GenerationSlot:TpvUInt32;
+    Generation,TileGeneration:TpvUInt64;
+    DrawReady,HasState,Empty:Boolean;
+
+ // The state of a tile as the frames take it: nothing while the volume is not drawn (yet)
+ procedure TakeTileState(const aTileIndex:TpvSizeInt;out aTileState:TVolumeRender.TRaytracingTileState);
+ begin
+  if DrawReady and HasState and (aTileIndex<length(State.Tiles)) then begin
+   aTileState:=State.Tiles[aTileIndex];
+  end else begin
+   FillChar(aTileState,SizeOf(TVolumeRender.TRaytracingTileState),#0);
+  end;
+ end;
+
+ // Each tile against the state: a cave tile built for its own generation, with an acceleration structure exactly
+ // where it has indices, the geometries of its counts (the cut surface, then the volume) with their triangles, their
+ // offsets into its indices in bytes, its buffers and the hit data of each
+ procedure CheckCaveTiles;
+ var Check:TRaytracingCaveCheck;
+     CheckTileIndex,Geometry,CountExpected:TpvSizeInt;
+     CheckTile:TRaytracingTile;
+     CheckState:TVolumeRender.TRaytracingTileState;
+     CaveBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+     Has:Boolean;
+     Counts:array[0..1] of TpvUInt32;
+     Offsets:array[0..1] of TpvUInt64;
+     Types:array[0..1] of TpvUInt32;
+     Expected:array[0..1] of TpvSizeInt;
+  procedure Problem(const aText:string);
+  begin
+   if Check.Problems=0 then begin
+    Check.FirstProblem:='tile '+IntToStr(CheckTileIndex)+': '+aText;
+   end;
+   inc(Check.Problems);
+  end;
+ begin
+  if not HasState then begin
+   fVolumeRender.GetRaytracingState(State);
+   HasState:=true;
+  end;
+  Check.Valid:=true;
+  if DrawReady then begin
+   Check.Generation:=State.Generation;
+  end else begin
+   Check.Generation:=0;
+  end;
+  Check.CaveTiles:=0;
+  Check.EmptyCaveTiles:=0;
+  Check.RebuiltTiles:=fRaytracingCaveRebuilt;
+  Check.KeptTiles:=fRaytracingCaveKept;
+  Check.Updates:=fRaytracingCaveUpdates;
+  Check.Problems:=0;
+  Check.FirstProblem:='';
+  if fRaytracingCaveGeneration<>Check.Generation then begin
+   CheckTileIndex:=-1;
+   Problem('built for generation '+IntToStr(fRaytracingCaveGeneration)+', not '+IntToStr(Check.Generation));
+  end;
+  for CheckTileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   CheckTile:=fRaytracingTiles[CheckTileIndex];
+   CaveBLAS:=CheckTile.fCaveBLAS;
+   TakeTileState(CheckTileIndex,CheckState);
+   if (CheckTileIndex<length(fRaytracingCaveTileGenerations)) and
+      (fRaytracingCaveTileGenerations[CheckTileIndex]<>CheckState.Generation) then begin
+    Problem('built for its generation '+IntToStr(fRaytracingCaveTileGenerations[CheckTileIndex])+', not '+IntToStr(CheckState.Generation));
+   end;
+   Has:=assigned(CheckState.Indices);
+   if Has<>assigned(CaveBLAS) then begin
+    if Has then begin
+     Problem('indices but no acceleration structure');
+    end else begin
+     Problem('an acceleration structure but no indices');
+    end;
+    continue;
+   end;
+   if not Has then begin
+    // An empty cave tile (a cave tile without indices) traces nothing, any other tile its levels of detail
+    if (CheckState.SurfaceCount and TVolumeRender.RaytracingTileCave)<>0 then begin
+     inc(Check.EmptyCaveTiles);
+     if (not CheckTile.fCaveEmpty) or (CheckTile.fActiveLODLevelIndex>=0) then begin
+      Problem('an empty cave tile that traces its levels of detail');
+     end;
+    end else if CheckTile.fCaveEmpty then begin
+     Problem('an empty cave tile that is no cave tile');
+    end;
+    continue;
+   end;
+   if CheckTile.fCaveEmpty then begin
+    Problem('a cave tile with indices taken as empty');
+   end;
+   inc(Check.CaveTiles);
+   Counts[0]:=CheckState.SurfaceCount and TVolumeRender.RaytracingTileCountMask;
+   Counts[1]:=CheckState.MeshletTriangles;
+   Offsets[0]:=0;
+   Offsets[1]:=TpvUInt64(Counts[0])*3;
+   Types[0]:=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut;
+   Types[1]:=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume;
+   CountExpected:=0;
+   for Geometry:=0 to 1 do begin
+    if Counts[Geometry]>0 then begin
+     Expected[CountExpected]:=Geometry;
+     inc(CountExpected);
+    end;
+   end;
+   if (CaveBLAS.AccelerationStructureGeometry.BuildOffsets.Count<>CountExpected) or
+      (CaveBLAS.GeometryInfoBufferItemList.Count<>CountExpected) then begin
+    Problem(IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.Count)+' geometries and '+
+            IntToStr(CaveBLAS.GeometryInfoBufferItemList.Count)+' hit data, not '+IntToStr(CountExpected));
+    continue;
+   end;
+   for Geometry:=0 to CountExpected-1 do begin
+    if CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveCount<>Counts[Expected[Geometry]] then begin
+     Problem('geometry '+IntToStr(Geometry)+' with '+IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveCount)+
+             ' triangles, not '+IntToStr(Counts[Expected[Geometry]]));
+    end;
+    if CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveOffset<>(Offsets[Expected[Geometry]]*SizeOf(TpvUInt32)) then begin
+     Problem('geometry '+IntToStr(Geometry)+' at byte '+IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveOffset)+
+             ', not '+IntToStr(Offsets[Expected[Geometry]]*SizeOf(TpvUInt32)));
+    end;
+    if CaveBLAS.AccelerationStructureGeometry.Geometries.ItemArray[Geometry].geometry.triangles.indexData.deviceAddress<>CheckState.Indices.DeviceAddress then begin
+     Problem('geometry '+IntToStr(Geometry)+' with indices of another generation');
+    end;
+    if (Expected[Geometry]=1) and
+       ((not assigned(CheckState.Vertices)) or
+        (CaveBLAS.AccelerationStructureGeometry.Geometries.ItemArray[Geometry].geometry.triangles.vertexData.deviceAddress<>CheckState.Vertices.DeviceAddress)) then begin
+     Problem('geometry '+IntToStr(Geometry)+' with vertices of another generation');
+    end;
+    if (CaveBLAS.GeometryInfoBufferItemList[Geometry].Type_<>Types[Expected[Geometry]]) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].IndexOffset<>Offsets[Expected[Geometry]]) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].ObjectIndex<>TpvUInt32(fIndex)) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].MaterialIndex<>
+        TpvUInt32((CheckTileIndex*TVolumeRender.RaytracingCaveGenerations)+TpvSizeInt(CheckState.Generation and (TVolumeRender.RaytracingCaveGenerations-1)))) then begin
+     Problem('geometry '+IntToStr(Geometry)+' with the hit data of type '+IntToStr(CaveBLAS.GeometryInfoBufferItemList[Geometry].Type_)+
+             ' at '+IntToStr(CaveBLAS.GeometryInfoBufferItemList[Geometry].IndexOffset)+' for slot '+
+             IntToStr(CaveBLAS.GeometryInfoBufferItemList[Geometry].MaterialIndex));
+    end;
+   end;
+   if CaveBLAS.BottomLevelAccelerationStructureInstanceList.Count=0 then begin
+    Problem('no instance');
+   end;
+  end;
+  fRaytracingLock.Acquire;
+  try
+   fRaytracingCaveCheck:=Check;
+  finally
+   fRaytracingLock.Release;
+  end;
+ end;
+
+begin
+ result:=false;
+ if (not TpvScene3D(fScene3D).RaytracingActive) or (not assigned(fRaytracingTiles)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ // The volume not drawn (yet): no caves, as the rasterization shows none and the frames have not taken over the
+ // volume the shaders of the hits read the material of the volume through
+ DrawReady:=fVolumeRender.DrawReady;
+ if DrawReady then begin
+  Generation:=fVolumeRender.RaytracingGeneration;
+ end else begin
+  Generation:=0;
+ end;
+ HasState:=false;
+ SurfaceVertexBuffer:=fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1];
+ if length(fRaytracingCaveTileGenerations)<>fRaytracingTiles.Count then begin
+  fRaytracingCaveTileGenerations:=nil;
+  SetLength(fRaytracingCaveTileGenerations,fRaytracingTiles.Count);
+  FillChar(fRaytracingCaveTileGenerations[0],fRaytracingTiles.Count*SizeOf(TpvUInt64),#0);
+ end;
+
+ if Generation<>fRaytracingCaveGeneration then begin
+
+  // A new state: each tile whose own generation changed its acceleration structure anew (from its indices and
+  // vertices and the surface as it is now, the old one freed once the frames that may trace it are done, never
+  // rebuilt in place under the frames still tracing it), back to its levels of detail where it is no cave tile; the
+  // other tiles kept as they are
+  fVolumeRender.GetRaytracingState(State);
+  HasState:=true;
+  fRaytracingCaveGeneration:=Generation;
+  inc(fRaytracingCaveUpdates);
+  fRaytracingCaveRebuilt:=0;
+  fRaytracingCaveKept:=0;
+  for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   Tile:=fRaytracingTiles[TileIndex];
+   TakeTileState(TileIndex,TileState);
+   if TileState.Generation=fRaytracingCaveTileGenerations[TileIndex] then begin
+    if assigned(Tile.fCaveBLAS) then begin
+     inc(fRaytracingCaveKept);
+    end;
+    continue;
+   end;
+   fRaytracingCaveTileGenerations[TileIndex]:=TileState.Generation;
+   BLAS:=nil;
+   if assigned(TileState.Indices) then begin
+    SurfaceTriangles:=TileState.SurfaceCount and TVolumeRender.RaytracingTileCountMask;
+    MeshletTriangles:=TileState.MeshletTriangles;
+    BLAS:=TpvScene3D(fScene3D).RaytracingBLASManager.AcquireBottomLevelAccelerationStructure(TVkBuildAccelerationStructureFlagsKHR(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR),
+                                                                                           true,
+                                                                                           false,
+                                                                                           pvAllocationGroupIDScene3DRaytracing,
+                                                                                           'PlanetCave');
+    // The cut surface (or the whole finest step of a tile with meshlets but no cut) from the vertices of the surface,
+    // then the triangles of the meshlets from the dense vertices of the tile (their highest vertex its last)
+    if SurfaceTriangles>0 then begin
+     BLAS.AccelerationStructureGeometry.AddTriangles(SurfaceVertexBuffer,
+                                                     0,
+                                                     (fTileMapResolution*fTileMapResolution*fVisualTileResolution*fVisualTileResolution)-1,
+                                                     SizeOf(TpvScene3DPlanet.TMeshVertex),
+                                                     TileState.Indices,
+                                                     0,
+                                                     SurfaceTriangles*3,
+                                                     true,
+                                                     nil,
+                                                     0);
+    end;
+    if (MeshletTriangles>0) and assigned(TileState.Vertices) then begin
+     BLAS.AccelerationStructureGeometry.AddTriangles(TileState.Vertices,
+                                                     0,
+                                                     (TpvUInt64(Max(1,TileState.Meshlets))*TVolumeRender.RaytracingDenseMeshletVertices)-1,
+                                                     SizeOf(TpvScene3DPlanet.TMeshVertex),
+                                                     TileState.Indices,
+                                                     TpvUInt64(SurfaceTriangles)*3*SizeOf(TpvUInt32),
+                                                     MeshletTriangles*3,
+                                                     true,
+                                                     nil,
+                                                     0);
+    end;
+    BLAS.Initialize;
+    // Built indirectly where the scene does so: the ranges of its geometries from those the fill pass of the surface
+    // wrote for this tile (two slots of 16 bytes, dense from the first), the ranges set here as their maxima
+    if TpvScene3D(fScene3D).RaytracingIndirectBuild and assigned(TileState.BuildRanges) and assigned(BLAS.AccelerationStructure) then begin
+     BLAS.AccelerationStructure.SetIndirectBuild(TileState.BuildRanges.DeviceAddress+TileState.BuildRangesOffset,
+                                                 SizeOf(TVkAccelerationStructureBuildRangeInfoKHR));
+    end;
+    // The hit data of each geometry: the cut surface and the volume read their indices from those of the tile
+    // (offsets in indices), the volume its vertices from the dense vertices of the tile, both those of the
+    // generation slot of the tile in place of a material
+    GeometryIndex:=0;
+    GenerationSlot:=TpvUInt32((TileIndex*TVolumeRender.RaytracingCaveGenerations)+TpvSizeInt(TileState.Generation and (TVolumeRender.RaytracingCaveGenerations-1)));
+    if SurfaceTriangles>0 then begin
+     Item:=TpvRaytracingBLASGeometryInfoBufferItem.Create(TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut,fIndex,GenerationSlot,0);
+     GeometryInfo:=BLAS.GetGeometryInfo(GeometryIndex);
+     if assigned(GeometryInfo) then begin
+      GeometryInfo^:=Item;
+     end;
+     BLAS.GeometryInfoBufferItemList.Add(Item);
+     inc(GeometryIndex);
+    end;
+    if (MeshletTriangles>0) and assigned(TileState.Vertices) then begin
+     Item:=TpvRaytracingBLASGeometryInfoBufferItem.Create(TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume,fIndex,GenerationSlot,
+                                                          SurfaceTriangles*3);
+     GeometryInfo:=BLAS.GetGeometryInfo(GeometryIndex);
+     if assigned(GeometryInfo) then begin
+      GeometryInfo^:=Item;
+     end;
+     BLAS.GeometryInfoBufferItemList.Add(Item);
+    end;
+    BLAS.Enqueue(false);
+    inc(fRaytracingCaveRebuilt);
+   end;
+   // A cave tile with nothing left to trace (cut away entirely, no triangle of the volume): an empty cave tile
+   Empty:=(not assigned(BLAS)) and ((TileState.SurfaceCount and TVolumeRender.RaytracingTileCave)<>0);
+   if assigned(BLAS) or assigned(Tile.fCaveBLAS) or (Empty<>Tile.fCaveEmpty) then begin
+    Tile.SetCaveBLAS(aInFlightFrameIndex,BLAS,Empty);
+    result:=true;
+   end;
+  end;
+
+ end;
+
+ // The vertices of the surface the frame reads for the cut surfaces of the cave tiles (only the address, the structures
+ // built stay as they are)
+ for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+  Tile:=fRaytracingTiles[TileIndex];
+  BLAS:=Tile.fCaveBLAS;
+  if assigned(BLAS) and assigned(BLAS.AccelerationStructureGeometry) and (BLAS.CountGeometries>0) then begin
+   if (BLAS.GeometryInfoBufferItemList.Count>0) and
+      (BLAS.GeometryInfoBufferItemList[0].Type_=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut) and
+      (BLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress<>SurfaceVertexBuffer.DeviceAddress) then begin
+    BLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress:=SurfaceVertexBuffer.DeviceAddress;
+   end;
+  end;
+ end;
+
+ if fRaytracingCaveCheckEnabled then begin
+  CheckCaveTiles;
+ end;
+end;
+
+(*
+function TpvScene3DPlanet.UpdateRaytracingCaves(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+var State:TVolumeRender.TRaytracingState;
+    TileIndex,GeometryIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    BLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+    SurfaceVertexBuffer:TpvVulkanBuffer;
+    SurfaceTriangles,MeshletTriangles,First:TpvUInt32;
+    GeometryInfo:PpvRaytracingBLASGeometryInfoBufferItem;
+    Item:TpvRaytracingBLASGeometryInfoBufferItem;
+    GenerationSlot:TpvUInt32;
+    Empty:Boolean;
+ // Each tile against the state: a cave tile exactly where it has a range, the geometries of its counts (the cut
+ // surface, then the volume) with their triangles, their offsets into the range in bytes and the hit data of each
+ procedure CheckCaveTiles;
+ var Check:TRaytracingCaveCheck;
+     CheckTileIndex,Geometry,CountExpected:TpvSizeInt;
+     CheckTile:TRaytracingTile;
+     CaveBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+     Has:Boolean;
+     Counts:array[0..1] of TpvUInt32;
+     Offsets:array[0..1] of TpvUInt64;
+     Types:array[0..1] of TpvUInt32;
+     Expected:array[0..1] of TpvSizeInt;
+  procedure Problem(const aText:string);
+  begin
+   if Check.Problems=0 then begin
+    Check.FirstProblem:='tile '+IntToStr(CheckTileIndex)+': '+aText;
+   end;
+   inc(Check.Problems);
+  end;
+ begin
+  Check.Valid:=true;
+  Check.Generation:=State.Generation;
+  Check.CaveTiles:=0;
+  Check.EmptyCaveTiles:=0;
+  Check.Problems:=0;
+  Check.FirstProblem:='';
+  if fRaytracingCaveGeneration<>State.Generation then begin
+   CheckTileIndex:=-1;
+   Problem('built for generation '+IntToStr(fRaytracingCaveGeneration)+', not '+IntToStr(State.Generation));
+  end;
+  for CheckTileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   CheckTile:=fRaytracingTiles[CheckTileIndex];
+   CaveBLAS:=CheckTile.fCaveBLAS;
+   Has:=assigned(State.Indices) and (length(State.TileFirsts)>CheckTileIndex) and
+        (State.TileFirsts[CheckTileIndex]<>TVolumeRender.RaytracingNoRange);
+   if Has<>assigned(CaveBLAS) then begin
+    if Has then begin
+     Problem('a range but no acceleration structure');
+    end else begin
+     Problem('an acceleration structure but no range');
+    end;
+    continue;
+   end;
+   if not Has then begin
+    // An empty cave tile (a cave tile without a range) traces nothing, any other tile its levels of detail
+    if (length(State.TileCounts)>((CheckTileIndex*2)+1)) and
+       ((State.TileCounts[CheckTileIndex*2] and TVolumeRender.RaytracingTileCave)<>0) then begin
+     inc(Check.EmptyCaveTiles);
+     if (not CheckTile.fCaveEmpty) or (CheckTile.fActiveLODLevelIndex>=0) then begin
+      Problem('an empty cave tile that traces its levels of detail');
+     end;
+    end else if CheckTile.fCaveEmpty then begin
+     Problem('an empty cave tile that is no cave tile');
+    end;
+    continue;
+   end;
+   if CheckTile.fCaveEmpty then begin
+    Problem('a cave tile with a range taken as empty');
+   end;
+   inc(Check.CaveTiles);
+   Counts[0]:=State.TileCounts[CheckTileIndex*2] and TVolumeRender.RaytracingTileCountMask;
+   Counts[1]:=State.TileCounts[(CheckTileIndex*2)+1];
+   Offsets[0]:=State.TileFirsts[CheckTileIndex];
+   Offsets[1]:=TpvUInt64(State.TileFirsts[CheckTileIndex])+(TpvUInt64(Counts[0])*3);
+   Types[0]:=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut;
+   Types[1]:=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume;
+   CountExpected:=0;
+   for Geometry:=0 to 1 do begin
+    if Counts[Geometry]>0 then begin
+     Expected[CountExpected]:=Geometry;
+     inc(CountExpected);
+    end;
+   end;
+   if (CaveBLAS.AccelerationStructureGeometry.BuildOffsets.Count<>CountExpected) or
+      (CaveBLAS.GeometryInfoBufferItemList.Count<>CountExpected) then begin
+    Problem(IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.Count)+' geometries and '+
+            IntToStr(CaveBLAS.GeometryInfoBufferItemList.Count)+' hit data, not '+IntToStr(CountExpected));
+    continue;
+   end;
+   for Geometry:=0 to CountExpected-1 do begin
+    if CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveCount<>Counts[Expected[Geometry]] then begin
+     Problem('geometry '+IntToStr(Geometry)+' with '+IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveCount)+
+             ' triangles, not '+IntToStr(Counts[Expected[Geometry]]));
+    end;
+    if CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveOffset<>(Offsets[Expected[Geometry]]*SizeOf(TpvUInt32)) then begin
+     Problem('geometry '+IntToStr(Geometry)+' at byte '+IntToStr(CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry].primitiveOffset)+
+             ', not '+IntToStr(Offsets[Expected[Geometry]]*SizeOf(TpvUInt32)));
+    end;
+    if CaveBLAS.AccelerationStructureGeometry.Geometries.ItemArray[Geometry].geometry.triangles.indexData.deviceAddress<>State.Indices.DeviceAddress then begin
+     Problem('geometry '+IntToStr(Geometry)+' with indices of another state');
+    end;
+    if (Expected[Geometry]=1) and
+       ((not assigned(State.Vertices)) or
+        (CaveBLAS.AccelerationStructureGeometry.Geometries.ItemArray[Geometry].geometry.triangles.vertexData.deviceAddress<>State.Vertices.DeviceAddress)) then begin
+     Problem('geometry '+IntToStr(Geometry)+' with vertices of another state');
+    end;
+    if (CaveBLAS.GeometryInfoBufferItemList[Geometry].Type_<>Types[Expected[Geometry]]) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].IndexOffset<>Offsets[Expected[Geometry]]) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].ObjectIndex<>TpvUInt32(fIndex)) or
+       (CaveBLAS.GeometryInfoBufferItemList[Geometry].MaterialIndex<>TpvUInt32(State.Generation and (TVolumeRender.RaytracingCaveGenerations-1))) then begin
+     Problem('geometry '+IntToStr(Geometry)+' with the hit data of type '+IntToStr(CaveBLAS.GeometryInfoBufferItemList[Geometry].Type_)+
+             ' at '+IntToStr(CaveBLAS.GeometryInfoBufferItemList[Geometry].IndexOffset));
+    end;
+   end;
+   if CaveBLAS.BottomLevelAccelerationStructureInstanceList.Count=0 then begin
+    Problem('no instance');
+   end;
+  end;
+  fRaytracingLock.Acquire;
+  try
+   fRaytracingCaveCheck:=Check;
+  finally
+   fRaytracingLock.Release;
+  end;
+ end;
+begin
+ result:=false;
+ if (not TpvScene3D(fScene3D).RaytracingActive) or (not assigned(fRaytracingTiles)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVolumeRender.GetRaytracingState(State);
+ if not fVolumeRender.DrawReady then begin
+  // The volume not drawn (yet): no caves, as the rasterization shows none and the frames have not taken over the
+  // volume the shaders of the hits read the material of the volume through
+  State.Generation:=0;
+  State.Indices:=nil;
+  State.TileCounts:=nil;
+  State.TileFirsts:=nil;
+ end;
+ SurfaceVertexBuffer:=fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1];
+
+ if State.Generation<>fRaytracingCaveGeneration then begin
+
+  // A new state: every cave tile its acceleration structure anew (from the ranges and the vertices of this state and
+  // the surface as it is now, the old ones freed once the frames that may trace them are done, never rebuilt in place
+  // under the frames still tracing them), every other tile back to its levels of detail
+  fRaytracingCaveGeneration:=State.Generation;
+  for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   Tile:=fRaytracingTiles[TileIndex];
+   BLAS:=nil;
+   if assigned(State.Indices) and (length(State.TileFirsts)>TileIndex) and
+      (State.TileFirsts[TileIndex]<>TVolumeRender.RaytracingNoRange) then begin
+    SurfaceTriangles:=State.TileCounts[TileIndex*2] and TVolumeRender.RaytracingTileCountMask;
+    MeshletTriangles:=State.TileCounts[(TileIndex*2)+1];
+    First:=State.TileFirsts[TileIndex];
+    BLAS:=TpvScene3D(fScene3D).RaytracingBLASManager.AcquireBottomLevelAccelerationStructure(TVkBuildAccelerationStructureFlagsKHR(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR),
+                                                                                           true,
+                                                                                           false,
+                                                                                           pvAllocationGroupIDScene3DRaytracing,
+                                                                                           'PlanetCave');
+    // The cut surface (or the whole finest step of a tile with meshlets but no cut) from the vertices of the surface,
+    // then the triangles of the meshlets from the copy of the pool of the state (their highest vertex its last)
+    if SurfaceTriangles>0 then begin
+     BLAS.AccelerationStructureGeometry.AddTriangles(SurfaceVertexBuffer,
+                                                     0,
+                                                     (fTileMapResolution*fTileMapResolution*fVisualTileResolution*fVisualTileResolution)-1,
+                                                     SizeOf(TpvScene3DPlanet.TMeshVertex),
+                                                     State.Indices,
+                                                     TpvUInt64(First)*SizeOf(TpvUInt32),
+                                                     SurfaceTriangles*3,
+                                                     true,
+                                                     nil,
+                                                     0);
+    end;
+    if (MeshletTriangles>0) and assigned(State.Vertices) then begin
+     BLAS.AccelerationStructureGeometry.AddTriangles(State.Vertices,
+                                                     0,
+                                                     (TpvUInt64(Max(1,State.Meshlets))*TVolumeRender.RaytracingDenseMeshletVertices)-1,
+                                                     SizeOf(TpvScene3DPlanet.TMeshVertex),
+                                                     State.Indices,
+                                                     (TpvUInt64(First)+(TpvUInt64(SurfaceTriangles)*3))*SizeOf(TpvUInt32),
+                                                     MeshletTriangles*3,
+                                                     true,
+                                                     nil,
+                                                     0);
+    end;
+    BLAS.Initialize;
+    // Built indirectly where the scene does so: the ranges of its geometries from those the fill pass of the surface
+    // wrote for this tile (two slots of 16 bytes per tile, dense from the first), the ranges set here as their maxima
+    if TpvScene3D(fScene3D).RaytracingIndirectBuild and assigned(State.BuildRanges) and assigned(BLAS.AccelerationStructure) then begin
+     BLAS.AccelerationStructure.SetIndirectBuild(State.BuildRanges.DeviceAddress+(TVkDeviceAddress(TileIndex)*2*SizeOf(TVkAccelerationStructureBuildRangeInfoKHR)),
+                                                 SizeOf(TVkAccelerationStructureBuildRangeInfoKHR));
+    end;
+    // The hit data of each geometry: the cut surface and the volume read their indices from the ranges (offsets in
+    // indices), the volume its vertices from the pool, both those of the generation slot in place of a material
+    GeometryIndex:=0;
+    GenerationSlot:=TpvUInt32(State.Generation and (TVolumeRender.RaytracingCaveGenerations-1));
+    if SurfaceTriangles>0 then begin
+     Item:=TpvRaytracingBLASGeometryInfoBufferItem.Create(TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut,fIndex,GenerationSlot,First);
+     GeometryInfo:=BLAS.GetGeometryInfo(GeometryIndex);
+     if assigned(GeometryInfo) then begin
+      GeometryInfo^:=Item;
+     end;
+     BLAS.GeometryInfoBufferItemList.Add(Item);
+     inc(GeometryIndex);
+    end;
+    if (MeshletTriangles>0) and assigned(State.Vertices) then begin
+     Item:=TpvRaytracingBLASGeometryInfoBufferItem.Create(TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume,fIndex,GenerationSlot,
+                                                          First+(SurfaceTriangles*3));
+     GeometryInfo:=BLAS.GetGeometryInfo(GeometryIndex);
+     if assigned(GeometryInfo) then begin
+      GeometryInfo^:=Item;
+     end;
+     BLAS.GeometryInfoBufferItemList.Add(Item);
+    end;
+    BLAS.Enqueue(false);
+   end;
+   // A cave tile with nothing left to trace (cut away entirely, no triangle of the volume): an empty cave tile
+   Empty:=(not assigned(BLAS)) and (length(State.TileCounts)>((TileIndex*2)+1)) and
+          ((State.TileCounts[TileIndex*2] and TVolumeRender.RaytracingTileCave)<>0);
+   if assigned(BLAS) or assigned(Tile.fCaveBLAS) or (Empty<>Tile.fCaveEmpty) then begin
+    Tile.SetCaveBLAS(aInFlightFrameIndex,BLAS,Empty);
+    result:=true;
+   end;
+  end;
+
+ end else begin
+
+  // The same state and surface: the vertices of the surface the frame reads (only the address, the structures built
+  // stay as they are)
+  for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   Tile:=fRaytracingTiles[TileIndex];
+   BLAS:=Tile.fCaveBLAS;
+   if assigned(BLAS) and assigned(BLAS.AccelerationStructureGeometry) and (BLAS.CountGeometries>0) then begin
+    if (BLAS.GeometryInfoBufferItemList.Count>0) and
+       (BLAS.GeometryInfoBufferItemList[0].Type_=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut) and
+       (BLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress<>SurfaceVertexBuffer.DeviceAddress) then begin
+     BLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress:=SurfaceVertexBuffer.DeviceAddress;
+    end;
+   end;
+  end;
+
+ end;
+
+ if fRaytracingCaveCheckEnabled then begin
+  CheckCaveTiles;
+ end;
+end;
+*)
+
+function TpvScene3DPlanet.UpdateRaytracingObjectIndex:Boolean;
+var TileIndex,LODLevelIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+ procedure Patch(const aBLAS:TpvRaytracing.TBottomLevelAccelerationStructure);
+ var GeometryIndex:TpvSizeInt;
+     GeometryInfo:PpvRaytracingBLASGeometryInfoBufferItem;
+ begin
+  if not assigned(aBLAS) then begin
+   exit;
+  end;
+  for GeometryIndex:=0 to aBLAS.GeometryInfoBufferItemList.Count-1 do begin
+   aBLAS.GeometryInfoBufferItemList.ItemArray[GeometryIndex].ObjectIndex:=TpvUInt32(fIndex);
+   GeometryInfo:=aBLAS.GetGeometryInfo(GeometryIndex);
+   if assigned(GeometryInfo) then begin
+    GeometryInfo^.ObjectIndex:=TpvUInt32(fIndex);
+   end;
+  end;
+ end;
+begin
+ result:=false;
+ if fRaytracingObjectIndex=fIndex then begin
+  exit;
+ end;
+ if fRaytracingObjectIndex>=0 then begin
+  if assigned(fRaytracingTiles) then begin
+   for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+    Tile:=fRaytracingTiles[TileIndex];
+    for LODLevelIndex:=0 to Tile.fLODLevels.Count-1 do begin
+     Patch(Tile.fLODLevels[LODLevelIndex].fBLAS);
+    end;
+    Patch(Tile.fCaveBLAS);
+   end;
+  end;
+  // The geometry infos uploaded anew
+  TpvScene3D(fScene3D).RaytracingBLASManager.GeometryInfoManager.Dirty:=true;
+  result:=true;
+ end;
+ fRaytracingObjectIndex:=fIndex;
+end;
+
+procedure TpvScene3DPlanet.RequestRaytracingCaveTestFlags(const aFlags:TpvUInt32);
+begin
+ if assigned(fVolumeRender) then begin
+  fVolumeRender.RequestRaytracingTestFlags(aFlags);
+ end;
+end;
+
+// The cave tile the fills of the ray tracing of the caves leave out (but those of all tiles), -1 for none (for the self
+// test, to see a check fail without the fill of a tile)
+procedure TpvScene3DPlanet.RequestRaytracingCaveExcludedTile(const aTileIndex:TpvSizeInt);
+begin
+ if assigned(fVolumeRender) then begin
+  fVolumeRender.RequestRaytracingExcludedTile(aTileIndex);
+ end;
+end;
+
+procedure TpvScene3DPlanet.EnableRaytracingCaveCheck;
+begin
+ fRaytracingCaveCheckEnabled:=true;
+end;
+
+function TpvScene3DPlanet.GetRaytracingCaveCheck(out aCheck:TRaytracingCaveCheck):Boolean;
+begin
+ if assigned(fRaytracingLock) then begin
+  fRaytracingLock.Acquire;
+  try
+   aCheck:=fRaytracingCaveCheck;
+  finally
+   fRaytracingLock.Release;
+  end;
+  result:=aCheck.Valid;
+ end else begin
+  aCheck.Valid:=false;
+  result:=false;
+ end;
+end;
+
+function TpvScene3DPlanet.DownloadRaytracingCaves(out aState:TVolumeRender.TRaytracingState;out aTiles:TRaytracingCaveTilesWords;out aMismatches:TpvUInt32):Boolean;
+var MappedPointer:Pointer;
+    TileIndex:TpvSizeInt;
+begin
+ result:=false;
+ aTiles:=nil;
+ aMismatches:=0;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(aState);
+ if assigned(aState.Counts) then begin
+  MappedPointer:=aState.Counts.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    aState.Counts.Invalidate(MappedPointer,0,SizeOf(TpvUInt32));
+    aMismatches:=PpvUInt32(MappedPointer)^;
+   finally
+    aState.Counts.Memory.UnmapMemory;
+   end;
+  end;
+ end;
+ SetLength(aTiles,length(aState.Tiles));
+ for TileIndex:=0 to length(aState.Tiles)-1 do begin
+  aTiles[TileIndex].Indices:=nil;
+  aTiles[TileIndex].Vertices:=nil;
+  if assigned(aState.Tiles[TileIndex].Indices) and not DownloadDeviceBuffer(aState.Tiles[TileIndex].Indices,aTiles[TileIndex].Indices) then begin
+   exit;
+  end;
+  if assigned(aState.Tiles[TileIndex].Vertices) and not DownloadDeviceBuffer(aState.Tiles[TileIndex].Vertices,aTiles[TileIndex].Vertices) then begin
+   exit;
+  end;
+ end;
+ result:=true;
+end;
+
+function TpvScene3DPlanet.GetRaytracingCaveState(out aState:TVolumeRender.TRaytracingState):Boolean;
+begin
+ result:=assigned(fVolumeRender);
+ if result then begin
+  fVolumeRender.GetRaytracingState(aState);
+ end;
+end;
+
+function TpvScene3DPlanet.DownloadRaytracingCavePool(const aState:TVolumeRender.TRaytracingState;out aPool:TVolumeWords;out aPublishedNumber:TpvUInt64):Boolean;
+begin
+ result:=false;
+ aPool:=nil;
+ aPublishedNumber:=0;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ aPublishedNumber:=fVolumeRender.PublishedNumberLocked;
+ if not assigned(aState.Pool) then begin
+  exit;
+ end;
+ result:=DownloadDeviceBuffer(aState.Pool,aPool);
+end;
+
+function TpvScene3DPlanet.DownloadRaytracingCaveMeshlets(const aState:TVolumeRender.TRaytracingState;out aTileMeshlets:TRaytracingCaveTileMeshlets):Boolean;
+var Vertices:TVolumeWords;
+    TileIndex,Dense,Other,Base:TpvSizeInt;
+    Seen:array of Boolean;
+begin
+ result:=false;
+ aTileMeshlets:=nil;
+ SetLength(aTileMeshlets,length(aState.Tiles));
+ Seen:=nil;
+ SetLength(Seen,aState.Capacity);
+ // Per tile with vertices the meshlets of the pool its fill noted after its dense vertices, each within the pool and
+ // each once (over all tiles, as a meshlet belongs to one tile)
+ for TileIndex:=0 to length(aState.Tiles)-1 do begin
+  aTileMeshlets[TileIndex]:=nil;
+  if not assigned(aState.Tiles[TileIndex].Vertices) then begin
+   continue;
+  end;
+  if not DownloadDeviceBuffer(aState.Tiles[TileIndex].Vertices,Vertices) then begin
+   exit;
+  end;
+  Base:=TpvSizeInt(aState.Tiles[TileIndex].Meshlets)*TVolumeRender.RaytracingDenseMeshletVertices*4;
+  if length(Vertices)<(Base+TpvSizeInt(aState.Tiles[TileIndex].Meshlets)) then begin
+   exit;
+  end;
+  SetLength(aTileMeshlets[TileIndex],aState.Tiles[TileIndex].Meshlets);
+  for Dense:=0 to TpvSizeInt(aState.Tiles[TileIndex].Meshlets)-1 do begin
+   Other:=Vertices[Base+Dense];
+   if (Other<0) or (Other>=length(Seen)) or Seen[Other] then begin
+    exit;
+   end;
+   Seen[Other]:=true;
+   aTileMeshlets[TileIndex][Dense]:=TpvUInt32(Other);
+  end;
+ end;
+ result:=true;
+end;
+
+(*
+function TpvScene3DPlanet.DownloadRaytracingCaveMeshlets(const aState:TVolumeRender.TRaytracingState;out aTileMeshlets:TRaytracingCaveTileMeshlets):Boolean;
+var Places:TVolumeWords;
+    Meshlet,Dense,TileIndex:TpvUInt32;
+    Index,Other:TpvSizeInt;
+begin
+ result:=false;
+ aTileMeshlets:=nil;
+ if (not assigned(aState.Places)) or (not DownloadDeviceBuffer(aState.Places,Places)) or
+    (TpvUInt64(length(Places))<(TpvUInt64(aState.Capacity)*3)) then begin
+  exit;
+ end;
+ SetLength(aTileMeshlets,length(aState.Tiles));
+ for Index:=0 to length(aState.Tiles)-1 do begin
+  aTileMeshlets[Index]:=nil;
+  if assigned(aState.Tiles[Index].Vertices) then begin
+   SetLength(aTileMeshlets[Index],aState.Tiles[Index].Meshlets);
+   for Other:=0 to length(aTileMeshlets[Index])-1 do begin
+    aTileMeshlets[Index][Other]:=$ffffffff;
+   end;
+  end;
+ end;
+ // The place among the meshlets of its tile of each meshlet of the pool (the second part of the places) and its tile
+ // (the third), each place of a tile with vertices once
+ for Meshlet:=0 to aState.Capacity-1 do begin
+  Dense:=Places[TpvSizeInt(aState.Capacity)+TpvSizeInt(Meshlet)];
+  TileIndex:=Places[(TpvSizeInt(aState.Capacity)*2)+TpvSizeInt(Meshlet)];
+  if (Dense<>$ffffffff) and (TileIndex<TpvUInt32(length(aTileMeshlets))) and assigned(aState.Tiles[TileIndex].Vertices) then begin
+   if (Dense>=TpvUInt32(length(aTileMeshlets[TileIndex]))) or (aTileMeshlets[TileIndex][Dense]<>$ffffffff) then begin
+    exit;
+   end;
+   aTileMeshlets[TileIndex][Dense]:=Meshlet;
+  end;
+ end;
+ for Index:=0 to length(aTileMeshlets)-1 do begin
+  for Other:=0 to length(aTileMeshlets[Index])-1 do begin
+   if aTileMeshlets[Index][Other]=$ffffffff then begin
+    exit;
+   end;
+  end;
+ end;
+ result:=true;
+end;
+*)
+
+(*
+function TpvScene3DPlanet.DownloadRaytracingCaves(out aState:TVolumeRender.TRaytracingState;out aIndices:TVolumeWords;out aMismatches:TpvUInt32):Boolean;
+var MappedPointer:Pointer;
+begin
+ result:=false;
+ aIndices:=nil;
+ aMismatches:=0;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(aState);
+ if assigned(aState.Counts) then begin
+  MappedPointer:=aState.Counts.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    aState.Counts.Invalidate(MappedPointer,0,SizeOf(TpvUInt32));
+    aMismatches:=PpvUInt32(MappedPointer)^;
+   finally
+    aState.Counts.Memory.UnmapMemory;
+   end;
+  end;
+ end;
+ if not assigned(aState.Indices) then begin
+  result:=true;
+  exit;
+ end;
+ result:=DownloadDeviceBuffer(aState.Indices,aIndices);
+end;
+
+function TpvScene3DPlanet.DownloadRaytracingCaveVertices(out aState:TVolumeRender.TRaytracingState;out aVertices,aPool:TVolumeWords;out aPublishedNumber:TpvUInt64):Boolean;
+begin
+ result:=false;
+ aVertices:=nil;
+ aPool:=nil;
+ aPublishedNumber:=0;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(aState);
+ aPublishedNumber:=fVolumeRender.PublishedNumberLocked;
+ if (not assigned(aState.Vertices)) or (not assigned(aState.Pool)) then begin
+  exit;
+ end;
+ result:=DownloadDeviceBuffer(aState.Vertices,aVertices) and DownloadDeviceBuffer(aState.Pool,aPool);
+end;
+
+function TpvScene3DPlanet.DownloadRaytracingCaveMeshlets(const aState:TVolumeRender.TRaytracingState;out aPoolMeshlets:TVolumeWords):Boolean;
+var Places:TVolumeWords;
+    Meshlet,Dense:TpvUInt32;
+    Index:TpvSizeInt;
+begin
+ result:=false;
+ aPoolMeshlets:=nil;
+ if (not assigned(aState.Places)) or (not DownloadDeviceBuffer(aState.Places,Places)) or
+    (TpvUInt64(length(Places))<(TpvUInt64(aState.Capacity)*2)) then begin
+  exit;
+ end;
+ SetLength(aPoolMeshlets,aState.Meshlets);
+ for Index:=0 to length(aPoolMeshlets)-1 do begin
+  aPoolMeshlets[Index]:=$ffffffff;
+ end;
+ // The place among the live meshlets of each meshlet of the pool (the second half of the places), each place once
+ for Meshlet:=0 to aState.Capacity-1 do begin
+  Dense:=Places[TpvSizeInt(aState.Capacity)+TpvSizeInt(Meshlet)];
+  if Dense<>$ffffffff then begin
+   if (Dense>=aState.Meshlets) or (aPoolMeshlets[Dense]<>$ffffffff) then begin
+    exit;
+   end;
+   aPoolMeshlets[Dense]:=Meshlet;
+  end;
+ end;
+ for Index:=0 to length(aPoolMeshlets)-1 do begin
+  if aPoolMeshlets[Index]=$ffffffff then begin
+   exit;
+  end;
+ end;
+ result:=true;
+end;
+*)
+
+function TpvScene3DPlanet.CheckRaytracingBuildRanges(out aText:string):TpvInt32;
+var State:TVolumeRender.TRaytracingState;
+    TileIndex,Geometry,CountGeometries,FillIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    CaveBLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+    MappedPointer:Pointer;
+    Words:PpvUInt32Array;
+    Range:TVkAccelerationStructureBuildRangeInfoKHR;
+    Base:TpvSizeInt;
+ procedure Mismatch(const aWhat:string);
+ begin
+  if result>=0 then begin
+   aText:='tile '+IntToStr(TileIndex)+' geometry '+IntToStr(Geometry)+': '+aWhat;
+   result:=-1;
+  end;
+ end;
+begin
+ result:=-1;
+ aText:='';
+ if (not TpvScene3D(fScene3D).RaytracingActive) or (not assigned(fVolumeRender)) or (not assigned(fRaytracingTiles)) then begin
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(State);
+ if (not assigned(State.BuildRanges)) or (State.Generation<>fRaytracingCaveGeneration) then begin
+  exit;
+ end;
+ MappedPointer:=State.BuildRanges.Memory.MapMemory;
+ if not assigned(MappedPointer) then begin
+  exit;
+ end;
+ try
+  State.BuildRanges.Invalidate(MappedPointer,0,State.BuildRanges.Size);
+  Words:=MappedPointer;
+  result:=0;
+  // The tiles filled by the last fill, at their places among them (each has indices, so an acceleration structure
+  // built for its generation)
+  for FillIndex:=0 to length(State.FilledTiles)-1 do begin
+   TileIndex:=State.FilledTiles[FillIndex];
+   if TileIndex>=fRaytracingTiles.Count then begin
+    Geometry:=-1;
+    Mismatch('beyond the tiles');
+    break;
+   end;
+   Tile:=fRaytracingTiles[TileIndex];
+   CaveBLAS:=Tile.fCaveBLAS;
+   if not assigned(CaveBLAS) then begin
+    Geometry:=-1;
+    Mismatch('filled but without an acceleration structure');
+    break;
+   end;
+   Base:=FillIndex*8;
+   { for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+   Tile:=fRaytracingTiles[TileIndex];
+   CaveBLAS:=Tile.fCaveBLAS;
+   if not assigned(CaveBLAS) then begin
+    continue;
+   end;
+   Base:=TileIndex*8; }
+   if ((Base+8)*SizeOf(TpvUInt32))>State.BuildRanges.Size then begin
+    Geometry:=-1;
+    Mismatch('beyond the buffer of the ranges');
+    break;
+   end;
+   CountGeometries:=CaveBLAS.AccelerationStructureGeometry.BuildOffsets.Count;
+   for Geometry:=0 to 1 do begin
+    if Geometry<CountGeometries then begin
+     Range:=CaveBLAS.AccelerationStructureGeometry.BuildOffsets.ItemArray[Geometry];
+    end else begin
+     FillChar(Range,SizeOf(TVkAccelerationStructureBuildRangeInfoKHR),#0);
+    end;
+    if (Words^[Base+(Geometry*4)+0]<>Range.primitiveCount) or
+       (Words^[Base+(Geometry*4)+1]<>Range.primitiveOffset) or
+       (Words^[Base+(Geometry*4)+2]<>Range.firstVertex) or
+       (Words^[Base+(Geometry*4)+3]<>Range.transformOffset) then begin
+     Mismatch(IntToStr(Words^[Base+(Geometry*4)+0])+' triangles at byte '+IntToStr(Words^[Base+(Geometry*4)+1])+
+              ' from the device, '+IntToStr(Range.primitiveCount)+' at byte '+IntToStr(Range.primitiveOffset)+' on the host');
+    end;
+   end;
+   if result<0 then begin
+    break;
+   end;
+   inc(result);
+  end;
+ finally
+  State.BuildRanges.Memory.UnmapMemory;
+ end;
+end;
+
+function TpvScene3DPlanet.CheckRaytracingCaveHit(const aRay:TRaytracingTestRay;const aHit:TRaytracingTestHit;out aError:TpvDouble;out aType:TpvUInt32;out aText:string):TpvInt32;
+var State:TVolumeRender.TRaytracingState;
+    HitPoint,Direction,Position:TpvVector3D;
+    u,v:TpvDouble;
+    TileX,TileY,TileIndex,GeometryIndex,Corner,Index,FrameIndex:TpvSizeInt;
+    NeighbourX,NeighbourY,WrappedX,WrappedY:TpvInt32;
+    Tile:TRaytracingTile;
+    TileState:TVolumeRender.TRaytracingTileState;
+    TileMeshlets:TRaytracingCaveTileMeshlets;
+    BLAS:TpvRaytracing.TBottomLevelAccelerationStructure;
+    Item:TpvRaytracingBLASGeometryInfoBufferItem;
+    Indices,Vertices,Table,Pool,PoolMeshlets:TVolumeWords;
+    VertexBuffer:TpvVulkanBuffer;
+    VertexAddress:TVkDeviceAddress;
+    Vertex,Meshlet,Local,CountVertices,PoolMeshlet:TpvUInt32;
+    Word:TpvSizeInt;
+    Weights:array[0..2] of TpvDouble;
+    Slot:TpvUInt32;
+    Expected:array[0..3] of TpvUInt32;
+    MappedPointer:Pointer;
+    GlobalOffset:TpvInt32;
+    GlobalItem:PpvRaytracingBLASGeometryInfoBufferItem;
+ function WordFloat(const aWord:TpvUInt32):TpvDouble;
+ var Value:TpvFloat;
+ begin
+  Value:=TpvFloat(pointer(@aWord)^);
+  result:=Value;
+ end;
+begin
+ result:=-1;
+ aError:=0.0;
+ aType:=0;
+ aText:='';
+ if aHit.Kind=0 then begin
+  result:=0;
+  exit;
+ end;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeRender)) or (not assigned(fRaytracingTiles)) then begin
+  aText:='no ray tracing of the caves';
+  exit;
+ end;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ fVolumeRender.GetRaytracingState(State);
+
+ // The tile of the point hit, and its cave acceleration structure (none: no hit on a cave tile)
+ Direction:=TpvVector3D.Create(aRay.Direction.x,aRay.Direction.y,aRay.Direction.z).Normalize;
+ HitPoint:=TpvVector3D.Create(aRay.Origin.x,aRay.Origin.y,aRay.Origin.z)+(Direction*aHit.Distance);
+ TpvScene3DPlanetVolumeData.OctEqualAreaUnsignedEncode(HitPoint.Normalize,u,v);
+ TileX:=Min(Max(Trunc(u*fTileMapResolution),0),fTileMapResolution-1);
+ TileY:=Min(Max(Trunc(v*fTileMapResolution),0),fTileMapResolution-1);
+ TileIndex:=(TileY*fTileMapResolution)+TileX;
+ // The instance hit by its offset into the geometry infos (see below): where it is not the cave tile of the point
+ // hit, the one around it (with the wrap of the fold) that has those geometry infos (the triangles of a block reach
+ // over the edge of its tile, and a point at the fold encodes to either side)
+ GlobalOffset:=aHit.InstanceCustomIndex;
+ if ((GlobalOffset and $00800000)<>0) and (aHit.InstanceIndex>=0) and
+    (aHit.InstanceIndex<TpvScene3D(fScene3D).RaytracingBLASManager.GeometryOffsetArrayList.Count) then begin
+  GlobalOffset:=TpvInt32(TpvScene3D(fScene3D).RaytracingBLASManager.GeometryOffsetArrayList.ItemArray[aHit.InstanceIndex]);
+ end;
+ Tile:=fRaytracingTiles[TileIndex];
+ if (not assigned(Tile.fCaveBLAS)) or (Tile.fCaveBLAS.GeometryInfoBaseIndex<>GlobalOffset) then begin
+  for NeighbourY:=TileY-1 to TileY+1 do begin
+   for NeighbourX:=TileX-1 to TileX+1 do begin
+    WrapOctahedralTexelCoordinatesEx(NeighbourX,NeighbourY,fTileMapResolution,fTileMapResolution,WrappedX,WrappedY);
+    if assigned(fRaytracingTiles[(WrappedY*fTileMapResolution)+WrappedX].fCaveBLAS) and
+       (fRaytracingTiles[(WrappedY*fTileMapResolution)+WrappedX].fCaveBLAS.GeometryInfoBaseIndex=GlobalOffset) then begin
+     TileIndex:=(WrappedY*fTileMapResolution)+WrappedX;
+    end;
+   end;
+  end;
+  Tile:=fRaytracingTiles[TileIndex];
+ end;
+ BLAS:=Tile.fCaveBLAS;
+ if not assigned(BLAS) then begin
+  result:=0;
+  exit;
+ end;
+ GeometryIndex:=aHit.GeometryIndex;
+ if (GeometryIndex<0) or (GeometryIndex>=BLAS.GeometryInfoBufferItemList.Count) then begin
+  aText:='geometry '+IntToStr(GeometryIndex)+' beyond the '+IntToStr(BLAS.GeometryInfoBufferItemList.Count)+' of the cave tile';
+  exit;
+ end;
+ Item:=BLAS.GeometryInfoBufferItemList[GeometryIndex];
+ aType:=Item.Type_;
+
+ // The hit data the way the shaders of the hits find them (global_illumination_rt_gather.glsl, raytracing.glsl): the
+ // custom index of the instance as the offset into the geometry infos of all acceleration structures, or with its bit
+ // 23 set the offset of the instance from the offsets per instance; that entry has to be the one of this geometry
+ GlobalOffset:=aHit.InstanceCustomIndex;
+ if (GlobalOffset and $00800000)<>0 then begin
+  if (aHit.InstanceIndex<0) or (aHit.InstanceIndex>=TpvScene3D(fScene3D).RaytracingBLASManager.GeometryOffsetArrayList.Count) then begin
+   aText:='instance '+IntToStr(aHit.InstanceIndex)+' beyond the offsets per instance';
+   exit;
+  end;
+  GlobalOffset:=TpvInt32(TpvScene3D(fScene3D).RaytracingBLASManager.GeometryOffsetArrayList.ItemArray[aHit.InstanceIndex]);
+ end;
+ if GlobalOffset<>BLAS.GeometryInfoBaseIndex then begin
+  aText:='the instance hit leads to the geometry infos at '+IntToStr(GlobalOffset)+', the cave tile has them at '+IntToStr(BLAS.GeometryInfoBaseIndex);
+  exit;
+ end;
+ GlobalItem:=TpvScene3D(fScene3D).RaytracingBLASManager.GeometryInfoManager.GetGeometryInfo(GlobalOffset+GeometryIndex);
+ if (not assigned(GlobalItem)) or
+    (GlobalItem^.Type_<>Item.Type_) or (GlobalItem^.ObjectIndex<>Item.ObjectIndex) or
+    (GlobalItem^.MaterialIndex<>Item.MaterialIndex) or (GlobalItem^.IndexOffset<>Item.IndexOffset) then begin
+  aText:='the global geometry info of the hit differs from the one of the cave tile';
+  exit;
+ end;
+ if (Item.Type_<>TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetCut) and
+    (Item.Type_<>TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume) then begin
+  aText:='hit data of type '+IntToStr(Item.Type_);
+  exit;
+ end;
+ if Item.ObjectIndex<>TpvUInt32(fIndex) then begin
+  aText:='hit data of planet '+IntToStr(Item.ObjectIndex)+', not '+IntToStr(fIndex);
+  exit;
+ end;
+
+ // The generation slot of the hit data in the table of every frame: the indices and the vertices of the tile in its
+ // generation of this state, as the shaders of the hits take them
+ if TileIndex>=length(State.Tiles) then begin
+  aText:='a cave acceleration structure of a tile beyond the state';
+  exit;
+ end;
+ TileState:=State.Tiles[TileIndex];
+ Slot:=Item.MaterialIndex;
+ if Slot<>TpvUInt32((TileIndex*TVolumeRender.RaytracingCaveGenerations)+TpvSizeInt(TileState.Generation and (TVolumeRender.RaytracingCaveGenerations-1))) then begin
+  aText:='hit data of slot '+IntToStr(Slot)+', not of generation '+IntToStr(TileState.Generation)+' of tile '+IntToStr(TileIndex);
+  exit;
+ end;
+ if not assigned(TileState.Indices) then begin
+  aText:='no indices of the tile';
+  exit;
+ end;
+ Expected[0]:=TpvUInt32(TileState.Indices.DeviceAddress and $ffffffff);
+ Expected[1]:=TpvUInt32(TileState.Indices.DeviceAddress shr 32);
+ if assigned(TileState.Vertices) then begin
+  Expected[2]:=TpvUInt32(TileState.Vertices.DeviceAddress and $ffffffff);
+  Expected[3]:=TpvUInt32(TileState.Vertices.DeviceAddress shr 32);
+ end else begin
+  Expected[2]:=0;
+  Expected[3]:=0;
+ end;
+ { Slot:=Item.MaterialIndex;
+ if Slot<>TpvUInt32(State.Generation and (TVolumeRender.RaytracingCaveGenerations-1)) then begin
+  aText:='hit data of slot '+IntToStr(Slot)+', not of generation '+IntToStr(State.Generation);
+  exit;
+ end; }
+ for FrameIndex:=0 to Min(MaxInFlightFrames,TpvScene3D(fScene3D).CountInFlightFrames)-1 do begin
+  if assigned(fVolumeRender.fRaytracingGenerations[FrameIndex]) then begin
+   // (host visible, read where it lies)
+   Table:=nil;
+   SetLength(Table,fVolumeRender.fRaytracingGenerations[FrameIndex].Size div SizeOf(TpvUInt32));
+   MappedPointer:=fVolumeRender.fRaytracingGenerations[FrameIndex].Memory.MapMemory;
+   if not assigned(MappedPointer) then begin
+    aText:='the generation table of frame '+IntToStr(FrameIndex)+' could not be mapped';
+    exit;
+   end;
+   try
+    fVolumeRender.fRaytracingGenerations[FrameIndex].Invalidate(MappedPointer,0,length(Table)*SizeOf(TpvUInt32));
+    Move(MappedPointer^,Table[0],length(Table)*SizeOf(TpvUInt32));
+   finally
+    fVolumeRender.fRaytracingGenerations[FrameIndex].Memory.UnmapMemory;
+   end;
+   for Index:=0 to 3 do begin
+    if (((Slot*4)+TpvUInt32(Index))>=TpvUInt32(length(Table))) or (Table[(Slot*4)+TpvUInt32(Index)]<>Expected[Index]) then begin
+     aText:='the generation table of frame '+IntToStr(FrameIndex)+' holds another slot '+IntToStr(Slot);
+     exit;
+    end;
+   end;
+  end;
+ end;
+
+ // The triangle hit from the index ranges, its corners from the vertices the geometry was built from, the point of
+ // its barycentrics against the point along the ray
+ if not DownloadDeviceBuffer(TileState.Indices,Indices) then begin
+  aText:='the indices of the tile could not be read back';
+  exit;
+ end;
+ VertexAddress:=BLAS.AccelerationStructureGeometry.Geometries.ItemArray[GeometryIndex].geometry.triangles.vertexData.deviceAddress;
+ VertexBuffer:=nil;
+ Pool:=nil;
+ PoolMeshlets:=nil;
+ if Item.Type_=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume then begin
+  VertexBuffer:=TileState.Vertices;
+  if (not assigned(State.Pool)) or (not DownloadDeviceBuffer(State.Pool,Pool)) then begin
+   aText:='the meshlet pool could not be read back';
+   exit;
+  end;
+  if (not DownloadRaytracingCaveMeshlets(State,TileMeshlets)) or (TileIndex>=length(TileMeshlets)) then begin
+   aText:='the places of the meshlets could not be read back';
+   exit;
+  end;
+  PoolMeshlets:=TileMeshlets[TileIndex];
+ end else begin
+  for Index:=0 to 1 do begin
+   if assigned(fData.fVisualMeshVertexBuffers[Index]) and (fData.fVisualMeshVertexBuffers[Index].DeviceAddress=VertexAddress) then begin
+    VertexBuffer:=fData.fVisualMeshVertexBuffers[Index];
+   end;
+  end;
+ end;
+ if (not assigned(VertexBuffer)) or (VertexBuffer.DeviceAddress<>VertexAddress) then begin
+  aText:='the vertices of the geometry are none of the buffers they should be';
+  exit;
+ end;
+ if not DownloadDeviceBuffer(VertexBuffer,Vertices) then begin
+  aText:='the vertices could not be read back';
+  exit;
+ end;
+ Weights[1]:=aHit.Barycentrics.x;
+ Weights[2]:=aHit.Barycentrics.y;
+ Weights[0]:=1.0-(Weights[1]+Weights[2]);
+ Position:=TpvVector3D.Create(0.0,0.0,0.0);
+ for Corner:=0 to 2 do begin
+  Index:=TpvSizeInt(Item.IndexOffset)+(TpvSizeInt(aHit.PrimitiveIndex)*3)+Corner;
+  if (aHit.PrimitiveIndex<0) or (Index>=length(Indices)) then begin
+   aText:='primitive '+IntToStr(aHit.PrimitiveIndex)+' beyond the index ranges';
+   exit;
+  end;
+  Vertex:=Indices[Index];
+  if ((TpvSizeInt(Vertex)*4)+3)>=length(Vertices) then begin
+   aText:='vertex '+IntToStr(Vertex)+' beyond its buffer';
+   exit;
+  end;
+  if Item.Type_=TpvRaytracingBLASGeometryInfoBufferItem.TypePlanetVolume then begin
+   // A vertex of a meshlet that holds it (as many vertices as its header says), the meshlet of the pool at its place
+   // among the live meshlets of the dense vertices, and the same words as there in the pool
+   Meshlet:=Vertex div TVolumeRender.RaytracingDenseMeshletVertices;
+   Local:=Vertex mod TVolumeRender.RaytracingDenseMeshletVertices;
+   if Meshlet>=TpvUInt32(length(PoolMeshlets)) then begin
+    aText:='vertex '+IntToStr(Vertex)+' of a dense meshlet beyond the '+IntToStr(length(PoolMeshlets))+' live ones';
+    exit;
+   end;
+   PoolMeshlet:=PoolMeshlets[Meshlet];
+   CountVertices:=Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+1] and $ff;
+   if Local>=CountVertices then begin
+    aText:='vertex '+IntToStr(Vertex)+' not one of the '+IntToStr(CountVertices)+' of its meshlet';
+    exit;
+   end;
+   for Word:=0 to 3 do begin
+    if Vertices[(Vertex*4)+Word]<>Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+16+(Local*4)+Word] then begin
+     aText:='vertex '+IntToStr(Vertex)+' not the one of meshlet '+IntToStr(PoolMeshlet)+' of the pool';
+     exit;
+    end;
+   end;
+   { Meshlet:=Vertex div (TVolumeUpdate.MeshletBytes div SizeOf(TMeshVertex));
+   Local:=Vertex mod (TVolumeUpdate.MeshletBytes div SizeOf(TMeshVertex));
+   CountVertices:=Pool[(Meshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+1] and $ff;
+   if (Local<4) or ((Local-4)>=CountVertices) then begin
+    aText:='vertex '+IntToStr(Vertex)+' not one of the '+IntToStr(CountVertices)+' of its meshlet';
+    exit;
+   end; }
+  end;
+  Position:=Position+(TpvVector3D.Create(WordFloat(Vertices[(Vertex*4)+0]),
+                                         WordFloat(Vertices[(Vertex*4)+1]),
+                                         WordFloat(Vertices[(Vertex*4)+2]))*Weights[Corner]);
+ end;
+ aError:=(Position-HitPoint).Length;
+ result:=1;
+end;
+
+// A device buffer read back whole (after every work before, waited for; for the self test)
+function TpvScene3DPlanet.DownloadDeviceBuffer(const aBuffer:TpvVulkanBuffer;out aWords:TVolumeWords):Boolean;
+var HostBuffer:TpvVulkanBuffer;
+    Region:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+    MappedPointer:Pointer;
+    StartTime,IdleTime,CreatedTime,CopiedTime:TpvHighResolutionTime;
+begin
+ result:=false;
+ aWords:=nil;
+ if (not assigned(fVulkanDevice)) or (not assigned(aBuffer)) then begin
+  exit;
+ end;
+ StartTime:=pvApplication.HighResolutionTimer.GetTime;
+ fVulkanDevice.ThreadSafeWaitIdle;
+ IdleTime:=pvApplication.HighResolutionTimer.GetTime;
+ HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                    aBuffer.Size,
+                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                    fGlobalBufferSharingMode,
+                                    fGlobalBufferQueueFamilyIndices,
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                    0,
+                                    TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                    0,
+                                    pvAllocationGroupIDScene3DPlanetStatic,
+                                    'TpvScene3DPlanet.DownloadDeviceBuffer.HostBuffer');
+ CreatedTime:=pvApplication.HighResolutionTimer.GetTime;
+ try
+  BeginUpdate;
+  try
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+   Region.srcOffset:=0;
+   Region.dstOffset:=0;
+   Region.size:=aBuffer.Size;
+   fVulkanUpdateCommandBuffer.CmdCopyBuffer(aBuffer.Handle,HostBuffer.Handle,1,@Region);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+  finally
+   EndUpdate;
+  end;
+  CopiedTime:=pvApplication.HighResolutionTimer.GetTime;
+  // A read back longer than half a second told with its parts (the idle wait, the host buffer, the copy)
+  if pvApplication.HighResolutionTimer.ToFloatSeconds(CopiedTime-StartTime)>0.5 then begin
+   pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.DownloadDeviceBuffer',
+                     'Read back of '+IntToStr(aBuffer.Size)+' bytes: idle '+
+                     FloatToStrF(pvApplication.HighResolutionTimer.ToFloatSeconds(IdleTime-StartTime),ffFixed,8,3)+' s, host buffer '+
+                     FloatToStrF(pvApplication.HighResolutionTimer.ToFloatSeconds(CreatedTime-IdleTime),ffFixed,8,3)+' s, copy '+
+                     FloatToStrF(pvApplication.HighResolutionTimer.ToFloatSeconds(CopiedTime-CreatedTime),ffFixed,8,3)+' s');
+  end;
+  SetLength(aWords,aBuffer.Size div SizeOf(TpvUInt32));
+  MappedPointer:=HostBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    HostBuffer.Invalidate(MappedPointer,0,aBuffer.Size);
+    if length(aWords)>0 then begin
+     Move(MappedPointer^,aWords[0],length(aWords)*SizeOf(TpvUInt32));
+    end;
+    result:=true;
+   finally
+    HostBuffer.Memory.UnmapMemory;
+   end;
+  end;
+ finally
+  FreeAndNil(HostBuffer);
+ end;
+end;
+
+function TpvScene3DPlanet.TraceTestRays(const aRays:TRaytracingTestRays;out aHits:TRaytracingTestHits):Boolean;
+type TPushConstants=packed record
+      TopLevelAccelerationStructure:TVkDeviceAddress;
+      Rays:TVkDeviceAddress;
+      Hits:TVkDeviceAddress;
+      CountRays:TpvUInt32;
+      CullMask:TpvUInt32;
+     end;
+var Raytracing:TpvRaytracing;
+    TileIndex,LODIndex,RayIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    LODLevel:TRaytracingTile.TLODLevel;
+    Matrix:TpvMatrix4x4;
+    HaveMatrix:Boolean;
+    Rays:TRaytracingTestRays;
+    RayBuffer,HitBuffer:TpvVulkanBuffer;
+    Stream:TStream;
+    ShaderModule:TpvVulkanShaderModule;
+    ShaderStage:TpvVulkanPipelineShaderStage;
+    PipelineLayout:TpvVulkanPipelineLayout;
+    Pipeline:TpvVulkanComputePipeline;
+    PushConstants:TPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    MappedPointer:Pointer;
+    AddressInfo:TVkAccelerationStructureDeviceAddressInfoKHR;
+    UniversalCommandPool:TpvVulkanCommandPool;
+    UniversalCommandBuffer:TpvVulkanCommandBuffer;
+    UniversalFence:TpvVulkanFence;
+ function CreateHostBuffer(const aSize:TVkDeviceSize;const aName:string):TpvVulkanBuffer;
+ begin
+  result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                 Max(aSize,16),
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                 fGlobalBufferSharingMode,
+                                 fGlobalBufferQueueFamilyIndices,
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                 0,
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                 0,
+                                 0,
+                                 0,
+                                 0,
+                                 [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                 0,
+                                 pvAllocationGroupIDScene3DPlanetStatic,
+                                 aName);
+ end;
+begin
+ result:=false;
+ aHits:=nil;
+ if (not assigned(fVulkanDevice)) or (not TpvScene3D(fScene3D).RaytracingActive) or (length(aRays)=0) then begin
+  exit;
+ end;
+ Raytracing:=TpvScene3D(fScene3D).Raytracing;
+ if (not assigned(Raytracing)) or (not assigned(Raytracing.TopLevelAccelerationStructure)) then begin
+  exit;
+ end;
+
+ fVulkanDevice.ThreadSafeWaitIdle;
+
+ // The rays from planet space into the space the instances of the planet have in the acceleration structure (the
+ // model matrix of the planet relative to the origin of the renderer), from one of them as it is there
+ HaveMatrix:=false;
+ Matrix:=TpvMatrix4x4.Identity;
+ for TileIndex:=0 to fRaytracingTiles.Count-1 do begin
+  Tile:=fRaytracingTiles[TileIndex];
+  if assigned(Tile.fCaveBLAS) and (Tile.fCaveBLAS.BottomLevelAccelerationStructureInstanceList.Count>0) then begin
+   Matrix:=Tile.fCaveBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.Transform;
+   HaveMatrix:=true;
+   break;
+  end;
+  for LODIndex:=0 to Tile.fLODLevels.Count-1 do begin
+   LODLevel:=Tile.fLODLevels[LODIndex];
+   if assigned(LODLevel.fBLAS) and (LODLevel.fBLAS.BottomLevelAccelerationStructureInstanceList.Count>0) then begin
+    Matrix:=LODLevel.fBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].AccelerationStructureInstance.Transform;
+    HaveMatrix:=true;
+    break;
+   end;
+  end;
+  if HaveMatrix then begin
+   break;
+  end;
+ end;
+ if not HaveMatrix then begin
+  exit;
+ end;
+ Rays:=nil;
+ SetLength(Rays,length(aRays));
+ for RayIndex:=0 to length(aRays)-1 do begin
+  Rays[RayIndex]:=aRays[RayIndex];
+  Rays[RayIndex].Origin:=Matrix*aRays[RayIndex].Origin;
+  Rays[RayIndex].Direction:=Matrix.MulBasis(aRays[RayIndex].Direction);
+ end;
+
+ RayBuffer:=nil;
+ HitBuffer:=nil;
+ ShaderModule:=nil;
+ ShaderStage:=nil;
+ PipelineLayout:=nil;
+ Pipeline:=nil;
+ UniversalCommandPool:=nil;
+ UniversalCommandBuffer:=nil;
+ UniversalFence:=nil;
+ try
+
+  RayBuffer:=CreateHostBuffer(length(Rays)*SizeOf(TRaytracingTestRay),'TpvScene3DPlanet.TraceTestRays.RayBuffer');
+  HitBuffer:=CreateHostBuffer(length(Rays)*SizeOf(TRaytracingTestHit),'TpvScene3DPlanet.TraceTestRays.HitBuffer');
+  MappedPointer:=RayBuffer.Memory.MapMemory;
+  if not assigned(MappedPointer) then begin
+   exit;
+  end;
+  try
+   Move(Rays[0],MappedPointer^,length(Rays)*SizeOf(TRaytracingTestRay));
+   RayBuffer.Flush(MappedPointer,0,length(Rays)*SizeOf(TRaytracingTestRay));
+  finally
+   RayBuffer.Memory.UnmapMemory;
+  end;
+
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile('raytracing_test_rays_comp.spv');
+  try
+   ShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  ShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,ShaderModule,'main');
+  PipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+  PipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants));
+  PipelineLayout.Initialize;
+  Pipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                            pvApplication.VulkanPipelineCache,
+                                            TVkPipelineCreateFlags(0),
+                                            ShaderStage,
+                                            PipelineLayout,
+                                            nil,
+                                            0);
+
+  FillChar(AddressInfo,SizeOf(TVkAccelerationStructureDeviceAddressInfoKHR),#0);
+  AddressInfo.sType:=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+  AddressInfo.pNext:=nil;
+  AddressInfo.accelerationStructure:=Raytracing.TopLevelAccelerationStructure.AccelerationStructure;
+  PushConstants.TopLevelAccelerationStructure:=fVulkanDevice.Commands.Commands.GetAccelerationStructureDeviceAddressKHR(fVulkanDevice.Handle,@AddressInfo);
+  PushConstants.Rays:=RayBuffer.DeviceAddress;
+  PushConstants.Hits:=HitBuffer.DeviceAddress;
+  PushConstants.CountRays:=length(Rays);
+  PushConstants.CullMask:=$ff;
+
+  // On the queue the acceleration structures are built on (the universal queue of the frames): their buffers are
+  // exclusive to that family, so that a query from another family would read them without their ownership passed
+  // over. A command pool, buffer and fence of their own, as the universal ones of the planet are in use elsewhere.
+  UniversalCommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                                    fVulkanDevice.UniversalQueueFamilyIndex,
+                                                    TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+  UniversalCommandBuffer:=TpvVulkanCommandBuffer.Create(UniversalCommandPool);
+  UniversalFence:=TpvVulkanFence.Create(fVulkanDevice);
+  if fRaytracingCaveCheckEnabled then begin
+   WriteLn('volume-selftest: test rays submitted to the queue family ',fVulkanDevice.UniversalQueue.QueueFamilyIndex,
+           ', the pool of the query of family ',UniversalCommandPool.QueueFamilyIndex,
+           ', the acceleration structures last built on family ',Raytracing.BuildQueueFamilyIndex);
+  end;
+  if (Raytracing.BuildQueueFamilyIndex<>TpvInt64(UniversalCommandPool.QueueFamilyIndex)) or
+     (fVulkanDevice.UniversalQueue.QueueFamilyIndex<>UniversalCommandPool.QueueFamilyIndex) then begin
+   // Another family than the one that built them: no query without their ownership passed over
+   exit;
+  end;
+  UniversalCommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                         TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR));
+  UniversalCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                            0,1,@MemoryBarrier,0,nil,0,nil);
+  UniversalCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,Pipeline.Handle);
+  UniversalCommandBuffer.CmdPushConstants(PipelineLayout.Handle,
+                                          TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                          0,
+                                          SizeOf(TPushConstants),
+                                          @PushConstants);
+  UniversalCommandBuffer.CmdDispatch((length(Rays)+63) shr 6,1,1);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  UniversalCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                            0,1,@MemoryBarrier,0,nil,0,nil);
+  UniversalCommandBuffer.EndRecording;
+  UniversalCommandBuffer.Execute(fVulkanDevice.UniversalQueue,
+                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+                                 nil,
+                                 nil,
+                                 UniversalFence,
+                                 true);
+{ BeginUpdate;
+  try
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR),
+                                          TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
+                                          TVkAccessFlags(VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+   fVulkanUpdateCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,Pipeline.Handle);
+   fVulkanUpdateCommandBuffer.CmdPushConstants(PipelineLayout.Handle,
+                                               TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                               0,
+                                               SizeOf(TPushConstants),
+                                               @PushConstants);
+   fVulkanUpdateCommandBuffer.CmdDispatch((length(Rays)+63) shr 6,1,1);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+  finally
+   EndUpdate;
+  end;}
+
+  SetLength(aHits,length(Rays));
+  MappedPointer:=HitBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    HitBuffer.Invalidate(MappedPointer,0,length(Rays)*SizeOf(TRaytracingTestHit));
+    Move(MappedPointer^,aHits[0],length(Rays)*SizeOf(TRaytracingTestHit));
+    result:=true;
+   finally
+    HitBuffer.Memory.UnmapMemory;
+   end;
+  end;
+
+ finally
+  FreeAndNil(Pipeline);
+  FreeAndNil(PipelineLayout);
+  FreeAndNil(UniversalFence);
+  FreeAndNil(UniversalCommandBuffer);
+  FreeAndNil(UniversalCommandPool);
+  FreeAndNil(ShaderStage);
+  FreeAndNil(ShaderModule);
+  FreeAndNil(HitBuffer);
+  FreeAndNil(RayBuffer);
+ end;
+end;
+
+class function TpvScene3DPlanet.VolumeInt64ShaderName(const aBaseName:TpvUTF8String;const aNative:Boolean):TpvUTF8String;
+begin
+ if aNative then begin
+  result:=aBaseName+'_int64_native_comp.spv';
+ end else begin
+  result:=aBaseName+'_int64_emulated_comp.spv';
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeInt64Available:Boolean;
+begin
+ result:=assigned(fVulkanDevice) and
+         assigned(fVulkanDevice.EnabledFeatures) and
+         (fVulkanDevice.EnabledFeatures^.shaderInt64<>VK_FALSE);
+end;
+
+function TpvScene3DPlanet.VolumePipelineWarmUpComplete:Boolean;
+begin
+ result:=(not assigned(fVolumePipelineWarmUp)) or
+         (TPasMPInterlocked.Read(TVolumePipelineWarmUp(fVolumePipelineWarmUp).fCompleted)<>0);
+end;
+
+function TpvScene3DPlanet.VolumeInt64Native:Boolean;
+begin
+ case fConfiguration.fVolumeInt64Mode of
+  TpvScene3DPlanet.TVolumeInt64Mode.Native:begin
+   if not VolumeInt64Available then begin
+    raise EpvScene3DPlanet.Create('Native 64 bit integers for the volume asked for, but the logical device has shaderInt64 not enabled');
+   end;
+   result:=true;
+  end;
+  TpvScene3DPlanet.TVolumeInt64Mode.Emulated:begin
+   result:=false;
+  end;
+  else begin
+   result:=VolumeInt64Available;
+  end;
+ end;
+end;
+
+function TpvScene3DPlanet.RunVolumeArithmeticCheck(const aNative:Boolean;const aRecords:TpvVolumeArithmeticCheckRecords;
+                                                   out aResults:TpvVolumeArithmeticCheckResults):Boolean;
+type TPushConstants=packed record
+      Records:TVkDeviceAddress;
+      Results:TVkDeviceAddress;
+      CountRecords:TpvUInt32;
+      Unused0:TpvUInt32;
+     end;
+var RecordBuffer,ResultBuffer:TpvVulkanBuffer;
+    Stream:TStream;
+    ShaderModule:TpvVulkanShaderModule;
+    ShaderStage:TpvVulkanPipelineShaderStage;
+    PipelineLayout:TpvVulkanPipelineLayout;
+    Pipeline:TpvVulkanComputePipeline;
+    PushConstants:TPushConstants;
+    MemoryBarrier:TVkMemoryBarrier;
+    MappedPointer:Pointer;
+    CommandPool:TpvVulkanCommandPool;
+    CommandBuffer:TpvVulkanCommandBuffer;
+    Fence:TpvVulkanFence;
+    RecordBytes,ResultBytes:TVkDeviceSize;
+ function CreateHostBuffer(const aSize:TVkDeviceSize;const aName:string):TpvVulkanBuffer;
+ begin
+  result:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                 Max(aSize,16),
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                 fGlobalBufferSharingMode,
+                                 fGlobalBufferQueueFamilyIndices,
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                 0,
+                                 TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                 0,
+                                 0,
+                                 0,
+                                 0,
+                                 [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                 0,
+                                 pvAllocationGroupIDScene3DPlanetStatic,
+                                 aName);
+ end;
+begin
+ result:=false;
+ aResults:=nil;
+ if (not assigned(fVulkanDevice)) or (length(aRecords)=0) or (aNative and not VolumeInt64Available) then begin
+  exit;
+ end;
+
+ RecordBytes:=TVkDeviceSize(length(aRecords))*SizeOf(TpvVolumeArithmeticCheckRecord);
+ ResultBytes:=TVkDeviceSize(length(aRecords))*SizeOf(TpvVolumeArithmeticCheckResult);
+
+ RecordBuffer:=nil;
+ ResultBuffer:=nil;
+ ShaderModule:=nil;
+ ShaderStage:=nil;
+ PipelineLayout:=nil;
+ Pipeline:=nil;
+ CommandPool:=nil;
+ CommandBuffer:=nil;
+ Fence:=nil;
+ try
+
+  RecordBuffer:=CreateHostBuffer(RecordBytes,'TpvScene3DPlanet.RunVolumeArithmeticCheck.RecordBuffer');
+  ResultBuffer:=CreateHostBuffer(ResultBytes,'TpvScene3DPlanet.RunVolumeArithmeticCheck.ResultBuffer');
+  MappedPointer:=RecordBuffer.Memory.MapMemory;
+  if not assigned(MappedPointer) then begin
+   exit;
+  end;
+  try
+   Move(aRecords[0],MappedPointer^,RecordBytes);
+   RecordBuffer.Flush(MappedPointer,0,RecordBytes);
+  finally
+   RecordBuffer.Memory.UnmapMemory;
+  end;
+
+  Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeInt64ShaderName('planet_volume_vc1_check',aNative));
+  try
+   ShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+  ShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,ShaderModule,'main');
+  PipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+  PipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants));
+  PipelineLayout.Initialize;
+  Pipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                            pvApplication.VulkanPipelineCache,
+                                            TVkPipelineCreateFlags(0),
+                                            ShaderStage,
+                                            PipelineLayout,
+                                            nil,
+                                            0);
+
+  PushConstants.Records:=RecordBuffer.DeviceAddress;
+  PushConstants.Results:=ResultBuffer.DeviceAddress;
+  PushConstants.CountRecords:=length(aRecords);
+  PushConstants.Unused0:=0;
+
+  // A command pool, buffer and fence of their own on the universal queue, as the ones of the planet are in use
+  // elsewhere
+  CommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,
+                                           fVulkanDevice.UniversalQueueFamilyIndex,
+                                           TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+  CommandBuffer:=TpvVulkanCommandBuffer.Create(CommandPool);
+  Fence:=TpvVulkanFence.Create(fVulkanDevice);
+  CommandBuffer.BeginRecording(TVkCommandBufferUsageFlags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_HOST_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT));
+  CommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+  CommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,Pipeline.Handle);
+  CommandBuffer.CmdPushConstants(PipelineLayout.Handle,
+                                 TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                 0,
+                                 SizeOf(TPushConstants),
+                                 @PushConstants);
+  CommandBuffer.CmdDispatch((length(aRecords)+63) shr 6,1,1);
+  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+  CommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   0,1,@MemoryBarrier,0,nil,0,nil);
+  CommandBuffer.EndRecording;
+  CommandBuffer.Execute(fVulkanDevice.UniversalQueue,
+                        TVkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+                        nil,
+                        nil,
+                        Fence,
+                        true);
+
+  SetLength(aResults,length(aRecords));
+  MappedPointer:=ResultBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    ResultBuffer.Invalidate(MappedPointer,0,ResultBytes);
+    Move(MappedPointer^,aResults[0],ResultBytes);
+    result:=true;
+   finally
+    ResultBuffer.Memory.UnmapMemory;
+   end;
+  end;
+
+ finally
+  FreeAndNil(Pipeline);
+  FreeAndNil(PipelineLayout);
+  FreeAndNil(Fence);
+  FreeAndNil(CommandBuffer);
+  FreeAndNil(CommandPool);
+  FreeAndNil(ShaderStage);
+  FreeAndNil(ShaderModule);
+  FreeAndNil(ResultBuffer);
+  FreeAndNil(RecordBuffer);
  end;
 end;
 
@@ -58064,14 +65694,101 @@ begin
  end;
 end;
 
+// A batch of the cell pass over blocks for the checks of the self test (with aHostBuffer their cell tables copied into
+// it), the volume lock held, as FlushVolumeBatch runs one: recorded only in an update of its own (an open one would hold
+// what is recorded here and submit it elsewhere, and finishing would take a batch for run that was not), its
+// preparation, recording, submission and finishing under one state of the execution, and given up as that state says
+// where any of them fails (never run: taken back, the blocks it recorded pending again; not known: the GPU side made
+// anew; ran: given up after it). The blocks of a batch that ran are pending again (it gave them new meshlets without a
+// snapshot, so the published render data still reads their old ones: meshed once more in the frames, which publishes
+// them, see ProcessVolumeMeshing). True where it ran and was finished; false where it was given up for a failure of
+// the volume, other failures raised on; the time recording ended and the time the submission was waited for.
+function TpvScene3DPlanet.RunVolumeDiagnosticBatch(const aWhere:string;const aBlockKeys:TVolumeWords;const aHostBuffer:TpvVulkanBuffer;
+                                                   out aRecordedTime,aWaitedTime:TpvHighResolutionTime):Boolean;
+var Index:TpvSizeInt;
+    Execution:TpvScene3DPlanet.TVolumeBatchExecution;
+begin
+ result:=false;
+ aRecordedTime:=0;
+ aWaitedTime:=0;
+ Execution:=TVolumeBatchExecution.NotRun;
+ try
+  try
+   fVolumeUpdate.BeginBatch;
+   for Index:=0 to length(aBlockKeys)-1 do begin
+    fVolumeUpdate.AddMeshBlock(aBlockKeys[Index]);
+   end;
+   fVolumeUpdate.PrepareBatch;
+   fVolumeUpdate.KeepCellSolutions:=assigned(aHostBuffer);
+   if not BeginOutermostUpdate then begin
+    raise EpvScene3DPlanetVolumeFault.Create('Planet volume batch of the self test within an open update');
+   end;
+   try
+    fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
+    if assigned(aHostBuffer) then begin
+     fVolumeUpdate.DownloadCellBlocks(fVulkanUpdateCommandBuffer,aHostBuffer,length(aBlockKeys));
+    end;
+   except
+    AbortUpdate;
+    raise;
+   end;
+   aRecordedTime:=pvApplication.HighResolutionTimer.GetTime;
+   // Submitted and waited for; where that raises, whether the batch ran is not known until the device is idle
+   Execution:=TVolumeBatchExecution.Uncertain;
+   try
+    EndUpdate;
+   except
+    fVulkanDevice.ThreadSafeWaitIdle;
+    raise;
+   end;
+   aWaitedTime:=pvApplication.HighResolutionTimer.GetTime;
+   Execution:=TVolumeBatchExecution.Ran;
+   fVolumeUpdate.FinishBatch;
+  finally
+   fVolumeUpdate.KeepCellSolutions:=false;
+   if Execution=TVolumeBatchExecution.Ran then begin
+    for Index:=0 to length(aBlockKeys)-1 do begin
+     fVolumeUpdate.AddPendingMeshBlock(aBlockKeys[Index]);
+    end;
+   end;
+  end;
+  fVolumeUpdate.BeginBatch;
+  result:=true;
+ except
+  on e:Exception do begin
+   fVolumeUpdate.AbortBatch(Execution);
+   {if Execution=TVolumeBatchExecution.Uncertain then begin
+    // The flattening ends on this side as well, as its table on the GPU is cleared
+    fVolumeStrokes.ForgetFlattenColumns;
+   end;}
+   fVolumeUpdate.BeginBatch;
+   case Execution of
+    TVolumeBatchExecution.NotRun:begin
+     pvApplication.Log(LOG_ERROR,aWhere,'Volume batch given up before it was submitted, the state before it restored: '+e.Message);
+    end;
+    TVolumeBatchExecution.Uncertain:begin
+     pvApplication.Log(LOG_ERROR,aWhere,'Volume batch given up, whether it ran is not known; the GPU side is made anew from this side: '+e.Message);
+    end;
+    else begin
+     pvApplication.Log(LOG_ERROR,aWhere,'Volume batch given up after it ran: '+e.Message);
+    end;
+   end;
+   if not (e is EpvScene3DPlanetVolumeFault) then begin
+    raise;
+   end;
+  end;
+ end;
+end;
+
 // Runs the cell pass over blocks in a batch of its own and reads their cell tables back, waiting for them; at most as
 // many blocks as one chunk of the cell pass holds (TVolumeUpdate.MaximumCellChunkBlocks), whose work buffer then holds
 // the tables of all of them, false for more
 function TpvScene3DPlanet.DownloadVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aCellBlocks:TVolumeWords):Boolean;
 var HostBuffer:TpvVulkanBuffer;
     Size:TVkDeviceSize;
-    Index:TpvSizeInt;
+//  Index:TpvSizeInt;
     MappedPointer:Pointer;
+    RecordedTime,WaitedTime:TpvHighResolutionTime;
 begin
  aCellBlocks:=nil;
  result:=false;
@@ -58082,6 +65799,10 @@ begin
  fVolumeLock.Acquire;
  try
   WaitVolumeMeshBatch;
+  // A pool whose guards met a fault meshes nothing any more (as the regular meshing, see ProcessVolumeMeshing)
+  if fVolumeUpdate.fMeshletStatus.Faults<>0 then begin
+   exit;
+  end;
   Size:=TVkDeviceSize(length(aBlockKeys))*TVkDeviceSize(TVolumeUpdate.CellBlockBytes);
   HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
                                      Size,
@@ -58102,7 +65823,7 @@ begin
                                      pvAllocationGroupIDScene3DPlanetStatic,
                                      'TpvScene3DPlanet.DownloadVolumeCellBlocks.HostBuffer');
   try
-   fVolumeUpdate.BeginBatch;
+{  fVolumeUpdate.BeginBatch;
    for Index:=0 to length(aBlockKeys)-1 do begin
     fVolumeUpdate.AddMeshBlock(aBlockKeys[Index]);
    end;
@@ -58120,12 +65841,14 @@ begin
     fVolumeUpdate.FinishBatch;
     fVolumeUpdate.BeginBatch;
    finally
-    // The batch gave the blocks new meshlets without a snapshot, so the published render data still reads their old
-    // ones: meshed once more in the frames, which publishes them (see ProcessVolumeMeshing); also where finishing the
-    // batch raised
     for Index:=0 to length(aBlockKeys)-1 do begin
      fVolumeUpdate.AddPendingMeshBlock(aBlockKeys[Index]);
     end;
+   end;}
+   // As FlushVolumeBatch: preparation, recording, submission and finishing under one state of the execution, the batch
+   // given up as that state says where any of them fails (see RunVolumeDiagnosticBatch)
+   if not RunVolumeDiagnosticBatch('TpvScene3DPlanet.DownloadVolumeCellBlocks',aBlockKeys,HostBuffer,RecordedTime,WaitedTime) then begin
+    exit;
    end;
    SetLength(aCellBlocks,Size div SizeOf(TpvUInt32));
    MappedPointer:=HostBuffer.Memory.MapMemory;
@@ -58148,8 +65871,9 @@ end;
 
 // The cell pass over blocks of the meshing grid all in one batch, timed
 function TpvScene3DPlanet.TimeVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aPrepareTime,aWaitTime:TpvDouble):Boolean;
-var Index:TpvSizeInt;
-    StartTime,RecordedTime:TpvHighResolutionTime;
+//var Index:TpvSizeInt;
+//    StartTime,RecordedTime:TpvHighResolutionTime;
+var StartTime,RecordedTime,WaitedTime:TpvHighResolutionTime;
 begin
  aPrepareTime:=0.0;
  aWaitTime:=0.0;
@@ -58160,8 +65884,12 @@ begin
  fVolumeLock.Acquire;
  try
   WaitVolumeMeshBatch;
+  // A pool whose guards met a fault meshes nothing any more (as the regular meshing, see ProcessVolumeMeshing)
+  if fVolumeUpdate.fMeshletStatus.Faults<>0 then begin
+   exit;
+  end;
   StartTime:=pvApplication.HighResolutionTimer.GetTime;
-  fVolumeUpdate.BeginBatch;
+{ fVolumeUpdate.BeginBatch;
   for Index:=0 to length(aBlockKeys)-1 do begin
    fVolumeUpdate.AddMeshBlock(aBlockKeys[Index]);
   end;
@@ -58179,12 +65907,61 @@ begin
    fVolumeUpdate.FinishBatch;
    fVolumeUpdate.BeginBatch;
   finally
-   // The batch gave the blocks new meshlets without a snapshot, so the published render data still reads their old
-   // ones: meshed once more in the frames, which publishes them (see ProcessVolumeMeshing); also where finishing the
-   // batch raised
    for Index:=0 to length(aBlockKeys)-1 do begin
     fVolumeUpdate.AddPendingMeshBlock(aBlockKeys[Index]);
    end;
+  end;}
+  // As FlushVolumeBatch: preparation, recording, submission and finishing under one state of the execution, the batch
+  // given up as that state says where any of them fails (see RunVolumeDiagnosticBatch)
+  if not RunVolumeDiagnosticBatch('TpvScene3DPlanet.TimeVolumeCellBlocks',aBlockKeys,nil,RecordedTime,WaitedTime) then begin
+   exit;
+  end;
+  aWaitTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(WaitedTime-RecordedTime);
+  aPrepareTime:=pvApplication.HighResolutionTimer.ToFloatSeconds(RecordedTime-StartTime);
+  result:=true;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// For the self test of the guards of the pool: the entry below the top of the free list made a copy of the top (the
+// same meshlet twice on the free list, the counts still adding up, one meshlet lost to it), copied on the GPU between
+// two batches; aCountFree the free meshlets (the copy at aCountFree-2 of the one at aCountFree-1). False where the pool has
+// fewer than two free meshlets or its guards met a fault already.
+function TpvScene3DPlanet.InjectVolumeMeshletDuplicateFree(out aCountFree:TpvUInt32):Boolean;
+var BufferCopy:TVkBufferCopy;
+    MemoryBarrier:TVkMemoryBarrier;
+begin
+ aCountFree:=0;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (not assigned(fVolumeUpdate.fMeshletControlBuffer)) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  WaitVolumeMeshBatch;
+  aCountFree:=fVolumeUpdate.fMeshletStatus.CountFree;
+  if (aCountFree<2) or (fVolumeUpdate.fMeshletStatus.Faults<>0) then begin
+   exit;
+  end;
+  BeginUpdate;
+  try
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+   BufferCopy.srcOffset:=(TVolumeUpdate.MeshletControlWords+TVkDeviceSize(aCountFree-1))*SizeOf(TpvUInt32);
+   BufferCopy.dstOffset:=(TVolumeUpdate.MeshletControlWords+TVkDeviceSize(aCountFree-2))*SizeOf(TpvUInt32);
+   BufferCopy.size:=SizeOf(TpvUInt32);
+   fVulkanUpdateCommandBuffer.CmdCopyBuffer(fVolumeUpdate.fMeshletControlBuffer.Handle,fVolumeUpdate.fMeshletControlBuffer.Handle,1,@BufferCopy);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_MEMORY_READ_BIT) or TVkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+  finally
+   EndUpdate;
   end;
   result:=true;
  finally
@@ -58331,6 +66108,146 @@ begin
 end;
 
 // Vertices of the surface the frames draw now, read back by their indices
+// The vertices of the surface at the given indices read back, in the order of the indices: the sorted indices merged
+// into at most MaximumRegions ranges (the gaps between them widened until they fit), each range one region of a single
+// copy, the vertices then taken out of the ranges on the host. One region per vertex would make the copy one small
+// transfer per vertex on the GPU, which with the tens of thousands of vertices of the lids of large caves takes longer
+// than the time a queue is given before the kernel takes it as hung
+function TpvScene3DPlanet.DownloadVolumeSurfaceVertices(const aIndices:TVolumeWords;out aVertices:TVolumeWords):Boolean;
+const MaximumRegions=256;
+type TBufferCopies=array of TVkBufferCopy;
+var HostBuffer,SurfaceBuffer:TpvVulkanBuffer;
+    Copies:TBufferCopies;
+    Index,CountSorted,CountRanges,LowRange,HighRange,MiddleRange,WordIndex,WordsPerVertex:TpvSizeInt;
+    Size:TVkDeviceSize;
+    MemoryBarrier:TVkMemoryBarrier;
+    Sorted,Ranged:TVolumeWords;
+    Gap,RangeFirst,RangeLast,Value:TpvUInt32;
+    Source:TVkDeviceSize;
+    StartTime:TpvHighResolutionTime;
+    Seconds:TpvDouble;
+begin
+ aVertices:=nil;
+ result:=false;
+ if (not assigned(fVulkanDevice)) or (length(aIndices)=0) then begin
+  exit;
+ end;
+ SurfaceBuffer:=fData.fVisualMeshVertexBuffers[fData.fVisualMeshVertexBufferRenderIndex and 1];
+ if not assigned(SurfaceBuffer) then begin
+  exit;
+ end;
+ // Every index within the surface
+ for Index:=0 to length(aIndices)-1 do begin
+  if ((TVkDeviceSize(aIndices[Index])+1)*SizeOf(TpvScene3DPlanet.TMeshVertex))>SurfaceBuffer.Size then begin
+   exit;
+  end;
+ end;
+ // The indices sorted without repeats
+ Sorted:=Copy(aIndices);
+ TpvTypedSort<TpvUInt32>.IntroSort(@Sorted[0],0,length(Sorted)-1,TpvTypedSortCompareUInt32);
+ CountSorted:=1;
+ for Index:=1 to length(Sorted)-1 do begin
+  if Sorted[Index]<>Sorted[CountSorted-1] then begin
+   Sorted[CountSorted]:=Sorted[Index];
+   inc(CountSorted);
+  end;
+ end;
+ // The ranges: neighbours at most Gap vertices apart in one range, Gap doubled until at most MaximumRegions remain
+ Gap:=0;
+ repeat
+  CountRanges:=1;
+  for Index:=1 to CountSorted-1 do begin
+   if (Sorted[Index]-Sorted[Index-1])>(Gap+1) then begin
+    inc(CountRanges);
+   end;
+  end;
+  if CountRanges<=MaximumRegions then begin
+   break;
+  end;
+  if Gap=0 then begin
+   Gap:=1;
+  end else begin
+   Gap:=Gap*2;
+  end;
+ until false;
+ // A range as its first and last index (Ranged: pairs), and its region of the copy, the ranges one after the other
+ Copies:=nil;
+ SetLength(Copies,CountRanges);
+ Ranged:=nil;
+ SetLength(Ranged,CountRanges*2);
+ CountRanges:=0;
+ RangeFirst:=Sorted[0];
+ RangeLast:=Sorted[0];
+ Size:=0;
+ for Index:=1 to CountSorted do begin
+  if (Index<CountSorted) and ((Sorted[Index]-RangeLast)<=(Gap+1)) then begin
+   RangeLast:=Sorted[Index];
+  end else begin
+   Ranged[(CountRanges*2)+0]:=RangeFirst;
+   Ranged[(CountRanges*2)+1]:=RangeLast;
+   Copies[CountRanges].srcOffset:=TVkDeviceSize(RangeFirst)*SizeOf(TpvScene3DPlanet.TMeshVertex);
+   Copies[CountRanges].dstOffset:=Size;
+   Copies[CountRanges].size:=(TVkDeviceSize(RangeLast-RangeFirst)+1)*SizeOf(TpvScene3DPlanet.TMeshVertex);
+   inc(Size,Copies[CountRanges].size);
+   inc(CountRanges);
+   if Index<CountSorted then begin
+    RangeFirst:=Sorted[Index];
+    RangeLast:=Sorted[Index];
+   end;
+  end;
+ end;
+ StartTime:=pvApplication.HighResolutionTimer.GetTime;
+ HostBuffer:=CreateVolumeReadbackBuffer(Size,'TpvScene3DPlanet.DownloadVolumeSurfaceVertices.HostBuffer');
+ try
+  BeginUpdate;
+  try
+   fVulkanUpdateCommandBuffer.CmdCopyBuffer(SurfaceBuffer.Handle,HostBuffer.Handle,CountRanges,@Copies[0]);
+   MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+   fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                 0,1,@MemoryBarrier,0,nil,0,nil);
+  finally
+   EndUpdate;
+  end;
+  // A read back longer than half a second told with what it read (the indices asked for, without repeats, the
+  // ranges and their bytes)
+  Seconds:=pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-StartTime);
+  if Seconds>0.5 then begin
+   pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.DownloadVolumeSurfaceVertices',
+                     'Read back of '+IntToStr(length(aIndices))+' vertices ('+IntToStr(CountSorted)+' without repeats) in '+
+                     IntToStr(CountRanges)+' ranges of '+IntToStr(Size)+' bytes took '+FloatToStrF(Seconds,ffFixed,8,3)+' s');
+  end;
+  if not ReadVolumeReadbackBuffer(HostBuffer,Size,Sorted) then begin
+   exit;
+  end;
+ finally
+  FreeAndNil(HostBuffer);
+ end;
+ // Each vertex out of its range, in the order of the indices
+ WordsPerVertex:=SizeOf(TpvScene3DPlanet.TMeshVertex) div SizeOf(TpvUInt32);
+ SetLength(aVertices,length(aIndices)*WordsPerVertex);
+ for Index:=0 to length(aIndices)-1 do begin
+  Value:=aIndices[Index];
+  LowRange:=0;
+  HighRange:=CountRanges-1;
+  while LowRange<HighRange do begin
+   MiddleRange:=(LowRange+HighRange+1) shr 1;
+   if Ranged[MiddleRange*2]<=Value then begin
+    LowRange:=MiddleRange;
+   end else begin
+    HighRange:=MiddleRange-1;
+   end;
+  end;
+  Source:=(Copies[LowRange].dstOffset div SizeOf(TpvUInt32))+
+          ((TVkDeviceSize(Value-Ranged[LowRange*2])*SizeOf(TpvScene3DPlanet.TMeshVertex)) div SizeOf(TpvUInt32));
+  for WordIndex:=0 to WordsPerVertex-1 do begin
+   aVertices[(Index*WordsPerVertex)+WordIndex]:=Sorted[Source+TVkDeviceSize(WordIndex)];
+  end;
+ end;
+ result:=true;
+end;
+(*
 function TpvScene3DPlanet.DownloadVolumeSurfaceVertices(const aIndices:TVolumeWords;out aVertices:TVolumeWords):Boolean;
 type TBufferCopies=array of TVkBufferCopy;
 var HostBuffer,SurfaceBuffer:TpvVulkanBuffer;
@@ -58377,6 +66294,7 @@ begin
   FreeAndNil(HostBuffer);
  end;
 end;
+*)
 
 // The triangles of the surface as the mesh shaders make them at a stride, for the tiles aFirstTile to aFirstTile +
 // aCountTiles - 1, read back (planet_surface_grid_check.comp, with the same functions as the mesh shaders): per tile
@@ -58511,6 +66429,8 @@ type THostBuffers=array[0..1] of TpvVulkanBuffer;
 var HostBuffers:THostBuffers;
     Sizes:TSizes;
     Index:TpvSizeInt;
+    StartTime:TpvHighResolutionTime;
+    Seconds:TpvDouble;
 begin
  aCutGroups:=nil;
  aCutIndices:=nil;
@@ -58530,11 +66450,19 @@ begin
    for Index:=0 to 1 do begin
     HostBuffers[Index]:=CreateVolumeReadbackBuffer(Sizes[Index],'TpvScene3DPlanet.DownloadVolumeCutLists.HostBuffer'+IntToStr(Index));
    end;
+   StartTime:=pvApplication.HighResolutionTimer.GetTime;
    BeginUpdate;
    try
     result:=fVolumeRender.DownloadCutLists(fVulkanUpdateCommandBuffer,HostBuffers[0],HostBuffers[1]);
    finally
     EndUpdate;
+   end;
+   // A read back longer than half a second told with the sizes of the two lists
+   Seconds:=pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-StartTime);
+   if Seconds>0.5 then begin
+    pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.DownloadVolumeCutLists',
+                      'Read back of the cut lists ('+IntToStr(Sizes[0])+' and '+IntToStr(Sizes[1])+' bytes) took '+
+                      FloatToStrF(Seconds,ffFixed,8,3)+' s');
    end;
    if result then begin
     result:=ReadVolumeReadbackBuffer(HostBuffers[0],Sizes[0],aCutGroups) and
@@ -58624,7 +66552,8 @@ begin
   WaitVolumeMeshBatch;
   Sizes[0]:=Max(TVkDeviceSize(length(aSlots))*SizeOf(TpvScene3DPlanetVolumeData.TPage),16);
   Sizes[1]:=Sizes[0];
-  Sizes[2]:=Max(TVkDeviceSize(length(aTiles))*TVkDeviceSize(fVolume.EntriesPerTile)*SizeOf(TpvUInt32),16);
+  //Sizes[2]:=Max(TVkDeviceSize(length(aTiles))*TVkDeviceSize(fVolume.EntriesPerTile)*SizeOf(TpvUInt32),16);
+  Sizes[2]:=Max(TVkDeviceSize(length(aTiles))*TVkDeviceSize(fVolumeUpdate.fInfo.EntriesPerTile)*SizeOf(TpvUInt32),16);
   Sizes[3]:=Sizes[2];
   for Index:=0 to 3 do begin
    HostBuffers[Index]:=nil;
@@ -58863,7 +66792,78 @@ begin
   result:=Ord(fVolumeMeshInFlight) and 1;
   if assigned(fVolumeUpdate) then begin
    inc(result,fVolumeUpdate.CountPendingMeshBlocks);
+   // The tiles the height map changed under that the volume has not taken yet (their blocks become pending then)
+   inc(result,fCountVolumeHeightTiles);
   end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.GetVolumePhysicsBacklog:TpvSizeInt;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=Ord(fVolumeMeshInFlight) and 1;
+  if assigned(fVolumePhysicsTiles) then begin
+   inc(result,fVolumePhysicsTiles.CountDirty+fVolumePhysicsTiles.CountRunning);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.GetVolumePhysicsTiming(out aLast,aTotal,aMaximum:TpvDouble;out aBatches:TpvInt64;out aCapacity:TpvUInt32):Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate);
+  if result then begin
+   aLast:=fVolumeUpdate.PhysicsGPUTimeLast;
+   aTotal:=fVolumeUpdate.PhysicsGPUTimeTotal;
+   aMaximum:=fVolumeUpdate.PhysicsGPUTimeMaximum;
+   aBatches:=fVolumeUpdate.PhysicsGPUBatches;
+   aCapacity:=fVolumeUpdate.PhysicsCapacity;
+  end else begin
+   aLast:=0.0;
+   aTotal:=0.0;
+   aMaximum:=0.0;
+   aBatches:=0;
+   aCapacity:=0;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.GetVolumePhysicsTileBlocks(const aTile:TpvSizeInt;out aBlockKeys:TVolumeWords):Boolean;
+var Index:TpvSizeInt;
+begin
+ aBlockKeys:=nil;
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate) and (aTile>=0) and (aTile<length(fVolumeUpdate.fPhysicsTileBlocks));
+  if result then begin
+   SetLength(aBlockKeys,fVolumeUpdate.fPhysicsTileBlockCounts[aTile]);
+   for Index:=0 to length(aBlockKeys)-1 do begin
+    aBlockKeys[Index]:=fVolumeUpdate.fPhysicsTileBlocks[aTile][Index];
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TakeVolumeMeshWaitTimes(out aWaitSeconds,aFinishSeconds:TpvDouble;out aBatches:TpvSizeInt);
+begin
+ fVolumeLock.Acquire;
+ try
+  aWaitSeconds:=fVolumeMeshWaitSeconds;
+  aFinishSeconds:=fVolumeMeshFinishSeconds;
+  aBatches:=fVolumeMeshWaitBatches;
+  fVolumeMeshWaitSeconds:=0.0;
+  fVolumeMeshFinishSeconds:=0.0;
+  fVolumeMeshWaitBatches:=0;
  finally
   fVolumeLock.Release;
  end;
@@ -58901,6 +66901,7 @@ begin
    result.FoldSampling:=TpvScene3DPlanetVolumeMesher.DefaultFoldSampling;
    result.CrossingInterpolation:=TpvScene3DPlanetVolumeMesher.DefaultCrossingInterpolation;
    result.FieldOfParts:=TpvScene3DPlanetVolumeMesher.DefaultFieldOfParts;
+   result.CellGradientNormals:=TpvScene3DPlanetVolumeMesher.DefaultCellGradientNormals;
   end;
  finally
   fVolumeLock.Release;
@@ -59102,43 +67103,68 @@ begin
 end;
 
 // Finishes the batch of the meshing submitted last, waiting for it where it is not done yet (it was submitted a frame
-// before, so that it nearly always is); the waits for its fence are bounded to ten seconds, after which the device is
-// waited for until it is idle, without bound (where that fails, as when the device was lost, the failure goes on)
+// before, so that it nearly always is). Only a signalled fence finishes it: its results (the readback, the counts, the
+// snapshot) are taken over only once the GPU wrote them. A batch still running after ten seconds is reported, and
+// waited for on; a lost device (any result but a timeout) raises, as nothing of the batch may be taken over then.
 procedure TpvScene3DPlanet.WaitVolumeMeshBatch;
-const WaitSteps=100;
-      WaitStepNanoseconds=100000000;
-var Step:TpvSizeInt;
-    Signalled:Boolean;
+const WaitStepNanoseconds=100000000;
+      ReportSteps=100;
+var Steps:TpvSizeInt;
+    WaitResult:TVkResult;
+    StartTime,WaitedTime:TpvHighResolutionTime;
 begin
  if not fVolumeMeshInFlight then begin
   exit;
  end;
- Signalled:=false;
- for Step:=1 to WaitSteps do begin
-  if fVolumeMeshFence.WaitFor(WaitStepNanoseconds)=VK_SUCCESS then begin
-   Signalled:=true;
+ StartTime:=pvApplication.HighResolutionTimer.GetTime;
+ Steps:=0;
+ repeat
+  WaitResult:=fVolumeMeshFence.WaitFor(WaitStepNanoseconds);
+  if WaitResult=VK_SUCCESS then begin
    break;
+  end else if WaitResult=VK_TIMEOUT then begin
+   inc(Steps);
+   // Told once the batch takes longer than a second (before the kernel gives the queue up):
+   // only what the CPU knows while the fence is still open (the GPU markers are read once the device is lost)
+   if (Steps=10) and assigned(fVolumeUpdate) then begin
+    pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.WaitVolumeMeshBatch',
+                      'The batch of the meshing has not finished after a second (thread '+IntToStr(TpvPtrUInt(GetCurrentThreadID))+
+                      ', batch of the volume recorded last '+IntToStr(fVolumeUpdate.fMarkerSerial)+')');
+   end;
+   { if (Steps=10) and assigned(fVolumeUpdate) then begin
+    pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing has not finished after a second');
+    fVolumeUpdate.TraceMarkers;
+   end; }
+   if (Steps mod ReportSteps)=0 then begin
+    pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing has not finished after '+IntToStr(Steps div 10)+' seconds, waiting on');
+   end;
+  end else begin
+   // The device lost (or another failure) on the way of the meshing: the passes the GPU was at, and the loss told
+   // the device as from any other way, before the exception
+   if assigned(fVolumeUpdate) then begin
+    fVolumeUpdate.TraceMarkers;
+   end;
+   if (WaitResult=VK_ERROR_DEVICE_LOST) and assigned(fVulkanDevice) then begin
+    fVulkanDevice.TraceDeviceLost;
+   end;
+   raise EpvVulkanResultException.Create(WaitResult);
   end;
- end;
- if not Signalled then begin
-//pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing did not finish within ten seconds');
-  // Not taken as done before it is: the device waited for until it is idle, with every queue locked (the ten seconds
-  // bound only the waits for the fence above; this wait has no bound and blocks as long as the device works; where it
-  // fails, as when the device was lost, that failure goes on to the handling of the device, with the batch still in
-  // flight)
-  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaitVolumeMeshBatch','The batch of the meshing did not finish within ten seconds; waiting until the device is idle');
-//fVulkanDevice.WaitIdle;
-  fVulkanDevice.ThreadSafeWaitIdle;
- end;
+ until false;
+ WaitedTime:=pvApplication.HighResolutionTimer.GetTime;
  fVolumeMeshFence.Reset;
  fVolumeMeshInFlight:=false;
  if assigned(fVolumeUpdate) then begin
   fVolumeUpdate.FinishBatch;
   fVolumeUpdate.BeginBatch;
  end;
+ // For measurements (see TakeVolumeMeshWaitTimes); the callers hold fVolumeLock or are the only ones meshing
+ fVolumeMeshWaitSeconds:=fVolumeMeshWaitSeconds+pvApplication.HighResolutionTimer.ToFloatSeconds(WaitedTime-StartTime);
+ fVolumeMeshFinishSeconds:=fVolumeMeshFinishSeconds+pvApplication.HighResolutionTimer.ToFloatSeconds(pvApplication.HighResolutionTimer.GetTime-WaitedTime);
+ inc(fVolumeMeshWaitBatches);
 end;
 
-// Meshes the pending blocks in a batch of their own, in chunks one after the other, up to MaximumMeshChunks of them,
+// Meshes the pending blocks in a batch of their own, in chunks one after the other, up to MaximumMeshChunks of them
+// (all of them where at most MaximumCompleteMeshBlocks are pending),
 // submitted without waiting: on the update queue, where the GPU works on it beside the frames (the default), or on the
 // universal queue before the frame (VolumeMeshingInFrame). A later frame finishes it (WaitVolumeMeshBatch); every
 // other batch of the volume waits for it first, as it shares the staging bytes, the work buffer and the pool. A block
@@ -59146,30 +67172,52 @@ end;
 // render data, which the first frame after it publishes; one that would and finds no snapshot slot free waits for the
 // next frame.
 procedure TpvScene3DPlanet.ProcessVolumeMeshing;
-var CountPending,CountPutBack:TpvSizeInt;
+var CountPending,CountPutBack,Budget:TpvSizeInt;
     Complete,Submitted:Boolean;
 begin
  // (nothing with a GPU side whose state is not known, see ProcessVolumeModifications)
- if (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or (fVolumeUpdate.CountPendingMeshBlocks=0) then begin
+ if (not assigned(fVolumeUpdate)) or fVolumeUpdateRebuild or
+    ((fVolumeUpdate.CountPendingMeshBlocks=0) and (fVolumeUpdate.CountPendingPhysicsTiles=0)) then begin
   exit;
  end;
  WaitVolumeMeshBatch;
+ // A pool whose guards met a fault meshes nothing more on it (its chains and lists can no longer be trusted; the
+ // render data stays the last one published, see TVolumeUpdate.ReadMeshletStatus)
+ if fVolumeUpdate.fMeshletStatus.Faults<>0 then begin
+  exit;
+ end;
  fVolumeUpdate.BeginBatch;
  CountPending:=fVolumeUpdate.CountUniquePendingMeshBlocks;
- Complete:=CountPending<=(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks);
+ // All of them at once where at most MaximumCompleteMeshBlocks are pending (complete, a snapshot follows), else a
+ // budget of them
+ // (a batch without blocks to mesh, for the physics mesh alone, takes no snapshot)
+ Complete:=(CountPending>0) and (CountPending<=TVolumeUpdate.MaximumCompleteMeshBlocks);
+ if Complete then begin
+  Budget:=CountPending;
+ end else begin
+  Budget:=TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks;
+ end;
+ if Complete and not fVolumeRender.SnapshotSlotAvailable then begin
+  exit;
+ end;
+{if (fVolumeUpdate.TakePendingMeshBlocks(Budget)=0) and (fVolumeUpdate.CountPendingPhysicsTiles=0) then begin
+  exit;
+ end;}
+ { Complete:=CountPending<=(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks);
  if Complete and not fVolumeRender.SnapshotSlotAvailable then begin
   exit;
  end;
 {if fVolumeUpdate.TakePendingMeshBlocks(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks)=0 then begin
   exit;
- end;}
+ end; }
  fVolumeUpdate.MeshChunkBlocks:=TVolumeUpdate.MeshBlocksPerChunk;
+ fVolumeUpdate.PhysicsInBatch:=true;
  Submitted:=false;
  try
   try
    // The blocks taken within the guarded part, so that a failure there (a block table that cannot be made) is given
    // up as the rest (TakePendingMeshBlocks leaves all of them pending then)
-   if fVolumeUpdate.TakePendingMeshBlocks(TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks)=0 then begin
+   if (fVolumeUpdate.TakePendingMeshBlocks(Budget)=0) and (fVolumeUpdate.CountPendingPhysicsTiles=0) then begin
     exit;
    end;
    fVolumeUpdate.PrepareBatch;
@@ -59283,6 +67331,7 @@ begin
   end;
  finally
   fVolumeUpdate.MeshChunkBlocks:=0;
+  fVolumeUpdate.PhysicsInBatch:=false;
  end;
 end;
 
@@ -59330,6 +67379,10 @@ begin
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
                                      0,1,@MemoryBarrier,0,nil,0,nil);
   end;
+  // The ray test of the composed ground on the GPU asked for since the frame before, against what this frame draws
+  if assigned(fVolumeRayCast) then begin
+   fVolumeRayCast.RecordFrame(aCommandBuffer,aInFlightFrameIndex);
+  end;
  end;
 end;
 
@@ -59337,8 +67390,7 @@ procedure TpvScene3DPlanet.GetVolumePlanetData(const aInFlightFrameIndex:TpvSize
 var InFlightFrameData:TData;
 begin
  fVolumeRender.GetCut(aInFlightFrameIndex,aData.CutMask,aData.TileCutCounts,aData.CutResolution,aData.CutStep);
- aData.CutUnused1:=0;
- aData.CutUnused2:=0;
+ aData.RaytracingGenerations:=fVolumeRender.RaytracingGenerationsAddress(aInFlightFrameIndex);
  fVolumeRender.GetRender(aInFlightFrameIndex,aData.Info,aData.MeshInfo,aData.Pool,aData.Live,aData.Capacity);
  aData.NormalMode:=TpvUInt32(Ord(fVolumeNormalMode));
  aData.Band:=fVolumeBand;
@@ -59412,6 +67464,300 @@ begin
  fVolumeUpdate.BeginBatch;
 end;}
 
+// A tile the height map changed under, with its neighbours (whose squares and blocks at the shared edges and corners
+// read its heights), over the fold of the octahedral map as the height map wraps, noted for the volume (see
+// ProcessVolumeModifications)
+procedure TpvScene3DPlanet.AddVolumeHeightTile(const aTileIndex:TpvUInt32);
+var TileX,TileY,NeighbourX,NeighbourY,WrappedX,WrappedY,Tile:TpvInt32;
+begin
+ if aTileIndex>=TpvUInt32(fTileMapResolution*fTileMapResolution) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  if length(fVolumeHeightTileFlags)<>(fTileMapResolution*fTileMapResolution) then begin
+   fVolumeHeightTileFlags:=nil;
+   SetLength(fVolumeHeightTileFlags,fTileMapResolution*fTileMapResolution);
+   FillChar(fVolumeHeightTileFlags[0],length(fVolumeHeightTileFlags)*SizeOf(TpvUInt32),#0);
+   fCountVolumeHeightTiles:=0;
+  end;
+  TileX:=TpvInt32(aTileIndex) mod fTileMapResolution;
+  TileY:=TpvInt32(aTileIndex) div fTileMapResolution;
+  for NeighbourY:=TileY-1 to TileY+1 do begin
+   for NeighbourX:=TileX-1 to TileX+1 do begin
+    WrapOctahedralTexelCoordinatesEx(NeighbourX,NeighbourY,fTileMapResolution,fTileMapResolution,WrappedX,WrappedY);
+    Tile:=(WrappedY*fTileMapResolution)+WrappedX;
+    if fVolumeHeightTileFlags[Tile]=0 then begin
+     fVolumeHeightTileFlags[Tile]:=1;
+     if length(fVolumeHeightTiles)<=fCountVolumeHeightTiles then begin
+      SetLength(fVolumeHeightTiles,(fCountVolumeHeightTiles*2)+16);
+     end;
+     fVolumeHeightTiles[fCountVolumeHeightTiles]:=TpvUInt32(Tile);
+     inc(fCountVolumeHeightTiles);
+    end;
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+ // The collision mesh of the volume over the changed surface (its ring and cut follow the vertices of the physics)
+ MarkVolumePhysicsTile(aTileIndex);
+end;
+
+// The position of a vertex of the physics at coordinates of the physics, planet-local (the copies of the builds of
+// the collision mesh of the volume take them on the update thread, after the vertices of the frame were read back)
+function TpvScene3DPlanet.VolumePhysicsVertex(const aX,aY:TpvInt32):TpvVector3D;
+var Position:TpvVector3;
+begin
+ Position:=GetPhysicsVertex(aX,aY)^.Position;
+ result:=TpvVector3D.Create(Position.x,Position.y,Position.z);
+end;
+
+// A tile whose volume or surface changed, with its neighbors (over the folds), noted for the collision mesh of the
+// volume; built after the modifications of the frame (see DispatchVolumePhysics)
+procedure TpvScene3DPlanet.MarkVolumePhysicsTile(const aTileIndex:TpvInt32);
+begin
+ if assigned(fVolumePhysicsTiles) and assigned(fVolume) then begin
+  fVolumePhysicsTiles.MarkDirtyAround(aTileIndex);
+ end;
+end;
+
+// Hands the changed tiles of the collision mesh of the volume to the builds: to the physics pass of the GPU side of the
+// volume (the default), or each with a copy of the volume around it and of the vertices of the physics as they are
+// after the modifications of this frame to the CPU (the fall back, also where the volume has no GPU side); at most a
+// few at once, the rest stay noted, and a tile changed while its build runs is built again after it. A tile without
+// volume around it and without a mesh is settled at once.
+procedure TpvScene3DPlanet.DispatchVolumePhysics;
+const MaximumRunning=8;
+      MaximumRunningGPU=64;
+var Tiles,Serials:TpvScene3DPlanetVolumePhysicsWords;
+    Count,Index,NeighborX,NeighborY,WrappedX,WrappedY:TpvInt32;
+    Builder:TpvScene3DPlanetVolumePhysicsTileBuilder;
+    Serial,Revision:TpvUInt64;
+    Data:TpvScene3DPlanetVolumePhysicsTileData;
+    HasTable,OnGPU:Boolean;
+begin
+ if (not assigned(fVolume)) or (not assigned(fVolumePhysicsTiles)) or assigned(fPendingVolumeData) then begin
+  exit;
+ end;
+
+ OnGPU:=(fConfiguration.fVolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU) and assigned(fVolumeUpdate);
+ if (fConfiguration.fVolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU) and (not OnGPU) and not fVolumePhysicsModeLogged then begin
+  fVolumePhysicsModeLogged:=true;
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.DispatchVolumePhysics','The collision mesh of the volume is made on the CPU while the volume has no GPU side');
+ end;
+
+ // The volume cleared or loaded anew: every tile with a mesh or with volume built again
+ if fVolumePhysicsClearCount<>fVolume.ClearCount then begin
+  fVolumePhysicsClearCount:=fVolume.ClearCount;
+  // Every tile with a mesh, and every tile whose build runs, built again; the builds begun before not taken (their
+  // results belong to the old volume)
+  fVolumePhysicsTiles.Invalidate;
+  fVolumeLock.Acquire;
+  try
+   for Index:=0 to (fTileMapResolution*fTileMapResolution)-1 do begin
+    if assigned(fVolume.GetTileTableByIndex(Index)) then begin
+     fVolumePhysicsTiles.MarkDirtyAround(Index);
+    end;
+   end;
+  finally
+   fVolumeLock.Release;
+  end;
+ end;
+
+ // The builds of the physics pass whose output overflowed, on the CPU under their serials (each with its copy and the
+ // stamp of the heights now)
+ if fCountVolumePhysicsFallback>0 then begin
+  if not assigned(fVolumePhysicsWorker) then begin
+   fVolumePhysicsWorker:=TVolumePhysicsWorker.Create(fVolumePhysicsTiles);
+  end;
+  fVolumeLock.Acquire;
+  try
+   for Index:=0 to fCountVolumePhysicsFallback-1 do begin
+    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(fVolumePhysicsFallback[(Index*3)+0]),fPhysicsTileResolution,VolumePhysicsVertex,1);
+    TVolumePhysicsWorker(fVolumePhysicsWorker).Add(Builder,
+                                                   fVolumePhysicsFallback[(Index*3)+1],
+                                                   fVolumePhysicsFallback[(Index*3)+2],
+                                                   VolumePhysicsHeightStamp(TpvInt32(fVolumePhysicsFallback[(Index*3)+0])));
+   end;
+  finally
+   fVolumeLock.Release;
+  end;
+  fCountVolumePhysicsFallback:=0;
+ end;
+
+ if OnGPU then begin
+  Count:=MaximumRunningGPU-fVolumePhysicsTiles.CountRunning;
+ end else begin
+  Count:=MaximumRunning-fVolumePhysicsTiles.CountRunning;
+ end;
+ if (Count<=0) or (fVolumePhysicsTiles.CountDirty=0) then begin
+  exit;
+ end;
+
+ Tiles:=nil;
+ Serials:=nil;
+ Count:=fVolumePhysicsTiles.TakeDirty(Tiles,Serials,Count);
+ if Count=0 then begin
+  exit;
+ end;
+
+ if (not OnGPU) and not assigned(fVolumePhysicsWorker) then begin
+  fVolumePhysicsWorker:=TVolumePhysicsWorker.Create(fVolumePhysicsTiles);
+ end;
+
+ // The revision of the queries of the volume the builds are made from
+ Revision:=GetVolumeQueryRevision;
+ fVolumePhysicsRevision:=Revision;
+
+ fVolumeLock.Acquire;
+ try
+  for Index:=0 to Count-1 do begin
+   Serial:=TpvUInt64(Serials[Index*2]) or (TpvUInt64(Serials[(Index*2)+1]) shl 32);
+   // A tile without volume around it and without a mesh stays as it is, without a copy
+   if not fVolumePhysicsTiles.Get(TpvInt32(Tiles[Index]),Data) then begin
+    HasTable:=false;
+    for NeighborY:=(TpvInt32(Tiles[Index]) div fTileMapResolution)-1 to (TpvInt32(Tiles[Index]) div fTileMapResolution)+1 do begin
+     for NeighborX:=(TpvInt32(Tiles[Index]) mod fTileMapResolution)-1 to (TpvInt32(Tiles[Index]) mod fTileMapResolution)+1 do begin
+      TpvScene3DPlanetVolumeData.WrapColumn(NeighborX,NeighborY,fTileMapResolution,WrappedX,WrappedY);
+      if assigned(fVolume.GetTileTableByIndex((WrappedY*fTileMapResolution)+WrappedX)) then begin
+       HasTable:=true;
+      end;
+     end;
+    end;
+    if not HasTable then begin
+     fVolumePhysicsTiles.Publish(TpvInt32(Tiles[Index]),Serial,Revision,nil,nil);
+     continue;
+    end;
+   end;
+   // With the stamp of the heights now: the copy of the CPU takes the vertices of the physics now, and the physics
+   // pass gives its result up where the stamp changed before it ends (see TVolumeUpdate.FinishPhysics)
+   if OnGPU then begin
+    fVolumeUpdate.AddPhysicsJob(TpvInt32(Tiles[Index]),Serial,Revision,VolumePhysicsHeightStamp(TpvInt32(Tiles[Index])));
+   end else begin
+    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(Tiles[Index]),fPhysicsTileResolution,VolumePhysicsVertex,1);
+    TVolumePhysicsWorker(fVolumePhysicsWorker).Add(Builder,Serial,Revision,VolumePhysicsHeightStamp(TpvInt32(Tiles[Index])));
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// See the declaration
+procedure TpvScene3DPlanet.HandVolumePhysicsToCPU(const aTile:TpvInt32;const aSerial,aRevision:TpvUInt64);
+begin
+ if length(fVolumePhysicsFallback)<((fCountVolumePhysicsFallback+1)*3) then begin
+  SetLength(fVolumePhysicsFallback,((fCountVolumePhysicsFallback+1)*6)+48);
+ end;
+ fVolumePhysicsFallback[(fCountVolumePhysicsFallback*3)+0]:=TpvUInt64(aTile);
+ fVolumePhysicsFallback[(fCountVolumePhysicsFallback*3)+1]:=aSerial;
+ fVolumePhysicsFallback[(fCountVolumePhysicsFallback*3)+2]:=aRevision;
+ inc(fCountVolumePhysicsFallback);
+end;
+
+// The published collision mesh of the volume of a tile
+function TpvScene3DPlanet.GetVolumePhysicsTile(const aTile:TpvSizeInt;out aData:TVolumePhysicsTile):Boolean;
+var Data:TpvScene3DPlanetVolumePhysicsTileData;
+    Index:TpvSizeInt;
+begin
+ aData.Generation:=0;
+ aData.Revision:=0;
+ aData.HeightStamp:=0;
+ aData.CutTriangles:=nil;
+ aData.Vertices:=nil;
+ if not assigned(fVolumePhysicsTiles) then begin
+  result:=false;
+  exit;
+ end;
+ result:=fVolumePhysicsTiles.Get(aTile,Data);
+ aData.Generation:=Data.Generation;
+ if result then begin
+  aData.Revision:=Data.Revision;
+  aData.HeightStamp:=Data.HeightStamp;
+  SetLength(aData.CutTriangles,length(Data.CutTriangles));
+  for Index:=0 to length(Data.CutTriangles)-1 do begin
+   aData.CutTriangles[Index]:=Data.CutTriangles[Index];
+  end;
+  aData.Vertices:=Data.Vertices;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.GetTakenVolumePhysicsTile(const aTile:TpvSizeInt;out aData:TVolumePhysicsTile):Boolean;
+var Data:TpvScene3DPlanetVolumePhysicsTileData;
+    Index:TpvSizeInt;
+begin
+ aData.Generation:=0;
+ aData.Revision:=0;
+ aData.HeightStamp:=0;
+ aData.CutTriangles:=nil;
+ aData.Vertices:=nil;
+ if not assigned(fVolumePhysicsTiles) then begin
+  result:=false;
+  exit;
+ end;
+ result:=fVolumePhysicsTiles.GetTaken(aTile,Data);
+ aData.Generation:=Data.Generation;
+ if result then begin
+  aData.Revision:=Data.Revision;
+  aData.HeightStamp:=Data.HeightStamp;
+  SetLength(aData.CutTriangles,length(Data.CutTriangles));
+  for Index:=0 to length(Data.CutTriangles)-1 do begin
+   aData.CutTriangles[Index]:=Data.CutTriangles[Index];
+  end;
+  aData.Vertices:=Data.Vertices;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.VolumePhysicsTileWaitsForHeights(const aTile:TpvSizeInt):Boolean;
+var Data:TpvScene3DPlanetVolumePhysicsTileData;
+begin
+ result:=assigned(fVolumePhysicsTiles) and
+         fVolumePhysicsTiles.GetTaken(aTile,Data) and
+         (Data.HeightStamp<>VolumePhysicsHeightStamp(aTile));
+end;
+
+// The stamp of the heights of the surface of a tile and its eight neighbors, over the folds (see the declaration)
+function TpvScene3DPlanet.VolumePhysicsHeightStamp(const aTile:TpvSizeInt):TpvUInt64;
+var TileX,TileY,X,Y,WrappedX,WrappedY:TpvInt32;
+begin
+ result:=0;
+ if (not assigned(fData)) or (aTile<0) or (aTile>=length(fData.fTileGenerations)) then begin
+  exit;
+ end;
+ TileX:=aTile mod fTileMapResolution;
+ TileY:=aTile div fTileMapResolution;
+ for Y:=TileY-1 to TileY+1 do begin
+  for X:=TileX-1 to TileX+1 do begin
+   TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fTileMapResolution,WrappedX,WrappedY);
+   result:=result+fData.fTileGenerations[(WrappedY*fTileMapResolution)+WrappedX];
+  end;
+ end;
+end;
+
+// The tiles of the collision mesh of the volume with a new generation
+procedure TpvScene3DPlanet.TakeVolumePhysicsChanges(out aTiles:TVolumeWords);
+var Changes:TpvScene3DPlanetVolumePhysicsWords;
+    Index:TpvSizeInt;
+begin
+ aTiles:=nil;
+ if assigned(fVolumePhysicsTiles) then begin
+  fVolumePhysicsTiles.TakeChanges(Changes);
+  SetLength(aTiles,length(Changes));
+  for Index:=0 to length(Changes)-1 do begin
+   aTiles[Index]:=Changes[Index];
+  end;
+ end;
+end;
+
+// Whether builds of the collision mesh of the volume are noted or running
+function TpvScene3DPlanet.VolumePhysicsBusy:Boolean;
+begin
+ result:=assigned(fVolumePhysicsTiles) and ((fVolumePhysicsTiles.CountDirty>0) or (fVolumePhysicsTiles.CountRunning>0));
+end;
+
 // The batch is recorded only as the outermost update (an update already open would take it into its own recording,
 // submitted later). A batch with nothing for the GPU (a stroke whose plan holds no page and no column) ends at once
 // with its operations done. Whether the batch ran is followed exactly: not where it failed before it was submitted;
@@ -59423,6 +67769,8 @@ var Execution:TpvScene3DPlanet.TVolumeBatchExecution;
 begin
  Execution:=TVolumeBatchExecution.NotRun;
  Failed:=false;
+ fVolumeLastFlushSucceeded:=false;
+ fVolumeEventTaken:=false;
  try
   fVolumeUpdate.PrepareBatch;
   if fVolumeUpdate.HasWork then begin
@@ -59466,10 +67814,10 @@ begin
   on e:Exception do begin
    fVolumeUpdate.AbortBatch(Execution);
    RestoreVolumeBatchGesture;
-   if Execution=TVolumeBatchExecution.Uncertain then begin
+   {if Execution=TVolumeBatchExecution.Uncertain then begin
     // The flattening ends on this side as well, as its table on the GPU is cleared
     fVolumeStrokes.ForgetFlattenColumns;
-   end;
+   end;}
    fVolumeUpdate.BeginBatch;
 // pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.FlushVolumeBatch','Volume batch given up, the state before it restored: '+e.Message);
    if Execution=TVolumeBatchExecution.Uncertain then begin
@@ -59477,6 +67825,8 @@ begin
    end else begin
     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.FlushVolumeBatch','Volume batch given up, the state before it restored: '+e.Message);
    end;
+   // The event of a stroke of the batch is not taken over
+   fVolumeEventPending:=false;
    if not (e is EpvScene3DPlanetVolumeFault) then begin
     raise;
    end;
@@ -59488,6 +67838,8 @@ begin
  end else begin
   DropVolumeBatchGesture;
  end;
+ fVolumeEventPending:=false;
+ fVolumeLastFlushSucceeded:=not Failed;
  fVolumeUpdate.BeginBatch;
 end;
 
@@ -59497,8 +67849,10 @@ end;
 // a pending conversion of its volume, see ProcessVolumeModifications)
 procedure TpvScene3DPlanet.EndVolumeGeneration;
 begin
+ inc(fVolumeGeneration);
  fVolumeQueue.RejectAll;
  if assigned(fVolumeUpdate) then begin
+  fVolumeUpdate.fRestoredBlocks:=nil;
   if fVolumeUpdate.CountBatchOperations>0 then begin
 // fVolumeUpdate.AbortBatch(false);
    fVolumeUpdate.AbortBatch(TVolumeBatchExecution.NotRun);
@@ -59509,9 +67863,15 @@ begin
   // into the new world, and a smoothing has to begin a new press)
   fVolumeUpdate.EndGestures;
  end;
+ // Also collect failures from the aborted batch against the history of the old world.
+ AnswerVolumeResults;
+ fCountVolumeRequestSerials:=0;
+ fCountVolumeAnswers:=0;
  DropVolumeBatchGesture;
+ fVolumeGestures:=nil;
  if assigned(fVolumeStrokes) then begin
-  fVolumeStrokes.ForgetFlattenColumns;
+//fVolumeStrokes.ForgetFlattenColumns;
+  fVolumeStrokes.EndAllGestures;
  end;
 end;
 
@@ -59550,6 +67910,737 @@ begin
  result:=TpvScene3DPlanetVolumeOperationQueue.PagesState(aMissingPages,aNeededPages,fVolume.MaximumPages);
 end;
 
+// The event of a stroke about to be added to the batch: what it does in canonical units, who asked for it, its gesture
+// and journal; its changes follow when its batch is taken over (TakeVolumeBatchEvent). With aReplayIndex>=0 the stroke
+// runs an event of the history again (its changes replace those of that event); with aInCommit the event joins the
+// commit open in the history (a door action) instead of a commit of its own.
+procedure TpvScene3DPlanet.NoteVolumeEvent(const aOperation:TpvScene3DPlanetVolumeOperation;const aStroke:TpvScene3DPlanetVolumeStroke;
+                                           const aReplayIndex:TpvSizeInt;const aInCommit:Boolean);
+begin
+ fVolumeEventPendingEvent.Pages:=nil;
+ fVolumeEventPendingEvent.Changes:=nil;
+ fVolumeEventPendingEvent.Inputs:=nil;
+ fVolumeEventPendingEvent.BeforeBases:=nil;
+ fVolumeEventPendingEvent.BeforeExceptions:=nil;
+ FillChar(fVolumeEventPendingEvent,SizeOf(TpvScene3DPlanetVolumeEvent),#0);
+ fVolumeEventPendingEvent.Kind:=TpvScene3DPlanetVolumeEventKind.Stroke;
+ fVolumeEventPendingEvent.Request:=aOperation.Request;
+ fVolumeEventPendingEvent.Gesture:=aOperation.Gesture;
+ fVolumeEventPendingEvent.JournalID:=aStroke.JournalID;
+ fVolumeEventPendingEvent.Legacy:=false;
+ fVolumeEventPendingEvent.Stroke:=TpvScene3DPlanetVolumeStrokes.StrokeToCanonical(aStroke);
+ fVolumeEventPending:=true;
+ fVolumeEventReplayIndex:=aReplayIndex;
+ fVolumeEventInCommit:=aInCommit;
+end;
+
+// The batch with the stroke of the event noted before was taken over: the event with the pages and samples the stroke
+// changed into the history (a commit of its own, or the commit open for a door action), or the changes of the event it
+// ran again replaced
+procedure TpvScene3DPlanet.TakeVolumeBatchEvent(const aEmpty:Boolean);
+var Update:TVolumeUpdate;
+begin
+ if not fVolumeEventPending then begin
+  exit;
+ end;
+ fVolumeEventPending:=false;
+ Update:=fVolumeUpdate;
+ if not aEmpty then begin
+  fVolumeEventPendingEvent.Inputs:=Update.fColumnInputs;
+  fVolumeEventPendingEvent.BeforeBases:=Update.fBeforeBases;
+  fVolumeEventPendingEvent.BeforeExceptions:=Update.fBeforeExceptions;
+ end;
+ if aEmpty or (Update.BatchChangesStroke<0) then begin
+  fVolumeEventPendingEvent.Pages:=nil;
+  fVolumeEventPendingEvent.CountPages:=0;
+  fVolumeEventPendingEvent.Changes:=nil;
+  fVolumeEventPendingEvent.CountChanges:=0;
+ end else begin
+  fVolumeEventPendingEvent.Pages:=Copy(Update.BatchChangedPages,0,Update.CountBatchChangedPages);
+  fVolumeEventPendingEvent.CountPages:=Update.CountBatchChangedPages;
+  fVolumeEventPendingEvent.Changes:=Copy(Update.BatchChanges,0,Update.CountBatchChanges);
+  fVolumeEventPendingEvent.CountChanges:=Update.CountBatchChanges;
+ end;
+ if fVolumeEventReplayIndex>=0 then begin
+  fVolumeHistory.SetEventBases(fVolumeEventReplayIndex,fVolumeEventPendingEvent.Inputs,
+                               fVolumeEventPendingEvent.BeforeBases,fVolumeEventPendingEvent.BeforeExceptions);
+  fVolumeHistory.SetEventChanges(fVolumeEventReplayIndex,
+                                 fVolumeEventPendingEvent.Pages,fVolumeEventPendingEvent.CountPages,
+                                 fVolumeEventPendingEvent.Changes,fVolumeEventPendingEvent.CountChanges);
+ end else if fVolumeEventInCommit then begin
+  fVolumeHistory.AddEvent(fVolumeEventPendingEvent);
+ end else begin
+  fVolumeHistory.BeginCommit;
+  try
+   fVolumeHistory.AddEvent(fVolumeEventPendingEvent);
+   fVolumeHistory.CommitRevision;
+  except
+   fVolumeHistory.AbortCommit;
+   raise;
+  end;
+ end;
+ fVolumeEventPendingEvent.Inputs:=nil;
+ // A transaction takes its rollback data from this event after FlushVolumeBatch has opened the next batch.
+ if not fVolumeEventInCommit then begin
+  fVolumeEventPendingEvent.Pages:=nil;
+  fVolumeEventPendingEvent.Changes:=nil;
+  fVolumeEventPendingEvent.BeforeBases:=nil;
+  fVolumeEventPendingEvent.BeforeExceptions:=nil;
+ end;
+ case TpvScene3DPlanetVolumeStrokeKind(fVolumeEventPendingEvent.Stroke.Kind) of
+  TpvScene3DPlanetVolumeStrokeKind.Flatten:begin
+   fVolumeGestures[fVolumePlayerIndex].FlattenOpen:=true;
+   fVolumeGestures[fVolumePlayerIndex].FlattenSerial:=fVolumeEventPendingEvent.Gesture.Serial;
+  end;
+  TpvScene3DPlanetVolumeStrokeKind.Smooth:begin
+   fVolumeGestures[fVolumePlayerIndex]:=Update.fNextPress;
+   Update.fResidentPlayer:=Update.fNextPress.Player;
+   Update.fPressResident:=Update.fBatchMaxSnapshotIndex>=0;
+  end;
+ end;
+ fVolumeEventTaken:=true;
+end;
+
+// The pages a stroke writing the page of aKey reads as well: the pages around it, over the folds (the gradient of a
+// sample reaches two columns and one level, the brushes reach no further than the pages the plan of a stroke holds)
+procedure TpvScene3DPlanet.VolumeReadPagesAround(const aKey:TpvUInt32;var aKeys:TpvScene3DPlanetVolumePageKeys;var aCount:TpvSizeInt);
+var Keys,Around:TpvScene3DPlanetVolumeData.TPageKeys;
+    CountAround,Index:TpvSizeInt;
+begin
+ Keys:=nil;
+ SetLength(Keys,1);
+ Keys[0]:=aKey;
+ Around:=nil;
+ CountAround:=fVolume.PagesAround(Keys,1,Around);
+ if length(aKeys)<(aCount+CountAround) then begin
+  SetLength(aKeys,((aCount+CountAround)*2)+16);
+ end;
+ for Index:=0 to CountAround-1 do begin
+  aKeys[aCount]:=Around[Index];
+  inc(aCount);
+ end;
+end;
+
+// A stroke carried out at once in a batch of its own (a part of a door action, a stroke an undo runs again), its event
+// taken over with its batch: Done where it ran and was taken over, Deferred or Rejected where its pages cannot be had
+// (nothing changed), Failed where its batch was given up (nothing of it stays)
+function TpvScene3DPlanet.RunVolumeStroke(const aOperation:TpvScene3DPlanetVolumeOperation;const aStroke:TpvScene3DPlanetVolumeStroke;
+                                          const aReplayIndex:TpvSizeInt;const aInCommit:Boolean;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+var Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
+//  Index:TpvSizeInt;
+begin
+ aMissingPages:=0;
+ if fVolumeUpdate.CountBatchStrokes>0 then begin
+  FlushVolumeBatch;
+ end;
+ if fVolumeUpdateRebuild then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Failed;
+  exit;
+ end;
+ if not SelectVolumeGesture(aOperation.Gesture,aStroke,aReplayIndex>=0) then begin
+  (*
+  for Index:=0 to fCountVolumeRequestSerials-1 do begin
+   if fVolumeRequestSerials[Index].Serial=aOperation.Serial then begin
+    fVolumeRequestSerials[Index].GestureEnded:=true;
+    break;
+   end;
+  end;
+  result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+  *)
+  result:=RefuseVolumeOperation(aOperation,TpvScene3DPlanetVolumeRefusal.GestureEnded);
+  exit;
+ end;
+ fVolumeStrokes.Plan(aStroke,Plan);
+ if not Plan.Complete then begin
+  aMissingPages:=Plan.MissingPages;
+  result:=VolumePagesState(Plan.MissingPages,Plan.CountPages);
+  exit;
+ end;
+ TakeVolumeBatchGesture;
+ NoteVolumeEvent(aOperation,aStroke,aReplayIndex,aInCommit);
+ fVolumeUpdate.AddStroke(aStroke,Plan);
+ FlushVolumeBatch;
+ if fVolumeLastFlushSucceeded and fVolumeEventTaken then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Done;
+ end else begin
+  result:=TpvScene3DPlanetVolumeOperationState.Failed;
+ end;
+end;
+
+// The gestures of the strokes end on both sides (an undo ran strokes of other gestures again, a gesture ended)
+procedure TpvScene3DPlanet.EndVolumeGestureState;
+begin
+ if fVolumeUpdate.CountBatchStrokes>0 then begin
+  FlushVolumeBatch;
+ end;
+//fVolumeStrokes.ForgetFlattenColumns;
+ fVolumeStrokes.EndAllGestures;
+ fVolumeGestures:=nil;
+ fVolumeUpdate.EndGestures;
+end;
+
+// A control event (undo, permanence, end of a gesture) committed as a revision of its own; the revision
+function TpvScene3DPlanet.CommitVolumeControlEvent(const aOperation:TpvScene3DPlanetVolumeOperation;const aKind:TpvScene3DPlanetVolumeEventKind):TpvUInt64;
+var Event:TpvScene3DPlanetVolumeEvent;
+begin
+ Event.Pages:=nil;
+ Event.Changes:=nil;
+ FillChar(Event,SizeOf(TpvScene3DPlanetVolumeEvent),#0);
+ Event.Kind:=aKind;
+ Event.Request:=aOperation.Request;
+ Event.Gesture:=aOperation.Gesture;
+ Event.JournalID:=aOperation.JournalID;
+ Event.Legacy:=aOperation.Legacy;
+ fVolumeHistory.BeginCommit;
+ try
+  fVolumeHistory.AddEvent(Event);
+  result:=fVolumeHistory.CommitRevision;
+ except
+  fVolumeHistory.AbortCommit;
+  raise;
+ end;
+end;
+
+// The undo of a journal of the history, exact whatever came after it: the pages of the journal and of everything that
+// depends on it (see TpvScene3DPlanetVolumeHistory.PlanUndo) are put back to the state before the first event concerned
+// (the samples before of the events concerned, from the last to the first), then the events concerned that are not of
+// the journal run again in their order, each in a batch of its own with its new changes, then the undo is committed.
+// The gestures end (other gestures ran again). Where anything fails the pages are put back to what they held before the
+// undo and the changes of the events run again to what they were: nothing of it stays, the journal stays active.
+function TpvScene3DPlanet.ReplayVolumeUndo(const aOperation:TpvScene3DPlanetVolumeOperation;const aOpen:TVolumePlayerGestures;
+                                           out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+type TSavedChanges=record
+      Pages:TpvScene3DPlanetVolumePageKeys;
+      CountPages:TpvSizeInt;
+      Changes:TpvScene3DPlanetVolumeSampleChanges;
+      CountChanges:TpvSizeInt;
+      Inputs,BeforeBases,BeforeExceptions:TpvScene3DPlanetVolumeData.TColumnBases;
+     end;
+var Refusal:TpvScene3DPlanetVolumeRefusal;
+    Plan:TpvScene3DPlanetVolumeUndoPlan;
+    ReplayOperation:TpvScene3DPlanetVolumeOperation;
+    ControlIndex:TpvSizeInt;
+    Saved:TpvScene3DPlanetVolumeData.TUndoSamples;
+    CountSaved:TpvSizeInt;
+    Samples:TpvScene3DPlanetVolumeData.TUndoSamples;
+    CountSamples:TpvSizeInt;
+    SavedChanges:array of TSavedChanges;
+    Index,ChangeIndex,{PageIndex,}SampleIndex:TpvSizeInt;
+    Event:PpvScene3DPlanetVolumeEvent;
+    Change:PpvScene3DPlanetVolumeSampleChange;
+    PageX,PageY,PageZ,ColumnX,ColumnY,Level:TpvInt32;
+    Sample:TpvScene3DPlanetVolumeData.TSample;
+    State:TpvScene3DPlanetVolumeOperationState;
+    Missing:TpvSizeInt;
+    CompactKeys:TpvScene3DPlanetVolumeData.TPageKeys;
+    SavedBases,SavedExceptions:TpvScene3DPlanetVolumeData.TColumnBases;
+    FirstBases,FirstExceptions:TpvScene3DPlanetVolumeData.TColumnBases;
+    CountReplayed:TpvSizeInt;
+
+ // Select the oldest pre-state per XY block before reserving pages for the samples.
+ // An exception from a later event may refer to a page that no longer exists in this state.
+ procedure CollectFirstBases(out Bases,Exceptions:TpvScene3DPlanetVolumeData.TColumnBases);
+ var Owner:array of TpvSizeInt;
+     EventIndex,BlockIndex,Slot,Count,CountExceptions:TpvSizeInt;
+     Item:PpvScene3DPlanetVolumeEvent;
+
+  function BlockSlot(const aKey:TpvUInt32):TpvSizeInt;
+  var x,y,z:TpvInt32;
+  begin
+   fVolume.KeyToPage(aKey,x,y,z);
+   if (x>=fVolume.PagesPerAxis) or (y>=fVolume.PagesPerAxis) then begin
+    raise EpvScene3DPlanetVolumeInvariant.Create('Invalid volume history column');
+   end;
+   result:=(y*fVolume.PagesPerAxis)+x;
+  end;
+
+ begin
+  Owner:=nil;
+  SetLength(Owner,sqr(fVolume.PagesPerAxis));
+  Bases:=nil;
+  Exceptions:=nil;
+  Count:=0;
+  CountExceptions:=0;
+  for EventIndex:=Plan.CountRevert-1 downto 0 do begin
+   Item:=fVolumeHistory.Events[Plan.Revert[EventIndex]];
+   for BlockIndex:=0 to length(Item^.BeforeBases)-1 do begin
+    Slot:=BlockSlot(Item^.BeforeBases[BlockIndex].Key);
+    if Owner[Slot]=0 then begin
+     Owner[Slot]:=EventIndex+1;
+     if Count>=length(Bases) then begin
+      SetLength(Bases,(Count*2)+16);
+     end;
+     Bases[Count]:=Item^.BeforeBases[BlockIndex];
+     inc(Count);
+    end;
+   end;
+   for BlockIndex:=0 to length(Item^.BeforeExceptions)-1 do begin
+    Slot:=BlockSlot(Item^.BeforeExceptions[BlockIndex].Key);
+    if Owner[Slot]=(EventIndex+1) then begin
+     if CountExceptions>=length(Exceptions) then begin
+      SetLength(Exceptions,(CountExceptions*2)+16);
+     end;
+     Exceptions[CountExceptions]:=Item^.BeforeExceptions[BlockIndex];
+     inc(CountExceptions);
+    end;
+   end;
+  end;
+  SetLength(Bases,Count);
+  SetLength(Exceptions,CountExceptions);
+ end;
+
+ // Everything back to what it was before the undo
+ procedure PutBack;
+ var Index,ChangeIndex,PageIndex,Count:TpvSizeInt;
+     Replayed:PpvScene3DPlanetVolumeEvent;
+     Before:TpvScene3DPlanetVolumeData.TUndoSamples;
+     Delta:PpvScene3DPlanetVolumeSampleChange;
+ begin
+  if fVolumeUpdate.CountBatchStrokes>0 then begin
+   FlushVolumeBatch;
+  end;
+  // A replay can reach additional levels, e.g. after the floor a flattening looks for has moved.
+  // Undo the actual writes first, including those outside the original set of pages.
+  Before:=nil;
+  Count:=length(CompactKeys);
+  for Index:=CountReplayed-1 downto 0 do begin
+   Replayed:=fVolumeHistory.Events[Plan.Replay[Index]];
+   SetLength(Before,Replayed^.CountChanges);
+   for ChangeIndex:=0 to Replayed^.CountChanges-1 do begin
+    Delta:=@Replayed^.Changes[Replayed^.CountChanges-1-ChangeIndex];
+    Before[ChangeIndex].Key:=Delta^.Key;
+    Before[ChangeIndex].SampleIndex:=Delta^.SampleIndex;
+    Before[ChangeIndex].Restored.Carve:=Delta^.Before[0];
+    Before[ChangeIndex].Restored.Fill:=Delta^.Before[1];
+    Before[ChangeIndex].Restored.Delta:=Delta^.Before[2];
+    Before[ChangeIndex].Current:=Before[ChangeIndex].Restored;
+   end;
+   if fVolumeUpdate.RestoreSamples(Before,length(Before),Replayed^.BeforeBases,Replayed^.BeforeExceptions)<0 then begin
+    raise EpvScene3DPlanetVolumeInvariant.Create('Planet volume replay not put back');
+   end;
+   SetLength(CompactKeys,Count+Replayed^.CountPages);
+   for PageIndex:=0 to Replayed^.CountPages-1 do begin
+    CompactKeys[Count]:=Replayed^.Pages[PageIndex];
+    inc(Count);
+   end;
+  end;
+  //if (CountSaved>0) and (fVolume.WriteSamples(Saved,CountSaved,true)<0) then begin
+  if fVolumeUpdate.RestoreSamples(Saved,CountSaved,SavedBases,SavedExceptions)<0 then begin
+   raise EpvScene3DPlanetVolumeInvariant.Create('Planet volume pages of an undo not put back');
+  end;
+  fVolume.ReserveCompaction(Count);
+  fVolume.CompactPages(CompactKeys,Count);
+  for Index:=0 to length(SavedChanges)-1 do begin
+   fVolumeHistory.SetEventBases(Plan.Replay[Index],SavedChanges[Index].Inputs,SavedChanges[Index].BeforeBases,
+                                SavedChanges[Index].BeforeExceptions);
+   fVolumeHistory.SetEventChanges(Plan.Replay[Index],SavedChanges[Index].Pages,SavedChanges[Index].CountPages,
+                                  SavedChanges[Index].Changes,SavedChanges[Index].CountChanges);
+  end;
+  EndVolumeGestureState;
+ end;
+
+begin
+ aMissingPages:=0;
+ Refusal:=fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.Undo,aOperation.JournalID,false);
+ if Refusal<>TpvScene3DPlanetVolumeRefusal.None then begin
+  result:=RefuseVolumeOperation(aOperation,Refusal);
+  exit;
+ end;
+ if fVolumeUpdate.CountBatchStrokes>0 then begin
+  FlushVolumeBatch;
+ end;
+ if fVolumeUpdateRebuild then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+  exit;
+ end;
+
+ // Nothing in effect of the journal: only its state
+ //if not fVolumeHistory.PlanUndo(aOperation.JournalID,VolumeReadPagesAround,Plan) then begin
+ if not fVolumeHistory.PlanUndo(aOperation.JournalID,VolumeReadPagesAround,Plan,fVolume.ColumnResolution) then begin
+//CommitVolumeControlEvent(aOperation,TpvScene3DPlanetVolumeEventKind.Undo);
+  CommitVolumeUndo(aOperation,aOpen);
+  EndVolumeGestureState;
+  result:=TpvScene3DPlanetVolumeOperationState.Done;
+  exit;
+ end;
+
+ // The ground of the pages concerned and the changes of the events to run again
+ CompactKeys:=nil;
+ SetLength(CompactKeys,Plan.CountPages);
+ for Index:=0 to Plan.CountPages-1 do begin
+  CompactKeys[Index]:=Plan.Pages[Index];
+ end;
+ fVolume.CaptureColumnBases(CompactKeys,Plan.CountPages,SavedBases);
+ fVolume.CaptureColumnExceptions(SavedBases,SavedExceptions);
+ Saved:=nil;
+ CountSaved:=0;
+ {SetLength(Saved,Plan.CountPages*TpvScene3DPlanetVolumeData.PageSamples);
+ for PageIndex:=0 to Plan.CountPages-1 do begin
+  fVolume.KeyToPage(Plan.Pages[PageIndex],PageX,PageY,PageZ);
+  if (PageX<0) or (PageY<0) or (PageZ<0) or (PageX>=fVolume.PagesPerAxis) or (PageY>=fVolume.PagesPerAxis) or
+     (PageZ>=fVolume.PageLayers) then begin
+   continue;
+  end;
+  for SampleIndex:=0 to TpvScene3DPlanetVolumeData.PageSamples-1 do begin
+   ColumnX:=(PageX shl TpvScene3DPlanetVolumeData.PageShift)+(SampleIndex and TpvScene3DPlanetVolumeData.PageMask);
+   ColumnY:=(PageY shl TpvScene3DPlanetVolumeData.PageShift)+((SampleIndex shr TpvScene3DPlanetVolumeData.PageShift) and TpvScene3DPlanetVolumeData.PageMask);
+   Level:=(PageZ shl TpvScene3DPlanetVolumeData.PageShift)+(SampleIndex shr (TpvScene3DPlanetVolumeData.PageShift*2));
+   if (ColumnX>=fVolume.ColumnResolution) or (ColumnY>=fVolume.ColumnResolution) or (Level>=fVolume.CountLevels) then begin
+    continue;
+   end;
+   fVolume.GetSample(ColumnX,ColumnY,Level,Sample);
+   Saved[CountSaved].Key:=Plan.Pages[PageIndex];
+   Saved[CountSaved].SampleIndex:=SampleIndex;
+   Saved[CountSaved].Current:=Sample;
+   Saved[CountSaved].Restored:=Sample;
+   inc(CountSaved);
+  end;
+ end;}
+ SavedChanges:=nil;
+ SetLength(SavedChanges,Plan.CountReplay);
+ for Index:=0 to Plan.CountReplay-1 do begin
+  Event:=fVolumeHistory.Events[Plan.Replay[Index]];
+  SavedChanges[Index].Pages:=Copy(Event^.Pages,0,Event^.CountPages);
+  SavedChanges[Index].CountPages:=Event^.CountPages;
+  SavedChanges[Index].Changes:=Copy(Event^.Changes,0,Event^.CountChanges);
+  SavedChanges[Index].CountChanges:=Event^.CountChanges;
+  SavedChanges[Index].Inputs:=Event^.Inputs;
+  SavedChanges[Index].BeforeBases:=Event^.BeforeBases;
+  SavedChanges[Index].BeforeExceptions:=Event^.BeforeExceptions;
+ end;
+
+ // The samples before of every event concerned, from the last event to the first and within an event from its last
+ // change to its first
+ Samples:=nil;
+ CountSamples:=0;
+ for Index:=0 to Plan.CountRevert-1 do begin
+  Event:=fVolumeHistory.Events[Plan.Revert[Index]];
+  if length(Samples)<(CountSamples+Event^.CountChanges) then begin
+   SetLength(Samples,((CountSamples+Event^.CountChanges)*2)+256);
+   SetLength(Saved,length(Samples));
+  end;
+  for ChangeIndex:=Event^.CountChanges-1 downto 0 do begin
+   Change:=@Event^.Changes[ChangeIndex];
+   // A conservative plan includes untouched pages. Restoring those would require additional slots
+   // even on the failure path. Save only the samples we are about to change. Replays roll back separately.
+   fVolume.KeyToPage(Change^.Key,PageX,PageY,PageZ);
+   SampleIndex:=Change^.SampleIndex;
+   ColumnX:=(PageX shl TpvScene3DPlanetVolumeData.PageShift)+(SampleIndex and TpvScene3DPlanetVolumeData.PageMask);
+   ColumnY:=(PageY shl TpvScene3DPlanetVolumeData.PageShift)+((SampleIndex shr TpvScene3DPlanetVolumeData.PageShift) and TpvScene3DPlanetVolumeData.PageMask);
+   Level:=(PageZ shl TpvScene3DPlanetVolumeData.PageShift)+(SampleIndex shr (TpvScene3DPlanetVolumeData.PageShift*2));
+   fVolume.GetSample(ColumnX,ColumnY,Level,Sample);
+   Saved[CountSaved].Key:=Change^.Key;
+   Saved[CountSaved].SampleIndex:=SampleIndex;
+   Saved[CountSaved].Current:=Sample;
+   Saved[CountSaved].Restored:=Sample;
+   inc(CountSaved);
+   Samples[CountSamples].Key:=Change^.Key;
+   Samples[CountSamples].SampleIndex:=Change^.SampleIndex;
+   Samples[CountSamples].Current.Carve:=Change^.After[0];
+   Samples[CountSamples].Current.Fill:=Change^.After[1];
+   Samples[CountSamples].Current.Delta:=Change^.After[2];
+   Samples[CountSamples].Restored.Carve:=Change^.Before[0];
+   Samples[CountSamples].Restored.Fill:=Change^.Before[1];
+   Samples[CountSamples].Restored.Delta:=Change^.Before[2];
+   inc(CountSamples);
+  end;
+ end;
+ // (no page given up yet: the pages keep the heights they were made with, for putting everything back where the undo
+ // fails; given up at the end, see below)
+ CollectFirstBases(FirstBases,FirstExceptions);
+ // An empty legacy exception or its carrier may have been compacted after the last sample disappeared.
+ // Include both in the reservation and in the cleanup after a failed replay.
+ SetLength(CompactKeys,Plan.CountPages+(2*length(FirstExceptions)));
+ for Index:=0 to length(FirstExceptions)-1 do begin
+  CompactKeys[Plan.CountPages+(Index*2)]:=FirstExceptions[Index].Key;
+  CompactKeys[Plan.CountPages+(Index*2)+1]:=FirstExceptions[Index].Key and TpvUInt32($00ffffff);
+ end;
+ Missing:=fVolumeUpdate.RestoreSamples(Samples,CountSamples,FirstBases,FirstExceptions);
+ if Missing<0 then begin
+  // The pages cannot be had: nothing changed, the undo waits
+  aMissingPages:=1;
+  result:=VolumePagesState(1,Plan.CountPages);
+  exit;
+ end;
+
+ CountReplayed:=0;
+
+ // A failure the self test injects into an undo (as the readback of the undo of the first format made to fail): all of
+ // it put back, the journal stays
+ if fVolumeUpdate.FaultInjection in [TVolumeFaultInjection.CorruptUndoSamples,TVolumeFaultInjection.AtReadback,TVolumeFaultInjection.AfterFirstPage] then begin
+  fVolumeUpdate.FaultInjection:=TVolumeFaultInjection.None;
+  PutBack;
+  result:=TpvScene3DPlanetVolumeOperationState.Failed;
+  exit;
+ end;
+
+ // The gestures end, then the events concerned run again in their order
+ try
+  EndVolumeGestureState;
+  ControlIndex:=Plan.First;
+  ReplayOperation:=aOperation;
+  for Index:=0 to Plan.CountReplay-1 do begin
+   // The plan lists strokes only. Replay the intervening controls in the original order.
+   while ControlIndex<Plan.Replay[Index] do begin
+    Event:=fVolumeHistory.Events[ControlIndex];
+    case Event^.Kind of
+     TpvScene3DPlanetVolumeEventKind.ForgetFlatten:begin
+      ClearVolumePlayer(Event^.Gesture.Player,true);
+     end;
+     TpvScene3DPlanetVolumeEventKind.GestureEnd:begin
+      ClearVolumePlayer(Event^.Gesture.Player,false);
+     end;
+     TpvScene3DPlanetVolumeEventKind.Undo:begin
+      EndVolumeGestureState;
+     end;
+    end;
+    inc(ControlIndex);
+   end;
+   Event:=fVolumeHistory.Events[Plan.Replay[Index]];
+   ReplayOperation.Gesture:=Event^.Gesture;
+// State:=RunVolumeStroke(aOperation,TpvScene3DPlanetVolumeStrokes.CanonicalToStroke(Event^.Stroke),Plan.Replay[Index],false,aMissingPages);
+   State:=RunVolumeStroke(ReplayOperation,TpvScene3DPlanetVolumeStrokes.CanonicalToStroke(Event^.Stroke),Plan.Replay[Index],false,aMissingPages);
+   if State<>TpvScene3DPlanetVolumeOperationState.Done then begin
+    PutBack;
+    if State=TpvScene3DPlanetVolumeOperationState.Failed then begin
+     result:=TpvScene3DPlanetVolumeOperationState.Failed;
+    end else begin
+     result:=State;
+    end;
+    exit;
+   end;
+   inc(CountReplayed);
+  end;
+  // The undo committed (the samples of the journal dropped), the gestures end once more, and the pages concerned that
+  // say nothing a uniform entry would not given up
+//CommitVolumeControlEvent(aOperation,TpvScene3DPlanetVolumeEventKind.Undo);
+  CommitVolumeUndo(aOperation,aOpen);
+  EndVolumeGestureState;
+  {CompactKeys:=nil;
+  SetLength(CompactKeys,Plan.CountPages);
+  for Index:=0 to Plan.CountPages-1 do begin
+   CompactKeys[Index]:=Plan.Pages[Index];
+  end;}
+  fVolume.ReserveCompaction(length(CompactKeys));
+  fVolume.CompactPages(CompactKeys,length(CompactKeys));
+ except
+  on e:EpvScene3DPlanetVolumeFault do begin
+   PutBack;
+   result:=TpvScene3DPlanetVolumeOperationState.Failed;
+   exit;
+  end;
+ end;
+ result:=TpvScene3DPlanetVolumeOperationState.Done;
+end;
+
+// A door action: its parts in order, each stroke in a batch of its own, all events in one commit of the history (one
+// revision, a part each); where a part is refused or fails, the parts before are taken back (their samples put back)
+// and nothing of it stays
+function TpvScene3DPlanet.RunVolumeTransaction(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
+var Index,ChangeIndex,EventIndex,CountSamples:TpvSizeInt;
+    Part:PpvScene3DPlanetVolumeRequestPart;
+    PartOperation:TpvScene3DPlanetVolumeOperation;
+    Event:TpvScene3DPlanetVolumeEvent;
+    Stroke:TpvScene3DPlanetVolumeStroke;
+    State:TpvScene3DPlanetVolumeOperationState;
+    Done:array of TpvScene3DPlanetVolumeEvent;
+    CountDone:TpvSizeInt;
+    Samples:TpvScene3DPlanetVolumeData.TUndoSamples;
+    Change:PpvScene3DPlanetVolumeSampleChange;
+    Refusal:TpvScene3DPlanetVolumeRefusal;
+
+ // The strokes run so far taken back, from the last to the first
+ procedure TakeBack;
+ var Index,ChangeIndex,CountKeys:TpvSizeInt;
+     Keys:TpvScene3DPlanetVolumeData.TPageKeys;
+ begin
+  fVolumeHistory.AbortCommit;
+  if fVolumeUpdate.CountBatchStrokes>0 then begin
+   FlushVolumeBatch;
+  end;
+  Samples:=nil;
+  Keys:=nil;
+  CountKeys:=0;
+  for Index:=CountDone-1 downto 0 do begin
+   CountSamples:=0;
+   if length(Samples)<(CountSamples+Done[Index].CountChanges) then begin
+    SetLength(Samples,((CountSamples+Done[Index].CountChanges)*2)+256);
+   end;
+   for ChangeIndex:=Done[Index].CountChanges-1 downto 0 do begin
+    Change:=@Done[Index].Changes[ChangeIndex];
+    Samples[CountSamples].Key:=Change^.Key;
+    Samples[CountSamples].SampleIndex:=Change^.SampleIndex;
+    Samples[CountSamples].Restored.Carve:=Change^.Before[0];
+    Samples[CountSamples].Restored.Fill:=Change^.Before[1];
+    Samples[CountSamples].Restored.Delta:=Change^.Before[2];
+    Samples[CountSamples].Current:=Samples[CountSamples].Restored;
+    inc(CountSamples);
+   end;
+   if fVolumeUpdate.RestoreSamples(Samples,CountSamples,Done[Index].BeforeBases,Done[Index].BeforeExceptions)<0 then begin
+    raise EpvScene3DPlanetVolumeInvariant.Create('Planet volume pages of a door action not put back');
+   end;
+   if length(Keys)<(CountKeys+Done[Index].CountPages) then begin
+    SetLength(Keys,((CountKeys+Done[Index].CountPages)*2)+16);
+   end;
+   for ChangeIndex:=0 to Done[Index].CountPages-1 do begin
+    Keys[CountKeys]:=Done[Index].Pages[ChangeIndex];
+    inc(CountKeys);
+   end;
+  end;
+  //if (CountSamples>0) and (fVolume.WriteSamples(Samples,CountSamples)<0) then begin
+  {if (CountSamples>0) and (fVolume.WriteSamples(Samples,CountSamples,false)<0) then begin
+   raise EpvScene3DPlanetVolumeInvariant.Create('Planet volume pages of a door action not put back');
+  end;
+  for Index:=CountDone-1 downto 0 do begin
+   fVolume.RestoreColumnBases(Done[Index].BeforeBases,Done[Index].BeforeExceptions);
+  end;
+  Keys:=nil;
+  CountKeys:=0;
+  for Index:=0 to CountSamples-1 do begin
+   if (Index=0) or (Samples[Index].Key<>Samples[Index-1].Key) then begin
+    if length(Keys)<=CountKeys then begin
+     SetLength(Keys,(CountKeys*2)+16);
+    end;
+    Keys[CountKeys]:=Samples[Index].Key;
+    inc(CountKeys);
+   end;
+  end;}
+  fVolume.CompactPages(Keys,CountKeys);
+ end;
+
+begin
+ aMissingPages:=0;
+ if length(aOperation.Parts)=0 then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+  exit;
+ end;
+ if fVolumeUpdate.CountBatchStrokes>0 then begin
+  FlushVolumeBatch;
+ end;
+ if fVolumeUpdateRebuild then begin
+  result:=TpvScene3DPlanetVolumeOperationState.Deferred;
+  exit;
+ end;
+ // Only strokes and permanences, refused before anything changes (an undo or a forgetting of the flattenings could
+ // not be put back where a later part fails; see SubmitVolumeRequest)
+ for Index:=0 to length(aOperation.Parts)-1 do begin
+  if not (aOperation.Parts[Index].Kind in [TpvScene3DPlanetVolumeRequestKind.Stroke,TpvScene3DPlanetVolumeRequestKind.ForgetJournal]) then begin
+   result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+   exit;
+  end;
+ end;
+ Done:=nil;
+ SetLength(Done,length(aOperation.Parts));
+ CountDone:=0;
+ fVolumeHistory.BeginCommit;
+ try
+  for Index:=0 to length(aOperation.Parts)-1 do begin
+   Part:=@aOperation.Parts[Index];
+   PartOperation:=aOperation;
+   PartOperation.Parts:=nil;
+   PartOperation.Gesture:=Part^.Gesture;
+   PartOperation.JournalID:=Part^.JournalID;
+   PartOperation.PartIndex:=Index;
+   PartOperation.CountParts:=length(aOperation.Parts);
+   case Part^.Kind of
+    TpvScene3DPlanetVolumeRequestKind.Stroke:begin
+     Refusal:=fVolumeHistory.CheckStrokeJournal(Part^.Stroke.JournalID,false);
+     if Refusal<>TpvScene3DPlanetVolumeRefusal.None then begin
+      result:=RefuseVolumeOperation(aOperation,Refusal);
+      TakeBack;
+      exit;
+     end;
+     Stroke:=TpvScene3DPlanetVolumeStrokes.CanonicalToStroke(Part^.Stroke);
+     if (Stroke.JournalID<>0) and not TpvScene3DPlanetVolumeStrokes.KindTakesJournal(Stroke.Kind) then begin
+      TakeBack;
+      result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+      exit;
+     end;
+     EventIndex:=fVolumeHistory.CountEvents;
+     State:=RunVolumeStroke(PartOperation,Stroke,-1,true,aMissingPages);
+     if State<>TpvScene3DPlanetVolumeOperationState.Done then begin
+      TakeBack;
+      result:=State;
+      exit;
+     end;
+     // Its changes for taking it back (the event waits in the open commit)
+     {Done[CountDone].Pages:=nil;
+     Done[CountDone].Changes:=Copy(fVolumeUpdate.BatchChanges,0,fVolumeUpdate.CountBatchChanges);
+     Done[CountDone].CountChanges:=fVolumeUpdate.CountBatchChanges;
+     Done[CountDone].BeforeBases:=fVolumeUpdate.fBeforeBases;
+     Done[CountDone].BeforeExceptions:=fVolumeUpdate.fBeforeExceptions;}
+     Done[CountDone]:=fVolumeEventPendingEvent;
+     fVolumeEventPendingEvent.Pages:=nil;
+     fVolumeEventPendingEvent.Changes:=nil;
+     fVolumeEventPendingEvent.BeforeBases:=nil;
+     fVolumeEventPendingEvent.BeforeExceptions:=nil;
+     inc(CountDone);
+     if EventIndex<>fVolumeHistory.CountEvents then begin
+      raise EpvScene3DPlanetVolumeInvariant.Create('Planet volume door action committed before its end');
+     end;
+    end;
+    TpvScene3DPlanetVolumeRequestKind.ForgetJournal,TpvScene3DPlanetVolumeRequestKind.Undo:begin
+     // Undo within a door action: only of a journal without events in effect (else it would run strokes again inside
+     // the commit); a permanence always
+     if Part^.Kind=TpvScene3DPlanetVolumeRequestKind.Undo then begin
+      Refusal:=fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.Undo,Part^.JournalID,false);
+     end else begin
+      Refusal:=fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.ForgetJournal,Part^.JournalID,false);
+     end;
+     if Refusal<>TpvScene3DPlanetVolumeRefusal.None then begin
+      result:=RefuseVolumeOperation(aOperation,Refusal);
+      TakeBack;
+      exit;
+     end;
+     Event.Pages:=nil;
+     Event.Changes:=nil;
+     FillChar(Event,SizeOf(TpvScene3DPlanetVolumeEvent),#0);
+     if Part^.Kind=TpvScene3DPlanetVolumeRequestKind.Undo then begin
+      Event.Kind:=TpvScene3DPlanetVolumeEventKind.Undo;
+     end else begin
+      Event.Kind:=TpvScene3DPlanetVolumeEventKind.ForgetJournal;
+     end;
+     Event.Request:=aOperation.Request;
+     Event.Gesture:=Part^.Gesture;
+     Event.JournalID:=Part^.JournalID;
+     fVolumeHistory.AddEvent(Event);
+    end;
+    TpvScene3DPlanetVolumeRequestKind.ForgetFlatten:begin
+//   fVolumeStrokes.ForgetFlattenColumns;
+//   fVolumeUpdate.AddClearFlattenTable;
+     ClearVolumePlayer(Part^.Gesture.Player,true);
+     Event.Pages:=nil;
+     Event.Changes:=nil;
+     FillChar(Event,SizeOf(TpvScene3DPlanetVolumeEvent),#0);
+     Event.Kind:=TpvScene3DPlanetVolumeEventKind.ForgetFlatten;
+     Event.Request:=aOperation.Request;
+     Event.Gesture:=Part^.Gesture;
+     fVolumeHistory.AddEvent(Event);
+    end;
+    else begin
+     TakeBack;
+     result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+     exit;
+    end;
+   end;
+  end;
+  fVolumeHistory.CommitRevision;
+ except
+  on e:EpvScene3DPlanetVolumeFault do begin
+   TakeBack;
+   result:=TpvScene3DPlanetVolumeOperationState.Failed;
+   exit;
+  end;
+  on e:Exception do begin
+   if fVolumeHistory.CommitOpen then begin
+    TakeBack;
+   end;
+   raise;
+  end;
+ end;
+ result:=TpvScene3DPlanetVolumeOperationState.Done;
+end;
+
 // Carries out one operation on the volume in the batches of the GPU side, the volume lock held (see
 // ProcessVolumeModifications): a batch is submitted before a stroke whose pages depend on the data (so that its plan
 // sees what the strokes before it did), before an undo, and after a journaled stroke (so that its journal holds only
@@ -59559,6 +68650,27 @@ end;
 function TpvScene3DPlanet.ExecuteVolumeOperation(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
 var Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
     NeededPages:TpvSizeInt;
+    Refusal:TpvScene3DPlanetVolumeRefusal;
+
+ // A failed attempt to restart with the same key must not leave the old picture
+ // available to the following continuation. Other keys belong to earlier presses.
+ procedure RefuseRestart;
+ var Index:TpvSizeInt;
+ begin
+  if (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) and
+     ((aOperation.Stroke.Flags and TpvScene3DPlanetVolumeStroke.FlagRestart)<>0) then begin
+   Index:=FindVolumeGesture(aOperation.Gesture.Player,false);
+   if (Index>=0) and (fVolumeGestures[Index].SmoothSerial=aOperation.Gesture.Serial) then begin
+    fVolumeGestures[Index].SmoothOpen:=false;
+    fVolumeGestures[Index].Keys:=nil;
+    fVolumeGestures[Index].Pages:=nil;
+    if fVolumeUpdate.fResidentPlayer=aOperation.Gesture.Player then begin
+     fVolumeUpdate.fPressResident:=false;
+    end;
+   end;
+  end;
+ end;
+
 begin
  aMissingPages:=0;
  result:=TpvScene3DPlanetVolumeOperationState.Done;
@@ -59571,12 +68683,12 @@ begin
   TpvScene3DPlanetVolumeOperationKind.Stroke:begin
    // A smoothing that goes on with a press that ended (a batch that may have run failed, or a new world) is refused,
    // until one begins a new press
-   if (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) and
+   {if (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) and
       ((aOperation.Stroke.Flags and TpvScene3DPlanetVolumeStroke.FlagRestart)=0) and
       fVolumeUpdate.SmoothPressEnded then begin
     result:=TpvScene3DPlanetVolumeOperationState.Rejected;
     exit;
-   end;
+   end;}
    if (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Flatten) and
       (fVolumeUpdate.CountBatchStrokes>0) then begin
     FlushVolumeBatch;
@@ -59592,26 +68704,62 @@ begin
     result:=TpvScene3DPlanetVolumeOperationState.Deferred;
     exit;
    end;
-   TakeVolumeBatchGesture;
+   // Its journal: none, an active one, or one handed out and not used yet (a change of the world itself may begin a
+   // journal of an id of its own; the counter of the history moves past it)
+   Refusal:=fVolumeHistory.CheckStrokeJournal(aOperation.Stroke.JournalID,false);
+   if (Refusal=TpvScene3DPlanetVolumeRefusal.Unknown) and TpvScene3DPlanetVolumeHistory.NoRequest(aOperation.Request) then begin
+    Refusal:=TpvScene3DPlanetVolumeRefusal.None;
+   end;
+   if Refusal<>TpvScene3DPlanetVolumeRefusal.None then begin
+    RefuseRestart;
+    result:=RefuseVolumeOperation(aOperation,Refusal);
+    exit;
+   end;
+   if not SelectVolumeGesture(aOperation.Gesture,aOperation.Stroke,false) then begin
+    result:=RefuseVolumeOperation(aOperation,TpvScene3DPlanetVolumeRefusal.GestureEnded);
+    exit;
+   end;
    fVolumeStrokes.Plan(aOperation.Stroke,Plan);
    if not Plan.Complete then begin
     aMissingPages:=Plan.MissingPages;
     result:=VolumePagesState(Plan.MissingPages,Plan.CountPages);
+    if result=TpvScene3DPlanetVolumeOperationState.Rejected then begin
+     RefuseRestart;
+    end;
     exit;
    end;
 // fVolumeUpdate.AddStroke(aOperation.Stroke,Plan);
 // fVolumeUpdate.AddBatchOperation(aOperation);
    // Handed over to the batch first, so that a stroke in the batch always has its operation there (to be told failed
    // where the batch is given up)
+   TakeVolumeBatchGesture;
    fVolumeUpdate.AddBatchOperation(aOperation);
+   NoteVolumeEvent(aOperation,aOperation.Stroke,-1,false);
    fVolumeUpdate.AddStroke(aOperation.Stroke,Plan);
    result:=TpvScene3DPlanetVolumeOperationState.Pending;
 // if aOperation.Stroke.JournalID<>0 then begin
-   if (aOperation.Stroke.JournalID<>0) or (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) then begin
+{  if (aOperation.Stroke.JournalID<>0) or (aOperation.Stroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth) then begin
     FlushVolumeBatch;
+   end;}
+   // Each stroke in a batch of its own: the history keeps the samples each changed (see TVolumeUpdate.RecordChanges)
+   FlushVolumeBatch;
+   if not fVolumeLastFlushSucceeded then begin
+    RefuseRestart;
    end;
   end;
   TpvScene3DPlanetVolumeOperationKind.Undo:begin
+   // A journal of the history: undone exactly by putting back and running again (see ExecuteVolumeUndo); an imported
+   // journal of the first format sample by sample on the GPU as before
+   //if not (aOperation.Legacy or ((not assigned(fVolumeHistory.FindJournal(aOperation.JournalID,false))) and fVolume.HasJournal(aOperation.JournalID))) then begin
+   if not aOperation.Legacy then begin
+    result:=ExecuteVolumeUndo(aOperation,aMissingPages);
+    exit;
+   end;
+   Refusal:=fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.Undo,aOperation.JournalID,true);
+   if Refusal<>TpvScene3DPlanetVolumeRefusal.None then begin
+    result:=RefuseVolumeOperation(aOperation,Refusal);
+    exit;
+   end;
    if fVolumeUpdate.CountBatchStrokes>0 then begin
     FlushVolumeBatch;
    end;
@@ -59633,6 +68781,11 @@ begin
     fVolumeUpdate.AddBatchOperation(aOperation);
     FlushVolumeBatch;
    end;
+   if (result=TpvScene3DPlanetVolumeOperationState.Done) or
+      ((result=TpvScene3DPlanetVolumeOperationState.Pending) and fVolumeLastFlushSucceeded) then begin
+    CommitVolumeUndo(aOperation,fVolumeGestures);
+    EndVolumeGestureState;
+   end;
   end;
   TpvScene3DPlanetVolumeOperationKind.ForgetFlatten:begin
    // The strokes before it first, so that a flattening of them fills the table before it is cleared, not after
@@ -59644,8 +68797,45 @@ begin
     result:=TpvScene3DPlanetVolumeOperationState.Deferred;
     exit;
    end;
-   fVolumeStrokes.ForgetFlattenColumns;
-   fVolumeUpdate.AddClearFlattenTable;
+// fVolumeStrokes.ForgetFlattenColumns;
+// fVolumeUpdate.AddClearFlattenTable;
+   CommitVolumeControlEvent(aOperation,TpvScene3DPlanetVolumeEventKind.ForgetFlatten);
+   ClearVolumePlayer(aOperation.Gesture.Player,true);
+  end;
+  TpvScene3DPlanetVolumeOperationKind.ForgetJournal:begin
+   // Active to permanent, in the history; an imported journal is dropped as before
+   //if aOperation.Legacy or ((not assigned(fVolumeHistory.FindJournal(aOperation.JournalID,false))) and fVolume.HasJournal(aOperation.JournalID)) then begin
+   Refusal:=fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.ForgetJournal,aOperation.JournalID,aOperation.Legacy);
+   if Refusal<>TpvScene3DPlanetVolumeRefusal.None then begin
+    result:=RefuseVolumeOperation(aOperation,Refusal);
+    exit;
+   end;
+   if aOperation.Legacy then begin
+    if fVolume.HasJournal(aOperation.JournalID) then begin
+     CommitVolumeControlEvent(aOperation,TpvScene3DPlanetVolumeEventKind.ForgetJournal);
+     fVolume.ForgetJournal(aOperation.JournalID);
+     result:=TpvScene3DPlanetVolumeOperationState.Done;
+    end else begin
+     result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+    end;
+    exit;
+   end;
+   {if fVolumeHistory.CheckControl(TpvScene3DPlanetVolumeEventKind.ForgetJournal,aOperation.JournalID,false)<>TpvScene3DPlanetVolumeRefusal.None then begin
+    result:=TpvScene3DPlanetVolumeOperationState.Rejected;
+    exit;
+   end;}
+   if assigned(fVolumeUpdate) and (fVolumeUpdate.CountBatchStrokes>0) then begin
+    FlushVolumeBatch;
+   end;
+   CommitVolumeControlEvent(aOperation,TpvScene3DPlanetVolumeEventKind.ForgetJournal);
+  end;
+  TpvScene3DPlanetVolumeOperationKind.GestureEnd:begin
+// EndVolumeGestureState;
+   CommitVolumeControlEvent(aOperation,TpvScene3DPlanetVolumeEventKind.GestureEnd);
+   ClearVolumePlayer(aOperation.Gesture.Player,false);
+  end;
+  TpvScene3DPlanetVolumeOperationKind.Transaction:begin
+   result:=ExecuteVolumeTransaction(aOperation,aMissingPages);
   end;
   else begin
    result:=TpvScene3DPlanetVolumeOperationState.Rejected;
@@ -59659,7 +68849,7 @@ procedure TpvScene3DPlanet.ProcessVolumeModifications(const aInFlightFrameIndex:
 //var CountOperations,Index:TpvSizeInt;
 //    Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
 //    Operation:PVolumeOperation;
-var Frame:TpvSizeInt;
+var Frame,Index:TpvSizeInt;
     Rebuilt:Boolean;
 {
  // Records, submits and waits for the batch so far, takes its readback over and begins the next one
@@ -59683,6 +68873,12 @@ begin
   exit;
  end;
 
+ // Not while this thread holds a view of the queries of the volume (whose answers must all come from one state, and
+ // the lock it holds does not hold back the same thread): the operations wait in their queue for the next frame
+ if fVolumeQueries.ViewActiveOnThisThread then begin
+  exit;
+ end;
+
  // Saved data of another grid converted first, once the height map is processed on the GPU; until then the queued
  // operations wait, as they are meant for the converted volume
  if assigned(fPendingVolumeData) then begin
@@ -59700,13 +68896,23 @@ begin
   fVolumeOperationLock.Acquire;
   try
    CountOperations:=fCountVolumeOperations[aInFlightFrameIndex];
-   if length(fVolumeProcessOperations)<=CountOperations then begin
-    SetLength(fVolumeProcessOperations,(CountOperations*2)+16);
+   // A queue held back (see SetVolumeOperationHoldFrom) waits whole for a later frame
+   if (fVolumeOperationHoldFrom<>0) and (CountOperations>0) and
+      (fVolumeOperations[aInFlightFrameIndex][CountOperations-1].Serial>=fVolumeOperationHoldFrom) then begin
+    CountOperations:=0;
+   end else begin
+    if length(fVolumeProcessOperations)<=CountOperations then begin
+     SetLength(fVolumeProcessOperations,(CountOperations*2)+16);
+    end;
+    for Index:=0 to CountOperations-1 do begin
+     fVolumeProcessOperations[Index]:=fVolumeOperations[aInFlightFrameIndex][Index];
+    end;
+    fCountVolumeOperations[aInFlightFrameIndex]:=0;
+    // Pending still until worked off, see VolumeOperationsPendingUpTo
+    if CountOperations>0 then begin
+     fVolumeProcessFirstSerial:=fVolumeOperationFirstSerials[aInFlightFrameIndex];
+    end;
    end;
-   for Index:=0 to CountOperations-1 do begin
-    fVolumeProcessOperations[Index]:=fVolumeOperations[aInFlightFrameIndex][Index];
-   end;
-   fCountVolumeOperations[aInFlightFrameIndex]:=0;
   finally
    fVolumeOperationLock.Release;
   end;
@@ -59756,11 +68962,11 @@ begin
     end;
     FreeAndNil(fVolumeUpdate);
    end;
-   // The fence of the batches of the meshing made anew (one whose batch counted as not known may be signalled), and
-   // the flattening ended on this side as well (the new GPU side begins with an empty table)
+   // A fence whose batch counted as not known may be signalled. All committed gestures live
+   // on the host and will repopulate the new device buffers when needed.
    FreeAndNil(fVolumeMeshFence);
    fVolumeMeshInFlight:=false;
-   fVolumeStrokes.ForgetFlattenColumns;
+// fVolumeStrokes.ForgetFlattenColumns;
    // Its page slots hold nothing: every page this side holds uploaded again with its data (the tables follow at the
    // first batch of the new GPU side; marking a page twice notes it once)
    fVolume.MarkAllPagesForGPU;
@@ -59775,7 +68981,14 @@ begin
       (fVolume.CountDirtyTiles=0) and (fVolume.CountGPUInitializations=0) then begin
     exit;
    end;
+   // Leave the first operations in the queue while the driver builds their pipelines. A synchronous
+   // load or a recovery still has to publish its data before returning to the caller.
+   if (Frame>=0) and not Rebuilt and not VolumePipelineWarmUpComplete then begin
+    exit;
+   end;
    fVolumeUpdate:=TVolumeUpdate.Create(self,fVolume);
+   // Every stroke records what it changed, for the history (see TpvScene3DPlanetVolumeHistory)
+   fVolumeUpdate.RecordChanges:=true;
    // The request to make it anew fulfilled
    if Rebuilt then begin
     fVolumeUpdateRebuild:=false;
@@ -59793,6 +69006,16 @@ begin
 
   // The batch of the meshing of the last frame finished first (it shares the staging bytes with the batches below)
   WaitVolumeMeshBatch;
+
+  // The squares and blocks under the tiles the height map changed under in the frames before (the height map the GPU
+  // reads has the change by now, as the height map of a frame is processed after its volume)
+  for Index:=0 to fCountVolumeHeightTiles-1 do begin
+   fVolumeUpdate.AddHeightChangedTile(TpvInt32(fVolumeHeightTiles[Index]));
+   if fVolumeHeightTiles[Index]<TpvUInt32(length(fVolumeHeightTileFlags)) then begin
+    fVolumeHeightTileFlags[fVolumeHeightTiles[Index]]:=0;
+   end;
+  end;
+  fCountVolumeHeightTiles:=0;
 
   // The operations in order, in batches (see ExecuteVolumeOperation)
   fVolumeUpdate.BeginBatch;
@@ -59862,12 +69085,18 @@ begin
   // Without volume left nothing of the GPU side stays; the update command buffer that last used it has completed
   if (not fVolume.HasContent) and (fVolume.CountDirtyKeys=0) and (fVolume.CountGPUInitializations=0) then begin
    FreeAndNil(fVolumeUpdate);
+   // And every tile with a collision mesh of the volume is made again (without volume around it, empty)
+   if assigned(fVolumePhysicsTiles) then begin
+    fVolumePhysicsTiles.Invalidate;
+   end;
   end else begin
    // The blocks the batches made pending meshed, a budget of them, without waiting
    ProcessVolumeMeshing;
   end;
 
  finally
+  // (what is worked off of the operations taken over the queue tracks itself, see
+  // TpvScene3DPlanetVolumeOperationQueue.PendingUpTo)
   fVolumeLock.Release;
  end;
 end;
@@ -60047,6 +69276,8 @@ begin
  end;
 end;
 
+{$i PasVulkan.Scene3D.Planet.VolumeMask.inc}
+
 // The volume of the planet, created together with its stroke reference on the first use
 function TpvScene3DPlanet.GetVolume:TpvScene3DPlanetVolumeData;
 begin
@@ -60079,37 +69310,219 @@ begin
  result:=assigned(fVolume) and fVolume.HasContent;
 end;
 
+function TpvScene3DPlanet.VolumeQueryHeight(const aDirection:TpvVector3D):TpvDouble;
+begin
+ result:=GetHeight(TpvVector3.InlineableCreate(aDirection.x,aDirection.y,aDirection.z),true);
+end;
+
+function TpvScene3DPlanet.VolumeQueryMask(const aDirection:TpvVector3D):TpvUInt32;
+begin
+ result:=GetMaskMapBits(TpvVector3.InlineableCreate(aDirection.x,aDirection.y,aDirection.z));
+end;
+
+// Takes the view of the queries of the volume, see the declaration. The queries take over the state of the planet
+// under the lock of the volume (which the view then holds): the volume as it exists (never created here), a pending
+// conversion, the radii, and a stamp of the mask and the physics vertices of the height map, so that a change of any of
+// them since the view before raises the revision.
+function TpvScene3DPlanet.BeginVolumeQueries(out aView:TVolumeQueryView):Boolean;
+begin
+ aView.Queries:=nil;
+ aView.Revision:=0;
+ aView.State:=TVolumeQueryState.None;
+ aView.Active:=false;
+ result:=false;
+ if not fVolumeQueries.BeginView then begin
+  exit;
+ end;
+ fVolumeQueries.SetRadii(fBottomRadius,fTopRadius);
+ fVolumeQueries.Synchronize(fVolume,assigned(fPendingVolumeData),fMaskMapDataGeneration+fVolumeQueryHeightStamp);
+ aView.Revision:=fVolumeQueries.Revision;
+ aView.State:=fVolumeQueries.State;
+ if aView.State=TVolumeQueryState.LoadPending then begin
+  fVolumeQueries.EndView;
+  exit;
+ end;
+ aView.Queries:=fVolumeQueries;
+ aView.Active:=true;
+ result:=true;
+end;
+
+// Gives the view of the queries of the volume back
+procedure TpvScene3DPlanet.EndVolumeQueries(var aView:TVolumeQueryView);
+begin
+ if aView.Active and assigned(aView.Queries) then begin
+  aView.Queries.EndView;
+ end;
+ aView.Active:=false;
+ aView.Queries:=nil;
+end;
+
+// The first surface along a ray from the view at once (no consumer), see the declaration
+function TpvScene3DPlanet.VolumeRayCast(const aView:TVolumeQueryView;const aOrigin,aDirection:TpvVector3D;const aMaxDistance:TpvDouble;
+                                        out aHit:TVolumeRayHit):Boolean;
+var Answer:TpvScene3DPlanetVolumeRayRequests.TAnswer;
+begin
+ result:=VolumeRayCast(aView,0,aOrigin,aDirection,aMaxDistance,aHit,Answer);
+end;
+
+// The first surface along a ray of a consumer from the view, see the declaration
+function TpvScene3DPlanet.VolumeRayCast(const aView:TVolumeQueryView;const aConsumer:TpvUInt64;const aOrigin,aDirection:TpvVector3D;
+                                        const aMaxDistance:TpvDouble;out aHit:TVolumeRayHit;
+                                        out aAnswer:TpvScene3DPlanetVolumeRayRequests.TAnswer):Boolean;
+begin
+ aAnswer:=TpvScene3DPlanetVolumeRayRequests.TAnswer.Pending;
+ if (not aView.Active) or (aView.Queries<>fVolumeQueries) then begin
+  FillChar(aHit,SizeOf(TVolumeRayHit),#0);
+  result:=false;
+ end else if (aConsumer<>0) and
+             (fConfiguration.fVolumeRayCastMode=TVolumeRayCastMode.GPU) and assigned(fVolumeRayCast) and
+             assigned(fVolumeRayCast.fPipeline) then begin
+  // Asked of the GPU too, its answer only for this very ray of this state, else the queries of the view
+  result:=fVolumeRayCast.fRequests.Cast(fVolumeQueries,aView.Revision,aConsumer,aOrigin,aDirection,aMaxDistance,aHit,aAnswer);
+ end else begin
+  result:=fVolumeQueries.RayCast(aOrigin,aDirection,aMaxDistance,aHit);
+ end;
+end;
+
+// Asks the GPU for a ray whatever the configuration, see the declaration
+procedure TpvScene3DPlanet.RequestVolumeRayCastGPU(const aOrigin,aDirection:TpvVector3D;const aMaxDistance:TpvDouble;const aID:TpvUInt64);
+begin
+ if assigned(fVolumeRayCast) then begin
+  fVolumeRayCast.fRequests.Request(TpvScene3DPlanetVolumeRayRequests.SelfTestConsumer,aID,aOrigin,aDirection.Normalize,
+                                   aMaxDistance,fVolumeQueries.Revision);
+ end;
+end;
+
+// The last answer of the GPU and the id of its ray, see the declaration
+function TpvScene3DPlanet.GetVolumeRayCastGPU(out aID:TpvUInt64;out aFound:Boolean;out aHit:TVolumeRayHit):Boolean;
+var Request:TVolumeRayCast.TRequest;
+begin
+ if assigned(fVolumeRayCast) then begin
+  result:=fVolumeRayCast.fRequests.Latest(TpvScene3DPlanetVolumeRayRequests.SelfTestConsumer,Request,aFound,aHit);
+  aID:=Request.ID;
+ end else begin
+  aID:=0;
+  aFound:=false;
+  FillChar(aHit,SizeOf(TVolumeRayHit),#0);
+  result:=false;
+ end;
+end;
+
+// The revision the queries answer from now, with the changes since the last view taken over where the lock is free
+// (else the revision of the last view)
+function TpvScene3DPlanet.GetVolumeQueryRevision:TpvUInt64;
+begin
+ if fVolumeLock.TryEnter then begin
+  try
+   fVolumeQueries.SetRadii(fBottomRadius,fTopRadius);
+   fVolumeQueries.Synchronize(fVolume,assigned(fPendingVolumeData),fMaskMapDataGeneration+fVolumeQueryHeightStamp);
+   result:=fVolumeQueries.Revision;
+  finally
+   fVolumeLock.Leave;
+  end;
+ end else begin
+  result:=fVolumeQueries.Revision;
+ end;
+end;
+
 function TpvScene3DPlanet.PendingVolumeColumnHeight(const aColumnX,aColumnY,aResolution:TpvInt32):TpvFloat;
 var ColumnX,ColumnY,TexelX,TexelY:TpvInt32;
 begin
  TpvScene3DPlanetVolumeData.WrapColumn(aColumnX,aColumnY,aResolution,ColumnX,ColumnY);
  TexelX:=(TpvInt64(ColumnX)*fHeightMapResolution) div aResolution;
  TexelY:=(TpvInt64(ColumnY)*fHeightMapResolution) div aResolution;
- result:=fBottomRadius+((fTopRadius-fBottomRadius)*fPendingVolumeHeights[(TexelY*TpvInt32(fHeightMapResolution))+TexelX]);
+ //result:=fBottomRadius+((fTopRadius-fBottomRadius)*fPendingVolumeHeights[(TexelY*TpvInt32(fHeightMapResolution))+TexelX]);
+ result:=TpvScene3DPlanetVolumeData.HeightMapRadius(fBottomRadius,fTopRadius,fPendingVolumeHeights[(TexelY*TpvInt32(fHeightMapResolution))+TexelX]);
+end;
+
+procedure TpvScene3DPlanet.PendingVolumeColumnMaterial(const aColumnX,aColumnY,aResolution:TpvInt32;out aMaterial:TpvScene3DPlanetVolumeData.TMaterial);
+var ColumnX,ColumnY,TexelX,TexelY,Index,Layer:TpvInt32;
+begin
+ TpvScene3DPlanetVolumeData.WrapColumn(aColumnX,aColumnY,aResolution,ColumnX,ColumnY);
+ TexelX:=(TpvInt64(ColumnX)*fBlendMapResolution) div aResolution;
+ TexelY:=(TpvInt64(ColumnY)*fBlendMapResolution) div aResolution;
+ for Layer:=0 to CountBlendMapLayers-1 do begin
+  Index:=(((Layer*TpvInt32(fBlendMapResolution))+TexelY)*TpvInt32(fBlendMapResolution))+TexelX;
+  Move(fPendingVolumeMaterials[Index],aMaterial[Layer*4],4);
+ end;
+end;
+
+// Called with the volume locked and the ground maps available. Only the allocation watermark
+// and the converted journals survive a grid change. Deferred bases on the same grid keep the history.
+procedure TpvScene3DPlanet.FinishPendingVolume;
+var Convert:Boolean;
+    NextJournalID:TpvUInt64;
+begin
+ fPendingVolumeData.Seek(0,soBeginning);
+ Convert:=fVolume.StreamNeedsConversion(fPendingVolumeData);
+ if Convert then begin
+  fVolume.LoadFromStream(fPendingVolumeData);
+ end;
+ fVolume.KeepColumnBases;
+ if Convert then begin
+  NextJournalID:=fVolumeHistory.NextJournalID;
+  fVolumeHistory.Clear;
+  fVolumeHistory.CloseJournalIDsBelow(NextJournalID);
+  ImportVolumeJournals;
+ end;
+ FreeAndNil(fPendingVolumeData);
+ fVolumeQueries.NoteChange;
+ if fPendingVolumeRestart then begin
+  fVolumeHistory.CloseOpenGestures;
+  fPendingVolumeRestart:=false;
+ end;
+ ResumeVolumeRequests(fPendingVolumeFrame);
 end;
 
 procedure TpvScene3DPlanet.ConvertPendingVolume;
-var Heights:THeightMap;
+var Heights,Unused:THeightMap;
+    Materials:TVolumeWords;
+    Generation:TpvUInt64;
 begin
- if (not assigned(fPendingVolumeData)) or (fData.fHeightMapProcessedGeneration<>fData.fHeightMapGeneration) then begin
-  exit;
+ fVolumeLock.Acquire;
+ try
+  if (not assigned(fPendingVolumeData)) or (fData.fHeightMapProcessedGeneration<>fData.fHeightMapGeneration) then begin
+   exit;
+  end;
+  Generation:=fVolumeGeneration;
+ finally
+  fVolumeLock.Release;
  end;
  Heights:=nil;
  DownloadVolumeHeightMap(Heights);
  if length(Heights)<>(TpvSizeInt(fHeightMapResolution)*fHeightMapResolution) then begin
   exit;
  end;
+ DownloadVolumeMap(true,Unused,Materials);
+ if length(Materials)<>(TpvSizeInt(fBlendMapResolution)*fBlendMapResolution*CountBlendMapLayers) then begin
+  exit;
+ end;
  fVolumeLock.Acquire;
  try
+  if (Generation<>fVolumeGeneration) or not assigned(fPendingVolumeData) then begin
+   exit;
+  end;
   fPendingVolumeHeights:=Heights;
+  fPendingVolumeMaterials:=Materials;
   fVolume.OnColumnHeight:=PendingVolumeColumnHeight;
+  fVolume.OnColumnMaterial:=PendingVolumeColumnMaterial;
   try
+   FinishPendingVolume;
+   (*
    fPendingVolumeData.Seek(0,soBeginning);
-   fVolume.LoadFromStream(fPendingVolumeData);
+   if fVolume.StreamNeedsConversion(fPendingVolumeData) then begin
+    fVolume.LoadFromStream(fPendingVolumeData);
+    ReadVolumeHistory(fPendingVolumeData,true);
+   end;
+   fVolume.KeepColumnBases;
+   *)
   finally
    fVolume.OnColumnHeight:=VolumeColumnHeight;
+   fVolume.OnColumnMaterial:=VolumeColumnMaterial;
    fPendingVolumeHeights:=nil;
-   FreeAndNil(fPendingVolumeData);
+   fPendingVolumeMaterials:=nil;
+   //FreeAndNil(fPendingVolumeData);
+   //fVolumeQueries.NoteChange;
   end;
  finally
   fVolumeLock.Release;
@@ -60137,10 +69550,11 @@ end;
 
 // The distance to and coverage of the mask layers at a column of the volume, for the strokes
 procedure TpvScene3DPlanet.VolumeColumnMask(const aColumnX,aColumnY:TpvInt32;const aMaskBits:TpvUInt32;out aDistance,aCoverage:TpvDouble);
-var Direction:TpvVector3D;
+//var Direction:TpvVector3D;
 begin
- Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
- GetMaskMapDistanceAndCoverage(Direction,VolumeColumnHeight(aColumnX,aColumnY,VolumeColumnResolution),aMaskBits,aDistance,aCoverage);
+ //Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,VolumeColumnResolution);
+ //GetMaskMapDistanceAndCoverage(Direction,VolumeColumnHeight(aColumnX,aColumnY,VolumeColumnResolution),aMaskBits,aDistance,aCoverage);
+ GetVolumeMask(aColumnX,aColumnY,VolumeColumnResolution,VolumeColumnHeight(aColumnX,aColumnY,VolumeColumnResolution),aMaskBits,aDistance,aCoverage);
 end;
 
 function TpvScene3DPlanet.GetMaskMapCoverage(const aNormal:TpvVector3;const aRadius:TpvFloat;const aMaskBits:TpvUInt32;const aSamplesPerAxis:TpvSizeInt):TpvFloat;

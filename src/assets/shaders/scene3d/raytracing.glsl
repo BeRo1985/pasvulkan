@@ -302,9 +302,11 @@ void rayProceedEXTAlphaHandlingBasedLoop(in rayQueryEXT rayQuery, const in bool 
 
             } 
 
-            case 2u:{
-              
-              // Planet object type, consider as opaque for all cases for now, since the ground should be always opaque on the planets
+            case 2u:
+            case 3u:
+            case 4u:{
+
+              // Planet object type (its surface, its surface cut by its volume, its volume), consider as opaque for all cases for now, since the ground should be always opaque on the planets
  
               rayQueryConfirmIntersectionEXT(rayQuery);
               resultAlpha = 0.0;
@@ -466,19 +468,29 @@ bool tracePrimaryBasicGeometryRay(vec3 position,
 
           }
 
-          case 2u:{
-            
-            // Planet object type
+          case 2u:
+          case 3u:
+          case 4u:{
 
-            mat4x3 objectToWorld = rayQueryGetIntersectionObjectToWorldEXT(rayQuery, true); 
+            // Planet object type: its surface (2), its surface cut by its volume (3) and its volume (4), all with the
+            // same vertex layout; the cut surface and the volume take their indices from the ray tracing index ranges
+            // of the cave tiles, the volume its vertices from the meshlet pool
 
-            ReferencedPlanetDataArray referencedPlanetDataArray = uRaytracingData.referencedPlanetDataArray;            
-            
+            mat4x3 objectToWorld = rayQueryGetIntersectionObjectToWorldEXT(rayQuery, true);
+
+            ReferencedPlanetDataArray referencedPlanetDataArray = uRaytracingData.referencedPlanetDataArray;
+
             PlanetData planetData = referencedPlanetDataArray.planetData[geometryItem.objectIndex];
 
-            RaytracingPlanetVertices raytracingPlanetVertices = RaytracingPlanetVertices(uvec2(planetData.verticesIndices.xy)); 
-            
-            RaytracingPlanetIndices raytracingPlanetIndices = RaytracingPlanetIndices(uvec2(planetData.verticesIndices.zw)); 
+            // The cave geometries from the indices and the vertices of their tile in the generation they were built for
+            // (whatever this frame has taken over of the volume)
+            uvec4 caveGeneration = (geometryItem.objectType == 2u) ?
+                                     uvec4(0u) :
+                                     RaytracingPlanetCaveGenerations(planetData.volumeCutParameters.zw).generations[geometryItem.materialIndex];
+
+            RaytracingPlanetVertices raytracingPlanetVertices = RaytracingPlanetVertices(uvec2((geometryItem.objectType == 4u) ? caveGeneration.zw : planetData.verticesIndices.xy));
+
+            RaytracingPlanetIndices raytracingPlanetIndices = RaytracingPlanetIndices(uvec2((geometryItem.objectType == 2u) ? planetData.verticesIndices.zw : caveGeneration.xy));
 
             int primitiveID = rayQueryGetIntersectionPrimitiveIndexEXT(rayQuery, true);
 

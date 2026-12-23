@@ -5,7 +5,9 @@
 // The strokes on the volume that work sample by sample, one work group per listed page, each invocation two
 // neighboring samples (one word of each field); the twin of ApplyCarveFill, ApplyWall, ApplyPush and ApplySmooth of
 // PasVulkan.Scene3D.Planet.VolumeStrokes.pas. The phases:
-//  Dig, Fill, Bore, Form, Wall  0: written at once (each sample depends on itself and on what nobody writes here)
+//  Dig, Fill, Bore, Form        0: decide each column on the input fields of its level interval
+//                               1: write the samples of the accepted columns
+//  Wall                         0: written at once
 //  Push                         0: the new values into the scratch buffer, from the field before the stroke
 //                               1: written through Delta
 //  Smooth                       0: the snapshot of the pages new to this press
@@ -17,13 +19,16 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_samplerless_texture_functions : enable
 #extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_control_flow_attributes : enable
 
 #define USE_BUFFER_REFERENCE
 
 #include "bufferreference_definitions.glsl"
 #include "octahedral.glsl"
 #include "planet_maskmap.glsl"
+#define VOLUME_COLUMN_HEIGHT_HOOK
 #include "planet_volume.glsl"
+#include "planet_volume_vc1.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -35,23 +40,33 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 
 // A listed page in two vectors: its slot, its key, its flags (bit 0: untouched before the stroke, bit 1: new to the
 // press of a smoothing) and its snapshot index for a smoothing; then the columns of the page the stroke works on (bit
-// y*8+x over both words), the only ones written
+// y*8+x over both words), the only ones written. For carve and fill strokes the last two words are the index
+// of the x/y group in the level ranges and the flag of its one work group that tests the columns in phase 0.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VolumePageList {
   uvec4 items[];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer VolumeScratch {
-  float values[];
+  //float values[];
+  int values[];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VolumeWallCells {
   uint cells[];
 };
 
+// Carve and fill use the address of the wall cells for the input level ranges. The first level is in the
+// low half of the word and the last in the high half. Zero stands for a column outside the stroke.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VolumeLevelRanges {
+  uint ranges[];
+};
+
 // The snapshot of a page for a smoothing: the clamped values when the press first touched it, and the targets
 struct VolumeSnapshot {
-  float before[VOLUME_PAGE_SAMPLES];
-  float target[VOLUME_PAGE_SAMPLES];
+  //float before[VOLUME_PAGE_SAMPLES];
+  //float target[VOLUME_PAGE_SAMPLES];
+  int before[VOLUME_PAGE_SAMPLES];
+  int target[VOLUME_PAGE_SAMPLES];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer VolumeSnapshots {
@@ -76,15 +91,22 @@ layout(push_constant) uniform PushConstants {
   int wallCellCount;
 } pushConstants;
 
+#if 0
 #define VOLUME_NO_CHANGE 1e30
 #define VOLUME_NO_TARGET 1e30
 #define VOLUME_SMOOTH_LIMIT 0.6
 #define VOLUME_PUSH_LIMIT 0.6
+#endif
+#define VOLUME_NO_CHANGE 2147483647
+#define VOLUME_NO_TARGET 2147483647
+#define VOLUME_SMOOTH_LIMIT 600000
+#define VOLUME_PUSH_LIMIT 600000
 #define VOLUME_SMOOTH_MARGIN 4
 #define VOLUME_SMOOTH_MAXIMUM_THIN 5
 
 VolumeStroke stroke;
 
+#if 0
 // The signed distance of the shape of a carve, fill, bore or form stroke at a sample, positive inside
 float carveFillShapeDistance(const in vec3 direction, const in int level, const in float maskDistance){
   float levelRadius = volumeLevelRadius(level);
@@ -107,29 +129,82 @@ float carveFillShapeDistance(const in vec3 direction, const in int level, const 
     result = volumeFormDistance(int(stroke.strokeFormSteps.y),
                                 vec3(dot(offset, stroke.axisX.xyz), dot(offset, stroke.axisY.xyz), dot(offset, stroke.axisZ.xyz)),
                                 stroke.formSize.xyz,
-                                int(stroke.strokeFormSteps.z));
+                                int(stroke.strokeFormSteps.z),
+                                int(stroke.formSize.w));
   }else{
-    result = stroke.positionRadius.w - length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
+    result = stroke.positionRadius.w - length(position - volumeWayClosest(stroke, position));
+    //result = stroke.positionRadius.w - length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
   }
   return min(result, -maskDistance);
 }
 
-// Dig, Fill, Bore, Form at one sample: the new fields, or the old ones where the stroke does not reach it
-ivec3 carveFillSample(const in ivec3 s, const in ivec3 before){
+// The value of the capsules of the way of the stroke at a sample in micrometers by the integer arithmetic: its radius
+// less the distance of the sample from the nearest piece of the way (the first of equal ones), positive inside; the
+// twin of TpvScene3DPlanetVolumeStrokes.WayValueMicrometers
+VC1U64 volumeWayValueMicrometers(const in ivec3 s){
+  ivec2 column = volumeWrapColumn(s.xy);
+  VC1U64 directionX, directionY, directionZ;
+  vc1ColumnDirectionQ30(column.x, column.y, volume.columnResolution, directionX, directionY, directionZ);
+  VC1U64 radius = vc1LevelRadiusMicrometers(vc1FromInt(s.z), vc1FromInt(stroke.micrometers.z), vc1FromInt(stroke.micrometers.w), vc1FromInt(stroke.micrometerLevels.x));
+  VC1U64 px = vc1ScaleQ30(directionX, radius);
+  VC1U64 py = vc1ScaleQ30(directionY, radius);
+  VC1U64 pz = vc1ScaleQ30(directionZ, radius);
+  bool stamps = (stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_STAMPS) != 0u;
+  int count = volumeWayCount(stroke);
+  int pieces = stamps ? count : (count - 1);
+  VC1U64 nearest = vc1Zero();
+  for(int index = 0; index < pieces; index++){
+    ivec3 from = stroke.placesMicrometers[index].xyz;
+    ivec3 to = stamps ? from : stroke.placesMicrometers[index + 1].xyz;
+    VC1U64 square = vc1SegmentDistanceSquared(px, py, pz,
+                                              vc1FromInt(from.x), vc1FromInt(from.y), vc1FromInt(from.z),
+                                              vc1FromInt(to.x), vc1FromInt(to.y), vc1FromInt(to.z));
+    if((index == 0) || vc1LessSigned(square, nearest)){
+      nearest = square;
+    }
+  }
+  return vc1Sub(vc1FromInt(stroke.micrometers.x), vc1ISqrt64(nearest));
+}
+
+// Scale a float in meters without rounding the product to another float. At a radius of 85 m the latter would
+// lose three bits of the micrometers. The magnitude of a subnormal always rounds to zero.
+VC1U64 carveFillMicrometers(const in float meters){
+  uint bits = floatBitsToUint(meters);
+  int exponent = int((bits >> 23u) & 255u);
+  VC1U64 scaled = vc1MulU32((bits & 0x7fffffu) | 0x800000u, 1000000u);
+  VC1U64 magnitude = vc1ShiftRightRound(scaled, 150 - exponent);
+  return ((bits & 0x80000000u) != 0u) ? vc1Negate(magnitude) : magnitude;
+}
+
+bool carveFillBuild(){
   uint kind = stroke.kindFlagsMaskShape.x;
-  bool build = (kind == VOLUME_STROKE_FILL) || (kind == VOLUME_STROKE_FORM) || ((kind == VOLUME_STROKE_BORE) && ((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u));
+  return (kind == VOLUME_STROKE_FILL) || (kind == VOLUME_STROKE_FORM) || ((kind == VOLUME_STROKE_BORE) && ((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u));
+}
+
+// Within the planned level interval the band test of a capsule depends only on its integer distance.
+bool carveFillReaches(const in ivec3 s, out float value, out int storedValue, out int eraseValue){
+  uint kind = stroke.kindFlagsMaskShape.x;
   vec3 direction = volumeColumnDirection(s.xy);
   float band = volume.band;
+#if 0
   float outer = stroke.centerReach.w + band;
   float along, lateral, lowRadius, highRadius;
   if((kind == VOLUME_STROKE_DIG) || (kind == VOLUME_STROKE_FILL)){
     vec3 closest;
+    lateral = volumeWayRayDistance(stroke, direction, closest);
+    along = dot(closest, direction);
+    float low, high;
+    volumeWayAlong(stroke, direction, low, high);
+    lowRadius = low - (stroke.positionRadius.w + band);
+    highRadius = high + (stroke.positionRadius.w + band);
+    /*
     lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
     along = dot(closest, direction);
     float a = dot(stroke.positionRadius.xyz, direction);
     float b = dot(stroke.previousInner.xyz, direction);
     lowRadius = min(a, b) - (stroke.positionRadius.w + band);
     highRadius = max(a, b) + (stroke.positionRadius.w + band);
+    */
   }else{
     along = dot(stroke.centerReach.xyz, direction);
     lateral = length(stroke.centerReach.xyz - (direction * along));
@@ -145,20 +220,84 @@ ivec3 carveFillSample(const in ivec3 s, const in ivec3 before){
   if((s.z < firstLevel) || (s.z > lastLevel)){
     return before;
   }
+#endif
   vec2 mask = volumeMaskAt(stroke, s.xy);
+  /*
   float value = carveFillShapeDistance(direction, s.z, mask.x);
   if(value <= -band){
     return before;
   }
+  */
+  // The capsules of Dig and Fill by the integer arithmetic in micrometers (the mask distance rounded to them), the same
+  // on every machine; the other shapes in single precision
+  //float value;
+  //int storedValue, eraseValue;
+  if((kind == VOLUME_STROKE_DIG) || (kind == VOLUME_STROKE_FILL)){
+    VC1U64 valueMicrometers = volumeWayValueMicrometers(s);
+    if(stroke.kindFlagsMaskShape.z != 0u){
+      //VC1U64 maskMicrometers = vc1FromInt(-int(round(clamp(mask.x, -2000.0, 2000.0) * 1000000.0)));
+      VC1U64 maskMicrometers = vc1Negate(carveFillMicrometers(clamp(mask.x, -2000.0, 2000.0)));
+      valueMicrometers = vc1LessSigned(maskMicrometers, valueMicrometers) ? maskMicrometers : valueMicrometers;
+    }
+    VC1U64 bandMicrometers = vc1FromInt(stroke.micrometers.y);
+    if(!vc1LessSigned(vc1Negate(bandMicrometers), valueMicrometers)){
+      return false;
+    }
+    value = float(vc1Saturate32(valueMicrometers)) * 1e-6;
+    storedValue = vc1EncodeSample(vc1LessSigned(valueMicrometers, bandMicrometers) ? valueMicrometers : bandMicrometers);
+    VC1U64 erase = vc1Negate(valueMicrometers);
+    eraseValue = vc1EncodeSample(vc1LessSigned(erase, vc1Negate(bandMicrometers)) ? vc1Negate(bandMicrometers) : erase);
+  }else{
+    value = carveFillShapeDistance(direction, s.z, mask.x);
+    if(value <= -band){
+      return false;
+    }
+    storedValue = volumeEncodeSample(min(value, band));
+    eraseValue = volumeEncodeSample(max(-value, -band));
+  }
+  return true;
+}
+
+// Phase 0. No work group writes the field in this phase. A previous edit anywhere in the interval admits the
+// column, as does a sample that could affect the ground through the blend. The height is that of the actual
+// sample, including the basis kept by a distant edit and the possible exceptions of imported pages.
+bool carveFillColumn(const in ivec2 column, const in uint levels){
+  bool build = carveFillBuild();
+  for(int level = int(levels & 0xffffu); level <= int(levels >> 16u); level++){
+    ivec3 s = ivec3(column, level);
+    if(any(notEqual(volumeGetSample(s), ivec3(VOLUME_SAMPLE_NEVER, VOLUME_SAMPLE_NEVER, 0)))){
+      return true;
+    }
+    float value;
+    int storedValue, eraseValue;
+    if(carveFillReaches(s, value, storedValue, eraseValue)){
+      VC1U64 radius = vc1LevelRadiusMicrometers(vc1FromInt(level), vc1FromInt(stroke.micrometers.z), vc1FromInt(stroke.micrometers.w), vc1FromInt(stroke.micrometerLevels.x));
+      VC1U64 ground = carveFillMicrometers(volumeComposeHeight(uTextureHeightMap, s));
+      int plain = clamp(vc1Saturate32(vc1Sub(radius, ground)), -4000000, 4000000);
+      if((storedValue * 250) > ((build ? -plain : plain) - 200000)){
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Dig, Fill, Bore, Form at one sample: the new fields, or the old ones where the stroke does not reach it
+ivec3 carveFillSample(const in ivec3 s, const in ivec3 before){
+  float value;
+  int storedValue, eraseValue;
+  if(!carveFillReaches(s, value, storedValue, eraseValue)){
+    return before;
+  }
+  bool build = carveFillBuild();
   float old = (before.z != 0) ? volumeGetValue(uTextureHeightMap, s) : 0.0;
   ivec3 after = before;
   if(build){
-    after.y = max(before.y, volumeEncodeSample(min(value, band)));
+    after.y = max(before.y, storedValue);
   }else{
-    after.x = max(before.x, volumeEncodeSample(min(value, band)));
-    int erase = volumeEncodeSample(max(-value, -band));
-    if((before.y != VOLUME_SAMPLE_NEVER) && (before.y > erase)){
-      after.y = erase;
+    after.x = max(before.x, storedValue);
+    if((before.y != VOLUME_SAMPLE_NEVER) && (before.y > eraseValue)){
+      after.y = eraseValue;
     }
   }
   if(before.z != 0){
@@ -176,16 +315,23 @@ ivec3 wallSample(const in ivec3 s, const in ivec3 before){
   float shapeReach = stroke.shapeY.w;
   vec3 direction = volumeColumnDirection(s.xy);
   vec3 closest;
-  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float lateral = volumeWayRayDistance(stroke, direction, closest);
+  //float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   float along = dot(closest, direction);
   if((along <= 0.0) || (lateral >= shapeReach)){
     return before;
   }
   float columnRadius = sqrt((shapeReach * shapeReach) - (lateral * lateral));
+  float a, b;
+  volumeWayAlong(stroke, direction, a, b);
+  int firstLevel = max(2, int(ceil(((a - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - 3, int(floor(((b + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  /*
   float a = dot(stroke.positionRadius.xyz, direction);
   float b = dot(stroke.previousInner.xyz, direction);
   int firstLevel = max(2, int(ceil(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
   int lastLevel = min(volume.countLevels - 3, int(floor(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  */
   if((s.z < firstLevel) || (s.z > lastLevel)){
     return before;
   }
@@ -195,7 +341,9 @@ ivec3 wallSample(const in ivec3 s, const in ivec3 before){
   if(abs(planeDistance) > reach){
     return before;
   }
-  vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
+  // The center of the stroke: of the one capsule as ever, of a way the center of the box of its places the CPU worked out
+  vec3 center = (stroke.strokeFormSteps.w == 0u) ? ((stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5) : stroke.centerReach.xyz;
+  //vec3 center = (stroke.positionRadius.xyz + stroke.previousInner.xyz) * 0.5;
   vec3 planeCenter = center - (normal * (dot(normal, center) - stroke.normalValue.w));
   vec3 up = normalize(planeCenter);
   vec3 side = normalize(cross(up, normal));
@@ -212,7 +360,8 @@ ivec3 wallSample(const in ivec3 s, const in ivec3 before){
   if(stroke.kindFlagsMaskShape.w > 0u){
     weight = volumeShapeWeight(stroke, position);
   }else{
-    weight = volumeFalloffWeight(stroke, length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz)));
+    weight = volumeFalloffWeight(stroke, length(position - volumeWayClosest(stroke, position)));
+    //weight = volumeFalloffWeight(stroke, length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz)));
   }
   weight *= stroke.amountStartOppositePlate.x * (1.0 - volumeMaskAt(stroke, s.xy).y);
   if(weight < 1e-3){
@@ -234,20 +383,28 @@ float pushValue(const in ivec3 s){
   float shapeReach = stroke.shapeY.w;
   vec3 direction = volumeColumnDirection(s.xy);
   vec3 closest;
-  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float lateral = volumeWayRayDistance(stroke, direction, closest);
+  //float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   if((dot(closest, direction) <= 0.0) || (lateral >= shapeReach)){
     return VOLUME_NO_CHANGE;
   }
   float columnRadius = sqrt((shapeReach * shapeReach) - (lateral * lateral));
+  float a, b;
+  volumeWayAlong(stroke, direction, a, b);
+  int firstLevel = max(1, int(floor(((a - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - 2, int(ceil(((b + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  /*
   float a = dot(stroke.positionRadius.xyz, direction);
   float b = dot(stroke.previousInner.xyz, direction);
   int firstLevel = max(1, int(floor(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
   int lastLevel = min(volume.countLevels - 2, int(ceil(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  */
   if((s.z < firstLevel) || (s.z > lastLevel)){
     return VOLUME_NO_CHANGE;
   }
   vec3 position = direction * volumeLevelRadius(s.z);
-  float capsuleDistance = length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
+  float capsuleDistance = length(position - volumeWayClosest(stroke, position));
+  //float capsuleDistance = length(position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz));
   if(capsuleDistance >= shapeReach){
     return VOLUME_NO_CHANGE;
   }
@@ -278,11 +435,51 @@ float pushValue(const in ivec3 s){
 float smoothCurrent(const in ivec3 s){
   return clamp(volumeGetValue(uTextureHeightMap, s), -VOLUME_SMOOTH_LIMIT, VOLUME_SMOOTH_LIMIT);
 }
+#endif
+
+#if defined(VOLUME_PAGES_PUSH)
+#include "planet_volume_column_math.glsl"
+#include "planet_volume_push.glsl"
+
+int pushValue(const in ivec3 s){
+  if((s.z < 1) || (s.z >= (volume.countLevels - 1))){
+    return VOLUME_NO_CHANGE;
+  }
+  ivec3 position = vcPosition(stroke, s);
+  int capsuleDistance = vcWayDistance(stroke, position);
+  if(capsuleDistance >= stroke.vc.shapeReach){
+    return VOLUME_NO_CHANGE;
+  }
+  int weight = (stroke.kindFlagsMaskShape.w != 0u) ? vcShapeWeight(stroke, position) : vcFalloffWeight(stroke, capsuleDistance);
+  int maskDistance, coverage;
+  vcMask(stroke, s.xy, maskDistance, coverage);
+  weight = vcMul(weight, 1000000 - coverage);
+  int moveBy = vcMul(weight, stroke.vc.amount);
+  if(moveBy <= 10){
+    return VOLUME_NO_CHANGE;
+  }
+  int value = vcValue(stroke, s);
+  int fitted;
+  if((abs(value) >= VOLUME_PUSH_LIMIT) || !vcPushDistance(s, value, VOLUME_PUSH_LIMIT, fitted)){
+    return VOLUME_NO_CHANGE;
+  }
+  value += vcMul(fitted - value, min(weight * 4, 1000000));
+  return value + (((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u) ? -moveBy : moveBy);
+}
+
+#elif defined(VOLUME_PAGES_WALL)
+#include "planet_volume_wall.glsl"
+#elif defined(VOLUME_PAGES_SMOOTH)
+int smoothCurrent(const in ivec3 s){
+  return clamp(vcValue(stroke, s), -VOLUME_SMOOTH_LIMIT, VOLUME_SMOOTH_LIMIT);
+}
 
 // The value of a sample as the press saw it first, or now where its page has no snapshot
-float smoothBefore(const in ivec3 s){
+//float smoothBefore(const in ivec3 s){
+int smoothBefore(const in ivec3 s){
   ivec2 column = volumeWrapColumn(s.xy);
   int level = clamp(s.z, 0, volume.countLevels - 1);
+#if 0
   uint entry = volumeEntry(ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT));
   if(entry >= VOLUME_ENTRY_FIRST_PAGE){
     uint snapshotIndex = VolumeSnapshotMap(pushConstants.snapshotMap).indices[entry - VOLUME_ENTRY_FIRST_PAGE];
@@ -290,37 +487,58 @@ float smoothBefore(const in ivec3 s){
       return VolumeSnapshots(pushConstants.snapshots).snapshots[snapshotIndex].before[volumeSampleIndex(ivec3(column & ivec2(VOLUME_PAGE_MASK), level & VOLUME_PAGE_MASK))];
     }
   }
+#endif
+  // The press outlives the compacted page. Search its logical key even if no page is allocated.
+  VolumeSnapshotMap map = VolumeSnapshotMap(pushConstants.snapshotMap);
+  uint mask = map.indices[0];
+  uvec3 page = uvec3(column, level) >> uvec3(VOLUME_PAGE_SHIFT);
+  uint key = page.x | (page.y << 12u) | (page.z << 24u);
+  uint bucket = ((key ^ (key >> 16u)) * 0x9e3779b1u) & mask;
+  for(uint probe = 0u; probe <= mask; probe++){
+    uint address = 2u + (bucket * 2u);
+    uint item = map.indices[address + 1u];
+    if(item == 0u){
+      break;
+    }
+    if(map.indices[address] == key){
+      int local = volumeSampleIndex(ivec3(column, level) & ivec3(VOLUME_PAGE_MASK));
+      return VolumeSnapshots(pushConstants.snapshots).snapshots[item - 1u].before[local];
+    }
+    bucket = (bucket + 1u) & mask;
+  }
   return smoothCurrent(ivec3(column, level));
 }
 
 // Whether the earth at or next to a level of a column is a plate thinner than five levels with earth under it
 bool smoothIsThin(const in ivec3 s){
   int first;
-  if(smoothCurrent(s) < 0.0){
+  if(smoothCurrent(s) < 0){
     first = s.z;
-  }else if((s.z > 0) && (smoothCurrent(s - ivec3(0, 0, 1)) < 0.0)){
+  }else if((s.z > 0) && (smoothCurrent(s - ivec3(0, 0, 1)) < 0)){
     first = s.z - 1;
-  }else if((s.z < (volume.countLevels - 1)) && (smoothCurrent(s + ivec3(0, 0, 1)) < 0.0)){
+  }else if((s.z < (volume.countLevels - 1)) && (smoothCurrent(s + ivec3(0, 0, 1)) < 0)){
     first = s.z + 1;
   }else{
     return false;
   }
   int last = first;
-  while((first > 0) && (smoothCurrent(ivec3(s.xy, first - 1)) < 0.0) && ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN)){
+  while((first > 0) && (smoothCurrent(ivec3(s.xy, first - 1)) < 0) && ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN)){
     first--;
   }
-  while((last < (volume.countLevels - 1)) && (smoothCurrent(ivec3(s.xy, last + 1)) < 0.0) && ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN)){
+  while((last < (volume.countLevels - 1)) && (smoothCurrent(ivec3(s.xy, last + 1)) < 0) && ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN)){
     last++;
   }
   return ((last - first) < VOLUME_SMOOTH_MAXIMUM_THIN) && (first > 1);
 }
 
 // Smooth at one sample, phase 1: the change towards the target, the target worked out once per press
+#if 0
 float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int sampleIndex){
   float radius = stroke.positionRadius.w;
   vec3 direction = volumeColumnDirection(s.xy);
   vec3 closest;
-  float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
+  float lateral = volumeWayRayDistance(stroke, direction, closest);
+  //float lateral = volumeRaySegmentDistance(direction, stroke.previousInner.xyz, stroke.positionRadius.xyz, closest);
   if((lateral >= radius) || (dot(closest, direction) <= 0.0)){
     return 0.0;
   }
@@ -329,10 +547,16 @@ float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int s
     return 0.0;
   }
   float columnRadius = sqrt((radius * radius) - (lateral * lateral));
+  float a, b;
+  volumeWayAlong(stroke, direction, a, b);
+  int firstLevel = max(VOLUME_SMOOTH_MARGIN, int(floor(((a - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  int lastLevel = min(volume.countLevels - (1 + VOLUME_SMOOTH_MARGIN), int(ceil(((b + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  /*
   float a = dot(stroke.positionRadius.xyz, direction);
   float b = dot(stroke.previousInner.xyz, direction);
   int firstLevel = max(VOLUME_SMOOTH_MARGIN, int(floor(((min(a, b) - columnRadius) - volume.bottomRadius) / volume.levelHeight)));
   int lastLevel = min(volume.countLevels - (1 + VOLUME_SMOOTH_MARGIN), int(ceil(((max(a, b) + columnRadius) - volume.bottomRadius) / volume.levelHeight)));
+  */
   if((s.z < firstLevel) || (s.z > lastLevel)){
     return 0.0;
   }
@@ -341,7 +565,8 @@ float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int s
     return 0.0;
   }
   vec3 position = direction * volumeLevelRadius(s.z);
-  vec3 offset = position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz);
+  vec3 offset = position - volumeWayClosest(stroke, position);
+  //vec3 offset = position - volumeClosestOnSegment(position, stroke.previousInner.xyz, stroke.positionRadius.xyz);
   float weight = 1.0 - (dot(offset, offset) / (radius * radius));
   if(weight <= 0.0){
     return 0.0;
@@ -375,25 +600,89 @@ float smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int s
   }
   return (target - value) * min(min(weight * 2.0, 1.0) * stroke.amountStartOppositePlate.x * (1.0 - mask.y), 1.0);
 }
+#endif
+int smoothChange(const in ivec3 s, const in uint snapshotIndex, const in int sampleIndex){
+  if((s.z < VOLUME_SMOOTH_MARGIN) || (s.z >= (volume.countLevels - VOLUME_SMOOTH_MARGIN))){
+    return 0;
+  }
+  int distanceToWay = vcWayDistance(stroke, vcPosition(stroke, s));
+  if(distanceToWay >= stroke.vc.radius){
+    return 0;
+  }
+  int maskDistance, coverage;
+  vcMask(stroke, s.xy, maskDistance, coverage);
+  int value = smoothCurrent(s);
+  if((coverage >= 1000000) || (abs(value) >= VOLUME_SMOOTH_LIMIT)){
+    return 0;
+  }
+  int ratio = vcRatio(distanceToWay, stroke.vc.radius);
+  int weight = 1000000 - vcMul(ratio, ratio);
+  if(weight <= 0){
+    return 0;
+  }
+  VolumeSnapshots snapshots = VolumeSnapshots(pushConstants.snapshots);
+  int target = snapshots.snapshots[snapshotIndex].target[sampleIndex];
+  if(target == VOLUME_NO_TARGET){
+    bool thin = smoothIsThin(s);
+    VC1U64 sum = vc1Zero();
+    int total = 0;
+    for(int z = -stroke.vc.reachZ; z <= stroke.vc.reachZ; z++){
+      if(thin && (z != 0)){
+        continue;
+      }
+      for(int y = -stroke.vc.reachXY; y <= stroke.vc.reachXY; y++){
+        for(int x = -stroke.vc.reachXY; x <= stroke.vc.reachXY; x++){
+          int w = stroke.vc.weights[(abs(z) * 19) + (x * x) + (y * y)];
+          sum = vc1Add(sum, vcProduct(smoothBefore(s + ivec3(x, y, z)), w));
+          total += w;
+        }
+      }
+    }
+    target = vcDivide(sum, total);
+    snapshots.snapshots[snapshotIndex].target[sampleIndex] = target;
+  }
+  return vcMul(target - value, min(vcMul(vcMul(min(weight * 2, 1000000), stroke.vc.amount), 1000000 - coverage), 1000000));
+}
+#else
+#define VOLUME_PAGES_CARVE
+#include "planet_volume_carve.glsl"
+#endif
 
 void main(){
 
   volume = VolumeInfo(pushConstants.info);
   stroke = VolumeStrokes(pushConstants.strokes).strokes[pushConstants.strokeIndex];
+  volumeEventInputs = stroke.eventInputs;
 
   uint listIndex = gl_WorkGroupID.x;
   if(listIndex >= pushConstants.countPages){
     return;
   }
   uvec4 item = VolumePageList(pushConstants.pageList).items[listIndex << 1u];
-  uvec2 columnMask = VolumePageList(pushConstants.pageList).items[(listIndex << 1u) + 1u].xy;
+  //uvec2 columnMask = VolumePageList(pushConstants.pageList).items[(listIndex << 1u) + 1u].xy;
+  uvec4 columns = VolumePageList(pushConstants.pageList).items[(listIndex << 1u) + 1u];
+  uvec2 columnMask = columns.xy;
   VolumePage page = VolumePage(volumePageAddress(item.x));
   ivec3 pageCoordinate = ivec3(int(item.y & 0xfffu), int((item.y >> 12u) & 0xfffu), int(item.y >> 24u));
   uint invocation = gl_LocalInvocationID.x;
   uint kind = stroke.kindFlagsMaskShape.x;
   uint phase = pushConstants.phase;
   VolumeScratch scratch = VolumeScratch(pushConstants.scratch);
+#ifdef VOLUME_PAGES_CARVE
+  bool carveFill = (kind == VOLUME_STROKE_DIG) || (kind == VOLUME_STROKE_FILL) || (kind == VOLUME_STROKE_BORE) || (kind == VOLUME_STROKE_FORM);
+  // The range and scratch indices are global to the stroke, even if its dispatch is split into pieces.
+  uint groupStart = columns.z * uint(VOLUME_PAGE_SIZE * VOLUME_PAGE_SIZE);
+  if(carveFill && (phase == 0u)){
+    if((columns.w != 0u) && (invocation < uint(VOLUME_PAGE_SIZE * VOLUME_PAGE_SIZE))){
+      uint index = groupStart + invocation;
+      uint levels = VolumeLevelRanges(pushConstants.wallCells).ranges[index];
+      ivec2 column = (pageCoordinate.xy << ivec2(VOLUME_PAGE_SHIFT)) + ivec2(int(invocation) & VOLUME_PAGE_MASK, int(invocation) >> VOLUME_PAGE_SHIFT);
+      scratch.values[index] = ((levels != 0u) && carveFillColumn(column, levels)) ? 1 : 0;
+    }
+    return;
+  }
 
+#endif
   // The two samples of this invocation
   ivec3 samples[2];
   ivec3 fields[2];
@@ -416,36 +705,46 @@ void main(){
   bool write = false;
   ivec3 newFields[2] = fields;
 
-  if((kind == VOLUME_STROKE_DIG) || (kind == VOLUME_STROKE_FILL) || (kind == VOLUME_STROKE_BORE) || (kind == VOLUME_STROKE_FORM)){
-    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+#ifdef VOLUME_PAGES_CARVE
+  if(carveFill){
+    [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
       if(planned[pairIndex]){
-        newFields[pairIndex] = carveFillSample(samples[pairIndex], fields[pairIndex]);
+        uint index = groupStart + (((invocation << 1u) + uint(pairIndex)) & uint((VOLUME_PAGE_SIZE * VOLUME_PAGE_SIZE) - 1));
+        uint levels = VolumeLevelRanges(pushConstants.wallCells).ranges[index];
+        int level = samples[pairIndex].z;
+        if((scratch.values[index] != 0) && (level >= int(levels & 0xffffu)) && (level <= int(levels >> 16u))){
+          newFields[pairIndex] = carveFillSample(samples[pairIndex], fields[pairIndex]);
+        }
       }
     }
     write = true;
-  }else if(kind == VOLUME_STROKE_WALL){
-    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+#elif defined(VOLUME_PAGES_WALL)
+  if(kind == VOLUME_STROKE_WALL){
+    [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
       if(planned[pairIndex]){
         newFields[pairIndex] = wallSample(samples[pairIndex], fields[pairIndex]);
       }
     }
     write = true;
-  }else if(kind == VOLUME_STROKE_PUSH){
-    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+#elif defined(VOLUME_PAGES_PUSH)
+  if(kind == VOLUME_STROKE_PUSH){
+    [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
       uint scratchIndex = (listIndex * uint(VOLUME_PAGE_SAMPLES)) + (invocation << 1u) + uint(pairIndex);
       if(phase == 0u){
         scratch.values[scratchIndex] = planned[pairIndex] ? pushValue(samples[pairIndex]) : VOLUME_NO_CHANGE;
       }else{
-        float value = scratch.values[scratchIndex];
+        int value = scratch.values[scratchIndex];
         if(value < VOLUME_NO_CHANGE){
-          newFields[pairIndex].z = 0;
-          newFields[pairIndex].z = volumeEncodeSample(value - volumeComposeValue(volumeLevelRadius(samples[pairIndex].z), volumeComposeHeight(uTextureHeightMap, samples[pairIndex]), newFields[pairIndex]));
+          //newFields[pairIndex].z = 0;
+          //newFields[pairIndex].z = volumeEncodeSample(value - volumeComposeValue(volumeLevelRadius(samples[pairIndex].z), volumeComposeHeight(uTextureHeightMap, samples[pairIndex]), newFields[pairIndex]));
+          newFields[pairIndex].z = vcColumnDelta(stroke, samples[pairIndex], value, fields[pairIndex]);
         }
       }
     }
     write = phase == 1u;
-  }else if(kind == VOLUME_STROKE_SMOOTH){
-    for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+#elif defined(VOLUME_PAGES_SMOOTH)
+  if(kind == VOLUME_STROKE_SMOOTH){
+    [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
       int sampleIndex = int(invocation << 1u) + pairIndex;
       uint scratchIndex = (listIndex * uint(VOLUME_PAGE_SAMPLES)) + uint(sampleIndex);
       if(phase == 0u){
@@ -456,16 +755,21 @@ void main(){
           snapshots.snapshots[item.w].target[sampleIndex] = VOLUME_NO_TARGET;
         }
       }else if(phase == 1u){
-        scratch.values[scratchIndex] = planned[pairIndex] ? smoothChange(samples[pairIndex], item.w, sampleIndex) : 0.0;
+        scratch.values[scratchIndex] = planned[pairIndex] ? smoothChange(samples[pairIndex], item.w, sampleIndex) : 0;
       }else{
-        float change = scratch.values[scratchIndex];
-        // A page the height map alone decided before only takes a change worth it
-        if((change != 0.0) && (((item.z & 1u) == 0u) || (abs(change) > 1e-4))){
-          newFields[pairIndex].z = volumeEncodeSample(volumeDecodeSample(fields[pairIndex].z) + change);
+        int change = scratch.values[scratchIndex];
+        // The small change threshold applies to an untouched sample, regardless of other values on its page.
+        //if((change != 0.0) && (((item.z & 1u) == 0u) || (abs(change) > 1e-4))){
+        bool untouched = all(equal(fields[pairIndex], ivec3(VOLUME_SAMPLE_NEVER, VOLUME_SAMPLE_NEVER, 0)));
+        //if((change != 0.0) && (!untouched || (abs(change) > 1e-4))){
+        //  newFields[pairIndex].z = volumeEncodeSample(volumeDecodeSample(fields[pairIndex].z) + change);
+        if((change != 0) && (!untouched || (abs(change) > 100))){
+          newFields[pairIndex].z = vcEncode((fields[pairIndex].z * 250) + change);
         }
       }
     }
     write = phase == 2u;
+#endif
   }
 
   // Both samples of the word at once

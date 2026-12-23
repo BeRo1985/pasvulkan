@@ -316,11 +316,15 @@ type EpvScene3D=class(Exception);
               fPlanetTerrainMeshShaders:Boolean;
               fPlanetGrassMeshShaders:Boolean;
               fPlanetWaterMeshShaders:Boolean;
+              fRaytracingIndirectBuild:Boolean;
              public
               constructor Create; reintroduce;
               destructor Destroy; override;
              published
               property Raytracing:Boolean read fRaytracing write fRaytracing;
+              // The acceleration structures of the cave tiles of planets built indirectly (their ranges from the GPU), where
+              // the device has accelerationStructureIndirectBuild; untested on hardware so far, off by default
+              property RaytracingIndirectBuild:Boolean read fRaytracingIndirectBuild write fRaytracingIndirectBuild;
               property MeshShaders:Boolean read fMeshShaders write fMeshShaders;
               property UseParallelQueues:Boolean read fUseParallelQueues write fUseParallelQueues;
               property UseOwnPasMPInstance:Boolean read fUseOwnPasMPInstance write fUseOwnPasMPInstance;
@@ -4880,6 +4884,7 @@ type EpvScene3D=class(Exception);
        fTotalActiveMeshletCount:TPasMPInt64; // Atomic: total meshlet count across all active instances and renderinstances (for buffer sizing)
        fHardwareRaytracingSupport:Boolean;
        fRaytracingActive:Boolean;
+       fRaytracingIndirectBuild:Boolean;
        fUsePerInFlightFrameResources:Boolean;
        fPlanetSingleBuffers:Boolean;
        fFrameProcessingMode:TpvScene3DFrameProcessingMode;
@@ -6057,6 +6062,7 @@ type EpvScene3D=class(Exception);
        property TotalActiveMeshletCount:TPasMPInt64 read fTotalActiveMeshletCount;
        property HardwareRaytracingSupport:Boolean read fHardwareRaytracingSupport;
        property RaytracingActive:Boolean read fRaytracingActive;
+       property RaytracingIndirectBuild:Boolean read fRaytracingIndirectBuild;
        // The raytracing side itself, so that a pass can reach the top level acceleration structure without
        // having to take the whole global descriptor set with it. Nil while raytracing is not in use, so
        // RaytracingActive is the thing to ask first.
@@ -37579,6 +37585,7 @@ begin
  fPlanetTerrainMeshShaders:=false;
  fPlanetGrassMeshShaders:=true;
  fPlanetWaterMeshShaders:=false;
+ fRaytracingIndirectBuild:=false;
 
 end;
 
@@ -37611,6 +37618,9 @@ begin
  inherited Create(aResourceManager,aParent,aMetaResource);
 
  MarkAsLoaded;
+
+ // Which shaders this scene runs with
+ LogScene3DShaderPackage;
 
  // The passed configuration object is owned by the caller and only read here; when none is given, a temporary default one is used and freed again at the end of this constructor
  if assigned(aConfiguration) then begin
@@ -37766,6 +37776,22 @@ begin
                               (fVulkanDevice.RayQueryFeaturesKHR.rayQuery<>VK_FALSE);
 
   fRaytracingActive:=fHardwareRaytracingSupport and Configuration.fRaytracing;
+
+  // Indirect builds only where asked for and where the device has them (the feature enabled and the command loaded)
+  fRaytracingIndirectBuild:=false;
+  if fRaytracingActive and Configuration.fRaytracingIndirectBuild then begin
+   if (fVulkanDevice.AccelerationStructureFeaturesKHR.accelerationStructureIndirectBuild<>VK_FALSE) and
+      assigned(fVulkanDevice.Commands.Commands.CmdBuildAccelerationStructuresIndirectKHR) then begin
+    fRaytracingIndirectBuild:=true;
+    if assigned(pvApplication) then begin
+     pvApplication.Log(LOG_INFO,'TpvScene3D.Create','Acceleration structures of the cave tiles built indirectly (untested on hardware so far)');
+    end;
+   end else begin
+    if assigned(pvApplication) then begin
+     pvApplication.Log(LOG_ERROR,'TpvScene3D.Create','Indirect builds of acceleration structures asked for, but the device does not have them (accelerationStructureIndirectBuild), built directly');
+    end;
+   end;
+  end;
 
   if fRaytracingActive then begin
    fAccelerationStructureInputBufferUsageFlags:=TVkBufferUsageFlags(VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR) or
@@ -47823,6 +47849,7 @@ procedure TpvScene3D.UpdatePlanetBufRefArray(const aCommandBuffer:TpvVulkanComma
 var PlanetIndex,Count:TpvSizeInt;
     Planet:TpvScene3DPlanet;
     MustReupload:boolean;
+    Address:TVkDeviceAddress;
 begin
 
  begin
@@ -47832,7 +47859,7 @@ begin
 
    MustReupload:=false;
 
-   Count:=0;
+{  Count:=0;
    for PlanetIndex:=0 to TpvScene3DPlanets(fPlanets).Count-1 do begin
     Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
     if Planet.Ready then begin
@@ -47854,6 +47881,28 @@ begin
       MustReupload:=true;
      end;
      inc(Count);
+    end;
+   end;}
+
+   // Indexed by the place of a planet in the list of the planets (its Index, which its hit data of the ray tracing
+   // carry as the object index), a planet not ready yet with no planet data (it has no acceleration structures either)
+   Count:=TpvScene3DPlanets(fPlanets).Count;
+
+   if length(fReferencedPlanetDataBufRefArray[aInFlightFrameIndex])<Count then begin
+    SetLength(fReferencedPlanetDataBufRefArray[aInFlightFrameIndex],Count*2);
+    MustReupload:=true;
+   end;
+
+   for PlanetIndex:=0 to Count-1 do begin
+    Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
+    if assigned(Planet) and Planet.Ready then begin
+     Address:=Planet.PlanetDataVulkanBuffers[aInFlightFrameIndex].DeviceAddress;
+    end else begin
+     Address:=0;
+    end;
+    if fReferencedPlanetDataBufRefArray[aInFlightFrameIndex,PlanetIndex]<>Address then begin
+     fReferencedPlanetDataBufRefArray[aInFlightFrameIndex,PlanetIndex]:=Address;
+     MustReupload:=true;
     end;
    end;
 
@@ -48137,7 +48186,10 @@ var PlanetIndex,CountPlanetTiles,PlanetTileLODLevelIndex:TpvSizeInt;
     Planet:TpvScene3DPlanet;
     PlanetTile:TpvScene3DPlanet.TRaytracingTile;
     PlanetTileLODLevel:TpvScene3DPlanet.TRaytracingTile.TLODLevel;
+    PlanetCavesChanged:Boolean;
 begin
+
+ PlanetCavesChanged:=false;
 
   // Check if there is a new origin transform
  UpdatedOriginTransform:=fRaytracingOriginTransform<>fOriginTransforms[fRaytracing.InFlightFrameIndex];
@@ -48176,6 +48228,15 @@ begin
      end;
      Planet.RaytracingTileQueue.ClearNoFree;
     end;
+    // The cave tiles of the planet as its volume published them this frame (before the levels of detail, which they
+    // take the place of; a changed surface publishes them anew, see TpvScene3DPlanet.TVolumeRender.RequestRaytracingRefresh)
+    // Its index in the hit data as its place in the list of the planets (see UpdatePlanetBufRefArray)
+    if Planet.UpdateRaytracingObjectIndex then begin
+     PlanetCavesChanged:=true;
+    end;
+    if Planet.UpdateRaytracingCaves(fRaytracing.InFlightFrameIndex) then begin
+     PlanetCavesChanged:=true;
+    end;
     for PlanetTile in Planet.RaytracingTiles do begin
      PlanetTile.UpdateLOD(fRaytracing.InFlightFrameIndex);
     end;
@@ -48193,7 +48254,8 @@ begin
  end;
 
  if (fRaytracingCountPlanetTiles<>CountPlanetTiles) or
-    (fRaytracingPlanetListGeneration<>TpvScene3DPlanets(fPlanets).Generation) then begin
+    (fRaytracingPlanetListGeneration<>TpvScene3DPlanets(fPlanets).Generation) or
+    PlanetCavesChanged then begin
   fRaytracingCountPlanetTiles:=CountPlanetTiles;
   fRaytracingPlanetListGeneration:=TpvScene3DPlanets(fPlanets).Generation;
   fRaytracing.MarkBottomLevelAccelerationStructureListAsChanged;

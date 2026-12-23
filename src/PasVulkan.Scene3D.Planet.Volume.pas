@@ -78,9 +78,9 @@ unit PasVulkan.Scene3D.Planet.Volume;
 //  Carve  greater than zero inside something dug
 //  Fill   greater than zero inside something heaped up
 //  Delta  a correction added to the composition (smoothing, flattening, pushing, walls)
-// together with the normal of the composed field. Per column a page holds the ground height it was composed with and
-// the material of the height map at that column when the page was made. The composed value, greater than zero in
-// air, is
+// together with the normal of the composed field. A column keeps the height and material of the map at its first
+// edit through all levels, until its last edited sample is gone. Stored pages share this base with the exception
+// of imported pages that had different values. The composed value, greater than zero in air, is
 //  V = -smoothmax(-smoothmax(clamp(r - Height, -4 m, 4 m), Carve, k), Fill, k) + Delta
 // with k = 0.2 m, where a Carve or Fill that was never written takes no part. Within a band of 8 cells around a
 // surface the values are exact distances; further out they are clamped. The distance to the ground is clamped as
@@ -108,7 +108,8 @@ uses SysUtils,
      PasMP,
      PasVulkan.Types,
      PasVulkan.Math,
-     PasVulkan.Math.Double;
+     PasVulkan.Math.Double,
+     PasVulkan.Scene3D.Planet.VolumeArithmetic;
 
 type // Raised for volume data that cannot be read or does not fit
      EpvScene3DPlanetVolume=class(Exception);
@@ -191,7 +192,12 @@ type // Raised for volume data that cannot be read or does not fit
        const DefaultMaximumPages=262144;
 
        // The version of the saved data, and the shift of each page coordinate in a page key
-       const StreamVersion=1;
+//     const StreamVersion=1;
+       // (the newest version read; the second one is the first followed by the history of the volume, which its
+       // owner writes and reads behind it, see TpvScene3DPlanetVolumeHistory; written only where there is one)
+       const StreamVersion=2;
+             StreamVersionPlain=1;
+             StreamVersionWithHistory=2;
              KeyShiftY=12;
              KeyShiftZ=24;
              KeyMask=TpvUInt32($fff);
@@ -208,8 +214,20 @@ type // Raised for volume data that cannot be read or does not fit
             // The materials of the columns of a page
             TMaterials=array[0..PageColumns-1] of TMaterial;
 
-            // The words of a page that are kept for later use, zero until then
+            // The first two words are the validity bits of the 64 ground columns, low word first.
+            // Every stored level of the same block of columns carries the same bits.
             TPageReserved=array[0..2] of TpvUInt32;
+
+            // A block of ground heights and materials. The key of a base has page layer zero;
+            // a legacy exception names its own page layer and marks just the differing columns.
+            TColumnBasis=packed record
+             Key:TpvUInt32;
+             Valid:TpvUInt64;
+             Heights:THeights;
+             Materials:TMaterials;
+            end;
+            PColumnBasis=^TColumnBasis;
+            TColumnBases=array of TColumnBasis;
 
             // One page; the order of the samples is column x, then column y, then level, of the columns x, then y.
             // Packed, as it is saved, uploaded and read back as it is; every field starts on a multiple of four bytes
@@ -283,6 +301,9 @@ type // Raised for volume data that cannot be read or does not fit
              Key:TpvUInt32;
              Slot:TpvUInt32;
              Previous:TpvUInt32;
+             // The slot of the stored page of the same column of pages its ground heights and materials are copied from
+             // (see ColumnSourcePage), $ffffffff for those of the height map and the blend map
+             Source:TpvUInt32;
             end;
             PGPUInitialization=^TGPUInitialization;
             TGPUInitializations=array of TGPUInitialization;
@@ -290,10 +311,22 @@ type // Raised for volume data that cannot be read or does not fit
             // The entries of the table of one height map tile, page x fastest, then page y, then page layer
             TEntries=array of TpvUInt32;
 
+            // The lowest stored page holds the common base. A uniform block without a stored
+            // page keeps its one base separately until it gets a page.
+            TColumnBlock=record
+             First:PPage;
+             Layer:TpvInt32;
+             Detached:TColumnBases;
+             Pending:Boolean;
+            end;
+            PColumnBlock=^TColumnBlock;
+            TColumnBlocks=array of TColumnBlock;
+
             // The table of one height map tile and how many stored pages it holds
             TTileTable=record
              Entries:TEntries;
              CountPages:TpvSizeInt;
+             Columns:TColumnBlocks;
             end;
             PTileTable=^TTileTable;
             TTileTables=array of PTileTable;
@@ -413,6 +446,19 @@ type // Raised for volume data that cannot be read or does not fit
             end;
 
       private
+       type TGradientSample=record
+             Position:TpvVector3D;
+             Value:TpvDouble;
+            end;
+            TGradientCache=array[-GradientLevels..PageMask+GradientLevels,
+                                 -GradientColumns..PageMask+GradientColumns,
+                                 -GradientColumns..PageMask+GradientColumns] of TGradientSample;
+            PGradientCache=^TGradientCache;
+            TTransactionDetached=record
+             Block:PColumnBlock;
+             Bases:TColumnBases;
+            end;
+      private
        fColumnResolution:TpvInt32;
        fCountLevels:TpvInt32;
        fTileMapResolution:TpvInt32;
@@ -421,6 +467,13 @@ type // Raised for volume data that cannot be read or does not fit
        fLevelHeight:TpvDouble;
        // The band in meters and its stored value
        fBand:TpvDouble;
+       // The grid in micrometers for the integer arithmetic (TpvVolumeArithmetic): the bottom radius, the span to the
+       // top radius, the intervals between the levels, and the band
+       // The version of the data last read by LoadFromStream (whether the history follows it), 0 before any
+       fLoadedStreamVersion:TpvUInt32;
+       fBottomMicrometers:TpvInt64;
+       fSpanMicrometers:TpvInt64;
+       fBandMicrometers:TpvInt64;
        fBandSample:TpvInt16;
        // Pages along each horizontal axis of the planet and of a tile, and page layers from bottom to top
        fPagesPerAxis:TpvInt32;
@@ -450,6 +503,12 @@ type // Raised for volume data that cannot be read or does not fit
        fClearCount:TpvUInt64;
        fOnColumnHeight:TColumnHeightEvent;
        fOnColumnMaterial:TColumnMaterialEvent;
+       fLoadingPages:Boolean;
+       fNeedsColumnBases:Boolean;
+       fPendingBases:TPageKeys;
+       fCountPendingBases:TpvSizeInt;
+       fPendingExceptions:TTransactionEntries;
+       fCountPendingExceptions:TpvSizeInt;
        // An open transaction (see BeginTransaction): the entries as they were before it changed them (in the order
        // noted, put back the other way round), copies of the stored pages it changed, the pages it made, the tables it
        // made, the journals whose entries it added to, a bit per slot saved or made, and the counts at its beginning
@@ -458,6 +517,7 @@ type // Raised for volume data that cannot be read or does not fit
        fCountTransactionEntries:TpvSizeInt;
        fTransactionPages:TTransactionPages;
        fCountTransactionPages:TpvSizeInt;
+       fTransactionDetached:array of TTransactionDetached;
        fTransactionMade:TTransactionMadePages;
        fCountTransactionMade:TpvSizeInt;
        fTransactionTables:TTileIndices;
@@ -480,9 +540,33 @@ type // Raised for volume data that cannot be read or does not fit
        function GetEntryPointer(const aPageX,aPageY,aPageZ:TpvInt32;const aCreate:Boolean):PpvUInt32;
        procedure MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32;const aWithData:Boolean);
        procedure UniformSample(const aEntry:TpvUInt32;out aSample:TSample);
+       function ColumnBlock(const aPageX,aPageY:TpvInt32):PColumnBlock; inline;
+       procedure RegisterPage(const aPageX,aPageY,aPageZ:TpvInt32;const aPage:PPage);
+       procedure ReindexColumn(const aPageX,aPageY:TpvInt32);
+       procedure SetUniformEntry(const aPageX,aPageY,aPageZ:TpvInt32;const aEntry:TpvUInt32);
+       function BaseWouldChange(const aPageX,aPageY,aPageZ:TpvInt32):Boolean;
+       class function PageMaskBits(const aPage:PPage):TpvUInt64; static; inline;
+       class procedure SetPageMaskBits(const aPage:PPage;const aMask:TpvUInt64); static; inline;
+       function PageCoverage(const aPage:PPage;const aPageZ:TpvInt32):TpvUInt64;
+       function ColumnCoverage(const aPageX,aPageY:TpvInt32):TpvUInt64;
+       procedure InitializeBases(const aStored:Boolean);
+       procedure SetBasis(const aPageX,aPageY:TpvInt32;const aBasis:TColumnBasis;const aReplace:Boolean);
+       function RefreshBasis(const aPageX,aPageY:TpvInt32):Boolean;
+       procedure CheckException(const aPageX,aPageY,aPageZ,aColumn:TpvInt32);
+       procedure IncludeExceptionPages(const aExceptions:TColumnBases;var aKeys:TPageKeys;var aCount:TpvSizeInt);
+       procedure RefreshColumnNormals(const aKeys:TPageKeys;const aCount:TpvSizeInt;
+                                      const aAround:TPageKeys=nil;const aCountAround:TpvSizeInt=0);
+       procedure ResolvePendingBases(out aChanged:TPageKeys;out aCount:TpvSizeInt);
+       procedure ApplyColumnBases(const aBases,aExceptions:TColumnBases;var aChanged:TPageKeys;var aCount:TpvSizeInt);
+       function DoWriteSamples(const aSamples:TUndoSamples;const aCount:TpvSizeInt;const aCompact,aRestore:Boolean;
+                               const aBases,aExceptions:TColumnBases):TpvSizeInt;
+       procedure FinishBases;
+       procedure DropPendingBases;
+       function ColumnKeepsPage(const aPageX,aPageY,aPageZ:TpvInt32;const aKind:TpvUInt32):Boolean;
        procedure InitializePage(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32;const aEntry:TpvUInt32);
        procedure ReleasePage(const aPage:PPage;const aSlot:TpvUInt32);
        function FindJournal(const aID:TpvUInt64):PJournal;
+       function GetJournalID(const aIndex:TpvSizeInt):TpvUInt64;
        function GetFreeDelay:TpvUInt32;
        procedure SetFreeDelay(const aFreeDelay:TpvUInt32);
        function GetMaximumPages:TpvSizeInt;
@@ -490,6 +574,7 @@ type // Raised for volume data that cannot be read or does not fit
        procedure LoadNative(const aStream:TStream;const aCountEntries,aCountJournals:TpvUInt32);
        procedure ConvertFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble;
                              const aKeepSourceHeights:Boolean);
+       function FitGradient(const aColumnX,aColumnY,aLevel:TpvInt32;const aCache:PGradientCache):TpvVector3D;
        procedure ComputePageNormals(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32);
        procedure ComputePageNormalsParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;
                                                   const aFromIndex,aToIndex:TPasMPNativeInt);
@@ -502,6 +587,7 @@ type // Raised for volume data that cannot be read or does not fit
        class procedure OctEqualAreaUnsignedEncode(const aDirection:TpvVector3D;out aU,aV:TpvDouble); static;
        procedure NearestColumn(const aDirection:TpvVector3D;out aColumnX,aColumnY:TpvInt32);
        class function ColumnDirectionAt(const aColumnX,aColumnY,aResolution:TpvInt32):TpvVector3D; static;
+       class function HeightMapRadius(const aBottom,aTop,aTexel:TpvFloat):TpvFloat; static;
        class function EncodeSample(const aMeters:TpvDouble):TpvInt16; static;
        class function DecodeSample(const aValue:TpvInt16):TpvDouble; static; inline;
        class function SmoothMaximum(const aA,aB,aK:TpvDouble):TpvDouble; static;
@@ -515,6 +601,9 @@ type // Raised for volume data that cannot be read or does not fit
        procedure ColumnMaterial(const aColumnX,aColumnY:TpvInt32;out aMaterial:TMaterial);
        function ColumnDirection(const aColumnX,aColumnY:TpvInt32):TpvVector3D;
        function SamplePosition(const aColumnX,aColumnY,aLevel:TpvInt32):TpvVector3D;
+       // The planet-local position of a sample in micrometers, by the integer arithmetic: the direction of its column
+       // (TpvVolumeArithmetic.ColumnDirectionQ30) times the radius of its level in micrometers
+       procedure SamplePositionMicrometers(const aColumnX,aColumnY,aLevel:TpvInt32;out aX,aY,aZ:TpvInt64);
        function GetSlotPage(const aSlot:TpvUInt32):PPage; inline;
        function GetSlotColorPage(const aSlot:TpvUInt32):PColorPage; inline;
        function GetTileTableByIndex(const aTileIndex:TpvSizeInt):PTileTable; inline;
@@ -524,11 +613,18 @@ type // Raised for volume data that cannot be read or does not fit
        function AcquirePage(const aPageX,aPageY,aPageZ:TpvInt32;const aMarkExisting:Boolean=true):PPage;
        function AcquireColorPage(const aPageX,aPageY,aPageZ:TpvInt32):PColorPage;
        procedure SetUniform(const aPageX,aPageY,aPageZ:TpvInt32;const aEntry:TpvUInt32);
+       procedure CopyUniformEntry(const aSource:TpvScene3DPlanetVolumeData;const aPageX,aPageY,aPageZ:TpvInt32);
        function CompactPage(const aPageX,aPageY,aPageZ:TpvInt32):Boolean;
        procedure GetSample(const aColumnX,aColumnY,aLevel:TpvInt32;out aSample:TSample);
        procedure SetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample);
        function TrySetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample):Boolean;
        function GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
+       procedure GetComposeMaterial(const aColumnX,aColumnY,aLevel:TpvInt32;out aMaterial:TMaterial);
+       function ColumnSourcePage(const aPageX,aPageY:TpvInt32;out aSlot:TpvUInt32):PPage;
+       class function ColumnValid(const aPage:PPage;const aIndex:TpvInt32):Boolean; static; inline;
+       procedure CaptureColumnBases(const aKeys:TPageKeys;const aCount:TpvSizeInt;out aBases:TColumnBases);
+       procedure CaptureColumnExceptions(const aBases:TColumnBases;out aExceptions:TColumnBases);
+       procedure RestoreColumnBases(const aBases,aExceptions:TColumnBases);
        function ComposeValue(const aRadius,aHeight:TpvDouble;const aSample:TSample):TpvDouble;
        function GetValue(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
        procedure GetParts(const aColumnX,aColumnY,aLevel:TpvInt32;out aParts:TParts);
@@ -567,6 +663,12 @@ type // Raised for volume data that cannot be read or does not fit
        procedure CommitTransaction;
        procedure RollbackTransaction;
        function UndoJournal(const aID:TpvUInt64):TpvSizeInt;
+       // Include the pages needed for a subsequent restoration of legacy ground values
+       // in the same reservation as the samples, before any changes are made.
+       function WriteSamples(const aSamples:TUndoSamples;const aCount:TpvSizeInt;const aCompact:Boolean=true;
+                             const aExceptions:TColumnBases=nil):TpvSizeInt;
+       function WriteSamplesWithBases(const aSamples:TUndoSamples;const aCount:TpvSizeInt;
+                                      const aBases,aExceptions:TColumnBases):TpvSizeInt;
        procedure ForgetJournal(const aID:TpvUInt64);
        function TakeDirtyKeys(out aKeys:TPageKeys):TpvSizeInt;
        function TakeDirtyPages(out aPages:TDirtyPages):TpvSizeInt;
@@ -577,8 +679,16 @@ type // Raised for volume data that cannot be read or does not fit
        procedure AdvanceFrame;
        function HasContent:Boolean;
        procedure Clear;
-       procedure SaveToStream(const aStream:TStream);
-       procedure LoadFromStream(const aStream:TStream);
+       procedure SaveToStream(const aStream:TStream;const aVersion:TpvUInt32=StreamVersionPlain);
+       // If the two accompanying maps are still being loaded, defer any legacy uniform
+       // columns until KeepColumnBases. Conversion to a different grid needs the maps now.
+       procedure LoadFromStream(const aStream:TStream;const aDeferBases:Boolean=false);
+       class function SeekHistory(const aStream:TStream):Boolean; static;
+       function NeedsColumnBases:Boolean;
+       // Gives every column of pages with uniform entries only (no stored page, so no ground heights and materials of
+       // its own, as compaction of an older version gave them up) one stored page with the heights and materials of the
+       // accompanying maps. Existing bases are preserved.
+       procedure KeepColumnBases;
        function StreamNeedsConversion(const aStream:TStream):Boolean;
        procedure LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble=LastColumnInset;
                           const aKeepSourceHeights:Boolean=false);
@@ -590,6 +700,10 @@ type // Raised for volume data that cannot be read or does not fit
        property TopRadius:TpvDouble read fTopRadius;
        property LevelHeight:TpvDouble read fLevelHeight;
        property Band:TpvDouble read fBand;
+       property LoadedStreamVersion:TpvUInt32 read fLoadedStreamVersion;
+       property BottomMicrometers:TpvInt64 read fBottomMicrometers;
+       property SpanMicrometers:TpvInt64 read fSpanMicrometers;
+       property BandMicrometers:TpvInt64 read fBandMicrometers;
        property BandSample:TpvInt16 read fBandSample;
        property PagesPerAxis:TpvInt32 read fPagesPerAxis;
        property PagesPerTileAxis:TpvInt32 read fPagesPerTileAxis;
@@ -597,6 +711,7 @@ type // Raised for volume data that cannot be read or does not fit
        property EntriesPerTile:TpvInt32 read fEntriesPerTile;
        property CountPages:TpvSizeInt read fCountPages;
        property CountJournals:TpvSizeInt read fCountJournals;
+       property JournalIDs[const aIndex:TpvSizeInt]:TpvUInt64 read GetJournalID;
        property TransactionActive:Boolean read fTransactionActive;
        property CountDirtyKeys:TpvSizeInt read fCountDirtyKeys;
        property CountDirtyTiles:TpvSizeInt read fCountDirtyTiles;
@@ -620,6 +735,8 @@ const StreamSignature:TVolumeStreamSignature=('V','L','P','D');
       // The kinds of saved entries besides the uniform ones: a stored page, and a stored page with its color page
       StreamKindPage=16;
       StreamKindPageWithColor=17;
+      // The old layout had no valid-column bits and no separate bases after the journals.
+      StreamColumnBases=$314c4f43; // COL1
 
 type // The head of the saved data: what the pages were made for and how much follows
      TVolumeStreamHeader=packed record
@@ -816,6 +933,10 @@ begin
  fTopRadius:=aTopRadius;
  fLevelHeight:=(aTopRadius-aBottomRadius)/(aCountLevels-1);
  fBand:=BandCells*fLevelHeight;
+ fLoadedStreamVersion:=0;
+ fBottomMicrometers:=Round(aBottomRadius*1000000.0);
+ fSpanMicrometers:=Round(aTopRadius*1000000.0)-fBottomMicrometers;
+ fBandMicrometers:=TpvVolumeArithmetic.DivRound(BandCells*fSpanMicrometers,aCountLevels-1);
  fBandSample:=EncodeSample(fBand);
  fPagesPerAxis:=aColumnResolution shr PageShift;
  fPagesPerTileAxis:=fPagesPerAxis div aTileMapResolution;
@@ -928,6 +1049,16 @@ var u,v:TpvDouble;
 begin
  OctEqualAreaUnsignedEncode(aDirection,u,v);
  WrapColumn(Round(u*fColumnResolution),Round(v*fColumnResolution),fColumnResolution,aColumnX,aColumnY);
+end;
+
+// Match the precise operations of volumeHeightMapColumnHeight. On the x87 a single expression
+// retains the product in extended precision, which can move the ground across a grid level.
+class function TpvScene3DPlanetVolumeData.HeightMapRadius(const aBottom,aTop,aTexel:TpvFloat):TpvFloat;
+var Span,Offset:TpvFloat;
+begin
+ Span:=aTop-aBottom;
+ Offset:=Span*aTexel;
+ result:=aBottom+Offset;
 end;
 
 // The direction of a column of a grid of aResolution columns per axis, as the planet places the vertex of that height
@@ -1095,6 +1226,18 @@ begin
  result:=ColumnDirection(aColumnX,aColumnY)*LevelRadius(aLevel);
 end;
 
+procedure TpvScene3DPlanetVolumeData.SamplePositionMicrometers(const aColumnX,aColumnY,aLevel:TpvInt32;out aX,aY,aZ:TpvInt64);
+var ColumnX,ColumnY:TpvInt32;
+    DirectionX,DirectionY,DirectionZ,Radius:TpvInt64;
+begin
+ WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
+ TpvVolumeArithmetic.ColumnDirectionQ30(ColumnX,ColumnY,fColumnResolution,DirectionX,DirectionY,DirectionZ);
+ Radius:=TpvVolumeArithmetic.LevelRadiusMicrometers(aLevel,fBottomMicrometers,fSpanMicrometers,fCountLevels-1);
+ aX:=TpvVolumeArithmetic.ScaleQ30(DirectionX,Radius);
+ aY:=TpvVolumeArithmetic.ScaleQ30(DirectionY,Radius);
+ aZ:=TpvVolumeArithmetic.ScaleQ30(DirectionZ,Radius);
+end;
+
 // The page in a slot of the page pool
 function TpvScene3DPlanetVolumeData.GetSlotPage(const aSlot:TpvUInt32):PPage;
 begin
@@ -1133,6 +1276,7 @@ begin
    FillChar(result^,SizeOf(TTileTable),#0);
    System.Initialize(result^);
    SetLength(result^.Entries,fEntriesPerTile);
+   SetLength(result^.Columns,fPagesPerTileAxis*fPagesPerTileAxis);
   except
    System.Finalize(result^);
    FreeMem(result);
@@ -1209,14 +1353,635 @@ begin
  aSample.Delta:=0;
 end;
 
-// A fresh page as the entry it replaces stood for, with the ground heights and the materials of its columns as they
-// are now, the normals of the ground and no color page
+function TpvScene3DPlanetVolumeData.ColumnBlock(const aPageX,aPageY:TpvInt32):PColumnBlock;
+var Table:PTileTable;
+begin
+ Table:=GetTileTable(aPageX,aPageY,false);
+ if assigned(Table) then begin
+  result:=@Table^.Columns[((aPageY mod fPagesPerTileAxis)*fPagesPerTileAxis)+(aPageX mod fPagesPerTileAxis)];
+ end else begin
+  result:=nil;
+ end;
+end;
+
+// Keep the lowest page handy for composition even at levels which have no page of their own.
+procedure TpvScene3DPlanetVolumeData.RegisterPage(const aPageX,aPageY,aPageZ:TpvInt32;const aPage:PPage);
+var Block:PColumnBlock;
+begin
+ Block:=ColumnBlock(aPageX,aPageY);
+ if (not assigned(Block^.First)) or (aPageZ<Block^.Layer) then begin
+  Block^.First:=aPage;
+  Block^.Layer:=aPageZ;
+ end;
+ if not fTransactionActive then begin
+  Block^.Detached:=nil;
+ end;
+end;
+
+// Rebuild the pointer after a release. This also works without allocating during rollback.
+procedure TpvScene3DPlanetVolumeData.ReindexColumn(const aPageX,aPageY:TpvInt32);
+var Block:PColumnBlock;
+    PageZ:TpvInt32;
+begin
+ Block:=ColumnBlock(aPageX,aPageY);
+ for PageZ:=0 to fPageLayers-1 do begin
+  Block^.First:=FindPage(aPageX,aPageY,PageZ);
+  if assigned(Block^.First) then begin
+   Block^.Layer:=PageZ;
+   break;
+  end;
+ end;
+end;
+
+class function TpvScene3DPlanetVolumeData.ColumnValid(const aPage:PPage;const aIndex:TpvInt32):Boolean;
+begin
+ result:=assigned(aPage) and ((aPage^.Reserved[aIndex shr 5] and (TpvUInt32(1) shl (aIndex and 31)))<>0);
+end;
+
+class function TpvScene3DPlanetVolumeData.PageMaskBits(const aPage:PPage):TpvUInt64;
+begin
+ result:=TpvUInt64(aPage^.Reserved[0]) or (TpvUInt64(aPage^.Reserved[1]) shl 32);
+end;
+
+class procedure TpvScene3DPlanetVolumeData.SetPageMaskBits(const aPage:PPage;const aMask:TpvUInt64);
+begin
+ aPage^.Reserved[0]:=TpvUInt32(aMask and $ffffffff);
+ aPage^.Reserved[1]:=TpvUInt32(aMask shr 32);
+end;
+
+function TpvScene3DPlanetVolumeData.PageCoverage(const aPage:PPage;const aPageZ:TpvInt32):TpvUInt64;
+var Index:TpvInt32;
+begin
+ result:=0;
+ for Index:=0 to (Min(PageSize,fCountLevels-(aPageZ shl PageShift))*PageColumns)-1 do begin
+  if (aPage^.Carve[Index]<>SampleNever) or (aPage^.Fill[Index]<>SampleNever) or (aPage^.Delta[Index]<>0) then begin
+   result:=result or (TpvUInt64(1) shl (Index and (PageColumns-1)));
+  end;
+ end;
+end;
+
+function TpvScene3DPlanetVolumeData.ColumnCoverage(const aPageX,aPageY:TpvInt32):TpvUInt64;
+var PageZ:TpvInt32;
+    Entry:TpvUInt32;
+begin
+ result:=0;
+ for PageZ:=0 to fPageLayers-1 do begin
+  Entry:=GetEntry(aPageX,aPageY,PageZ) and EntryPageMask;
+  if Entry>=EntryFirstPage then begin
+   result:=result or PageCoverage(GetSlotPage(Entry-EntryFirstPage),PageZ);
+  end else if Entry<>EntryUntouched then begin
+   result:=High(TpvUInt64);
+  end;
+  if result=High(TpvUInt64) then begin
+   break;
+  end;
+ end;
+end;
+
+// A legacy block may have different values in different layers. The first stored layer
+// supplies the common base, the others keep their own values for as long as needed.
+procedure TpvScene3DPlanetVolumeData.InitializeBases(const aStored:Boolean);
+var TileIndex,Index,PageX,PageY,PageZ:TpvInt32;
+    Table:PTileTable;
+    Page:PPage;
+    Mask:TpvUInt64;
+begin
+ fNeedsColumnBases:=false;
+ for TileIndex:=0 to length(fTileTables)-1 do begin
+  Table:=fTileTables[TileIndex];
+  if assigned(Table) then begin
+   for Index:=0 to length(Table^.Columns)-1 do begin
+    if assigned(Table^.Columns[Index].First) then begin
+     PageX:=((TileIndex mod fTileMapResolution)*fPagesPerTileAxis)+(Index mod fPagesPerTileAxis);
+     PageY:=((TileIndex div fTileMapResolution)*fPagesPerTileAxis)+(Index div fPagesPerTileAxis);
+     Mask:=ColumnCoverage(PageX,PageY);
+     for PageZ:=Table^.Columns[Index].Layer to fPageLayers-1 do begin
+      Page:=FindPage(PageX,PageY,PageZ);
+      if assigned(Page) then begin
+       if aStored and (PageMaskBits(Page)<>Mask) then begin
+        raise EpvScene3DPlanetVolume.Create('Planet volume ground mask does not match the stored samples');
+       end;
+       SetPageMaskBits(Page,Mask);
+      end;
+     end;
+    end else if length(Table^.Columns[Index].Detached)=0 then begin
+     for PageZ:=0 to fPageLayers-1 do begin
+      if (Table^.Entries[(PageZ*length(Table^.Columns))+Index] and EntryPageMask)<>EntryUntouched then begin
+       if aStored then begin
+        raise EpvScene3DPlanetVolume.Create('Missing uniform planet volume ground block');
+       end;
+       fNeedsColumnBases:=true;
+       break;
+      end;
+     end;
+    end;
+   end;
+  end;
+ end;
+end;
+
+// Propagate a change to all layers together. Ordinary changes touch only columns
+// which acquire or lose their base, leaving every other legacy value alone.
+procedure TpvScene3DPlanetVolumeData.SetBasis(const aPageX,aPageY:TpvInt32;const aBasis:TColumnBasis;const aReplace:Boolean);
+var Block:PColumnBlock;
+    Page:PPage;
+    Index,PageZ:TpvInt32;
+    Slot:TpvSizeInt;
+    Changed:TpvUInt64;
+begin
+ Block:=ColumnBlock(aPageX,aPageY);
+ if not assigned(Block) then begin
+  exit;
+ end;
+ if not assigned(Block^.First) then begin
+  // There is no stored page to note in an untouched uniform block. Retain the
+  // original array separately in case a later normal calculation fails.
+  if fTransactionActive and ((length(Block^.Detached)>0) or (aBasis.Valid<>0)) then begin
+   Slot:=length(fTransactionDetached);
+   SetLength(fTransactionDetached,Slot+1);
+   fTransactionDetached[Slot].Block:=Block;
+   fTransactionDetached[Slot].Bases:=Block^.Detached;
+   Block^.Detached:=nil;
+  end;
+  if aBasis.Valid<>0 then begin
+   SetLength(Block^.Detached,1);
+   Block^.Detached[0]:=aBasis;
+  end else begin
+   Block^.Detached:=nil;
+  end;
+  exit;
+ end;
+ Changed:=PageMaskBits(Block^.First) xor aBasis.Valid;
+ if aReplace or (Changed<>0) then begin
+  for PageZ:=Block^.Layer to fPageLayers-1 do begin
+   Page:=FindPage(aPageX,aPageY,PageZ);
+   if assigned(Page) then begin
+    if fTransactionActive then begin
+     NotePage(aPageX,aPageY,PageZ);
+    end;
+    MarkDirty(GetEntryPointer(aPageX,aPageY,PageZ,false),PageKey(aPageX,aPageY,PageZ),true);
+    SetPageMaskBits(Page,aBasis.Valid);
+    if aReplace then begin
+     Page^.Heights:=aBasis.Heights;
+     Page^.Materials:=aBasis.Materials;
+    end else begin
+     for Index:=0 to PageColumns-1 do begin
+      if (Changed and (TpvUInt64(1) shl Index))<>0 then begin
+       Page^.Heights[Index]:=aBasis.Heights[Index];
+       Page^.Materials[Index]:=aBasis.Materials[Index];
+      end;
+     end;
+    end;
+   end;
+  end;
+ end;
+end;
+
+// Reduce the final fields of one event. Intermediate writes of the same event
+// may remove the last sample at one depth before writing at another.
+function TpvScene3DPlanetVolumeData.RefreshBasis(const aPageX,aPageY:TpvInt32):Boolean;
+var Block:PColumnBlock;
+    Basis:TColumnBasis;
+    Old,Changed:TpvUInt64;
+    Index,ColumnX,ColumnY:TpvInt32;
+begin
+ Block:=ColumnBlock(aPageX,aPageY);
+ if assigned(Block^.First) then begin
+  Old:=PageMaskBits(Block^.First);
+ end else if length(Block^.Detached)>0 then begin
+  Old:=Block^.Detached[0].Valid;
+  Basis:=Block^.Detached[0];
+ end else begin
+  Old:=0;
+ end;
+ Basis.Valid:=ColumnCoverage(aPageX,aPageY);
+ Changed:=Old xor Basis.Valid;
+ result:=(Old and Changed)<>0;
+ if Changed<>0 then begin
+  Basis.Key:=PageKey(aPageX,aPageY,0);
+  for Index:=0 to PageColumns-1 do begin
+   if (Changed and (TpvUInt64(1) shl Index))<>0 then begin
+    ColumnX:=(aPageX shl PageShift)+(Index and PageMask);
+    ColumnY:=(aPageY shl PageShift)+(Index shr PageShift);
+    Basis.Heights[Index]:=ColumnHeight(ColumnX,ColumnY);
+    ColumnMaterial(ColumnX,ColumnY,Basis.Materials[Index]);
+   end;
+  end;
+  SetBasis(aPageX,aPageY,Basis,false);
+ end;
+end;
+
+// Only a transition of this layer to untouched can retire a legacy exception.
+// The page was written through TrySetSample, which has already noted and marked it.
+procedure TpvScene3DPlanetVolumeData.CheckException(const aPageX,aPageY,aPageZ,aColumn:TpvInt32);
+var Block:PColumnBlock;
+    Page:PPage;
+    Index:TpvInt32;
+begin
+ Block:=ColumnBlock(aPageX,aPageY);
+ Page:=FindPage(aPageX,aPageY,aPageZ);
+ for Index:=0 to Min(PageSize,fCountLevels-(aPageZ shl PageShift))-1 do begin
+  if (Page^.Carve[(Index*PageColumns)+aColumn]<>SampleNever) or
+     (Page^.Fill[(Index*PageColumns)+aColumn]<>SampleNever) or
+     (Page^.Delta[(Index*PageColumns)+aColumn]<>0) then begin
+   exit;
+  end;
+ end;
+ Page^.Heights[aColumn]:=Block^.First^.Heights[aColumn];
+ Page^.Materials[aColumn]:=Block^.First^.Materials[aColumn];
+end;
+
+// For a changed base a distant stored neighbor may read this column even at a
+// level where the column itself has no page. Gather its whole horizontal ring.
+procedure TpvScene3DPlanetVolumeData.RefreshColumnNormals(const aKeys:TPageKeys;const aCount:TpvSizeInt;
+                                                          const aAround:TPageKeys;const aCountAround:TpvSizeInt);
+var Blocks,Sorted:TPageKeys;
+    Index,Count,Left,Right,Middle:TpvSizeInt;
+    Key:TpvUInt32;
+    PageX,PageY,PageZ,x,y,ColumnX,ColumnY:TpvInt32;
+begin
+ if (aCount<=0) and (aCountAround<=0) then begin
+  exit;
+ end;
+ Blocks:=nil;
+ SetLength(Blocks,aCount*9);
+ Count:=0;
+ for Index:=0 to aCount-1 do begin
+  KeyToPage(aKeys[Index],PageX,PageY,PageZ);
+  for y:=-1 to 1 do begin
+   for x:=-1 to 1 do begin
+    WrapColumn((PageX+x) shl PageShift,(PageY+y) shl PageShift,fColumnResolution,ColumnX,ColumnY);
+    Blocks[Count]:=PageKey(ColumnX shr PageShift,ColumnY shr PageShift,0);
+    inc(Count);
+   end;
+  end;
+ end;
+ Count:=SortUniqueKeys(Blocks,Count,Sorted);
+ for Index:=0 to Count-1 do begin
+  KeyToPage(Sorted[Index],PageX,PageY,PageZ);
+  for PageZ:=0 to fPageLayers-1 do begin
+   UpdatePageNormals(PageX,PageY,PageZ);
+  end;
+ end;
+ // The ordinary sample neighborhood is already unique. Skip its pages
+ // wherever a whole column of pages has just had its normals renewed.
+ for Index:=0 to aCountAround-1 do begin
+  Key:=aAround[Index] and ((TpvUInt32(1) shl KeyShiftZ)-1);
+  Left:=0;
+  Right:=Count;
+  while Left<Right do begin
+   Middle:=Left+((Right-Left) shr 1);
+   if Sorted[Middle]<Key then begin
+    Left:=Middle+1;
+   end else begin
+    Right:=Middle;
+   end;
+  end;
+  if (Left=Count) or (Sorted[Left]<>Key) then begin
+   KeyToPage(aAround[Index],PageX,PageY,PageZ);
+   UpdatePageNormals(PageX,PageY,PageZ);
+  end;
+ end;
+end;
+
+procedure TpvScene3DPlanetVolumeData.ResolvePendingBases(out aChanged:TPageKeys;out aCount:TpvSizeInt);
+var Index,PageX,PageY,PageZ:TpvInt32;
+begin
+ for Index:=0 to fCountPendingExceptions-1 do begin
+  KeyToPage(fPendingExceptions[Index].Key,PageX,PageY,PageZ);
+  CheckException(PageX,PageY,PageZ,fPendingExceptions[Index].Value);
+ end;
+ fCountPendingExceptions:=0;
+ aChanged:=nil;
+ aCount:=0;
+ for Index:=0 to fCountPendingBases-1 do begin
+  KeyToPage(fPendingBases[Index],PageX,PageY,PageZ);
+  if RefreshBasis(PageX,PageY) then begin
+   if aCount=0 then begin
+    SetLength(aChanged,fCountPendingBases);
+   end;
+   aChanged[aCount]:=fPendingBases[Index];
+   inc(aCount);
+  end;
+  ColumnBlock(PageX,PageY)^.Pending:=false;
+ end;
+ fCountPendingBases:=0;
+end;
+
+procedure TpvScene3DPlanetVolumeData.FinishBases;
+var Changed:TPageKeys;
+    Count:TpvSizeInt;
+begin
+ ResolvePendingBases(Changed,Count);
+ RefreshColumnNormals(Changed,Count);
+end;
+
+procedure TpvScene3DPlanetVolumeData.DropPendingBases;
+var Index,PageX,PageY,PageZ:TpvInt32;
+begin
+ fCountPendingExceptions:=0;
+ for Index:=0 to fCountPendingBases-1 do begin
+  KeyToPage(fPendingBases[Index],PageX,PageY,PageZ);
+  ColumnBlock(PageX,PageY)^.Pending:=false;
+ end;
+ fCountPendingBases:=0;
+end;
+
+// One snapshot per distinct horizontal block, including those with no valid column.
+procedure TpvScene3DPlanetVolumeData.CaptureColumnBases(const aKeys:TPageKeys;const aCount:TpvSizeInt;out aBases:TColumnBases);
+var Keys,Sorted:TPageKeys;
+    Count,Index:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Block:PColumnBlock;
+    Basis:PColumnBasis;
+begin
+ Keys:=nil;
+ SetLength(Keys,aCount);
+ for Index:=0 to aCount-1 do begin
+  Keys[Index]:=aKeys[Index] and ((TpvUInt32(1) shl KeyShiftZ)-1);
+ end;
+ Count:=SortUniqueKeys(Keys,aCount,Sorted);
+ aBases:=nil;
+ SetLength(aBases,Count);
+ for Index:=0 to Count-1 do begin
+  Basis:=@aBases[Index];
+  Basis^.Key:=Sorted[Index];
+  KeyToPage(Basis^.Key,PageX,PageY,PageZ);
+  if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) then begin
+   raise EpvScene3DPlanetVolume.Create('Planet volume ground block outside the grid');
+  end;
+  Block:=ColumnBlock(PageX,PageY);
+  if assigned(Block) then begin
+   if assigned(Block^.First) then begin
+    Basis^.Valid:=PageMaskBits(Block^.First);
+    Basis^.Heights:=Block^.First^.Heights;
+    Basis^.Materials:=Block^.First^.Materials;
+   end else if length(Block^.Detached)>0 then begin
+    Basis^:=Block^.Detached[0];
+   end;
+  end;
+ end;
+end;
+
+procedure TpvScene3DPlanetVolumeData.CaptureColumnExceptions(const aBases:TColumnBases;out aExceptions:TColumnBases);
+var Count,Index:TpvSizeInt;
+    PageX,PageY,PageZ,Column:TpvInt32;
+    Page:PPage;
+    Basis:PColumnBasis;
+    Mask,Bit:TpvUInt64;
+begin
+ aExceptions:=nil;
+ Count:=0;
+ for Index:=0 to length(aBases)-1 do begin
+  Basis:=@aBases[Index];
+  if Basis^.Valid=0 then begin
+   continue;
+  end;
+  KeyToPage(Basis^.Key,PageX,PageY,PageZ);
+  for PageZ:=0 to fPageLayers-1 do begin
+   Page:=FindPage(PageX,PageY,PageZ);
+   if assigned(Page) then begin
+    Mask:=0;
+    for Column:=0 to PageColumns-1 do begin
+     Bit:=TpvUInt64(1) shl Column;
+     if ((Basis^.Valid and Bit)<>0) and
+        ((Page^.Heights[Column]<>Basis^.Heights[Column]) or
+         not CompareMem(@Page^.Materials[Column],@Basis^.Materials[Column],SizeOf(TMaterial))) then begin
+      Mask:=Mask or Bit;
+     end;
+    end;
+    if Mask<>0 then begin
+     if length(aExceptions)<=Count then begin
+      SetLength(aExceptions,(Count*2)+4);
+     end;
+     aExceptions[Count].Key:=PageKey(PageX,PageY,PageZ);
+     aExceptions[Count].Valid:=Mask;
+     aExceptions[Count].Heights:=Page^.Heights;
+     aExceptions[Count].Materials:=Page^.Materials;
+     inc(Count);
+    end;
+   end;
+  end;
+ end;
+ SetLength(aExceptions,Count);
+end;
+
+// Losing the last edited sample can free a layer that carried just a base or
+// an exception. Neither layer is necessarily among the samples restored by undo.
+// Reuse a lower layer wherever possible, otherwise put the common base in layer zero.
+procedure TpvScene3DPlanetVolumeData.IncludeExceptionPages(const aExceptions:TColumnBases;var aKeys:TPageKeys;var aCount:TpvSizeInt);
+var First:array of TpvUInt16;
+    Index,Slot:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+    Block:PColumnBlock;
+begin
+ if length(aExceptions)=0 then begin
+  exit;
+ end;
+ First:=nil;
+ SetLength(First,fPagesPerAxis*fPagesPerAxis);
+ SetLength(aKeys,aCount+(length(aExceptions)*2));
+ for Index:=0 to length(aExceptions)-1 do begin
+  aKeys[aCount+Index]:=aExceptions[Index].Key;
+ end;
+ // Lowest planned layer plus one per block, zero where no page is planned.
+ for Index:=0 to (aCount+length(aExceptions))-1 do begin
+  KeyToPage(aKeys[Index],PageX,PageY,PageZ);
+  if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ>=fPageLayers) or
+     ((Index>=aCount) and (PageZ=0)) then begin
+   raise EpvScene3DPlanetVolume.Create('Invalid planet volume ground exception');
+  end;
+  Slot:=(PageY*fPagesPerAxis)+PageX;
+  if (First[Slot]=0) or (PageZ<First[Slot]) then begin
+   First[Slot]:=PageZ+1;
+  end;
+ end;
+ inc(aCount,length(aExceptions));
+ for Index:=0 to length(aExceptions)-1 do begin
+  KeyToPage(aExceptions[Index].Key,PageX,PageY,PageZ);
+  Slot:=(PageY*fPagesPerAxis)+PageX;
+  if First[Slot]=(PageZ+1) then begin
+   Block:=ColumnBlock(PageX,PageY);
+   if (not assigned(Block)) or (not assigned(Block^.First)) or (Block^.Layer>=PageZ) then begin
+    aKeys[aCount]:=PageKey(PageX,PageY,0);
+    inc(aCount);
+    First[Slot]:=1;
+   end;
+  end;
+ end;
+end;
+
+// Restore the common values first, then the exceptions. No normal may see a partial restore.
+procedure TpvScene3DPlanetVolumeData.RestoreColumnBases(const aBases,aExceptions:TColumnBases);
+var Keys,Changed:TPageKeys;
+    Count,CountChanged:TpvSizeInt;
+begin
+ Keys:=nil;
+ Count:=0;
+ IncludeExceptionPages(aExceptions,Keys,Count);
+ if (Count>0) and not ReservePages(Keys,Count,false) then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume ground exception beyond the page limit');
+ end;
+ ResolvePendingBases(Changed,CountChanged);
+ ApplyColumnBases(aBases,aExceptions,Changed,CountChanged);
+ RefreshColumnNormals(Changed,CountChanged);
+end;
+
+procedure TpvScene3DPlanetVolumeData.ApplyColumnBases(const aBases,aExceptions:TColumnBases;
+                                                      var aChanged:TPageKeys;var aCount:TpvSizeInt);
+var Index:TpvSizeInt;
+    PageX,PageY,PageZ,Column:TpvInt32;
+    Page:PPage;
+    Basis:PColumnBasis;
+begin
+ SetLength(aChanged,aCount+length(aBases));
+ for Index:=0 to length(aBases)-1 do begin
+  Basis:=@aBases[Index];
+  KeyToPage(Basis^.Key,PageX,PageY,PageZ);
+  if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ<>0) then begin
+   raise EpvScene3DPlanetVolume.Create('Invalid planet volume ground block');
+  end;
+  SetBasis(PageX,PageY,Basis^,true);
+  aChanged[aCount]:=Basis^.Key;
+  inc(aCount);
+ end;
+ for Index:=0 to length(aExceptions)-1 do begin
+  Basis:=@aExceptions[Index];
+  KeyToPage(Basis^.Key,PageX,PageY,PageZ);
+  Page:=FindPage(PageX,PageY,PageZ);
+  if not assigned(Page) then begin
+   raise EpvScene3DPlanetVolume.Create('Missing planet volume page for a ground exception');
+  end;
+  if fTransactionActive then begin
+   NotePage(PageX,PageY,PageZ);
+  end;
+  for Column:=0 to PageColumns-1 do begin
+   if (Basis^.Valid and (TpvUInt64(1) shl Column))<>0 then begin
+    Page^.Heights[Column]:=Basis^.Heights[Column];
+    Page^.Materials[Column]:=Basis^.Materials[Column];
+   end;
+  end;
+ end;
+ //RefreshColumnNormals(Keys,length(Keys));
+end;
+
+// The stored page whose ground heights and materials a new page of the same column of pages takes, so that a column
+// has one height and one material as long as it has anything stored (the lowest such page, by a fixed rule, where old
+// pages of a column differ); nil where the column of pages has no stored page, or only pages whose data the GPU has
+// still to make (those of the batch being prepared, whose copies here hold the height map of this side only)
+function TpvScene3DPlanetVolumeData.ColumnSourcePage(const aPageX,aPageY:TpvInt32;out aSlot:TpvUInt32):PPage;
+var PageZ,Index:TpvInt32;
+    Entry:PpvUInt32;
+    Slot:TpvUInt32;
+    Pending:Boolean;
+begin
+ result:=nil;
+ aSlot:=$ffffffff;
+ for PageZ:=0 to fPageLayers-1 do begin
+  Entry:=GetEntryPointer(aPageX,aPageY,PageZ,false);
+  if assigned(Entry) and ((Entry^ and EntryPageMask)>=EntryFirstPage) then begin
+   Slot:=(Entry^ and EntryPageMask)-EntryFirstPage;
+   Pending:=false;
+   for Index:=0 to fCountGPUInitializations-1 do begin
+    if fGPUInitializations[Index].Slot=Slot then begin
+     Pending:=true;
+     break;
+    end;
+   end;
+   if not Pending then begin
+    aSlot:=Slot;
+    result:=GetSlotPage(Slot);
+    exit;
+   end;
+  end;
+ end;
+end;
+
+// Neither a legacy exception nor the lowest stored base followed by such an
+// exception can be dropped, even if its three sample fields are uniform.
+function TpvScene3DPlanetVolumeData.BaseWouldChange(const aPageX,aPageY,aPageZ:TpvInt32):Boolean;
+var Block:PColumnBlock;
+    Other:PPage;
+    PageZ,Index:TpvInt32;
+begin
+ result:=false;
+ Block:=ColumnBlock(aPageX,aPageY);
+ Other:=FindPage(aPageX,aPageY,aPageZ);
+ if not assigned(Other) then begin
+  exit;
+ end;
+ if Block^.First=Other then begin
+  Other:=nil;
+  for PageZ:=aPageZ+1 to fPageLayers-1 do begin
+   Other:=FindPage(aPageX,aPageY,PageZ);
+   if assigned(Other) then begin
+    break;
+   end;
+  end;
+ end;
+ if assigned(Other) then begin
+  for Index:=0 to PageColumns-1 do begin
+   if ColumnValid(Block^.First,Index) and
+      ((Block^.First^.Heights[Index]<>Other^.Heights[Index]) or
+       not CompareMem(@Block^.First^.Materials[Index],@Other^.Materials[Index],SizeOf(TMaterial))) then begin
+    result:=true;
+    break;
+   end;
+  end;
+ end;
+end;
+
+// Whether a page of a column of pages has to stay stored as its ground heights and materials would else be lost: it
+// is the last stored page of the column of pages, and anything of the column would stay apart from untouched after it
+// became an entry of aKind (a page made there later takes them from a stored page, see ColumnSourcePage)
+function TpvScene3DPlanetVolumeData.ColumnKeepsPage(const aPageX,aPageY,aPageZ:TpvInt32;const aKind:TpvUInt32):Boolean;
+var PageZ:TpvInt32;
+    Entry:PpvUInt32;
+    Kind:TpvUInt32;
+begin
+ if BaseWouldChange(aPageX,aPageY,aPageZ) then begin
+  result:=true;
+  exit;
+ end;
+ if aKind<>EntryUntouched then begin
+  result:=true;
+ end else begin
+  result:=false;
+ end;
+ for PageZ:=0 to fPageLayers-1 do begin
+  if PageZ<>aPageZ then begin
+   Entry:=GetEntryPointer(aPageX,aPageY,PageZ,false);
+   if assigned(Entry) then begin
+    Kind:=Entry^ and EntryPageMask;
+    if Kind>=EntryFirstPage then begin
+     // Another stored page holds them
+     result:=false;
+     exit;
+    end else if Kind<>EntryUntouched then begin
+     result:=true;
+    end;
+   end;
+  end;
+ end;
+end;
+
+// A fresh page as the entry it replaces stood for, with the ground heights and the materials of its columns from a
+// stored page of the same column of pages where there is one (ColumnSourcePage), else as they are now, the normals of
+// the ground and no color page
 procedure TpvScene3DPlanetVolumeData.InitializePage(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32;
                                                     const aEntry:TpvUInt32);
 var Index,ColumnX,ColumnY:TpvInt32;
+    Source:PPage;
+    SourceSlot:TpvUInt32;
+    Block:PColumnBlock;
     Sample:TSample;
     Normal:TpvUInt16;
 begin
+ // The complete saved page follows the entry. Do not query either map while loading it.
+ if fLoadingPages then begin
+  FillChar(aPage^,SizeOf(TPage),#0);
+  exit;
+ end;
 
  // The fields as the entry stood for them
  UniformSample(aEntry and EntryPageMask,Sample);
@@ -1227,11 +1992,28 @@ begin
  end;
 
  // The ground heights and the materials of the columns
- for Index:=0 to PageColumns-1 do begin
-  ColumnX:=(aPageX shl PageShift)+(Index and PageMask);
-  ColumnY:=(aPageY shl PageShift)+(Index shr PageShift);
-  aPage^.Heights[Index]:=ColumnHeight(ColumnX,ColumnY);
-  ColumnMaterial(ColumnX,ColumnY,aPage^.Materials[Index]);
+ Block:=ColumnBlock(aPageX,aPageY);
+ Source:=ColumnSourcePage(aPageX,aPageY,SourceSlot);
+ if assigned(Source) then begin
+  aPage^.Heights:=Source^.Heights;
+  aPage^.Materials:=Source^.Materials;
+  SetPageMaskBits(aPage,PageMaskBits(Source));
+ end else if length(Block^.Detached)>0 then begin
+  aPage^.Heights:=Block^.Detached[0].Heights;
+  aPage^.Materials:=Block^.Detached[0].Materials;
+  SetPageMaskBits(aPage,Block^.Detached[0].Valid);
+ end else begin
+  if (aEntry and EntryPageMask)<>EntryUntouched then begin
+   SetPageMaskBits(aPage,High(TpvUInt64));
+  end else begin
+   SetPageMaskBits(aPage,0);
+  end;
+  for Index:=0 to PageColumns-1 do begin
+   ColumnX:=(aPageX shl PageShift)+(Index and PageMask);
+   ColumnY:=(aPageY shl PageShift)+(Index shr PageShift);
+   aPage^.Heights[Index]:=ColumnHeight(ColumnX,ColumnY);
+   ColumnMaterial(ColumnX,ColumnY,aPage^.Materials[Index]);
+  end;
  end;
 
  // The normals: up along each column, where the field of an untouched or uniform page points to the air
@@ -1243,8 +2025,8 @@ begin
  end;
 
  aPage^.ColorPage:=ColorPageNone;
- aPage^.Reserved[0]:=0;
- aPage^.Reserved[1]:=0;
+ //aPage^.Reserved[0]:=0;
+ //aPage^.Reserved[1]:=0;
  aPage^.Reserved[2]:=0;
 
 end;
@@ -1343,6 +2125,7 @@ begin
  Table:=GetTileTable(aPageX,aPageY,false);
  inc(Table^.CountPages);
  inc(fCountPages);
+ RegisterPage(aPageX,aPageY,aPageZ,result);
  MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),true);
 
 end;
@@ -1353,6 +2136,7 @@ function TpvScene3DPlanetVolumeData.AcquireColorPage(const aPageX,aPageY,aPageZ:
 var Page:PPage;
     Slot:TpvUInt32;
     Index:TpvInt32;
+    Materials:TMaterials;
 begin
  Page:=AcquirePage(aPageX,aPageY,aPageZ,true);
  if not assigned(Page) then begin
@@ -1363,13 +2147,23 @@ begin
   result:=GetSlotColorPage(Page^.ColorPage-1);
   exit;
  end;
+ // A page may be older than the first write of any one of its columns.
+ Materials:=Page^.Materials;
+ if not fLoadingPages then begin
+  for Index:=0 to PageColumns-1 do begin
+   if not ColumnValid(Page,Index) then begin
+    ColumnMaterial((aPageX shl PageShift)+(Index and PageMask),(aPageY shl PageShift)+(Index shr PageShift),Materials[Index]);
+   end;
+  end;
+ end;
  if not fColorPagePool.Allocate(Slot) then begin
   result:=nil;
   exit;
  end;
  result:=GetSlotColorPage(Slot);
  for Index:=0 to PageSamples-1 do begin
-  result^.Weights[Index]:=Page^.Materials[Index and (PageColumns-1)];
+  //result^.Weights[Index]:=Page^.Materials[Index and (PageColumns-1)];
+  result^.Weights[Index]:=Materials[Index and (PageColumns-1)];
   result^.Grass[Index]:=0;
  end;
  Page^.ColorPage:=Slot+1;
@@ -1377,6 +2171,74 @@ end;
 
 // Sets a page to untouched, all air or all earth, freeing its stored page where it has one
 procedure TpvScene3DPlanetVolumeData.SetUniform(const aPageX,aPageY,aPageZ:TpvInt32;const aEntry:TpvUInt32);
+var Block:PColumnBlock;
+    Page:PPage;
+    Basis:TColumnBasis;
+    Sample:TSample;
+    Index:TpvInt32;
+begin
+ if fTransactionActive then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume page given up within a transaction');
+ end;
+ if not assigned(GetEntryPointer(aPageX,aPageY,aPageZ,aEntry<>EntryUntouched)) then begin
+  exit;
+ end;
+ Block:=ColumnBlock(aPageX,aPageY);
+ Page:=FindPage(aPageX,aPageY,aPageZ);
+ if assigned(Page) and BaseWouldChange(aPageX,aPageY,aPageZ) and
+    ((Page=Block^.First) or (aEntry<>EntryUntouched)) then begin
+  // An explicit change can leave a uniform field in a page whose base still has to stay.
+  if Page^.ColorPage<>ColorPageNone then begin
+   fColorPagePool.Release(Page^.ColorPage-1);
+   Page^.ColorPage:=ColorPageNone;
+  end;
+  UniformSample(aEntry,Sample);
+  for Index:=0 to PageSamples-1 do begin
+   Page^.Carve[Index]:=Sample.Carve;
+   Page^.Fill[Index]:=Sample.Fill;
+   Page^.Delta[Index]:=Sample.Delta;
+  end;
+  MarkPageForGPU(PageKey(aPageX,aPageY,aPageZ));
+ end else begin
+  if assigned(Page) and (Page=Block^.First) then begin
+   Basis.Key:=PageKey(aPageX,aPageY,0);
+   Basis.Valid:=PageMaskBits(Page);
+   Basis.Heights:=Page^.Heights;
+   Basis.Materials:=Page^.Materials;
+  end else begin
+   Basis.Valid:=0;
+  end;
+  SetUniformEntry(aPageX,aPageY,aPageZ,aEntry);
+  if (not assigned(Block^.First)) and (Basis.Valid<>0) then begin
+   SetBasis(aPageX,aPageY,Basis,true);
+  end;
+ end;
+ RefreshBasis(aPageX,aPageY);
+end;
+
+// A snapshot copies all layers of this block. Stored pages carry their own bases;
+// a block of only uniform entries also needs the input captured by its source.
+procedure TpvScene3DPlanetVolumeData.CopyUniformEntry(const aSource:TpvScene3DPlanetVolumeData;const aPageX,aPageY,aPageZ:TpvInt32);
+var Entry:TpvUInt32;
+    Origin,Target:PColumnBlock;
+begin
+ Entry:=aSource.GetEntry(aPageX,aPageY,aPageZ) and EntryPageMask;
+ if ((Entry<>EntryAir) and (Entry<>EntryEarth)) or
+    (GetEntry(aPageX,aPageY,aPageZ)<>EntryUntouched) then begin
+  raise EpvScene3DPlanetVolume.Create('Invalid uniform planet volume snapshot entry');
+ end;
+ SetUniformEntry(aPageX,aPageY,aPageZ,Entry);
+ Origin:=aSource.ColumnBlock(aPageX,aPageY);
+ if (not assigned(Origin^.First)) and (length(Origin^.Detached)>0) then begin
+  Target:=ColumnBlock(aPageX,aPageY);
+  if length(Target^.Detached)=0 then begin
+   Target^.Detached:=Copy(Origin^.Detached,0,1);
+  end;
+ end;
+end;
+
+// Only change the representation, preserving the logically independent ground columns.
+procedure TpvScene3DPlanetVolumeData.SetUniformEntry(const aPageX,aPageY,aPageZ:TpvInt32;const aEntry:TpvUInt32);
 var Entry:PpvUInt32;
     Table:PTileTable;
     Value:TpvUInt32;
@@ -1398,6 +2260,9 @@ begin
  end;
  if Value<>aEntry then begin
   Entry^:=(Entry^ and EntryFlagDirty) or aEntry;
+  if Value>=EntryFirstPage then begin
+   ReindexColumn(aPageX,aPageY);
+  end;
   MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),false);
  end;
 end;
@@ -1436,7 +2301,14 @@ begin
   end;
  end;
 
- SetUniform(aPageX,aPageY,aPageZ,Kind);
+ // Never the last stored page of a column of pages that keeps anything else, as its ground heights and materials would
+ // be lost (a page made there later takes them from a stored page)
+ if ColumnKeepsPage(aPageX,aPageY,aPageZ,Kind) then begin
+  exit;
+ end;
+
+ //SetUniform(aPageX,aPageY,aPageZ,Kind);
+ SetUniformEntry(aPageX,aPageY,aPageZ,Kind);
  result:=true;
 end;
 
@@ -1468,8 +2340,10 @@ end;
 // Writes the three fields of a sample as SetSample does; false where it was not written (outside of the levels, or
 // its page was missing and the pool is at its limit)
 function TpvScene3DPlanetVolumeData.TrySetSample(const aColumnX,aColumnY,aLevel:TpvInt32;const aSample:TSample):Boolean;
-var ColumnX,ColumnY,Index:TpvInt32;
+var ColumnX,ColumnY,Index,LocalColumn:TpvInt32;
     Page:PPage;
+    Block:PColumnBlock;
+    Old,Active:Boolean;
 begin
  result:=false;
  if (aLevel<0) or (aLevel>=fCountLevels) then begin
@@ -1483,26 +2357,98 @@ begin
  Page:=AcquirePage(ColumnX shr PageShift,ColumnY shr PageShift,aLevel shr PageShift);
  if assigned(Page) then begin
   Index:=SampleIndex(ColumnX and PageMask,ColumnY and PageMask,aLevel and PageMask);
+  Old:=(Page^.Carve[Index]<>SampleNever) or (Page^.Fill[Index]<>SampleNever) or (Page^.Delta[Index]<>0);
+  Active:=(aSample.Carve<>SampleNever) or (aSample.Fill<>SampleNever) or (aSample.Delta<>0);
   Page^.Carve[Index]:=aSample.Carve;
   Page^.Fill[Index]:=aSample.Fill;
   Page^.Delta[Index]:=aSample.Delta;
+  LocalColumn:=Index and (PageColumns-1);
+  if (Old<>Active) and ((not Active) or not ColumnValid(Page,LocalColumn)) then begin
+   Block:=ColumnBlock(ColumnX shr PageShift,ColumnY shr PageShift);
+   if (not Active) and (Page<>Block^.First) and
+      ((Page^.Heights[LocalColumn]<>Block^.First^.Heights[LocalColumn]) or
+       not CompareMem(@Page^.Materials[LocalColumn],@Block^.First^.Materials[LocalColumn],SizeOf(TMaterial))) then begin
+    if fTransactionActive then begin
+     if length(fPendingExceptions)<=fCountPendingExceptions then begin
+      SetLength(fPendingExceptions,(fCountPendingExceptions*2)+8);
+     end;
+     fPendingExceptions[fCountPendingExceptions].Key:=PageKey(ColumnX shr PageShift,ColumnY shr PageShift,aLevel shr PageShift);
+     fPendingExceptions[fCountPendingExceptions].Value:=LocalColumn;
+     inc(fCountPendingExceptions);
+    end else begin
+     CheckException(ColumnX shr PageShift,ColumnY shr PageShift,aLevel shr PageShift,LocalColumn);
+    end;
+   end;
+   if fTransactionActive then begin
+    if not Block^.Pending then begin
+     if length(fPendingBases)<=fCountPendingBases then begin
+      SetLength(fPendingBases,(fCountPendingBases*2)+16);
+     end;
+     fPendingBases[fCountPendingBases]:=PageKey(ColumnX shr PageShift,ColumnY shr PageShift,0);
+     inc(fCountPendingBases);
+     Block^.Pending:=true;
+    end;
+   end else begin
+    RefreshBasis(ColumnX shr PageShift,ColumnY shr PageShift);
+   end;
+  end;
   result:=true;
  end;
 end;
 
-// The ground height a sample is composed with: the one its page holds for its column, the current one where it has
-// no page
+// A layer can have its own legacy value. Missing layers use the common base.
+// The input map is authoritative only where the whole column is unedited.
 function TpvScene3DPlanetVolumeData.GetComposeHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvDouble;
-var ColumnX,ColumnY,Level:TpvInt32;
+var ColumnX,ColumnY,Level,Index:TpvInt32;
     Page:PPage;
+    Block:PColumnBlock;
 begin
  WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
  Level:=Min(Max(aLevel,0),fCountLevels-1);
+ Index:=((ColumnY and PageMask) shl PageShift)+(ColumnX and PageMask);
  Page:=FindPage(ColumnX shr PageShift,ColumnY shr PageShift,Level shr PageShift);
- if assigned(Page) then begin
-  result:=Page^.Heights[((ColumnY and PageMask) shl PageShift)+(ColumnX and PageMask)];
+ if not assigned(Page) then begin
+  Block:=ColumnBlock(ColumnX shr PageShift,ColumnY shr PageShift);
+  if assigned(Block) then begin
+   Page:=Block^.First;
+   if (not assigned(Page)) and (length(Block^.Detached)>0) then begin
+    result:=Block^.Detached[0].Heights[Index];
+    exit;
+   end;
+  end;
+ end;
+ //if assigned(Page) then begin
+ if ColumnValid(Page,Index) then begin
+  //result:=Page^.Heights[((ColumnY and PageMask) shl PageShift)+(ColumnX and PageMask)];
+  result:=Page^.Heights[Index];
  end else begin
   result:=ColumnHeight(ColumnX,ColumnY);
+ end;
+end;
+
+procedure TpvScene3DPlanetVolumeData.GetComposeMaterial(const aColumnX,aColumnY,aLevel:TpvInt32;out aMaterial:TMaterial);
+var ColumnX,ColumnY,Level,Index:TpvInt32;
+    Page:PPage;
+    Block:PColumnBlock;
+begin
+ WrapColumn(aColumnX,aColumnY,fColumnResolution,ColumnX,ColumnY);
+ Level:=Min(Max(aLevel,0),fCountLevels-1);
+ Index:=((ColumnY and PageMask) shl PageShift)+(ColumnX and PageMask);
+ Page:=FindPage(ColumnX shr PageShift,ColumnY shr PageShift,Level shr PageShift);
+ if not assigned(Page) then begin
+  Block:=ColumnBlock(ColumnX shr PageShift,ColumnY shr PageShift);
+  if assigned(Block) then begin
+   Page:=Block^.First;
+   if (not assigned(Page)) and (length(Block^.Detached)>0) then begin
+    aMaterial:=Block^.Detached[0].Materials[Index];
+    exit;
+   end;
+  end;
+ end;
+ if ColumnValid(Page,Index) then begin
+  aMaterial:=Page^.Materials[Index];
+ end else begin
+  ColumnMaterial(ColumnX,ColumnY,aMaterial);
  end;
 end;
 
@@ -1877,6 +2823,13 @@ end;
 // gradient, exactly as on the GPU. It points into the air; zero where the neighbors do not determine it (a block with a
 // determinant under GradientDeterminantLimit).
 function TpvScene3DPlanetVolumeData.GetGradient(const aColumnX,aColumnY,aLevel:TpvInt32):TpvVector3D;
+begin
+ result:=FitGradient(aColumnX,aColumnY,aLevel,nil);
+end;
+
+// With a cache all three coordinates are relative to the page. Only the sources
+// of the positions and values change, the order of the fit stays the same.
+function TpvScene3DPlanetVolumeData.FitGradient(const aColumnX,aColumnY,aLevel:TpvInt32;const aCache:PGradientCache):TpvVector3D;
 type TTriple=array[0..2] of TpvDouble;
      TBlock=array[0..2,0..2] of TpvDouble; // [row,column]
  // aBlock plus aWeight times the outer product of aLeft and aRight
@@ -1955,15 +2908,24 @@ begin
  FillChar(S,SizeOf(TTriple),#0);
  FillChar(M,SizeOf(TTriple),#0);
  Scale:=1.0/fLevelHeight;
- Origin:=SamplePosition(aColumnX,aColumnY,aLevel);
- Value:=GetValue(aColumnX,aColumnY,aLevel);
+ if assigned(aCache) then begin
+  Origin:=aCache^[aLevel,aColumnY,aColumnX].Position;
+  Value:=aCache^[aLevel,aColumnY,aColumnX].Value;
+ end else begin
+  Origin:=SamplePosition(aColumnX,aColumnY,aLevel);
+  Value:=GetValue(aColumnX,aColumnY,aLevel);
+ end;
  for OffsetZ:=-GradientLevels to GradientLevels do begin
   for OffsetY:=-GradientColumns to GradientColumns do begin
    for OffsetX:=-GradientColumns to GradientColumns do begin
     if (OffsetX=0) and (OffsetY=0) and (OffsetZ=0) then begin
      continue;
     end;
-    Delta:=(SamplePosition(aColumnX+OffsetX,aColumnY+OffsetY,aLevel+OffsetZ)-Origin)*Scale;
+    if assigned(aCache) then begin
+     Delta:=(aCache^[aLevel+OffsetZ,aColumnY+OffsetY,aColumnX+OffsetX].Position-Origin)*Scale;
+    end else begin
+     Delta:=(SamplePosition(aColumnX+OffsetX,aColumnY+OffsetY,aLevel+OffsetZ)-Origin)*Scale;
+    end;
     Weight:=Delta.SquaredLength;
     if Weight<GradientSamePlace then begin
      // A neighbor at the place of the sample itself (an alias over a fold, the middle of a folded edge, the pole)
@@ -1971,7 +2933,11 @@ begin
      continue;
     end;
     Weight:=1.0/sqr(Weight);
-    Difference:=GetValue(aColumnX+OffsetX,aColumnY+OffsetY,aLevel+OffsetZ)-Value;
+    if assigned(aCache) then begin
+     Difference:=aCache^[aLevel+OffsetZ,aColumnY+OffsetY,aColumnX+OffsetX].Value-Value;
+    end else begin
+     Difference:=GetValue(aColumnX+OffsetX,aColumnY+OffsetY,aLevel+OffsetZ)-Value;
+    end;
     Offset[0]:=Delta.x;
     Offset[1]:=Delta.y;
     Offset[2]:=Delta.z;
@@ -2031,6 +2997,9 @@ end;
 procedure TpvScene3DPlanetVolumeData.UpdatePageNormals(const aPageX,aPageY,aPageZ:TpvInt32);
 var Page:PPage;
 begin
+ if fCountPendingBases>0 then begin
+  FinishBases;
+ end;
  Page:=FindPage(aPageX,aPageY,aPageZ);
  if not assigned(Page) then begin
   exit;
@@ -2063,8 +3032,34 @@ end;
 // also marks the page as changed); it reads and writes nothing shared but the normals of the page
 procedure TpvScene3DPlanetVolumeData.ComputePageNormals(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32);
 var LocalX,LocalY,LocalZ,ColumnX,ColumnY,Level:TpvInt32;
+    Cache:PGradientCache;
 begin
- for LocalZ:=0 to PageMask do begin
+ // Each worker owns its cache on the heap. Include the halo in the unfurled
+ // coordinates so that both accessors handle folds and end levels as usual.
+ GetMem(Cache,SizeOf(TGradientCache));
+ try
+  for LocalZ:=-GradientLevels to PageMask+GradientLevels do begin
+   Level:=(aPageZ shl PageShift)+LocalZ;
+   for LocalY:=-GradientColumns to PageMask+GradientColumns do begin
+    ColumnY:=(aPageY shl PageShift)+LocalY;
+    for LocalX:=-GradientColumns to PageMask+GradientColumns do begin
+     ColumnX:=(aPageX shl PageShift)+LocalX;
+     Cache^[LocalZ,LocalY,LocalX].Position:=SamplePosition(ColumnX,ColumnY,Level);
+     Cache^[LocalZ,LocalY,LocalX].Value:=GetValue(ColumnX,ColumnY,Level);
+    end;
+   end;
+  end;
+  for LocalZ:=0 to PageMask do begin
+   for LocalY:=0 to PageMask do begin
+    for LocalX:=0 to PageMask do begin
+     aPage^.Normals[SampleIndex(LocalX,LocalY,LocalZ)]:=EncodeNormal(FitGradient(LocalX,LocalY,LocalZ,Cache));
+    end;
+   end;
+  end;
+ finally
+  FreeMem(Cache);
+ end;
+ {for LocalZ:=0 to PageMask do begin
   Level:=(aPageZ shl PageShift)+LocalZ;
   for LocalY:=0 to PageMask do begin
    ColumnY:=(aPageY shl PageShift)+LocalY;
@@ -2073,7 +3068,7 @@ begin
     aPage^.Normals[SampleIndex(LocalX,LocalY,LocalZ)]:=EncodeNormal(GetGradient(ColumnX,ColumnY,Level));
    end;
   end;
- end;
+ end;}
 end;
 
 // The normals of the stored pages of a page and its 26 neighbors, across the folds of the octahedral map, as a
@@ -2089,6 +3084,12 @@ begin
    end;
   end;
  end;
+end;
+
+// The id of the journal at an index (0 to CountJournals-1)
+function TpvScene3DPlanetVolumeData.GetJournalID(const aIndex:TpvSizeInt):TpvUInt64;
+begin
+ result:=fJournals[aIndex].ID;
 end;
 
 // The journal of an id, nil where there is none
@@ -2513,9 +3514,17 @@ end;
 
 // Keeps what the transaction did and closes it
 procedure TpvScene3DPlanetVolumeData.CommitTransaction;
+var Index:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
 begin
+ FinishBases;
+ for Index:=0 to fCountTransactionMade-1 do begin
+  KeyToPage(fTransactionMade[Index].Key,PageX,PageY,PageZ);
+  ColumnBlock(PageX,PageY)^.Detached:=nil;
+ end;
  fTransactionActive:=false;
  fTransactionPages:=nil;
+ fTransactionDetached:=nil;
  fCountTransactionPages:=0;
  fCountTransactionEntries:=0;
  fCountTransactionMade:=0;
@@ -2537,7 +3546,13 @@ begin
  if not fTransactionActive then begin
   exit;
  end;
+ DropPendingBases;
  fTransactionActive:=false;
+
+ for Index:=length(fTransactionDetached)-1 downto 0 do begin
+  fTransactionDetached[Index].Block^.Detached:=fTransactionDetached[Index].Bases;
+ end;
+ fTransactionDetached:=nil;
 
  // The journals
  for Index:=fCountTransactionJournals-1 downto 0 do begin
@@ -2572,6 +3587,12 @@ begin
   if assigned(Entry) then begin
    Entry^:=fTransactionEntries[Index].Value;
   end;
+ end;
+
+ // Restore the cached coordinates after all the original entries are back.
+ for Index:=0 to fCountTransactionMade-1 do begin
+  KeyToPage(fTransactionMade[Index].Key,PageX,PageY,PageZ);
+  ReindexColumn(PageX,PageY);
  end;
 
  // The tables made
@@ -2911,6 +3932,94 @@ begin
  result:=Count;
 end;
 
+// Writes samples as given (each to its Restored value, in order, so that a sample given twice ends at the last one), as
+// a transaction like UndoJournal: the pages first, all or none (-1 where they cannot be had, nothing changed), then the
+// samples and the normals of the pages changed and their neighbors; only then are the pages given up that say nothing
+// more. The pages changed are marked for the GPU. The number of samples written.
+// (aCompact false: no page given up, so that the pages keep the heights they were made with while more is written to
+// them, see TpvScene3DPlanet.ExecuteVolumeUndo)
+function TpvScene3DPlanetVolumeData.WriteSamples(const aSamples:TUndoSamples;const aCount:TpvSizeInt;const aCompact:Boolean;
+                                                 const aExceptions:TColumnBases):TpvSizeInt;
+begin
+ result:=DoWriteSamples(aSamples,aCount,aCompact,false,nil,aExceptions);
+end;
+
+// Keep all pages for replay and compute each affected normal once, after
+// restoring both the samples and the ground they were composed with.
+function TpvScene3DPlanetVolumeData.WriteSamplesWithBases(const aSamples:TUndoSamples;const aCount:TpvSizeInt;
+                                                          const aBases,aExceptions:TColumnBases):TpvSizeInt;
+begin
+ result:=DoWriteSamples(aSamples,aCount,false,true,aBases,aExceptions);
+end;
+
+function TpvScene3DPlanetVolumeData.DoWriteSamples(const aSamples:TUndoSamples;const aCount:TpvSizeInt;const aCompact,aRestore:Boolean;
+                                                   const aBases,aExceptions:TColumnBases):TpvSizeInt;
+var Keys,Around,Changed:TPageKeys;
+    CountKeys,CountAround,CountChanged,Index,Missing:TpvSizeInt;
+    UndoSample:PUndoSample;
+    PageX,PageY,PageZ,ColumnX,ColumnY,Level:TpvInt32;
+begin
+ result:=0;
+ //if aCount<=0 then begin
+ if (aCount<0) or ((aCount=0) and (length(aExceptions)=0) and (length(aBases)=0)) then begin
+  exit;
+ end;
+
+ // The pages, each once
+ Around:=nil;
+ SetLength(Around,aCount);
+ for Index:=0 to aCount-1 do begin
+  Around[Index]:=aSamples[Index].Key;
+ end;
+ CountKeys:=SortUniqueKeys(Around,aCount,Keys);
+ IncludeExceptionPages(aExceptions,Keys,CountKeys);
+ Missing:=CountMissingPages(Keys,CountKeys);
+ if (Missing<0) or ((Missing>0) and (Missing>FreePageSlots)) then begin
+  result:=-1;
+  exit;
+ end;
+
+ Around:=nil;
+ CountAround:=0;
+ BeginTransaction;
+ try
+  if not ReservePages(Keys,CountKeys,false) then begin
+   raise EpvScene3DPlanetVolume.Create('Planet volume pages of written samples not made');
+  end;
+  for Index:=0 to aCount-1 do begin
+   UndoSample:=@aSamples[Index];
+   KeyToPage(UndoSample^.Key,PageX,PageY,PageZ);
+   ColumnX:=(PageX shl PageShift)+(UndoSample^.SampleIndex and PageMask);
+   ColumnY:=(PageY shl PageShift)+((UndoSample^.SampleIndex shr PageShift) and PageMask);
+   Level:=(PageZ shl PageShift)+(UndoSample^.SampleIndex shr (PageShift*2));
+   if not TrySetSample(ColumnX,ColumnY,Level,UndoSample^.Restored) then begin
+    raise EpvScene3DPlanetVolume.Create('Planet volume sample of a reserved page not written');
+   end;
+  end;
+  ResolvePendingBases(Changed,CountChanged);
+  if aRestore then begin
+   ApplyColumnBases(aBases,aExceptions,Changed,CountChanged);
+  end;
+  CountAround:=PagesAround(Keys,CountKeys,Around);
+  {for Index:=0 to CountAround-1 do begin
+   KeyToPage(Around[Index],PageX,PageY,PageZ);
+   UpdatePageNormals(PageX,PageY,PageZ);
+  end;}
+  RefreshColumnNormals(Changed,CountChanged,Around,CountAround);
+  ReserveCompaction(CountAround);
+  CommitTransaction;
+ except
+  RollbackTransaction;
+  raise;
+ end;
+ // Never drop a page reserved for a pending restore.
+ //if aCompact then begin
+ if aCompact and (length(aExceptions)=0) then begin
+  CompactPages(Around,CountAround);
+ end;
+ result:=aCount;
+end;
+
 {
 // Takes back what the strokes of aID did, each of the three fields of a sample only where it still holds what they
 // made of it, so that what somebody else changed since stays; the journal is gone afterwards. A page given up as
@@ -3048,8 +4157,9 @@ end;
 // where the pool is at its limit.
 function TpvScene3DPlanetVolumeData.AcquirePageForGPU(const aPageX,aPageY,aPageZ:TpvInt32):PPage;
 var Entry:PpvUInt32;
-    Slot,Previous:TpvUInt32;
+    Slot,Previous,Source:TpvUInt32;
     Table:PTileTable;
+    Block:PColumnBlock;
     GPUInitialization:PGPUInitialization;
 begin
 
@@ -3067,6 +4177,13 @@ begin
   exit;
  end;
 
+ // A detached base has no GPU slot to copy yet. Upload the first page with its data.
+ Block:=ColumnBlock(aPageX,aPageY);
+ if assigned(Block) and (not assigned(Block^.First)) and (length(Block^.Detached)>0) then begin
+  result:=AcquirePage(aPageX,aPageY,aPageZ,true);
+  exit;
+ end;
+
  // A new page, initialized by the GPU; the room in the lists first, and the slot given back where the copy here raises
  // (no memory, the height or material callback), with the entry as it was
  ReserveMaking(1,true);
@@ -3079,6 +4196,8 @@ begin
   Previous:=Entry^ and EntryPageMask;
   result:=GetSlotPage(Slot);
   InitializePage(result,aPageX,aPageY,aPageZ,Previous);
+  // The same source the copy here took, for the GPU
+  ColumnSourcePage(aPageX,aPageY,Source);
  except
   fPagePool.Release(Slot);
   raise;
@@ -3091,11 +4210,13 @@ begin
  Table:=GetTileTable(aPageX,aPageY,false);
  inc(Table^.CountPages);
  inc(fCountPages);
+ RegisterPage(aPageX,aPageY,aPageZ,result);
  MarkDirty(Entry,PageKey(aPageX,aPageY,aPageZ),false);
  GPUInitialization:=@fGPUInitializations[fCountGPUInitializations];
  GPUInitialization^.Key:=PageKey(aPageX,aPageY,aPageZ);
  GPUInitialization^.Slot:=Slot;
  GPUInitialization^.Previous:=Previous;
+ GPUInitialization^.Source:=Source;
  inc(fCountGPUInitializations);
 
 end;
@@ -3167,6 +4288,12 @@ end;
 procedure TpvScene3DPlanetVolumeData.Clear;
 var Index:TpvSizeInt;
 begin
+ fPendingBases:=nil;
+ fCountPendingBases:=0;
+ fPendingExceptions:=nil;
+ fCountPendingExceptions:=0;
+ fNeedsColumnBases:=false;
+ fLoadingPages:=false;
  for Index:=0 to length(fTileTables)-1 do begin
   if assigned(fTileTables[Index]) then begin
    System.Finalize(fTileTables[Index]^);
@@ -3198,7 +4325,7 @@ end;
 // Writes the volume: a head with the grid, then each table entry that is not untouched, tile by tile, with its page
 // and color page where it has them, then the journals. The order follows the grid, not the slots, so that the same
 // volume always writes the same bytes. Pieces in flight have their place in the head; there are none yet.
-procedure TpvScene3DPlanetVolumeData.SaveToStream(const aStream:TStream);
+procedure TpvScene3DPlanetVolumeData.SaveToStream(const aStream:TStream;const aVersion:TpvUInt32);
 var Header:TVolumeStreamHeader;
     StreamEntry:TVolumeStreamEntry;
     TileIndex,EntryIndex,LocalX,LocalY,LocalZ:TpvSizeInt;
@@ -3213,11 +4340,22 @@ var Header:TVolumeStreamHeader;
     Written,Piece:TpvSizeInt;
 begin
 
+ // An old uniform block cannot be saved as current until its original maps are available.
+ if fNeedsColumnBases then begin
+  raise EpvScene3DPlanetVolume.Create('Planet volume ground maps are not yet available');
+ end;
+
  // The number of entries to write
  CountEntries:=0;
+ FillChar(Header,SizeOf(TVolumeStreamHeader),#0);
  for TileIndex:=0 to length(fTileTables)-1 do begin
   Table:=fTileTables[TileIndex];
   if assigned(Table) then begin
+   for EntryIndex:=0 to length(Table^.Columns)-1 do begin
+    if not assigned(Table^.Columns[EntryIndex].First) and (length(Table^.Columns[EntryIndex].Detached)>0) then begin
+     inc(Header.Reserved2);
+    end;
+   end;
    for EntryIndex:=0 to fEntriesPerTile-1 do begin
     if (Table^.Entries[EntryIndex] and EntryPageMask)<>EntryUntouched then begin
      inc(CountEntries);
@@ -3227,9 +4365,11 @@ begin
  end;
 
  // The head
- FillChar(Header,SizeOf(TVolumeStreamHeader),#0);
+ //FillChar(Header,SizeOf(TVolumeStreamHeader),#0);
  Header.Signature:=StreamSignature;
- Header.Version:=StreamVersion;
+ Header.Reserved:=StreamColumnBases;
+//Header.Version:=StreamVersion;
+ Header.Version:=aVersion;
  Header.ColumnResolution:=fColumnResolution;
  Header.CountLevels:=fCountLevels;
  Header.PageSize:=PageSize;
@@ -3299,6 +4439,20 @@ begin
   end;
  end;
 
+ // Directly written uniform entries can have a base without an allocated page.
+ if Header.Reserved2>0 then begin
+  for TileIndex:=0 to length(fTileTables)-1 do begin
+   Table:=fTileTables[TileIndex];
+   if assigned(Table) then begin
+    for EntryIndex:=0 to length(Table^.Columns)-1 do begin
+     if not assigned(Table^.Columns[EntryIndex].First) and (length(Table^.Columns[EntryIndex].Detached)>0) then begin
+      aStream.WriteBuffer(Table^.Columns[EntryIndex].Detached[0],SizeOf(TColumnBasis));
+     end;
+    end;
+   end;
+  end;
+ end;
+
 end;
 
 // Reads the entries and the journals of saved data made for this very grid, behind its head
@@ -3315,6 +4469,7 @@ var StreamEntry:TVolumeStreamEntry;
 begin
 
  // The entries and their pages
+ fLoadingPages:=true;
  for Index:=1 to aCountEntries do begin
   aStream.ReadBuffer(StreamEntry,SizeOf(TVolumeStreamEntry));
   case StreamEntry.Kind of
@@ -3334,7 +4489,8 @@ begin
     end;
    end;
    EntryAir,EntryEarth:begin
-    SetUniform(StreamEntry.PageX,StreamEntry.PageY,StreamEntry.PageZ,StreamEntry.Kind);
+    //SetUniform(StreamEntry.PageX,StreamEntry.PageY,StreamEntry.PageZ,StreamEntry.Kind);
+    SetUniformEntry(StreamEntry.PageX,StreamEntry.PageY,StreamEntry.PageZ,StreamEntry.Kind);
    end;
    else begin
     raise EpvScene3DPlanetVolume.Create('Planet volume entry of an unknown kind');
@@ -3343,6 +4499,7 @@ begin
  end;
 
  // The journals
+ fLoadingPages:=false;
  for JournalIndex:=1 to aCountJournals do begin
   aStream.ReadBuffer(ID,SizeOf(TpvUInt64));
   aStream.ReadBuffer(CountEntries,SizeOf(TpvUInt32));
@@ -3406,6 +4563,55 @@ begin
  end;
 end;
 
+// Locate the history without allocating a second grid or needing either of the ground maps.
+class function TpvScene3DPlanetVolumeData.SeekHistory(const aStream:TStream):Boolean;
+var Header:TVolumeStreamHeader;
+    Entry:TVolumeStreamEntry;
+    Index,Count:TpvUInt32;
+    Size:TpvInt64;
+
+ procedure Skip(const aBytes:TpvInt64);
+ begin
+  if aBytes>(Size-aStream.Position) then begin
+   raise EpvScene3DPlanetVolume.Create('Truncated planet volume before its history');
+  end;
+  aStream.Seek(aBytes,soCurrent);
+ end;
+
+begin
+ Size:=aStream.Size;
+ aStream.ReadBuffer(Header,SizeOf(TVolumeStreamHeader));
+ if (not CompareMem(@Header.Signature,@StreamSignature,SizeOf(TVolumeStreamSignature))) or
+    (Header.Version>StreamVersion) or (Header.PageSize<>PageSize) or (Header.CountPieces<>0) or
+    ((Header.Reserved<>StreamColumnBases) and ((Header.Reserved<>0) or (Header.Reserved2<>0))) then begin
+  raise EpvScene3DPlanetVolume.Create('Invalid or unsupported planet volume header');
+ end;
+ for Index:=1 to Header.CountEntries do begin
+  aStream.ReadBuffer(Entry,SizeOf(TVolumeStreamEntry));
+  case Entry.Kind of
+   StreamKindPage:begin
+    Skip(SizeOf(TPage));
+   end;
+   StreamKindPageWithColor:begin
+    Skip(SizeOf(TPage)+SizeOf(TColorPage));
+   end;
+   EntryAir,EntryEarth:begin
+    // Uniform entries have no page payload.
+   end;
+   else begin
+    raise EpvScene3DPlanetVolume.Create('Planet volume entry of an unknown kind');
+   end;
+  end;
+ end;
+ for Index:=1 to Header.CountJournals do begin
+  Skip(SizeOf(TpvUInt64));
+  aStream.ReadBuffer(Count,SizeOf(TpvUInt32));
+  Skip(TpvInt64(Count)*SizeOf(TJournalEntry));
+ end;
+ Skip(TpvInt64(Header.Reserved2)*SizeOf(TColumnBasis));
+ result:=Header.Version>=StreamVersionWithHistory;
+end;
+
 // Whether a saved volume at the position of aStream is of another grid than this one, so that LoadFromStream would
 // convert it; the position stays. False where it is no saved volume this version can read (LoadFromStream tells
 // why, right away).
@@ -3437,9 +4643,38 @@ end;
 // Reads a volume written by SaveToStream into this one; everything held before is gone, and every page counts as
 // changed for the GPU. Saved data of another grid (another column resolution, other levels or other radii) is
 // converted onto this grid, see ConvertFrom.
-procedure TpvScene3DPlanetVolumeData.LoadFromStream(const aStream:TStream);
+procedure TpvScene3DPlanetVolumeData.LoadFromStream(const aStream:TStream;const aDeferBases:Boolean);
 var Header:TVolumeStreamHeader;
     Source:TpvScene3DPlanetVolumeData;
+
+ procedure LoadBases(const aData:TpvScene3DPlanetVolumeData;const aDefer:Boolean);
+ var Index:TpvUInt32;
+     PageX,PageY,PageZ:TpvInt32;
+     Basis:TColumnBasis;
+     Block:PColumnBlock;
+ begin
+  if Header.Reserved=StreamColumnBases then begin
+   for Index:=1 to Header.Reserved2 do begin
+    aStream.ReadBuffer(Basis,SizeOf(TColumnBasis));
+    aData.KeyToPage(Basis.Key,PageX,PageY,PageZ);
+    if (PageX>=aData.fPagesPerAxis) or (PageY>=aData.fPagesPerAxis) or
+       (PageZ<>0) or (Basis.Valid<>High(TpvUInt64)) then begin
+     raise EpvScene3DPlanetVolume.Create('Invalid uniform planet volume ground block');
+    end;
+    Block:=aData.ColumnBlock(PageX,PageY);
+    if (not assigned(Block)) or assigned(Block^.First) or (length(Block^.Detached)>0) or
+       (aData.ColumnCoverage(PageX,PageY)<>Basis.Valid) then begin
+     raise EpvScene3DPlanetVolume.Create('Unexpected uniform planet volume ground block');
+    end;
+    aData.SetBasis(PageX,PageY,Basis,true);
+   end;
+  end;
+  aData.InitializeBases(Header.Reserved=StreamColumnBases);
+  if (Header.Reserved<>StreamColumnBases) and not aDefer then begin
+   aData.KeepColumnBases;
+  end;
+ end;
+
 begin
 
  // The head
@@ -3456,8 +4691,12 @@ begin
  if Header.CountPieces<>0 then begin
   raise EpvScene3DPlanetVolume.Create('Planet volume with pieces in flight, which this version cannot read');
  end;
+ if (Header.Reserved<>StreamColumnBases) and ((Header.Reserved<>0) or (Header.Reserved2<>0)) then begin
+  raise EpvScene3DPlanetVolume.Create('Unknown planet volume ground format');
+ end;
 
  Clear;
+ fLoadedStreamVersion:=Header.Version;
 
  // The same grid as it is, another one converted; where that fails this volume is left empty, not half filled
  try
@@ -3466,6 +4705,7 @@ begin
      (Header.BottomRadius=fBottomRadius) and
      (Header.TopRadius=fTopRadius) then begin
    LoadNative(aStream,Header.CountEntries,Header.CountJournals);
+   LoadBases(self,aDeferBases);
   end else begin
    Source:=TpvScene3DPlanetVolumeData.Create(Header.ColumnResolution,
                                              Header.CountLevels,
@@ -3477,16 +4717,67 @@ begin
     Source.OnColumnHeight:=fOnColumnHeight;
     Source.OnColumnMaterial:=fOnColumnMaterial;
     Source.LoadNative(aStream,Header.CountEntries,Header.CountJournals);
+    LoadBases(Source,false);
     ConvertFrom(Source,LastColumnInset,false);
    finally
     FreeAndNil(Source);
    end;
   end;
+  // The format flag is independent of whether the outer stream includes history.
+  {if Header.Version<StreamVersion then begin
+   KeepColumnBases;
+  end;}
  except
   Clear;
   raise;
  end;
 
+end;
+
+function TpvScene3DPlanetVolumeData.NeedsColumnBases:Boolean;
+begin
+ result:=fNeedsColumnBases;
+end;
+
+// A column of pages of an older state with uniform entries only (no stored page, so no ground heights and materials of
+// its own, which compaction gave up then) gets one stored page at its lowest such entry, with the heights and the
+// materials of the maps loaded with it, so that later changes of the maps no longer move it (see ColumnKeepsPage)
+procedure TpvScene3DPlanetVolumeData.KeepColumnBases;
+var TileIndex,LocalX,LocalY,PageZ,FirstUniform:TpvInt32;
+    Table:PTileTable;
+    Entry:TpvUInt32;
+    HasPage:Boolean;
+begin
+ for TileIndex:=0 to length(fTileTables)-1 do begin
+  Table:=fTileTables[TileIndex];
+  if not assigned(Table) then begin
+   continue;
+  end;
+  for LocalY:=0 to fPagesPerTileAxis-1 do begin
+   for LocalX:=0 to fPagesPerTileAxis-1 do begin
+    HasPage:=false;
+    FirstUniform:=-1;
+    for PageZ:=0 to fPageLayers-1 do begin
+     Entry:=Table^.Entries[(((PageZ*fPagesPerTileAxis)+LocalY)*fPagesPerTileAxis)+LocalX] and EntryPageMask;
+     if Entry>=EntryFirstPage then begin
+      HasPage:=true;
+      break;
+     end else if (Entry<>EntryUntouched) and (FirstUniform<0) then begin
+      FirstUniform:=PageZ;
+     end;
+    end;
+    if (not HasPage) and (FirstUniform>=0) then begin
+     if not assigned(AcquirePage(((TileIndex mod fTileMapResolution)*fPagesPerTileAxis)+LocalX,
+                                 ((TileIndex div fTileMapResolution)*fPagesPerTileAxis)+LocalY,
+                                 FirstUniform,
+                                 false)) then begin
+      raise EpvScene3DPlanetVolume.Create('Planet volume ground block beyond the page limit');
+     end;
+    end;
+   end;
+  end;
+ end;
+ fNeedsColumnBases:=false;
 end;
 
 // Fills this empty volume from one of another grid. The samples of both grids are put by where they lie, not by their
@@ -3853,11 +5144,12 @@ var Visited:TPageBits;
      WrapColumn(NearestX,NearestY,aSource.fColumnResolution,WrappedX,WrappedY);
      SourcePage:=aSource.FindPage(WrappedX shr PageShift,WrappedY shr PageShift,NearestZ shr PageShift);
      if LocalZ=0 then begin
-      if assigned(SourcePage) then begin
+      {if assigned(SourcePage) then begin
        Target^.Materials[(LocalY shl PageShift)+LocalX]:=SourcePage^.Materials[((WrappedY and PageMask) shl PageShift)+(WrappedX and PageMask)];
       end else begin
        aSource.ColumnMaterial(WrappedX,WrappedY,Target^.Materials[(LocalY shl PageShift)+LocalX]);
-      end;
+      end;}
+      aSource.GetComposeMaterial(WrappedX,WrappedY,NearestZ,Target^.Materials[(LocalY shl PageShift)+LocalX]);
      end;
      SourceColor:=aSource.FindColorPage(SourcePage);
      if assigned(SourceColor) then begin
@@ -4215,6 +5507,9 @@ begin
    end;
   end;
  end;
+
+ // Converted pages are written directly. Make their validity available before composing any journal samples.
+ InitializeBases(false);
 
  // The journals, each in the order of the source and kept also where it is empty; converted from the last one to the
  // first, each against the state with those after it taken back, so that taking them back in the reverse order gives

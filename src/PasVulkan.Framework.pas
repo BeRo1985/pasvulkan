@@ -849,6 +849,13 @@ type EpvVulkanException=class(Exception);
 
      TpvVulkanDeviceOnBeforeDeviceCreate=procedure(const aDevice:TpvVulkanDevice;const aDeviceCreateInfo:PVkDeviceCreateInfo) of object;
 
+     // Called once when the device is found lost (VulkanCheckResult), for whatever its users can tell about the work
+     // under way then (for instance markers of their own written by the GPU), into the log; from the thread that found
+     // the loss, so it must only read and log
+     TpvVulkanDeviceLostTracer=procedure of object;
+
+     TpvVulkanDeviceLostTracers=array of TpvVulkanDeviceLostTracer;
+
      TpvVulkanQueueFamilyIndices=array of TpvUInt32;
 
      TpvVulkanDevice=class(TpvVulkanObject)
@@ -907,6 +914,12 @@ type EpvVulkanException=class(Exception);
        fBreadcrumbTraceFileName:TpvUTF8String;
        fBreadcrumbTechnique:TpvVulkanBreadcrumbTechnique;
        fBreadcrumbBuffer:TpvVulkanBreadcrumbBuffer;
+       // The tracers called once when the device is found lost (see AddDeviceLostTracer), under their lock, and
+       // whether they were called
+       fDeviceLostTracers:TpvVulkanDeviceLostTracers;
+       fCountDeviceLostTracers:TpvSizeInt;
+       fDeviceLostTracerLock:TPasMPCriticalSection;
+       fDeviceLostTraced:TPasMPBool32;
        fFullScreenExclusiveSupport:boolean;
        fPresentIDSupport:boolean;
        fPresentWaitSupport:boolean;
@@ -988,6 +1001,11 @@ type EpvVulkanException=class(Exception);
        // what the vendor adds, into the log and beside the breadcrumbs into BreadcrumbTraceFileName.
        // Nothing without the extension, which is asked for together with the breadcrumbs.
        procedure TraceDeviceFault;
+       // A tracer called once when the device is found lost, and taken away again (before its object goes)
+       procedure AddDeviceLostTracer(const aTracer:TpvVulkanDeviceLostTracer);
+       procedure RemoveDeviceLostTracer(const aTracer:TpvVulkanDeviceLostTracer);
+       // The tracers called, once for the device (by VulkanCheckResult on VK_ERROR_DEVICE_LOST)
+       procedure TraceDeviceLost;
       public
        property AllocationCallbacks:PVkAllocationCallbacks read fAllocationCallbacks;
        property EnabledFeatures:PVkPhysicalDeviceFeatures read fPointerToEnabledFeatures;
@@ -8681,6 +8699,10 @@ begin
    // What was under way says the breadcrumbs, what went wrong the device fault, if the driver tells.
    BreadcrumbVulkanDevice.TraceDeviceFault;
   end;
+  // What the users of the device can tell about the work under way, once
+  if (ResultCode=VK_ERROR_DEVICE_LOST) and assigned(BreadcrumbVulkanDevice) then begin
+   BreadcrumbVulkanDevice.TraceDeviceLost;
+  end;
 {$if (defined(fpc) and defined(android)) and not defined(Release)}
   s:='Vulkan error ['+IntToStr(TpvInt64(ResultCode))+']: '+VulkanErrorToString(ResultCode);
   __android_log_write(ANDROID_LOG_ERROR,'PasVulkanApplication',PAnsiChar(s));
@@ -12040,6 +12062,11 @@ begin
  fBreadcrumbForceManual:=false;
  fBreadcrumbForceSyncManual:=true;
  fBreadcrumbTraceFileName:='';
+
+ fDeviceLostTracers:=nil;
+ fCountDeviceLostTracers:=0;
+ fDeviceLostTracerLock:=TPasMPCriticalSection.Create;
+ fDeviceLostTraced:=false;
  fBreadcrumbTechnique:=TpvVulkanBreadcrumbTechnique.None;
  fBreadcrumbBuffer:=nil;
 
@@ -12196,6 +12223,8 @@ begin
   BreadcrumbVulkanDevice:=nil;
  end;
  FreeAndNil(fBreadcrumbBuffer);
+ fDeviceLostTracers:=nil;
+ FreeAndNil(fDeviceLostTracerLock);
  FreeAndNil(fTimelineEmulationManager);
  FreeAndNil(fCanvasCommon);
  for Index:=0 to length(fQueueFamilyQueues)-1 do begin
@@ -13372,6 +13401,12 @@ begin
 
  end;
 
+ // The device found lost reaches its tracers through it as well, with breadcrumbs or without (the breadcrumb trace
+ // asks for its buffer itself)
+ if not assigned(BreadcrumbVulkanDevice) then begin
+  BreadcrumbVulkanDevice:=self;
+ end;
+
 end;
 
 procedure TpvVulkanDevice.WaitIdle;
@@ -13462,6 +13497,63 @@ begin
   Queues:=nil;
   ProbeIndices:=nil;
   Handles:=nil;
+ end;
+end;
+
+procedure TpvVulkanDevice.AddDeviceLostTracer(const aTracer:TpvVulkanDeviceLostTracer);
+begin
+ fDeviceLostTracerLock.Acquire;
+ try
+  if length(fDeviceLostTracers)<=fCountDeviceLostTracers then begin
+   SetLength(fDeviceLostTracers,(fCountDeviceLostTracers*2)+4);
+  end;
+  fDeviceLostTracers[fCountDeviceLostTracers]:=aTracer;
+  inc(fCountDeviceLostTracers);
+ finally
+  fDeviceLostTracerLock.Release;
+ end;
+end;
+
+procedure TpvVulkanDevice.RemoveDeviceLostTracer(const aTracer:TpvVulkanDeviceLostTracer);
+var Index,Other:TpvSizeInt;
+begin
+ fDeviceLostTracerLock.Acquire;
+ try
+  Index:=0;
+  while Index<fCountDeviceLostTracers do begin
+   if (TMethod(fDeviceLostTracers[Index]).Code=TMethod(aTracer).Code) and
+      (TMethod(fDeviceLostTracers[Index]).Data=TMethod(aTracer).Data) then begin
+    for Other:=Index+1 to fCountDeviceLostTracers-1 do begin
+     fDeviceLostTracers[Other-1]:=fDeviceLostTracers[Other];
+    end;
+    dec(fCountDeviceLostTracers);
+   end else begin
+    inc(Index);
+   end;
+  end;
+ finally
+  fDeviceLostTracerLock.Release;
+ end;
+end;
+
+procedure TpvVulkanDevice.TraceDeviceLost;
+var Index:TpvSizeInt;
+begin
+ // Once for the device, whoever finds the loss first
+ if TPasMPInterlocked.CompareExchange(fDeviceLostTraced,TPasMPBool32(true),TPasMPBool32(false)) then begin
+  exit;
+ end;
+ fDeviceLostTracerLock.Acquire;
+ try
+  for Index:=0 to fCountDeviceLostTracers-1 do begin
+   try
+    fDeviceLostTracers[Index]();
+   except
+    // A tracer is a help for the report, not a condition for the way out
+   end;
+  end;
+ finally
+  fDeviceLostTracerLock.Release;
  end;
 end;
 

@@ -40,6 +40,12 @@
 // field of the parts is taken (ProjectionGradientNudge of ProjectionGradientAt)
 #define MESH_PROJECTION_GRADIENT_NUDGE vec3(0.006, 0.0048, 0.0064)
 #define CELL_EIGENVALUE_CUT 0.1
+// The half width of the band around the cosine of a smoothly curved sheet over which a vertex is blended from its point
+// to its projection onto the fine surface (SmoothSheetBand), and the steps of that weight as the work buffer keeps it
+#define CELL_SMOOTH_SHEET_BAND 0.01
+#define CELL_PROJECT_WEIGHT_STEPS 4095.0
+#define CELL_PROJECT_WEIGHT_SHIFT 4u
+#define CELL_PROJECT_WEIGHT_MASK 0xfffu
 #define CELL_MAXIMUM_INCIDENT 32
 #define CELL_MAXIMUM_VERTICES 4
 #define CELL_NO_VERTEX 15
@@ -67,14 +73,15 @@ struct MeshCell {
   float radiusAbove;
 };
 
-// The vertices of a cell: per group of crossed edges its point of least error in cell coordinates, whether it is to
-// be moved onto the surface of the fine field, and the lowest edge of the group (the component of its key), and per
+// The vertices of a cell: per group of crossed edges its point of least error in cell coordinates, how far it is to
+// be moved onto the surface of the fine field (its projection weight in steps of CELL_PROJECT_WEIGHT_STEPS, zero for
+// not at all), and the lowest edge of the group (the component of its key), and per
 // edge the index of the vertex of its group (CELL_NO_VERTEX for an edge not crossed). Its position and its normal
 // follow from these (meshFinishCellVertex), in a pass of their own.
 struct MeshCellVertices {
   int count;
   vec3 solutions[CELL_MAXIMUM_VERTICES];
-  bool project[CELL_MAXIMUM_VERTICES];
+  uint projectWeights[CELL_MAXIMUM_VERTICES];
   int components[CELL_MAXIMUM_VERTICES];
   int edgeVertices[CELL_EDGES];
   uint crossedEdges; // a bit per crossed edge
@@ -435,7 +442,8 @@ vec3 cellMixedGradient(const in float values[CELL_CORNERS], const in vec4 parts[
   vec3 inverse = vec3(1.0) - weight;
   vec4 derivatives = vec4(0.0, 0.0, 0.0, 1.0);
   float d10, d32, d54, d76, d20, d31, d64, d75, d40, d51, d62, d73;
-  if(anyFixed){
+  // Without the field of the parts (or with a fixed corner) the values of the corners trilinear, as cellMixed has them
+  if(((mesh.flags & MESH_FLAG_FIELD_OF_PARTS) == 0u) || anyFixed){
     d10 = values[1] - values[0];
     d32 = values[3] - values[2];
     d54 = values[5] - values[4];
@@ -1184,6 +1192,12 @@ void meshComputeCellVertices(const in MeshCell cell, const in int joinedFace, co
       }
     }
     solution = clamp(solution, vec3(0.0), vec3(1.0));
+    // Keep neighboring collision vertices off their shared face, as in ComputeCellVertices.
+    // The mirrored cells at a fold still have to meet.
+    if(((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u) && (!cell.square.physical)){
+      const float physicsInset = 1.0 / 1024.0;
+      solution = clamp(solution, vec3(physicsInset), vec3(1.0 - physicsInset));
+    }
 
     // The spread of the gradients at the crossings in planet-local space: the smallest cosine between two of them
     float spread = 1.0;
@@ -1205,11 +1219,21 @@ void meshComputeCellVertices(const in MeshCell cell, const in int joinedFace, co
       }
     }
 
-    // The vertex, to be moved onto the surface of the fine field where the CPU moves it
+    // The vertex, to be moved onto the surface of the fine field where the CPU moves it, as far as the CPU moves it
+    // (ProjectionWeight): fully on a coarser grid and in a merged square, else by the spread blended in over the band
+    // around the cosine of a smoothly curved sheet, so that a spread on the edge of it moves the vertex only a little
     int vertexIndex = result.count;
     result.solutions[vertexIndex] = solution;
-    result.project[vertexIndex] = ((mesh.flags & MESH_FLAG_SURFACE_PROJECTION) != 0u) &&
-                                  ((mesh.step > 1) || cell.square.merged || (spread >= mesh.smoothSheetCosine));
+    float projectWeight = 0.0;
+    if((mesh.flags & MESH_FLAG_SURFACE_PROJECTION) != 0u){
+      if((mesh.step > 1) || cell.square.merged){
+        projectWeight = 1.0;
+      }else{
+        float blend = clamp((spread - (mesh.smoothSheetCosine - CELL_SMOOTH_SHEET_BAND)) / (2.0 * CELL_SMOOTH_SHEET_BAND), 0.0, 1.0);
+        projectWeight = (blend * blend) * (3.0 - (2.0 * blend));
+      }
+    }
+    result.projectWeights[vertexIndex] = uint(floor((projectWeight * CELL_PROJECT_WEIGHT_STEPS) + 0.5));
     result.components[vertexIndex] = component;
     result.count++;
     for(int other = 0; other < CELL_EDGES; other++){
@@ -1243,8 +1267,14 @@ bool meshProjectionStep(const in vec3 gradient, const in float value, out vec3 s
 // (CellNormal). The fine field is sampled at one place: first at the start, then at each try, whose gradient is that
 // of the next step where the try is taken, and for a physically sampled cell last at the point for its normal. Either
 // part alone (the position, or with aForNormal the normal), so that both can be worked out at once by two invocations.
-void meshFinishCellVertex(const in MeshCell cell, const in vec3 solution, const in bool project, const in bool forNormal,
+// A vertex with a projection weight below one (in steps of CELL_PROJECT_WEIGHT_STEPS) lies that far from its point
+// towards its projection; its normal the stored normals at that position, in a cell that is not sampled physically
+// blended as far from the normal of the samples of the cell (CellNormal) towards them.
+void meshFinishCellVertex(const in MeshCell cell, const in vec3 solution, const in uint projectWeightSteps, const in bool forNormal,
                           out vec3 position, out vec3 normal){
+  bool project = projectWeightSteps != 0u;
+  float projectWeight = float(projectWeightSteps) * (1.0 / CELL_PROJECT_WEIGHT_STEPS);
+  bool blended = project && (projectWeightSteps < uint(CELL_PROJECT_WEIGHT_STEPS));
   vec3 start = cellMap(cell, solution);
   float limit = max(max(length(cellMap(cell, vec3(1.0, 1.0, 1.0)) - cellMap(cell, vec3(0.0, 0.0, 0.0))),
                         length(cellMap(cell, vec3(0.0, 1.0, 1.0)) - cellMap(cell, vec3(1.0, 0.0, 0.0)))),
@@ -1278,7 +1308,7 @@ void meshFinishCellVertex(const in MeshCell cell, const in vec3 solution, const 
     // located afresh as the CPU locates it)
     float sampleValue;
     vec3 sampleNormal = vec3(0.0);
-    vec3 samplePoint = (!projecting) ? (project ? result : start) :
+    vec3 samplePoint = (!projecting) ? (project ? (blended ? (start + ((result - start) * projectWeight)) : result) : start) :
                        (exactPending ? (result + (MESH_PROJECTION_GRADIENT_NUDGE * volume.levelHeight)) :
                                        ((gradientSide >= 0) ? (result + meshFineGradientOffset(gradientSide)) : candidate));
     if(!(projecting && (!exactPending) && meshFineValueInCell(fineCell, samplePoint, sampleValue))){
@@ -1354,13 +1384,71 @@ void meshFinishCellVertex(const in MeshCell cell, const in vec3 solution, const 
       gradientSide = 0;
     }
   }
-  position = result;
-  if(forNormal && !(project || cell.physical)){
+  // Blended between the point and its projection (exactly the projection at the full weight)
+  position = blended ? (start + ((result - start) * projectWeight)) : result;
+  if(forNormal && (!cell.physical) && ((!project) || blended)){
     // The normal of a vertex that stays at its point in a cell that is not sampled physically (CellNormal: the samples
-    // of the cell); the others took theirs in the last round above (NormalAt at the final position)
-    normal = cellNormalOfSamples(cell, solution);
+    // of the cell), for a blended one blended towards the stored normals at its position; the others took theirs in
+    // the last round above (NormalAt at the final position)
+    vec3 samplesNormal = cellNormalOfSamples(cell, solution);
+    vec3 blendedNormal = samplesNormal + ((normal - samplesNormal) * projectWeight);
+    normal = project ? ((length(blendedNormal) > 1e-12) ? normalize(blendedNormal) : normal) : samplesNormal;
   }
+  // The gradient normals (CellGradientNormals) are worked out by a pass of their own after this one (CELL_PASS 14,
+  // meshCellGradientNormal): with them here RADV/ACO (Mesa 26.2.7) miscompiles this large pass (all positions NaN,
+  // fixed by ACO_DEBUG=nosched alone)
+  /*
+  if(forNormal && ((mesh.flags & MESH_FLAG_CELL_GRADIENT_NORMALS) != 0u)){
+    // The gradient of the field of the fine cell at the vertex instead (CellGradientNormals), where it does not vanish
+    MeshFineCell gradientCell;
+    float gradientValue;
+    vec3 gradientNormal;
+    vec3 gradient;
+    meshFineSample(result, false, gradientValue, gradientNormal, gradientCell);
+    if((mesh.flags & MESH_FLAG_FIELD_OF_PARTS) != 0u){
+      // The exact gradient of the field of the parts in the fine cell (FieldPartsGradientInCell)
+      gradient = meshFineGradient(gradientCell, result);
+    }else{
+      // The central differences of the fine field a fiftieth of a level to each side (FieldGradientAt)
+      float delta = volume.levelHeight * 0.02;
+      gradient = vec3(meshFineValue(result + vec3(delta, 0.0, 0.0), gradientCell) - meshFineValue(result - vec3(delta, 0.0, 0.0), gradientCell),
+                      meshFineValue(result + vec3(0.0, delta, 0.0), gradientCell) - meshFineValue(result - vec3(0.0, delta, 0.0), gradientCell),
+                      meshFineValue(result + vec3(0.0, 0.0, delta), gradientCell) - meshFineValue(result - vec3(0.0, 0.0, delta), gradientCell)) *
+                 (0.5 / delta);
+    }
+    if(length(gradient) > 1e-12){
+      normal = normalize(gradient);
+    }
+  }
+  */
 }
+
+#if defined(CELL_PASS) && (CELL_PASS == 14)
+// The normal of a vertex of a cell at its final position as the gradient of the fine field there (CellGradientNormals,
+// the normals of surface nets): its exact gradient in the fine cell it lies in (FieldPartsGradientInCell: of the field
+// of the parts, or of the values of the corners trilinear); a zero vector where it vanishes
+vec3 meshCellGradientNormal(const in vec3 position){
+  MeshFineCell fine;
+  float value;
+  vec3 sampleNormal;
+  meshFineSample(position, false, value, sampleNormal, fine);
+  vec3 gradient = meshFineGradient(fine, position);
+  // The central differences of the fine field (FieldGradientAt) miscompile with the scheduler of RADV/ACO (Mesa
+  // 26.2.7, all normals along the axis z of the planet, fixed by ACO_DEBUG=nosched alone)
+  /*
+  if((mesh.flags & MESH_FLAG_FIELD_OF_PARTS) != 0u){
+    gradient = meshFineGradient(fine, position);
+  }else{
+    float delta = volume.levelHeight * 0.02;
+    gradient = vec3(meshFineValue(position + vec3(delta, 0.0, 0.0), fine) - meshFineValue(position - vec3(delta, 0.0, 0.0), fine),
+                    meshFineValue(position + vec3(0.0, delta, 0.0), fine) - meshFineValue(position - vec3(0.0, delta, 0.0), fine),
+                    meshFineValue(position + vec3(0.0, 0.0, delta), fine) - meshFineValue(position - vec3(0.0, 0.0, delta), fine)) *
+               (0.5 / delta);
+  }
+  */
+  return (length(gradient) > 1e-12) ? normalize(gradient) : vec3(0.0);
+}
+#endif
 
 // Whether the vertex of a cell for an edge comes from the ring of its square (or there is none) instead of from the
 // cell itself (CellVertexForEdge): within the band of a square that is not worked on

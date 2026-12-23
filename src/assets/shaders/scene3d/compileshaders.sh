@@ -151,6 +151,16 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 
+# The temporary directory also goes when the script ends early: on an error the ERR trap below ends the whole process
+# group (kill 0), and a run can be ended from outside; TERM and INT exit, so that the EXIT trap runs
+removeTempPathOnExit() {
+  if [ $DELETEAFTERCOMPILE -eq 1 ] && [ -n "${tempPath}" ] && [ -d "${tempPath}" ]; then
+    rm -rf "${tempPath}"
+  fi
+}
+trap removeTempPathOnExit EXIT
+trap 'exit 1' TERM INT
+
 #mkdir -p "${tempPath}"
 #if [ $? -ne 0 ]; then
 #  echo "Failed to create temporary directory"
@@ -553,6 +563,7 @@ compileshaderarguments=(
   # so a sample looking past a silhouette reads the sky's own air instead of borrowing anybody's.
   "-V volumetric_scattering_raymarch.comp -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_raymarch_dual_comp.spv"
   "-V volumetric_scattering_raymarch.comp --target-env spirv1.4 -DRAYTRACING -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_raymarch_raytracing_dual_comp.spv"
+  "-V raytracing_test_rays.comp --target-env spirv1.4 -o ${tempPath}/raytracing_test_rays_comp.spv" # ray query: SPIR-V 1.4 and GLSL 460
   "-V volumetric_scattering_blur.comp -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_blur_dual_comp.spv"
   "-V volumetric_scattering_compose.comp -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_compose_dual_comp.spv"
   "-V volumetric_scattering_compose.comp -DVOLUMETRIC_SCATTERING_MSAA -DVOLUMETRIC_SCATTERING_DUAL_OUTPUT -o ${tempPath}/volumetric_scattering_compose_msaa_dual_comp.spv"
@@ -829,15 +840,36 @@ compileshaderarguments=(
   "-V planet_maskmap_modification.comp -o ${tempPath}/planet_maskmap_modification_comp.spv"
 
   "-V planet_volume_init.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_init_comp.spv"
-  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_pages_comp.spv"
-  "-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_columns_comp.spv"
-  "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_comp.spv"
+  #"-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_pages_comp.spv"
+  # The pages pass of the strokes in both translations of the integer arithmetic of the volume (VC1)
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_pages_int64_emulated_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_WALL -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_wall_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_WALL -o ${tempPath}/planet_volume_stroke_pages_wall_int64_emulated_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_SMOOTH -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_smooth_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_SMOOTH -o ${tempPath}/planet_volume_stroke_pages_smooth_int64_emulated_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_PUSH -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_push_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_PUSH -o ${tempPath}/planet_volume_stroke_pages_push_int64_emulated_comp.spv"
+  #"-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_columns_comp.spv"
+  #"-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_comp.spv"
+  "-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_columns_int64_native_comp.spv"
+  "-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_columns_int64_emulated_comp.spv"
+  "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_wall_cells_int64_native_comp.spv"
+  "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_int64_emulated_comp.spv"
   "-V planet_volume_normals.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_normals_comp.spv"
   "-V planet_volume_undo.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_undo_comp.spv"
   "-V planet_volume_squares.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_squares_comp.spv"
   "-V planet_volume_release.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_release_comp.spv"
+  # The integer arithmetic of the volume (VC1) in its two translations from one source: native 64 bit integers, and two
+  # words of 32 bits (the emulated one, whose module must not hold any 64 bit type, checked after the compilation)
+  "-V planet_volume_vc1_check.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_vc1_check_int64_native_comp.spv"
+  "-V planet_volume_vc1_check.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_vc1_check_int64_emulated_comp.spv"
   "-V planet_volume_border.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_border_comp.spv"
   "-V planet_volume_cut_lists.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_cut_lists_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DVOLUME_COUNT -o ${tempPath}/planet_volume_raytracing_volume_count_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DSURFACE_COUNT -o ${tempPath}/planet_volume_raytracing_surface_count_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DSURFACE_FILL -o ${tempPath}/planet_volume_raytracing_surface_fill_comp.spv"
+  "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DVOLUME_FILL -o ${tempPath}/planet_volume_raytracing_volume_fill_comp.spv"
   "-V planet_surface_grid_check.comp --target-env vulkan1.2 -o ${tempPath}/planet_surface_grid_check_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=0 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_clear_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=1 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_gather_comp.spv"
@@ -853,6 +885,8 @@ compileshaderarguments=(
   "-V planet_volume_cells.comp -DCELL_PASS=11 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_order_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=12 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_meshlets_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=13 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_blocks_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=14 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_gradient_normals_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=15 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_physics_comp.spv"
 
   "-V planet_precipitationmap_initialization.comp -o ${tempPath}/planet_precipitationmap_initialization_comp.spv"
 
@@ -929,6 +963,7 @@ compileshaderarguments=(
   "-V planet_tiled_mesh_boundingvolumes_generation.comp -o ${tempPath}/planet_tiled_mesh_boundingvolumes_generation_comp.spv"
 
   "-V planet_ray_intersection.comp -o ${tempPath}/planet_ray_intersection_comp.spv"
+  "-V planet_ray_intersection.comp --target-env vulkan1.2 -DVOLUME_RAY -o ${tempPath}/planet_ray_intersection_volume_comp.spv"
 
   "-V planet_cull.comp -o ${tempPath}/planet_cull_simple_comp.spv"
   "-V planet_cull.comp -DPASS0 -o ${tempPath}/planet_cull_pass0_comp.spv"
@@ -1908,6 +1943,22 @@ for index in ${!compileshaderarguments[@]}; do
 done
 
 wait
+
+# The emulated translations of the integer arithmetic of the volume must not hold any 64 bit integer type or capability
+# (no native instruction slipped in through a shared include or a literal)
+spirvDisPath=$(which spirv-dis)
+if [ -n "${spirvDisPath}" ]; then
+  for emulatedModule in ${tempPath}/*_int64_emulated_*.spv; do
+    if [ -f "${emulatedModule}" ]; then
+      if ${spirvDisPath} "${emulatedModule}" | grep -E -q 'OpCapability Int64|OpCapability Int64Atomics|OpTypeInt 64'; then
+        echo "Error: ${emulatedModule} holds a 64 bit integer type or capability. Stopping compilation."
+        exit 1
+      fi
+    fi
+  done
+else
+  echo "Warning: spirv-dis not found, the emulated 64 bit integer modules are not checked"
+fi
 
 #############################################
 #        Slang shaders (experimental)       #

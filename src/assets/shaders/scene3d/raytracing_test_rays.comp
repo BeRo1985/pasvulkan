@@ -1,0 +1,82 @@
+// 460 and "--target-env spirv1.4" on the command line, as for every ray query (see volumetric_scattering_raymarch.comp)
+#version 460 core
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_ray_query : enable
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+// Traces given rays against a top level acceleration structure and writes the closest hit of each, for tests that
+// check what a ray of the renderer would hit: the distance, the kind of the hit, and what it hit (the custom index
+// of the instance, the geometry within it, the primitive and its barycentrics). Everything by device address.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct TestRay {
+  vec4 originMinimumDistance; // xyz origin, w the distance the ray begins at
+  vec4 directionMaximumDistance; // xyz direction, w the distance the ray ends at
+};
+
+struct TestHit {
+  float distance; // along the direction, as given (not normalized)
+  uint kind; // gl_RayQueryCommittedIntersection*EXT, 0 for none
+  int instanceCustomIndex;
+  int geometryIndex;
+  int primitiveIndex;
+  int instanceIndex;
+  vec2 barycentrics;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer TestRays {
+  TestRay rays[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer TestHits {
+  TestHit hits[];
+};
+
+layout(push_constant, std430) uniform PushConstants {
+  uint64_t topLevelAccelerationStructure;
+  TestRays rays;
+  TestHits hits;
+  uint countRays;
+  uint cullMask;
+} pushConstants;
+
+void main(){
+  uint index = gl_GlobalInvocationID.x;
+  if(index < pushConstants.countRays){
+    TestRay ray = pushConstants.rays.rays[index];
+    rayQueryEXT rayQuery;
+    rayQueryInitializeEXT(rayQuery,
+                          accelerationStructureEXT(pushConstants.topLevelAccelerationStructure),
+                          gl_RayFlagsOpaqueEXT,
+                          pushConstants.cullMask & 0xffu,
+                          ray.originMinimumDistance.xyz,
+                          ray.originMinimumDistance.w,
+                          ray.directionMaximumDistance.xyz,
+                          ray.directionMaximumDistance.w);
+    while(rayQueryProceedEXT(rayQuery)){
+    }
+    TestHit hit;
+    hit.kind = rayQueryGetIntersectionTypeEXT(rayQuery, true);
+    if(hit.kind != gl_RayQueryCommittedIntersectionNoneEXT){
+      hit.distance = rayQueryGetIntersectionTEXT(rayQuery, true);
+      hit.instanceCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rayQuery, true);
+      hit.geometryIndex = rayQueryGetIntersectionGeometryIndexEXT(rayQuery, true);
+      hit.primitiveIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rayQuery, true);
+      hit.instanceIndex = rayQueryGetIntersectionInstanceIdEXT(rayQuery, true);
+      hit.barycentrics = rayQueryGetIntersectionBarycentricsEXT(rayQuery, true);
+    }else{
+      hit.distance = -1.0;
+      hit.instanceCustomIndex = -1;
+      hit.geometryIndex = -1;
+      hit.primitiveIndex = -1;
+      hit.instanceIndex = -1;
+      hit.barycentrics = vec2(0.0);
+    }
+    pushConstants.hits.hits[index] = hit;
+  }
+}

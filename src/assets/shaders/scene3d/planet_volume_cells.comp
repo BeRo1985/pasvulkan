@@ -9,7 +9,7 @@
 // vertices (one per group of crossed edges, ComputeCellVertices). The triangles are the polygons of the owned edges
 // (AddPolygon) and the rings of the cut squares that are not worked on whose band starts within the block (MeshRing).
 //
-// Fourteen passes, each its own pipeline (CELL_PASS), so that each stays small for the driver, which inlines every
+// Fifteen passes, each its own pipeline (CELL_PASS), so that each stays small for the driver, which inlines every
 // function at every call, and keeps what it works on in the work buffer rather than in private memory (which large
 // shaders spill to scratch memory). Each pass is dispatched with the blocks along x and the chunks of 64 items of a
 // block along y, one item per invocation, so that the work of a block spreads over the whole GPU and a block takes as
@@ -44,6 +44,15 @@
 // 13 (finish): per block its new meshlets in place of its old ones in the block table with the bounds of the block, the
 //   new ones live and the old ones retired (given back by the release pass of a later batch, once no frame can draw
 //   them any more); where anything of the block overflowed, its new meshlets freed and its old ones kept instead.
+// 14 (normals): per vertex that stays at its point in a cell that is not sampled physically (projection weight zero,
+//   as surface nets have them all) its normal, and where the mesh info asks for it every normal as the gradient of
+//   the fine field at its position (CellGradientNormals), dispatched right after the finish pass (8) and before the
+//   polygons (9), not for the physics mesh; a pass of its own, on RADV (as the finish pass) created without the
+//   optimizations of the driver, as RADV/ACO (Mesa 26.2.7) miscompiles either in the finish pass and the first also
+//   in a pass of its own otherwise.
+// 15 (physics): per triangle its positions into the output of the physics mesh (MeshPhysicsOutput), in place of the
+//   passes 10 to 13, for the physics mesh of the volume with a mesh info of its own (the vertices of the surface on
+//   the physics mesh of the surface).
 //
 // A corner of a triangle is a reference: the index of a vertex of a cell, the slot of a ring vertex in the hash table,
 // the index of a center vertex (of a polygon of more than four corners) or the index of a vertex of the surface of the
@@ -58,10 +67,15 @@
 
 #define USE_BUFFER_REFERENCE
 
+// The ground heights of the columns of the physics pass from the vertices of the physics (see
+// planet_volume_physics_height.glsl)
+#define VOLUME_COLUMN_HEIGHT_HOOK
+
 #include "bufferreference_definitions.glsl"
 #include "octahedral.glsl"
 #include "planet_volume.glsl"
 #include "planet_volume_mesh.glsl"
+#include "planet_surface_grid.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -116,7 +130,7 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 // its index among the ring vertices and CELL_RING_LISTED as its list index); the list of the slots of the cells with
 // the values of the field at the corners of each (two vectors); per listed cell and edge its crossing (the gradient
 // there in cell coordinates and the fraction along the edge); the vertices (two vectors each: after pass 7 the point
-// in cell coordinates with the component, the flag to project and the slot as bits; after pass 8 the position with
+// in cell coordinates with the component, the projection weight and the slot as bits; after pass 8 the position with
 // the component as bits, and the normal).
 // Behind these the counts of the ring vertices, of the owned edges, of the cells around them, of the center vertices,
 // of the triangles, of the polygons of four corners split into four (CountQuartered) and of the triangles folded
@@ -185,6 +199,24 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Mes
   uint keys[];
 };
 
+// The output of the physics pass (15): the count of the triangles it wrote (also those beyond the capacity, which it
+// left out), the count of the blocks whose table overflowed and the keys of the first of them; then per triangle four
+// vectors: the key of its block with the indices of the surface of its corners plus one (zero for a vertex of the
+// volume), and the positions of its three corners
+#define MESH_PHYSICS_OVERFLOW_KEYS 64u
+
+// The difference of the cosines of the kinks of the two splits of a quad within which they count as the same, see the
+// polygon pass (9)
+#define CELL_KINK_TOLERANCE 1e-5
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer MeshPhysicsOutput {
+  uint countTriangles;
+  uint countOverflows;
+  uint unused0;
+  uint unused1;
+  uint overflowKeys[MESH_PHYSICS_OVERFLOW_KEYS];
+  uvec4 triangles[];
+};
+
 layout(push_constant) uniform PushConstants {
   uvec2 info;
   uvec2 meshInfo;
@@ -196,9 +228,14 @@ layout(push_constant) uniform PushConstants {
   uint unused0;
 } pushConstants;
 
-// Pass 6 keeps the point of least error in cell coordinates and the flag to project of each vertex in place of the
+// Pass 6 keeps the point of least error in cell coordinates and the projection weight of each vertex in place of the
 // crossings of the edges (which nothing needs any more then), for the self test
 #define CELL_FLAG_KEEP_SOLUTIONS 1u
+
+// The fourth component of a normal the finish pass (8) has worked out, for the pass of the normals (14): one, whose
+// bits as those of a vertex left in place would give a slot far beyond CELL_BLOCK_SLOTS (0x3f80), which the pass of
+// the normals takes as finished (a plain number, no pattern of bits a compiler may change on the way)
+#define CELL_NORMAL_FINISHED 1.0
 
 // Puts a key into the hash table of the block once; its slot, CELL_EMPTY where the table is full
 uint insertCell(const in MeshCellBlock cellBlock, const in uint key){
@@ -270,11 +307,86 @@ uint meshSurfaceIndex(const in ivec2 coordinates){
   return (uint(c.y) * uint(mesh.surfaceResolution)) + uint(c.x);
 }
 
+// The vertices of the physics mesh of the surface and the ground heights of the columns for the physics pass
+// (meshPhysicsVertex, volumeColumnHeightHook)
+#include "planet_volume_physics_height.glsl"
+
+// The square of the physics along one axis that a coordinate of the surface of the columns lies in, and where within it
+// (0 to 1), as TpvScene3DPlanetVolumePhysicsTileBuilder.PhysicsAxis has it: both grids put their last column (row) half
+// of one of their columns before the fold, the square of the physics beyond its last column is the band over the fold
+// to the mirrored last column, three halves of a column of the physics on each side
+void meshPhysicsAxis(const in int surface, const in bool last, out int square, out float fraction){
+  int sub = max(1, mesh.surfaceResolution / mesh.physicsResolution);
+  int resolution = mesh.physicsResolution;
+  float position = last ? ((float(surface) - 0.5) / float(sub)) : (float(surface) / float(sub));
+  float lastVertex = float(resolution) - 1.5;
+  if(position > lastVertex){
+    square = resolution - 1;
+    fraction = min((position - lastVertex) / 3.0, 1.0);
+  }else if(position >= float(resolution - 2)){
+    square = resolution - 2;
+    fraction = min((position - float(resolution - 2)) * 2.0, 1.0);
+  }else{
+    square = clamp(int(position), 0, resolution - 2);
+    fraction = position - float(square);
+  }
+}
+
+// The position and the normal of a vertex of the surface at its canonical grid coordinates on the physics mesh of the
+// surface, as TpvScene3DPlanetVolumePhysicsTileBuilder.SurfaceVertex places it: linear within the triangle of the
+// square of the physics it lies in (so that a vertex on a side of a square of the physics mesh lies on that side, and
+// one within it on the triangles the physics mesh of the surface has there), the normal pointing outwards
+void meshPhysicsSurfaceVertex(const in ivec2 c, out vec3 position, out vec3 normal){
+  int resolution = mesh.physicsResolution;
+  int squareX, squareY;
+  float t, s;
+  meshPhysicsAxis(c.x, c.x == (mesh.surfaceResolution - 1), squareX, t);
+  meshPhysicsAxis(c.y, c.y == (mesh.surfaceResolution - 1), squareY, s);
+  // A square of the band over the fold at its second place: the same four corners as at its place drawn, the other way
+  // round, so that the point lies within the triangles drawn
+  if(!planetSurfaceGridSquareDrawn(uvec2(ivec2(squareX, squareY)), 1u, uint(resolution))){
+    if((squareX == (resolution - 1)) && (squareY < (resolution - 1))){
+      squareY = (resolution - 2) - squareY;
+      t = 1.0 - t;
+      s = 1.0 - s;
+    }else if((squareY == (resolution - 1)) && (squareX < (resolution - 1))){
+      squareX = (resolution - 2) - squareX;
+      t = 1.0 - t;
+      s = 1.0 - s;
+    }
+  }
+  uvec2 square = uvec2(ivec2(squareX, squareY));
+  vec3 p00 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square, 1u, uint(resolution))));
+  vec3 p10 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square + uvec2(1u, 0u), 1u, uint(resolution))));
+  vec3 p01 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square + uvec2(0u, 1u), 1u, uint(resolution))));
+  vec3 p11 = meshPhysicsVertex(ivec2(planetSurfaceGridWrapVertex(square + uvec2(1u, 1u), 1u, uint(resolution))));
+  if(planetSurfaceGridSquareDiagonal(square, 1u, uint(resolution))){
+    // Triangles (00, 10, 11) and (00, 11, 01)
+    if(t >= s){
+      position = p00 + ((p10 - p00) * t) + ((p11 - p10) * s);
+    }else{
+      position = p00 + ((p01 - p00) * s) + ((p11 - p01) * t);
+    }
+  }else{
+    // Triangles (00, 10, 01) and (10, 11, 01)
+    if((t + s) <= 1.0){
+      position = p00 + ((p10 - p00) * t) + ((p01 - p00) * s);
+    }else{
+      position = p11 + ((p01 - p11) * (1.0 - t)) + ((p10 - p11) * (1.0 - s));
+    }
+  }
+  normal = normalize(position);
+}
+
 // The position and the normal of a vertex of the surface by its index (CornerPosition without anybody to ask): on the
 // ground of its column, pointing outwards, with the direction of the grid of the surface (ColumnDirectionAt, the last
 // row and column moved by half a column)
 void meshSurfaceVertex(const in uint index, out vec3 position, out vec3 normal){
   ivec2 c = ivec2(int(index % uint(mesh.surfaceResolution)), int(index / uint(mesh.surfaceResolution)));
+  if((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u){
+    meshPhysicsSurfaceVertex(c, position, normal);
+    return;
+  }
   int last = mesh.surfaceResolution - 1;
   vec2 uv = vec2(c);
   if(c.x == last){
@@ -582,6 +694,13 @@ bool cellIsFolded(const in vec3 positionA, const in vec3 positionB, const in vec
   return (length(face) > 1e-20) && (dot(face, normalA + normalB + normalC) < 0.0);
 }
 
+// For a sub-sample side use the center fan, since rounding can reverse the sliver's face (ShortSide of AddPolygon).
+bool cellShortSide(const in vec3 a, const in vec3 b){
+  const float unitLength = 1.0 / VOLUME_SAMPLE_SCALE;
+  vec3 edge = b - a;
+  return dot(edge, edge) < (unitLength * unitLength);
+}
+
 // The cosine between the faces of two triangles (Kink of AddPolygon)
 float cellKink(const in vec3 a, const in vec3 b, const in vec3 c, const in vec3 d, const in vec3 e, const in vec3 f){
   vec3 faceA = cross(b - a, c - a);
@@ -617,6 +736,19 @@ void polygonCorner(const in MeshCellBlock cellBlock, const in uint reference, ou
   }
 }
 
+// Whether two corners of a polygon are one: the same reference, or two vertices at the same place (the mirrored
+// vertices of the cells of the middle of a fold), within CELL_SAME_CORNER (as SameCorner of AddPolygon on the CPU)
+#define CELL_SAME_CORNER 1e-5
+bool polygonSameCorner(const in MeshCellBlock cellBlock, const in uint a, const in uint b){
+  if(a == b){
+    return true;
+  }
+  vec3 positionA, normalA, positionB, normalB;
+  polygonCorner(cellBlock, a, positionA, normalA);
+  polygonCorner(cellBlock, b, positionB, normalB);
+  return length(positionA - positionB) <= CELL_SAME_CORNER;
+}
+
 // The position and the normal of a vertex by its reference, after pass 8: a vertex of a cell, a ring vertex, a center
 // vertex, or a vertex of the surface (as the planet would place it, until the seam takes it from the drawn surface)
 void meshletVertexOf(const in MeshCellBlock cellBlock, const in uint reference, out vec3 position, out vec3 normal){
@@ -647,28 +779,49 @@ void meshletVertexOf(const in MeshCellBlock cellBlock, const in uint reference, 
 
 // A meshlet of the pool for a block: one from the free list, else one never handed out yet, none where the pool is
 // full; linked into the chain of the new meshlets of the block. The free list only shrinks within the pass that hands
-// out meshlets (they go back in pass 13), so that taking from its top by compare and swap is safe.
+// out meshlets (they go back in pass 13), so that taking from its top by compare and swap is safe. The counters other
+// invocations change by compare and swap are only read atomically here; a meshlet of the free list is claimed by a
+// compare and swap of its block key from free to the block, so that a meshlet in the free list twice goes to one
+// chain only (the other claim a fault that keeps the batch from being published)
 uint allocateMeshlet(const in MeshCellBlock cellBlock, const in uint blockKey){
   MeshMeshletControl control = MeshMeshletControl(mesh.meshletControl);
+  uint capacity = meshPoolCapacity(control);
   uint index = MESH_MESHLET_NONE;
+  bool fresh = false;
   for(uint attempt = 0u; attempt < 65536u; attempt++){
-    uint countFree = control.countFree;
+    uint countFree = atomicAdd(control.countFree, 0u);
     if(countFree == 0u){
+      break;
+    }
+    // Never more free meshlets than the pool has (else the free list is read beyond its end)
+    if(countFree > capacity){
+      atomicOr(control.faults, MESH_FAULT_FREE_COUNT);
       break;
     }
     if(atomicCompSwap(control.countFree, countFree, countFree - 1u) == countFree){
       index = control.freeList[countFree - 1u];
+      // An entry of the free list is a meshlet handed out before and free: anything else is a broken free list, not
+      // used (the block runs out of meshlets instead); the bounds first, then the claim
+      if((index >= capacity) || (index >= atomicAdd(control.highWater, 0u))){
+        atomicOr(control.faults, MESH_FAULT_FREE_ENTRY);
+        return MESH_MESHLET_NONE;
+      }
+      if(atomicCompSwap(meshMeshlet(index).blockKey, MESH_MESHLET_FREE, blockKey) != MESH_MESHLET_FREE){
+        atomicOr(control.faults, MESH_FAULT_FREE_ENTRY);
+        return MESH_MESHLET_NONE;
+      }
       break;
     }
   }
   if(index == MESH_MESHLET_NONE){
     for(uint attempt = 0u; attempt < 65536u; attempt++){
-      uint highWater = control.highWater;
-      if(highWater >= control.capacity){
+      uint highWater = atomicAdd(control.highWater, 0u);
+      if(highWater >= capacity){
         return MESH_MESHLET_NONE;
       }
       if(atomicCompSwap(control.highWater, highWater, highWater + 1u) == highWater){
         index = highWater;
+        fresh = true;
         break;
       }
     }
@@ -677,7 +830,10 @@ uint allocateMeshlet(const in MeshCellBlock cellBlock, const in uint blockKey){
     }
   }
   MeshMeshlet meshlet = meshMeshlet(index);
-  meshlet.blockKey = blockKey;
+  // A meshlet never handed out yet is this invocation's alone (the one of the free list claimed above)
+  if(fresh){
+    meshlet.blockKey = blockKey;
+  }
   meshlet.counts = 0u;
   meshlet.countBorder = 0u;
   meshlet.next = atomicExchange(cellBlock.newHead, index);
@@ -691,6 +847,8 @@ void finishMeshlet(const in uint index, const in uint countVertices, const in ui
   MeshMeshlet meshlet = meshMeshlet(index);
   meshlet.counts = countVertices | (countTriangles << 8u) | (subBlock << 20u);
   meshMeshletBounds(meshlet, countVertices);
+  // A new meshlet first in no snapshot (pass 13 marks the head of its chain)
+  meshlet.boundsMax.w = 0.0;
 }
 
 #if CELL_PASS == 12
@@ -1173,7 +1331,7 @@ void main(){
           }
         }
         for(int vertexIndex = 0; vertexIndex < vertices.count; vertexIndex++){
-          uint bits = uint(vertices.components[vertexIndex]) | (vertices.project[vertexIndex] ? 0x100u : 0u) | (slot << 16u);
+          uint bits = uint(vertices.components[vertexIndex]) | (vertices.projectWeights[vertexIndex] << CELL_PROJECT_WEIGHT_SHIFT) | (slot << 16u);
           cellBlock.vertices[(first + uint(vertexIndex)) * 2u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
           cellBlock.vertices[((first + uint(vertexIndex)) * 2u) + 1u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
         }
@@ -1196,13 +1354,25 @@ void main(){
       MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
       vec3 position;
       vec3 normal;
-      meshFinishCellVertex(cell, stored.xyz, (bits & 0x100u) != 0u, forNormal, position, normal);      if(forNormal){
-        cellBlock.vertices[vectorIndex] = vec4(normal, 0.0);
+      uint projectWeightSteps = (bits >> CELL_PROJECT_WEIGHT_SHIFT) & CELL_PROJECT_WEIGHT_MASK;
+      if(forNormal && (projectWeightSteps == 0u) && (!cell.physical) && ((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) == 0u)){
+        // The normal of a vertex that stays at its point in a cell that is not sampled physically (CellNormal: the
+        // samples of the cell) is left to the pass of the normals (14), which finds the point and its bits still in
+        // place: with it here RADV/ACO (Mesa 26.2.7) miscompiles this pass for the render mesh (wrong normals of these
+        // vertices, which surface nets have everywhere; fixed by ACO_DEBUG=nosched alone); the physics mesh, which
+        // runs without the pass of the normals, keeps them here
       }else{
-        if((pushConstants.flags & CELL_FLAG_KEEP_SOLUTIONS) != 0u){
-          cellBlock.edges[vertexIndex] = vec4(stored.xyz, ((bits & 0x100u) != 0u) ? 1.0 : 0.0);
+        meshFinishCellVertex(cell, stored.xyz, projectWeightSteps, forNormal, position, normal);
+        if(forNormal){
+          // Marked as finished for the pass of the normals (14), which sets the fourth component back to zero (zero
+          // right away for the physics mesh, which runs without it)
+          cellBlock.vertices[vectorIndex] = vec4(normal, ((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u) ? 0.0 : CELL_NORMAL_FINISHED);
+        }else{
+          if((pushConstants.flags & CELL_FLAG_KEEP_SOLUTIONS) != 0u){
+            cellBlock.edges[vertexIndex] = vec4(stored.xyz, float(projectWeightSteps) * (1.0 / CELL_PROJECT_WEIGHT_STEPS));
+          }
+          cellBlock.vertices[vectorIndex] = vec4(position, uintBitsToFloat(bits & 0xfu));
         }
-        cellBlock.vertices[vectorIndex] = vec4(position, uintBitsToFloat(bits & 0xffu));
       }
     }
 
@@ -1221,6 +1391,11 @@ void main(){
       uint first = (owned.y >> 10u) & 8191u;
       bool complete = true;
       int count = 0;
+      // A vertex left out as the same corner at the same place is kept by a bridge without area between the corners
+      // before and after it, so that the edges of the mesh stay paired (as AddPolygon on the CPU)
+      int countBridges = 0;
+      int bridgeBefore[4];
+      uint bridgeDropped[4];
       for(int index = 0; index < countCells; index++){
         uint ordered = cellBlock.incidentOrdered[first + uint(index)];
         uint entry = cellBlock.incident[first + (ordered & CELL_ORDERED_INDEX_MASK)];
@@ -1242,16 +1417,52 @@ void main(){
           }
           complete = complete && (vertex != uint(CELL_NO_VERTEX));
         }
-        if((count == 0) || (cellBlock.incidentOrdered[first + uint(count - 1)] != reference)){
+        // (one after the other the same corner, also two vertices at the same place, see polygonSameCorner)
+        if((count == 0) || !(complete && polygonSameCorner(cellBlock, cellBlock.incidentOrdered[first + uint(count - 1)], reference))){
           cellBlock.incidentOrdered[first + uint(count)] = reference;
           count++;
+        }else if(complete && (cellBlock.incidentOrdered[first + uint(count - 1)] != reference) && (countBridges < 4)){
+          bridgeBefore[countBridges] = count - 1;
+          bridgeDropped[countBridges] = reference;
+          countBridges++;
         }
       }
-      while((count > 1) && (cellBlock.incidentOrdered[first + uint(count - 1)] == cellBlock.incidentOrdered[first])){
+      while(complete && (count > 1) && polygonSameCorner(cellBlock, cellBlock.incidentOrdered[first + uint(count - 1)], cellBlock.incidentOrdered[first])){
+        if((cellBlock.incidentOrdered[first + uint(count - 1)] != cellBlock.incidentOrdered[first]) && (count > 2) && (countBridges < 4)){
+          bridgeBefore[countBridges] = count - 2;
+          bridgeDropped[countBridges] = cellBlock.incidentOrdered[first + uint(count - 1)];
+          countBridges++;
+        }
         count--;
+      }
+      if(complete && (count == 2) && (countBridges > 0)){
+        // Fewer than three places left (a polygon across the middle of a fold, between two pairs of mirrored vertices):
+        // the corners as they were, without area, as a fan (as AddPolygon on the CPU)
+        uint subBlock = subBlockOf(block, ivec3(int(ownerSquareKey % uint(mesh.resolution)), int(ownerSquareKey / uint(mesh.resolution)), ownerZ));
+        uint sequence[6];
+        int countSequence = 0;
+        for(int index = 0; index < 2; index++){
+          sequence[countSequence++] = cellBlock.incidentOrdered[first + uint(index)];
+          for(int bridge = 0; bridge < countBridges; bridge++){
+            if(bridgeBefore[bridge] == index){
+              sequence[countSequence++] = bridgeDropped[bridge];
+            }
+          }
+        }
+        for(int index = 1; index < (countSequence - 1); index++){
+          addTriangle(cellBlock, sequence[0], sequence[index], sequence[index + 1], subBlock, false);
+        }
       }
       if(complete && (count >= 3)){
         uint subBlock = subBlockOf(block, ivec3(int(ownerSquareKey % uint(mesh.resolution)), int(ownerSquareKey / uint(mesh.resolution)), ownerZ));
+
+        // The bridges without area, before the polygon itself
+        for(int bridge = 0; bridge < countBridges; bridge++){
+          if(bridgeBefore[bridge] < count){
+            addTriangle(cellBlock, cellBlock.incidentOrdered[first + uint(bridgeBefore[bridge])], bridgeDropped[bridge],
+                        cellBlock.incidentOrdered[first + uint((bridgeBefore[bridge] + 1) % count)], subBlock, false);
+          }
+        }
 
         // The corners: the first four by themselves, all of them summed up for the middle
         vec3 positions[4];
@@ -1284,10 +1495,15 @@ void main(){
           bool folded123 = cellIsFolded(positions[1], positions[2], positions[3], normals[1], normals[2], normals[3]);
           int foldsFirst = (folded012 ? 1 : 0) + (folded023 ? 1 : 0);
           int foldsSecond = (folded013 ? 1 : 0) + (folded123 ? 1 : 0);
-          if((foldsFirst == 0) || (foldsSecond == 0)){
+          //if((foldsFirst == 0) || (foldsSecond == 0)){
+          if(((foldsFirst == 0) || (foldsSecond == 0)) &&
+             !(cellShortSide(positions[0], positions[1]) || cellShortSide(positions[1], positions[2]) ||
+               cellShortSide(positions[2], positions[3]) || cellShortSide(positions[3], positions[0]))){
             float kinkFirst = cellKink(positions[0], positions[1], positions[2], positions[0], positions[2], positions[3]);
             float kinkSecond = cellKink(positions[0], positions[1], positions[3], positions[1], positions[2], positions[3]);
-            if((foldsFirst < foldsSecond) || ((foldsFirst == foldsSecond) && (kinkFirst >= kinkSecond))){
+            // Kinks within CELL_KINK_TOLERANCE of each other count as the same (a flat quad), the first diagonal then, as
+            // on the CPU (TpvScene3DPlanetVolumeMesher.KinkTolerance)
+            if((foldsFirst < foldsSecond) || ((foldsFirst == foldsSecond) && (kinkFirst >= (kinkSecond - CELL_KINK_TOLERANCE)))){
               addTriangle(cellBlock, references[0], references[1], references[2], subBlock, folded012);
               addTriangle(cellBlock, references[0], references[2], references[3], subBlock, folded023);
             }else{
@@ -1443,6 +1659,71 @@ void main(){
       }
     }
 
+#elif CELL_PASS == 14
+
+    // The normals of the vertices, dispatched right after the finish pass (8, whose positions and normals it reads)
+    // and before the polygons (9, which split by the normals), for the render mesh (the physics mesh keeps all its
+    // normals in the finish pass and runs without this one): the normal of a vertex that stays at its point in a cell
+    // that is not sampled physically (projection weight zero, left in place by the finish pass with its point and its
+    // bits), as the finish pass would work it out (meshFinishCellVertex: the normal of the samples of the cell,
+    // CellNormal); then, where the mesh info asks for it, the gradient of the fine field at its final position
+    // (CellGradientNormals) in place of it, where that does not vanish; the fourth component zero afterwards
+    uint countVertices = min(cellBlock.countVertices, CELL_BLOCK_VERTICES);
+    if((cellBlock.overflow == 0u) && (item < countVertices)){
+      vec4 stored = cellBlock.vertices[(item * 2u) + 1u];
+      uint bits = floatBitsToUint(stored.w);
+      vec3 normal = stored.xyz;
+      if((bits >> 16u) < CELL_BLOCK_SLOTS){
+        // Left in place (a finished normal has CELL_NORMAL_FINISHED there): of a cell that is not sampled physically,
+        // as meshFinishCellVertex works it out there (CellNormal)
+        uint slot;
+        MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
+        normal = cellNormalOfSamples(cell, stored.xyz);
+      }
+      if((mesh.flags & MESH_FLAG_CELL_GRADIENT_NORMALS) != 0u){
+        vec3 gradientNormal = meshCellGradientNormal(cellBlock.vertices[item * 2u].xyz);
+        if(dot(gradientNormal, gradientNormal) > 0.0){
+          normal = gradientNormal;
+        }
+      }
+      cellBlock.vertices[(item * 2u) + 1u] = vec4(normal, 0.0);
+    }
+
+#elif CELL_PASS == 15
+
+    // The triangles of the block for the physics, run after the polygons (9) instead of the passes of the meshlets,
+    // with a mesh info of its own that asks for the vertices of the surface on the physics mesh: each triangle with the
+    // key of its block, the indices of the surface of its corners plus one (zero for a vertex of the volume) and the
+    // positions of its corners, in the output in no particular order; a block whose table overflowed counted and listed
+    // instead
+    // (a block beyond the test limit of its triangles, where one is set, counts as overflowed as well)
+    MeshPhysicsOutput physicsOutput = MeshPhysicsOutput(mesh.physicsOutput);
+    if((cellBlock.overflow != 0u) ||
+       ((mesh.physicsBlockTriangleLimit != 0u) && (min(cellBlock.countTriangles, CELL_BLOCK_TRIANGLES) > mesh.physicsBlockTriangleLimit))){
+      if(item == 0u){
+        uint overflowIndex = atomicAdd(physicsOutput.countOverflows, 1u);
+        if(overflowIndex < MESH_PHYSICS_OVERFLOW_KEYS){
+          physicsOutput.overflowKeys[overflowIndex] = blockKey;
+        }
+      }
+    }else if(item < min(cellBlock.countTriangles, CELL_BLOCK_TRIANGLES)){
+      uvec4 triangle = cellBlock.triangles[item];
+      uint index = atomicAdd(physicsOutput.countTriangles, 1u);
+      if(index < mesh.physicsCapacity){
+        uvec4 header = uvec4(blockKey, 0u, 0u, 0u);
+        for(uint corner = 0u; corner < 3u; corner++){
+          vec3 position;
+          vec3 normal;
+          meshletVertexOf(cellBlock, triangle[corner], position, normal);
+          if((triangle[corner] >> 30u) == CELL_REFERENCE_SURFACE){
+            header[corner + 1u] = (triangle[corner] & CELL_REFERENCE_INDEX_MASK) + 1u;
+          }
+          physicsOutput.triangles[(index * 4u) + 1u + corner] = uvec4(floatBitsToUint(position), 0u);
+        }
+        physicsOutput.triangles[index * 4u] = header;
+      }
+    }
+
 #else
 
     // The new meshlets of the block in the block table in place of its old ones, with the bounds of the block; where
@@ -1460,27 +1741,76 @@ void main(){
       }else{
         MeshWords entry = MeshWords(table);
         MeshWords live = MeshWords(mesh.meshletLive);
+        uint capacity = meshPoolCapacity(control);
         uint oldHead = entry.words[entryWord];
         uint oldCount = entry.words[entryWord + 1];
         uint meshletIndex = oldHead;
-        for(uint index = 0u; (index < oldCount) && (meshletIndex != MESH_MESHLET_NONE) && (meshletIndex < control.capacity); index++){
+        // No chain is longer than the pool (else it loops on a cycle), none leads out of it
+        if((oldCount > capacity) || ((oldCount > 0u) && (oldHead >= capacity))){
+          atomicOr(control.faults, MESH_FAULT_CHAIN);
+        }
+        uint visited = 0u;
+        for(; (visited < min(oldCount, capacity)) && (meshletIndex != MESH_MESHLET_NONE) && (meshletIndex < capacity); visited++){
           atomicAnd(live.words[meshletIndex >> 5u], ~(1u << (meshletIndex & 31u)));
           meshletIndex = meshMeshlet(meshletIndex).next;
         }
-        if((oldCount > 0u) && (oldHead != MESH_MESHLET_NONE)){
-          MeshMeshletRetired retired = MeshMeshletRetired(mesh.meshletRetired);
-          retired.entries[atomicAdd(retired.count, 1u)] = uvec4(oldHead, oldCount, pushConstants.retireNumber, 0u);
-          atomicAdd(control.countRetired, oldCount);
+        // As many meshlets as the entry says, and the end of the chain after the last (a block without meshlets has
+        // the head its entry was cleared with, not followed)
+        if((oldCount > 0u) && ((visited != oldCount) || (meshletIndex != MESH_MESHLET_NONE))){
+          atomicOr(control.faults, MESH_FAULT_CHAIN);
+        }
+        /*
+        for(uint index = 0u; (index < min(oldCount, capacity)) && (meshletIndex != MESH_MESHLET_NONE) && (meshletIndex < capacity); index++){
+          atomicAnd(live.words[meshletIndex >> 5u], ~(1u << (meshletIndex & 31u)));
+          meshletIndex = meshMeshlet(meshletIndex).next;
+        }
+        */
+        if((oldCount > 0u) && (oldHead != MESH_MESHLET_NONE) && (oldHead < capacity)){
+          if(floatBitsToUint(meshMeshlet(oldHead).boundsMax.w) == pushConstants.retireNumber){
+            // Made for the same snapshot it leaves again (its first meshlet holds the number of the snapshot it was first
+            // in, see below): in no snapshot at all, so that no frame can draw it, free at once instead of retired (else
+            // a meshing that never completes while the volume keeps changing fills the pool with retired meshlets)
+            freeMeshletChain(control, oldHead, oldCount);
+          }else{
+            MeshMeshletRetired retired = MeshMeshletRetired(mesh.meshletRetired);
+            // Never beyond the retired chains (as many as the pool has meshlets): the slot taken back and the fault noted
+            uint retiredSlot = atomicAdd(retired.count, 1u);
+            if(retiredSlot < capacity){
+              retired.entries[retiredSlot] = uvec4(oldHead, oldCount, pushConstants.retireNumber, 0u);
+              atomicAdd(control.countRetired, oldCount);
+            }else{
+              atomicAdd(retired.count, 0xffffffffu);
+              atomicOr(control.faults, MESH_FAULT_RETIRED_LIST);
+            }
+            // retired.entries[atomicAdd(retired.count, 1u)] = uvec4(oldHead, oldCount, pushConstants.retireNumber, 0u);
+            // atomicAdd(control.countRetired, oldCount);
+          }
         }
         vec3 boundsMin = vec3(uintBitsToFloat(0x7f800000u));
         vec3 boundsMax = vec3(-uintBitsToFloat(0x7f800000u));
         meshletIndex = cellBlock.newHead;
-        for(uint index = 0u; (index < cellBlock.newCount) && (meshletIndex != MESH_MESHLET_NONE); index++){
+        uint newVisited = 0u;
+        bool newBroken = false;
+        for(; (newVisited < min(cellBlock.newCount, capacity)) && (meshletIndex != MESH_MESHLET_NONE); newVisited++){
+          // Never out of the pool
+          if(meshletIndex >= capacity){
+            atomicOr(control.faults, MESH_FAULT_CHAIN);
+            newBroken = true;
+            break;
+          }
           MeshMeshlet meshlet = meshMeshlet(meshletIndex);
           boundsMin = min(boundsMin, meshlet.boundsMin.xyz);
           boundsMax = max(boundsMax, meshlet.boundsMax.xyz);
           atomicOr(live.words[meshletIndex >> 5u], 1u << (meshletIndex & 31u));
           meshletIndex = meshlet.next;
+        }
+        // As many new meshlets as were handed out, and the end of the chain after the last
+        if((!newBroken) && (cellBlock.newCount > 0u) && ((newVisited != cellBlock.newCount) || (meshletIndex != MESH_MESHLET_NONE))){
+          atomicOr(control.faults, MESH_FAULT_CHAIN);
+        }
+        // The number of the snapshot the new meshlets are first in, in the spare w of the upper bounds of the first
+        if((cellBlock.newCount > 0u) && (cellBlock.newHead != MESH_MESHLET_NONE) && (cellBlock.newHead < capacity)){
+          meshMeshlet(cellBlock.newHead).boundsMax.w = uintBitsToFloat(pushConstants.retireNumber);
         }
         entry.words[entryWord] = cellBlock.newHead;
         entry.words[entryWord + 1] = cellBlock.newCount;

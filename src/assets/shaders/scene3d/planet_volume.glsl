@@ -36,6 +36,7 @@
 #define VOLUME_PAGE_HEIGHTS 1024
 #define VOLUME_PAGE_MATERIALS 1088
 #define VOLUME_PAGE_COLORPAGE 1216
+#define VOLUME_PAGE_VALID 1217
 #define VOLUME_SLOTS_PER_BLOCK 1024u
 
 #define VOLUME_ENTRY_UNTOUCHED 0u
@@ -157,6 +158,31 @@ uvec2 volumePageAddress(const in uint slot){
   return volumeAddressOffset(block, (slot % VOLUME_SLOTS_PER_BLOCK) * uint(VOLUME_PAGE_WORDS * 4));
 }
 
+// The last plane of a tile's table names the lowest stored page of each block of 8 by 8 columns.
+// Prefer the page of this level, which may have its own imported height and material.
+uint volumeBlockBase(const in ivec2 block){
+  uvec2 table = volumeTableAddress(block);
+  if(all(equal(table, uvec2(0u)))){
+    return VOLUME_ENTRY_UNTOUCHED;
+  }
+  return VolumeTable(table).entries[volumeEntryIndex(ivec3(block, volume.pageLayers))];
+}
+
+uint volumeBaseEntry(const in ivec2 column, in uint entry){
+  if(entry < VOLUME_ENTRY_FIRST_PAGE){
+    entry = volumeBlockBase(column >> ivec2(VOLUME_PAGE_SHIFT));
+  }
+  if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+    VolumePage page = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
+    ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
+    int index = (local.y << VOLUME_PAGE_SHIFT) + local.x;
+    if((page.words[VOLUME_PAGE_VALID + (index >> 5)] & (1u << (index & 31))) != 0u){
+      return entry;
+    }
+  }
+  return VOLUME_ENTRY_UNTOUCHED;
+}
+
 // The index of a sample within its page
 int volumeSampleIndex(const in ivec3 local){
   return (((local.z << VOLUME_PAGE_SHIFT) + local.y) << VOLUME_PAGE_SHIFT) + local.x;
@@ -209,18 +235,44 @@ ivec3 volumeGetSample(const in ivec3 sampleCoordinate){
   }
 }
 
+#ifdef VOLUME_COLUMN_HEIGHT_HOOK
+// Where a shader defines VOLUME_COLUMN_HEIGHT_HOOK: its own ground height of a column (wrapped), where it returns true
+bool volumeColumnHeightHook(const in ivec2 column, out float height);
+#endif
+
 // The ground height of the height map at a column in meters from the center
 float volumeHeightMapColumnHeight(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec2 column){
   ivec2 c = volumeWrapColumn(column);
+#ifdef VOLUME_COLUMN_HEIGHT_HOOK
+  float hookedHeight;
+  if(volumeColumnHeightHook(c, hookedHeight)){
+    return hookedHeight;
+  }
+#endif
   ivec2 texel = (c * volume.heightMapResolution) / volume.columnResolution;
-  return mix(volume.bottomRadius, volume.topRadius, texelFetch(heightMap, texel, 0).x);
+  // Match the two rounded operations used when reading the downloaded map on the host.
+  //return mix(volume.bottomRadius, volume.topRadius, texelFetch(heightMap, texel, 0).x);
+  precise float height = volume.bottomRadius + ((volume.topRadius - volume.bottomRadius) * texelFetch(heightMap, texel, 0).x);
+  return height;
 }
 
-// The ground height a sample is composed with: the one its page holds, the current height map where it has none
+// The stored basis applies across empty and uniform pages as well.
+float volumeBaseHeight(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec2 column, const in uint entry){
+  uint base = volumeBaseEntry(column, entry);
+  if(base >= VOLUME_ENTRY_FIRST_PAGE){
+    VolumePage page = VolumePage(volumePageAddress(base - VOLUME_ENTRY_FIRST_PAGE));
+    ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
+    return uintBitsToFloat(page.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
+  }
+  return volumeHeightMapColumnHeight(heightMap, column);
+}
+
 float volumeComposeHeight(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in ivec3 sampleCoordinate){
   ivec2 column = volumeWrapColumn(sampleCoordinate.xy);
   int level = clamp(sampleCoordinate.z, 0, volume.countLevels - 1);
   uint entry = volumeEntry(ivec3(column >> ivec2(VOLUME_PAGE_SHIFT), level >> VOLUME_PAGE_SHIFT));
+  return volumeBaseHeight(heightMap, column, entry);
+  /*
   if(entry >= VOLUME_ENTRY_FIRST_PAGE){
     VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
     ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
@@ -228,6 +280,7 @@ float volumeComposeHeight(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in iv
   }else{
     return volumeHeightMapColumnHeight(heightMap, column);
   }
+  */
 }
 
 // A stored sample in meters, and meters as a stored sample
@@ -274,18 +327,18 @@ float volumeGetValueCached(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in i
       cachedEntry = volumeEntry(page);
     }
     uint entry = cachedEntry;
-    float height;
+    float height = volumeBaseHeight(heightMap, column, entry);
     ivec3 fields;
     if(entry >= VOLUME_ENTRY_FIRST_PAGE){
       VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
       ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
-      height = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
+      //height = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
       int index = volumeSampleIndex(ivec3(local, level & VOLUME_PAGE_MASK));
       fields = ivec3(volumePageField(pageData, VOLUME_PAGE_CARVE, index),
                      volumePageField(pageData, VOLUME_PAGE_FILL, index),
                      volumePageField(pageData, VOLUME_PAGE_DELTA, index));
     }else{
-      height = volumeHeightMapColumnHeight(heightMap, column);
+      //height = volumeHeightMapColumnHeight(heightMap, column);
       fields = volumeUniformSample(entry);
     }
     float value = volumeComposeValue(volumeLevelRadius(sampleCoordinate.z), height, fields);
@@ -319,18 +372,18 @@ vec4 volumeGetPartsCached(const in VOLUME_HEIGHT_MAP_TYPE heightMap, const in iv
     cachedEntry = volumeEntry(page);
   }
   uint entry = cachedEntry;
-  float height;
+  float height = volumeBaseHeight(heightMap, column, entry);
   ivec3 fields;
   if(entry >= VOLUME_ENTRY_FIRST_PAGE){
     VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
     ivec2 local = column & ivec2(VOLUME_PAGE_MASK);
-    height = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
+    //height = uintBitsToFloat(pageData.words[VOLUME_PAGE_HEIGHTS + ((local.y << VOLUME_PAGE_SHIFT) + local.x)]);
     int index = volumeSampleIndex(ivec3(local, level & VOLUME_PAGE_MASK));
     fields = ivec3(volumePageField(pageData, VOLUME_PAGE_CARVE, index),
                    volumePageField(pageData, VOLUME_PAGE_FILL, index),
                    volumePageField(pageData, VOLUME_PAGE_DELTA, index));
   }else{
-    height = volumeHeightMapColumnHeight(heightMap, column);
+    //height = volumeHeightMapColumnHeight(heightMap, column);
     fields = volumeUniformSample(entry);
   }
   // A field never written stands in as low as the band and at least the blend below what it would meet in the smooth

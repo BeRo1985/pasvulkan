@@ -122,7 +122,7 @@ layout(set = 2, binding = 1, std430) readonly buffer PlanetData
 
   // The cut of the surface by the volume (the render data of TpvScene3DPlanet.TVolumeRender), all zero without volume
   uvec4 volumeCut; // xy = cut mask device address (one bit per square of the fine columns), zw = cut fine squares of each tile device address
-  uvec4 volumeCutParameters; // x = fine columns per axis of the cut mask, y = fine columns per square of the meshing grid and axis, zw = unused
+  uvec4 volumeCutParameters; // x = fine columns per axis of the cut mask, y = fine columns per square of the meshing grid and axis, zw = ray tracing generations of the cave tiles device address (per generation slot the index ranges and the meshlet pool, see RaytracingPlanetCaveGenerations; 0 without ray tracing)
 
   // The volume as the frames draw it (the render data of TpvScene3DPlanet.TVolumeRender), all zero without volume
   uvec4 volumeInfoMeshInfo; // xy = volume info of the page mirror device address, zw = mesh info device address (for the grid of the fine columns)

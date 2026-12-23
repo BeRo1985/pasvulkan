@@ -1,0 +1,207 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The check of the integer arithmetic of the volume (VC1): each invocation evaluates one record (an operation and its
+// operands) with the functions of planet_volume_vc1.glsl and writes eight words of results, which the CPU compares with
+// its own evaluation of the same record (TpvVolumeArithmetic.EvaluateCheckRecord). Built twice, with native 64 bit
+// integers (VOLUME_INT64_NATIVE) and with two words of 32 bits, both from this one source.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#define USE_BUFFER_REFERENCE
+
+#include "bufferreference_definitions.glsl"
+#include "planet_volume_vc1.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct CheckRecord {
+  uint operation;
+  int parameter0;
+  int parameter1;
+  uint unused0;
+  uvec2 a;
+  uvec2 b;
+  uvec2 c;
+  uvec2 d;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer CheckRecords {
+  CheckRecord items[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CheckResults {
+  uint items[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uvec2 records;
+  uvec2 results;
+  uint countRecords;
+  uint unused0;
+} pushConstants;
+
+void main(){
+  uint index = gl_GlobalInvocationID.x;
+  if(index >= pushConstants.countRecords){
+    return;
+  }
+  CheckRecord checkRecord = CheckRecords(pushConstants.records).items[index];
+  VC1U64 a = vc1Make(checkRecord.a.x, checkRecord.a.y);
+  VC1U64 b = vc1Make(checkRecord.b.x, checkRecord.b.y);
+  VC1U64 c = vc1Make(checkRecord.c.x, checkRecord.c.y);
+  VC1U64 d = vc1Make(checkRecord.d.x, checkRecord.d.y);
+  uint words[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+  VC1U64 value = vc1Zero();
+  VC1U128 wide = VC1U128(vc1Zero(), vc1Zero());
+  VC1U128 wideRemainder = VC1U128(vc1Zero(), vc1Zero());
+  VC1Mantissa mantissa = vc1MantissaZero();
+  switch(checkRecord.operation){
+    case 0u:{
+      value = vc1DivRound(a, b);
+      break;
+    }
+    case 1u:{
+      value = vc1ShiftRightRound(a, checkRecord.parameter0);
+      break;
+    }
+    case 2u:{
+      vc1U128DivMod(VC1U128(a, b), VC1U128(c, d), wide, wideRemainder);
+      break;
+    }
+    case 3u:{
+      value = vc1U128FractionBits(VC1U128(a, b), VC1U128(c, d), checkRecord.parameter0);
+      break;
+    }
+    case 4u:{
+      value = vc1ClampedQ30(a, b);
+      break;
+    }
+    case 5u:{
+      mantissa = vc1MantissaMul(VC1Mantissa(a, checkRecord.parameter0), VC1Mantissa(b, checkRecord.parameter1));
+      break;
+    }
+    case 6u:{
+      mantissa = vc1MantissaAdd(VC1Mantissa(a, checkRecord.parameter0), VC1Mantissa(b, checkRecord.parameter1));
+      break;
+    }
+    case 7u:{
+      mantissa = vc1MantissaDiv(VC1Mantissa(a, checkRecord.parameter0), VC1Mantissa(b, checkRecord.parameter1));
+      break;
+    }
+    case 8u:{
+      mantissa = vc1MantissaFromU128(VC1U128(a, b), checkRecord.parameter0 != 0, checkRecord.parameter1);
+      break;
+    }
+    case 9u:{
+      value = vc1ISqrt64(a);
+      break;
+    }
+    case 10u:{
+      value = vc1ISqrt128(VC1U128(a, b));
+      break;
+    }
+    case 11u:{
+      value = vc1ZeroRule(a);
+      words[2] = uint(vc1EncodeSample(a));
+      break;
+    }
+    case 12u:{
+      words[2] = vc1NeighborIsAlias(a, b, c) ? 1u : 0u;
+      break;
+    }
+    case 13u:{
+      value = vc1NormalizedWeight(a, b);
+      break;
+    }
+    case 14u:{
+      wide = vc1U128Mul64(a, b);
+      break;
+    }
+    case 15u:{
+      words[2] = uint(vc1MantissaCompare(VC1Mantissa(a, checkRecord.parameter0), VC1Mantissa(b, checkRecord.parameter1)));
+      break;
+    }
+    case 16u:{
+      value = vc1Saturate64(a);
+      words[2] = uint(vc1Saturate32(a));
+      break;
+    }
+    case 17u:{
+      mantissa = vc1MantissaSub(VC1Mantissa(a, checkRecord.parameter0), VC1Mantissa(b, checkRecord.parameter1));
+      break;
+    }
+    case 18u:{
+      VC1U64 cosValue;
+      vc1SinCosQ30(a, value, cosValue);
+      words[2] = vc1Lo(cosValue);
+      words[3] = vc1Hi(cosValue);
+      break;
+    }
+    case 19u:{
+      VC1U64 y, z;
+      vc1ColumnDirectionQ30(int(checkRecord.a.x), int(checkRecord.b.x), int(checkRecord.c.x), value, y, z);
+      words[2] = vc1Lo(y);
+      words[3] = vc1Hi(y);
+      words[4] = vc1Lo(z);
+      words[5] = vc1Hi(z);
+      break;
+    }
+    case 20u:{
+      // Nine coordinates as words of 32 bits: the low and the high word of a, b, c and d, then the first parameter
+      value = vc1SegmentDistanceSquared(vc1FromInt(int(checkRecord.a.x)), vc1FromInt(int(checkRecord.a.y)), vc1FromInt(int(checkRecord.b.x)),
+                                        vc1FromInt(int(checkRecord.b.y)), vc1FromInt(int(checkRecord.c.x)), vc1FromInt(int(checkRecord.c.y)),
+                                        vc1FromInt(int(checkRecord.d.x)), vc1FromInt(int(checkRecord.d.y)), vc1FromInt(checkRecord.parameter0));
+      break;
+    }
+    case 21u:{
+      value = vc1LevelRadiusMicrometers(a, b, c, d);
+      break;
+    }
+    default:{
+      break;
+    }
+  }
+  switch(checkRecord.operation){
+    case 2u:
+    case 14u:{
+      words[0] = vc1Lo(wide.lo);
+      words[1] = vc1Hi(wide.lo);
+      words[2] = vc1Lo(wide.hi);
+      words[3] = vc1Hi(wide.hi);
+      words[4] = vc1Lo(wideRemainder.lo);
+      words[5] = vc1Hi(wideRemainder.lo);
+      words[6] = vc1Lo(wideRemainder.hi);
+      words[7] = vc1Hi(wideRemainder.hi);
+      break;
+    }
+    case 5u:
+    case 6u:
+    case 7u:
+    case 8u:
+    case 17u:{
+      words[0] = vc1Lo(mantissa.m);
+      words[1] = vc1Hi(mantissa.m);
+      words[2] = uint(mantissa.e);
+      break;
+    }
+    case 12u:
+    case 15u:{
+      break;
+    }
+    default:{
+      // (the words after the first two, where an operation has more, set above)
+      words[0] = vc1Lo(value);
+      words[1] = vc1Hi(value);
+      break;
+    }
+  }
+  uint base = index * 8u;
+  CheckResults results = CheckResults(pushConstants.results);
+  for(uint wordIndex = 0u; wordIndex < 8u; wordIndex++){
+    results.items[base + wordIndex] = words[wordIndex];
+  }
+}
