@@ -403,7 +403,8 @@ type // Raised for a history that cannot be read or a rule that was broken
              // The depth of the queue of the operations of the volume, a constant of the protocol: the window of numbers a
              // series may run ahead of its highest one answered without gap, and the window of answers kept below it
              QueueDepth=256;
-       type TRevisionMark=record
+       type PRevisionMark=^TRevisionMark;
+            TRevisionMark=record
              Revision:TpvUInt64;
              AnswerNumber:TpvUInt64;
             end;
@@ -487,6 +488,9 @@ type // Raised for a history that cannot be read or a rule that was broken
        // journal would get (Refusal None where it may go on; a stroke may only add to an active journal or begin one
        // handed out and not used yet)
        function AllocateJournalID(out aID:TpvUInt64):Boolean;
+       // Takes the ids up to aID as handed out (by another copy of the history that hands them out): the counter at least
+       // aID+1; false for the id 0
+       function AdoptJournalID(const aID:TpvUInt64):Boolean;
        // Takes the journal ids of a history given up over (as on a change of the grid): the counter at least aNext, in
        // constant time, and every id below it without a record closed
        procedure CloseJournalIDsBelow(const aNext:TpvUInt64);
@@ -1158,6 +1162,20 @@ begin
  end else begin
   aID:=fNextJournalID;
   inc(fNextJournalID);
+  result:=true;
+ end;
+end;
+
+function TpvScene3DPlanetVolumeHistory.AdoptJournalID(const aID:TpvUInt64):Boolean;
+begin
+ if aID=0 then begin
+  result:=false;
+ end else begin
+  if aID=High(TpvUInt64) then begin
+   fNextJournalID:=High(TpvUInt64);
+  end else if fNextJournalID<=aID then begin
+   fNextJournalID:=aID+1;
+  end;
   result:=true;
  end;
 end;

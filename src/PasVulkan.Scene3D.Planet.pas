@@ -7442,7 +7442,7 @@ type TpvScene3DPlanets=class;
        function ReadVolumeGestures(const aStream:TStream;out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark;
                                    out aPlayers:TVolumePlayerGestures;out aStates:TpvScene3DPlanetVolumeStrokes.TGestureStates):Boolean;
        //procedure ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
-       procedure ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aLive:Boolean=false);
+       procedure ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aLive:Boolean=false;const aExpected:TpvScene3DPlanetVolumeHistory.PRevisionMark=nil);
        procedure ResumeVolumeRequests(const aInFlightFrameIndex:TpvSizeInt);
 {$ifdef DEBUG}
        function ExecuteVolumeTestOperation(const aOperation:TpvScene3DPlanetVolumeOperation;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
@@ -7491,11 +7491,32 @@ type TpvScene3DPlanets=class;
        function AllocateVolumeJournalID(out aID:TpvUInt64):Boolean;
        function SubmitVolumeRequest(const aInFlightFrameIndex:TpvSizeInt;const aRequest:TpvScene3DPlanetVolumeRequest;
                                     out aAnswer:TpvScene3DPlanetVolumeAnswer):TpvScene3DPlanetVolumeAcceptance;
-       function DiscardVolumeRequest(const aID:TpvScene3DPlanetVolumeRequestID):Boolean;
-       function TakeVolumeAnswers(out aAnswers:TpvScene3DPlanetVolumeAnswerRecords):TpvSizeInt;
+       function DiscardVolumeRequest(const aID:TpvScene3DPlanetVolumeRequestID;const aNumber:PpvUInt64=nil):Boolean;
+       function TakeVolumeAnswers(out aAnswers:TpvScene3DPlanetVolumeAnswerRecords;const aMark:TpvScene3DPlanetVolumeHistory.PRevisionMark=nil):TpvSizeInt;
        function VolumeHistory:TpvScene3DPlanetVolumeHistory;
        procedure SaveVolumeSnapshot(const aStream:TStream;out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark);
-       procedure LoadVolumeSnapshot(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
+       procedure LoadVolumeSnapshot(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aExpected:TpvScene3DPlanetVolumeHistory.PRevisionMark=nil);
+       // The comparison of the volume page by page with another copy of the same grid, on the thread of the updates under
+       // VolumeLock (see TpvScene3DPlanetVolumeData.SyncPageHash): the journal ids up to aID taken as handed out, for a
+       // copy whose ids another hands out (false for 0 and while a volume of another grid waits for its conversion); the
+       // hash of the page of each of the first aCount keys (0 for an untouched page) and the mark of the history they
+       // belong to, taken together (false without a volume and while a conversion waits); the keys of the pages that are
+       // not untouched in the order of the keys from aCursor on, at most aMaximum, aCursor following them (0 at the end,
+       // and without a volume); the keys of the pages whose hash may have changed since the last call, sorted (-1 where
+       // anything may have changed, to be compared whole; 0 without a volume and while a conversion waits); a page with
+       // all its hash reads, with the mark of the history it belongs to (false without a volume, while a conversion waits
+       // and for a key outside of the grid); and such a page put in place of the page of aKey, the history untouched
+       // (false with nothing changed for damaged data or data of another grid or key, without a volume, while a conversion
+       // waits, while volume operations wait in the queue or a batch of them did not tell its result yet, and where the
+       // pool cannot hold its pages: to be tried again later), the pages changed then marked for the GPU (their data, the
+       // meshes, the physics, the water) and for the navigation
+       function AdoptVolumeJournalID(const aID:TpvUInt64):Boolean;
+       function VolumePageHashes(const aKeys:array of TpvUInt32;const aCount:TpvSizeInt;var aHashes:TpvUInt64DynamicArray;
+                                 out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark):Boolean;
+       function NextVolumePageKeys(var aCursor:TpvUInt64;const aMaximum:TpvSizeInt;var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+       function TakeVolumeChangedPages(var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+       function ReadVolumePage(const aKey:TpvUInt32;const aStream:TStream;out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark):Boolean;
+       function WriteVolumePage(const aInFlightFrameIndex:TpvSizeInt;const aKey:TpvUInt32;const aStream:TStream):Boolean;
        // What became of the queued volume operations since the last call, in the order it happened: done, refused for
        // good, failed (an undo not confirmed by the readback, its journal kept) or waiting for pages (told once)
        function TakeVolumeOperationResults(out aResults:TpvScene3DPlanetVolumeOperationResults):TpvSizeInt;
@@ -7533,6 +7554,7 @@ type TpvScene3DPlanets=class;
        // CPU side), waited for; false with what differs
        function CountVolumeGivenUpBatches:TpvInt64;
        function VolumeSmoothPressEnded:Boolean;
+       function ApplyVolumeBoundary(const aRevision,aAnswer:TpvUInt64;const aPlayers,aSerials:array of TpvUInt64):Boolean;
        procedure EndVolumeGestures;
        // For the self test: the address tables of the blocks grow with the next batch of the GPU side (by one block
        // at least), to check a growth that fails halfway; a world replaced by aStream as a load does it (see
@@ -63400,14 +63422,140 @@ end;
 // The volume and its history loaded as a save or a late join brings them (as ReplaceVolume), then the requests still
 // open in it queued first, in their order of acceptance (a damaged one answered failed at its place, see
 // TpvScene3DPlanetVolumeHistory.TakeOpenReservations)
-procedure TpvScene3DPlanet.LoadVolumeSnapshot(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
+procedure TpvScene3DPlanet.LoadVolumeSnapshot(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aExpected:TpvScene3DPlanetVolumeHistory.PRevisionMark);
 begin
  //ReplaceVolume(aStream);
  GetVolume;
  fVolumeLock.Acquire;
  try
   //ReplaceVolumeLocked(aInFlightFrameIndex,aStream);
-  ReplaceVolumeLocked(aInFlightFrameIndex,aStream,true);
+  ReplaceVolumeLocked(aInFlightFrameIndex,aStream,true,aExpected);
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.AdoptVolumeJournalID(const aID:TpvUInt64):Boolean;
+begin
+ if aID=0 then begin
+  result:=false;
+  exit;
+ end;
+ // The volume made first, so that the counter is saved with it (as AllocateVolumeJournalID)
+ GetVolume;
+ fVolumeLock.Acquire;
+ try
+  if assigned(fPendingVolumeData) then begin
+   result:=false;
+  end else begin
+   result:=fVolumeHistory.AdoptJournalID(aID);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumePageHashes(const aKeys:array of TpvUInt32;const aCount:TpvSizeInt;var aHashes:TpvUInt64DynamicArray;
+                                           out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark):Boolean;
+var Index:TpvSizeInt;
+begin
+ result:=false;
+ FillChar(aMark,SizeOf(TpvScene3DPlanetVolumeHistory.TRevisionMark),#0);
+ if (aCount<0) or (aCount>length(aKeys)) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  if (not assigned(fVolume)) or assigned(fPendingVolumeData) then begin
+   exit;
+  end;
+  aMark:=fVolumeHistory.Mark;
+  SetLength(aHashes,aCount);
+  for Index:=0 to aCount-1 do begin
+   aHashes[Index]:=fVolume.SyncPageHash(aKeys[Index]);
+  end;
+  result:=true;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.NextVolumePageKeys(var aCursor:TpvUInt64;const aMaximum:TpvSizeInt;var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+begin
+ result:=0;
+ fVolumeLock.Acquire;
+ try
+  if (not assigned(fVolume)) or assigned(fPendingVolumeData) then begin
+   SetLength(aKeys,0);
+  end else begin
+   result:=fVolume.NextSyncPageKeys(aCursor,aMaximum,aKeys);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.TakeVolumeChangedPages(var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+begin
+ result:=0;
+ fVolumeLock.Acquire;
+ try
+  // While a conversion waits, what it will change stays noted (its loading clears the volume, so everything)
+  if (not assigned(fVolume)) or assigned(fPendingVolumeData) then begin
+   SetLength(aKeys,0);
+  end else begin
+   result:=fVolume.TakeSyncKeys(aKeys);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanet.ReadVolumePage(const aKey:TpvUInt32;const aStream:TStream;out aMark:TpvScene3DPlanetVolumeHistory.TRevisionMark):Boolean;
+begin
+ result:=false;
+ FillChar(aMark,SizeOf(TpvScene3DPlanetVolumeHistory.TRevisionMark),#0);
+ fVolumeLock.Acquire;
+ try
+  if (not assigned(fVolume)) or assigned(fPendingVolumeData) then begin
+   exit;
+  end;
+  aMark:=fVolumeHistory.Mark;
+  result:=fVolume.SaveSyncPage(aKey,aStream);
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// A page put in place while nothing else changes the volume: no operation waiting or running, no batch whose result or
+// readback is still to come (the copy here is then the one confirmed), no page the GPU is still to make and no view of
+// the queries on this thread; the pages it changes are marked for the GPU, which uploads them with the next batch and
+// meshes them anew with the physics and the water of their tiles, and the columns of the page for the navigation (also
+// where the page becomes an entry without data)
+function TpvScene3DPlanet.WriteVolumePage(const aInFlightFrameIndex:TpvSizeInt;const aKey:TpvUInt32;const aStream:TStream):Boolean;
+var PageX,PageY,PageZ:TpvInt32;
+begin
+ result:=false;
+ if (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) then begin
+  exit;
+ end;
+ fVolumeLock.Acquire;
+ try
+  if (not assigned(fVolume)) or assigned(fPendingVolumeData) or
+     fVolumeQueue.PendingUpTo(fVolumeQueue.LastSerial) or
+     fVolume.TransactionActive or (fVolume.CountGPUInitializations>0) or
+     fVolumeQueries.ViewActiveOnThisThread then begin
+   exit;
+  end;
+  if assigned(fVolumeUpdate) and ((fVolumeUpdate.CountBatchStrokes>0) or (fVolumeUpdate.fCountReadbackKeys>0)) then begin
+   exit;
+  end;
+  result:=fVolume.LoadSyncPage(aKey,aStream);
+  if result then begin
+   fVolume.KeyToPage(aKey,PageX,PageY,PageZ);
+   fVolumeQueries.NoteColumnChanges(PageX,PageY,High(TpvUInt64));
+   fVolumeQueries.NoteChange;
+  end;
  finally
   fVolumeLock.Release;
  end;
@@ -63428,11 +63576,18 @@ begin
  end;
 end;
 
-function TpvScene3DPlanet.DiscardVolumeRequest(const aID:TpvScene3DPlanetVolumeRequestID):Boolean;
+function TpvScene3DPlanet.DiscardVolumeRequest(const aID:TpvScene3DPlanetVolumeRequestID;const aNumber:PpvUInt64):Boolean;
 begin
  fVolumeLock.Acquire;
  try
   result:=(not assigned(fPendingVolumeData)) and fVolumeHistory.DiscardRequest(aID);
+  if assigned(aNumber) then begin
+   if result then begin
+    aNumber^:=fVolumeHistory.AnswerNumber;
+   end else begin
+    aNumber^:=0;
+   end;
+  end;
  finally
   fVolumeLock.Release;
  end;
@@ -63592,11 +63747,14 @@ begin
  end;
 end;
 
-function TpvScene3DPlanet.TakeVolumeAnswers(out aAnswers:TpvScene3DPlanetVolumeAnswerRecords):TpvSizeInt;
+function TpvScene3DPlanet.TakeVolumeAnswers(out aAnswers:TpvScene3DPlanetVolumeAnswerRecords;const aMark:TpvScene3DPlanetVolumeHistory.PRevisionMark):TpvSizeInt;
 begin
  fVolumeLock.Acquire;
  try
   AnswerVolumeResults;
+  if assigned(aMark) then begin
+   aMark^:=fVolumeHistory.Mark;
+  end;
   aAnswers:=Copy(fVolumeAnswers,0,fCountVolumeAnswers);
   result:=fCountVolumeAnswers;
   fCountVolumeAnswers:=0;
@@ -64064,7 +64222,7 @@ end;
 // Read the entire history before retiring the old world. While waiting for the ground maps, its mark
 // belongs to exactly the bytes saved again. No request may get ahead of its open reservations.
 //procedure TpvScene3DPlanet.ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream);
-procedure TpvScene3DPlanet.ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aLive:Boolean);
+procedure TpvScene3DPlanet.ReplaceVolumeLocked(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aLive:Boolean;const aExpected:TpvScene3DPlanetVolumeHistory.PRevisionMark);
 var Loaded:TpvScene3DPlanetVolumeHistory;
     Mark:TpvScene3DPlanetVolumeHistory.TRevisionMark;
     Players:TVolumePlayerGestures;
@@ -64086,6 +64244,10 @@ begin
   Loaded.LoadBehindVolume(aStream,Expected);
   if aStream.Position<>aStream.Size then begin
    raise EpvScene3DPlanetVolume.Create('Unexpected data after a planet volume');
+  end;
+  if assigned(aExpected) and
+     ((aExpected^.Revision<>Loaded.Revision) or (aExpected^.AnswerNumber<>Loaded.AnswerNumber)) then begin
+   raise EpvScene3DPlanetVolumeHistory.Create('Volume transport and history marks differ');
   end;
   if WithGestures and ((Mark.Revision<>Loaded.Revision) or (Mark.AnswerNumber<>Loaded.AnswerNumber)) then begin
    raise EpvScene3DPlanetVolumeHistory.Create('Volume gesture snapshot and history marks differ');
@@ -64261,6 +64423,45 @@ begin
  fVolumeLock.Acquire;
  try
   result:=fVolumeRebuilds;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// HostBoundary lists the events backwards. An unmatched boundary needs a fresh snapshot.
+function TpvScene3DPlanet.ApplyVolumeBoundary(const aRevision,aAnswer:TpvUInt64;const aPlayers,aSerials:array of TpvUInt64):Boolean;
+var First,Index:TpvSizeInt;
+    Event:PpvScene3DPlanetVolumeEvent;
+begin
+ result:=false;
+ fVolumeLock.Acquire;
+ try
+  if (length(aPlayers)=0) or (length(aPlayers)<>length(aSerials)) or
+     (fVolumeHistory.Revision+1<>aRevision) or (fVolumeHistory.AnswerNumber<>aAnswer) or
+     assigned(fPendingVolumeData) or fVolumeQueue.PendingUpTo(fVolumeQueue.LastSerial) or
+     fVolumeBatchGestureTaken or (assigned(fVolumeUpdate) and (fVolumeUpdate.CountBatchOperations>0)) then begin
+   exit;
+  end;
+  First:=fVolumeHistory.CountEvents;
+  fVolumeHistory.CloseOpenGestures;
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.EndGestures;
+  end;
+  fVolumeGestures:=nil;
+  if assigned(fVolumeStrokes) then begin
+   fVolumeStrokes.EndAllGestures;
+  end;
+  if (fVolumeHistory.Revision<>aRevision) or (fVolumeHistory.AnswerNumber<>aAnswer) or
+     ((fVolumeHistory.CountEvents-First)<>length(aPlayers)) then begin
+   exit;
+  end;
+  for Index:=0 to length(aPlayers)-1 do begin
+   Event:=fVolumeHistory.Events[fVolumeHistory.CountEvents-1-Index];
+   if (Event^.Gesture.Player<>aPlayers[Index]) or (Event^.Gesture.Serial<>aSerials[Index]) then begin
+    exit;
+   end;
+  end;
+  result:=true;
  finally
   fVolumeLock.Release;
  end;

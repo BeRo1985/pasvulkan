@@ -458,6 +458,25 @@ type // Raised for volume data that cannot be read or does not fit
              Block:PColumnBlock;
              Bases:TColumnBases;
             end;
+            // A page as two copies of the volume compare it (see SyncPageHash): its three fields with the levels above
+            // the grid as untouched, its color page with those levels zeroed, the ground heights and materials of the
+            // valid columns of its column of pages as the lowest stored page holds them, and those its own layer holds
+            // apart from them
+            TSyncPage=record
+             Carve:TSamples;
+             Fill:TSamples;
+             Delta:TSamples;
+             HasColor:Boolean;
+             Color:TColorPage;
+             Valid:TpvUInt64;
+             BaseHeights:THeights;
+             BaseMaterials:TMaterials;
+             Exceptions:TpvUInt64;
+             Heights:THeights;
+             Materials:TMaterials;
+            end;
+            PSyncPage=^TSyncPage;
+            TSyncBytes=array of TpvUInt8;
       private
        fColumnResolution:TpvInt32;
        fCountLevels:TpvInt32;
@@ -530,6 +549,16 @@ type // Raised for volume data that cannot be read or does not fit
        fTransactionCountDirtyTiles:TpvSizeInt;
        fTransactionCountGPUInitializations:TpvSizeInt;
        fTransactionCountPages:TpvSizeInt;
+       // The keys of pages whose content may have changed since TakeSyncKeys took them last (doubles allowed), and
+       // whether everything may have changed (after a Clear, or more changes than the list holds)
+       fSyncKeys:TPageKeys;
+       fCountSyncKeys:TpvSizeInt;
+       fSyncAll:Boolean;
+       procedure NoteSyncKey(const aKey:TpvUInt32);
+       function CaptureSyncPage(const aPageX,aPageY,aPageZ:TpvInt32;out aSync:TSyncPage):Boolean;
+       procedure EncodeSyncPage(const aKey:TpvUInt32;const aSync:PSyncPage;const aCompact:Boolean;out aBytes:TSyncBytes;out aCount:TpvSizeInt);
+       function DecodeSyncPage(const aKey:TpvUInt32;const aBytes:TSyncBytes;const aCount:TpvSizeInt;out aSync:TSyncPage):Boolean;
+       function ApplySyncPage(const aPageX,aPageY,aPageZ:TpvInt32;const aSync:TSyncPage):Boolean;
        procedure NoteEntry(const aKey,aValue:TpvUInt32);
        procedure NotePage(const aPageX,aPageY,aPageZ:TpvInt32);
        procedure NoteMade(const aKey,aSlot:TpvUInt32);
@@ -692,6 +721,30 @@ type // Raised for volume data that cannot be read or does not fit
        function StreamNeedsConversion(const aStream:TStream):Boolean;
        procedure LoadFrom(const aSource:TpvScene3DPlanetVolumeData;const aSourceLastColumnInset:TpvDouble=LastColumnInset;
                           const aKeepSourceHeights:Boolean=false);
+       // The comparison of pages between two copies of a volume of the same grid, page by page at their coordinates: the
+       // xxHash64 of what a page means (its coordinates, its fields as they compose whether stored or uniform, its color
+       // page, the ground heights and materials of the valid columns of its column of pages and those of its own layer
+       // apart from them, the grid and the arithmetic contract), never of how it is stored (slot, padding, normals,
+       // compaction), 0 for an untouched page (untouched fields, no color page, no ground of its own) and for a key
+       // outside of the grid
+       function SyncPageHash(const aKey:TpvUInt32):TpvUInt64;
+       // Whether a page is untouched in that sense
+       function SyncPageUntouched(const aKey:TpvUInt32):Boolean;
+       // The keys of the pages that are not untouched, in the order of the keys from aCursor on, at most aMaximum; aCursor
+       // follows the last key handed out (the key after the end of the grid at the end); 0 at the end
+       function NextSyncPageKeys(var aCursor:TpvUInt64;const aMaximum:TpvSizeInt;var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+       // The keys of the pages whose hash may have changed since the last call, each once and sorted (with the other
+       // pages of their columns of pages that are not untouched entries, whose ground may have changed with them); -1
+       // where anything may have changed (after a Clear, or more changes than were kept), with aKeys empty
+       function TakeSyncKeys(var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+       // A page written for another copy of the volume of the same grid (all its hash reads, an untouched one too) with
+       // a head and a checksum of its own; false for a key outside of the grid
+       function SaveSyncPage(const aKey:TpvUInt32;const aStream:TStream):Boolean;
+       // A page as SaveSyncPage wrote it put in place of the page of aKey: its fields, its color page and the ground of
+       // its column of pages and of its own layer, the pages changed marked for the GPU and their normals and those of
+       // their neighbors made anew; false with nothing changed for data that is damaged or of another grid or key, and
+       // where the pool cannot hold its pages (nothing changed that the hash reads). Not within a transaction.
+       function LoadSyncPage(const aKey:TpvUInt32;const aStream:TStream):Boolean;
       public
        property ColumnResolution:TpvInt32 read fColumnResolution;
        property CountLevels:TpvInt32 read fCountLevels;
@@ -727,10 +780,21 @@ type // Raised for volume data that cannot be read or does not fit
 
 implementation
 
+uses PasVulkan.Hash.xxHash64;
+
 type // The signature of the saved data
      TVolumeStreamSignature=array[0..3] of AnsiChar;
 
 const StreamSignature:TVolumeStreamSignature=('V','L','P','D');
+
+      // The data of one page for another copy of the volume (see SaveSyncPage) and what the hash of a page reads: its
+      // signature, its version, the version of the integer arithmetic every machine computes alike (VC1), the format of
+      // the samples of the fields, and the most bytes its data may have
+      SyncPageSignature:TVolumeStreamSignature=('V','L','P','S');
+      SyncPageVersion=1;
+      SyncPageContract=1;
+      SyncPageFieldFormat=1;
+      SyncPageMaximumBytes=65536;
 
       // The kinds of saved entries besides the uniform ones: a stored page, and a stored page with its color page
       StreamKindPage=16;
@@ -962,6 +1026,9 @@ begin
  fJournals:=nil;
  fCountJournals:=0;
  fClearCount:=0;
+ fSyncKeys:=nil;
+ fCountSyncKeys:=0;
+ fSyncAll:=false;
  fOnColumnHeight:=nil;
  fOnColumnMaterial:=nil;
 
@@ -1322,6 +1389,7 @@ begin
  if fTransactionActive then begin
   NoteEntry(aKey,aEntry^);
  end;
+ NoteSyncKey(aKey);
  if aWithData then begin
   aEntry^:=aEntry^ or EntryFlagDataDirty;
  end;
@@ -1493,6 +1561,8 @@ begin
  if not assigned(Block) then begin
   exit;
  end;
+ // The ground of every page of the block may change with it
+ NoteSyncKey(PageKey(aPageX,aPageY,0));
  if not assigned(Block^.First) then begin
   // There is no stored page to note in an untouched uniform block. Retain the
   // original array separately in case a later normal calculation fails.
@@ -4245,6 +4315,7 @@ begin
   ColorPage:=Page^.ColorPage;
   Page^:=aPage;
   Page^.ColorPage:=ColorPage;
+  NoteSyncKey(PageKey(aPageX,aPageY,aPageZ));
  end;
 end;
 
@@ -4320,6 +4391,10 @@ begin
  fJournals:=nil;
  fCountJournals:=0;
  inc(fClearCount);
+ // Everything may differ from what was compared before
+ fSyncKeys:=nil;
+ fCountSyncKeys:=0;
+ fSyncAll:=true;
 end;
 
 // Writes the volume: a head with the grid, then each table entry that is not untouched, tile by tile, with its page
@@ -5571,4 +5646,870 @@ begin
 
 end;
 
+// Notes a page whose content may have changed for TakeSyncKeys: once in a row; a full list is sorted and made unique,
+// and where that does not free half of it everything counts as changed
+procedure TpvScene3DPlanetVolumeData.NoteSyncKey(const aKey:TpvUInt32);
+const MaximumSyncKeys=1 shl 20;
+var Sorted:TPageKeys;
+begin
+ if fSyncAll or ((fCountSyncKeys>0) and (fSyncKeys[fCountSyncKeys-1]=aKey)) then begin
+  exit;
+ end;
+ if fCountSyncKeys>=MaximumSyncKeys then begin
+  fCountSyncKeys:=SortUniqueKeys(fSyncKeys,fCountSyncKeys,Sorted);
+  fSyncKeys:=Sorted;
+  if fCountSyncKeys>=(MaximumSyncKeys shr 1) then begin
+   fSyncKeys:=nil;
+   fCountSyncKeys:=0;
+   fSyncAll:=true;
+   exit;
+  end;
+ end;
+ if length(fSyncKeys)<=fCountSyncKeys then begin
+  SetLength(fSyncKeys,(fCountSyncKeys*2)+256);
+ end;
+ fSyncKeys[fCountSyncKeys]:=aKey;
+ inc(fCountSyncKeys);
+end;
+
+// The page at these coordinates as SyncPageHash reads it; false where it is untouched in that sense
+function TpvScene3DPlanetVolumeData.CaptureSyncPage(const aPageX,aPageY,aPageZ:TpvInt32;out aSync:TSyncPage):Boolean;
+var Page,First:PPage;
+    ColorPage:PColorPage;
+    Block:PColumnBlock;
+    Sample:TSample;
+    Index,Count,Column:TpvInt32;
+    Bit:TpvUInt64;
+begin
+ FillChar(aSync,SizeOf(TSyncPage),#0);
+ Count:=Min(PageSize,fCountLevels-(aPageZ shl PageShift))*PageColumns;
+
+ // The fields as they compose, stored or uniform, the levels above the grid as untouched
+ Page:=FindPage(aPageX,aPageY,aPageZ);
+ if assigned(Page) then begin
+  for Index:=0 to Count-1 do begin
+   aSync.Carve[Index]:=Page^.Carve[Index];
+   aSync.Fill[Index]:=Page^.Fill[Index];
+   aSync.Delta[Index]:=Page^.Delta[Index];
+  end;
+ end else begin
+  UniformSample(GetEntry(aPageX,aPageY,aPageZ) and EntryPageMask,Sample);
+  for Index:=0 to Count-1 do begin
+   aSync.Carve[Index]:=Sample.Carve;
+   aSync.Fill[Index]:=Sample.Fill;
+   aSync.Delta[Index]:=Sample.Delta;
+  end;
+ end;
+ for Index:=Count to PageSamples-1 do begin
+  aSync.Carve[Index]:=SampleNever;
+  aSync.Fill[Index]:=SampleNever;
+  aSync.Delta[Index]:=0;
+ end;
+
+ // The color page, its levels above the grid zeroed
+ ColorPage:=FindColorPage(Page);
+ if assigned(ColorPage) then begin
+  aSync.HasColor:=true;
+  Move(ColorPage^.Weights[0],aSync.Color.Weights[0],Count*SizeOf(TMaterial));
+  Move(ColorPage^.Grass[0],aSync.Color.Grass[0],Count*SizeOf(TpvUInt8));
+ end;
+
+ // The ground of the valid columns as the lowest stored page of the block holds it (or the base of a block of uniform
+ // entries only), and where the stored page of this layer holds another one
+ Block:=ColumnBlock(aPageX,aPageY);
+ First:=nil;
+ if assigned(Block) then begin
+  if assigned(Block^.First) then begin
+   First:=Block^.First;
+   aSync.Valid:=PageMaskBits(First);
+  end else if length(Block^.Detached)>0 then begin
+   aSync.Valid:=Block^.Detached[0].Valid;
+  end;
+ end;
+ for Column:=0 to PageColumns-1 do begin
+  Bit:=TpvUInt64(1) shl Column;
+  if (aSync.Valid and Bit)<>0 then begin
+   if assigned(First) then begin
+    aSync.BaseHeights[Column]:=First^.Heights[Column];
+    aSync.BaseMaterials[Column]:=First^.Materials[Column];
+   end else begin
+    aSync.BaseHeights[Column]:=Block^.Detached[0].Heights[Column];
+    aSync.BaseMaterials[Column]:=Block^.Detached[0].Materials[Column];
+   end;
+   if assigned(Page) and
+      ((PpvUInt32(@Page^.Heights[Column])^<>PpvUInt32(@aSync.BaseHeights[Column])^) or
+       not CompareMem(@Page^.Materials[Column],@aSync.BaseMaterials[Column],SizeOf(TMaterial))) then begin
+    aSync.Exceptions:=aSync.Exceptions or Bit;
+    aSync.Heights[Column]:=Page^.Heights[Column];
+    aSync.Materials[Column]:=Page^.Materials[Column];
+   end;
+  end;
+ end;
+
+ // Untouched: untouched fields, no color page and no ground of its own
+ result:=aSync.HasColor or (aSync.Exceptions<>0);
+ if not result then begin
+  for Index:=0 to Count-1 do begin
+   if (aSync.Carve[Index]<>SampleNever) or (aSync.Fill[Index]<>SampleNever) or (aSync.Delta[Index]<>0) then begin
+    result:=true;
+    break;
+   end;
+  end;
+ end;
+end;
+
+// The bytes of a page (nil for an untouched one) as the hash reads them and as SaveSyncPage writes them, in the byte
+// order of the machine (little endian on every target): the head with the grid and the key, then the kind, the fields
+// (aCompact: untouched, all air or all earth by a byte alone, else always written out), the color page, the ground of
+// the valid columns and the ground of this layer apart from it, the levels above the grid left out
+procedure TpvScene3DPlanetVolumeData.EncodeSyncPage(const aKey:TpvUInt32;const aSync:PSyncPage;const aCompact:Boolean;
+                                                    out aBytes:TSyncBytes;out aCount:TpvSizeInt);
+var Bytes:TSyncBytes;
+    Position:TpvSizeInt;
+    Count,Column:TpvInt32;
+    Kind,Mode,Flag:TpvUInt8;
+    Value32:TpvUInt32;
+    ValueInt32:TpvInt32;
+    ValueInt64:TpvInt64;
+    Air,Earth:TSample;
+
+ procedure Put(const aData;const aSize:TpvSizeInt);
+ begin
+  if length(Bytes)<(Position+aSize) then begin
+   SetLength(Bytes,((Position+aSize)*2)+256);
+  end;
+  if aSize>0 then begin
+   Move(aData,Bytes[Position],aSize);
+  end;
+  inc(Position,aSize);
+ end;
+
+ function AllSamples(const aSample:TSample):Boolean;
+ var SampleIndex:TpvInt32;
+ begin
+  result:=true;
+  for SampleIndex:=0 to Count-1 do begin
+   if (aSync^.Carve[SampleIndex]<>aSample.Carve) or (aSync^.Fill[SampleIndex]<>aSample.Fill) or
+      (aSync^.Delta[SampleIndex]<>aSample.Delta) then begin
+    result:=false;
+    break;
+   end;
+  end;
+ end;
+
+begin
+ Bytes:=nil;
+ Position:=0;
+ SetLength(Bytes,1024);
+ Count:=Min(PageSize,fCountLevels-(TpvInt32(aKey shr KeyShiftZ) shl PageShift))*PageColumns;
+
+ // The head
+ Put(SyncPageSignature,SizeOf(TVolumeStreamSignature));
+ Value32:=SyncPageVersion;
+ Put(Value32,SizeOf(TpvUInt32));
+ Value32:=SyncPageContract;
+ Put(Value32,SizeOf(TpvUInt32));
+ Value32:=SyncPageFieldFormat;
+ Put(Value32,SizeOf(TpvUInt32));
+ ValueInt32:=fColumnResolution;
+ Put(ValueInt32,SizeOf(TpvInt32));
+ ValueInt32:=fCountLevels;
+ Put(ValueInt32,SizeOf(TpvInt32));
+ ValueInt64:=fBottomMicrometers;
+ Put(ValueInt64,SizeOf(TpvInt64));
+ ValueInt64:=fSpanMicrometers;
+ Put(ValueInt64,SizeOf(TpvInt64));
+ Value32:=aKey;
+ Put(Value32,SizeOf(TpvUInt32));
+
+ // The kind
+ if assigned(aSync) then begin
+  Kind:=1;
+ end else begin
+  Kind:=0;
+ end;
+ Put(Kind,SizeOf(TpvUInt8));
+
+ if assigned(aSync) then begin
+
+  // The fields
+  Mode:=3;
+  if aCompact then begin
+   UniformSample(EntryUntouched,Air);
+   if AllSamples(Air) then begin
+    Mode:=0;
+   end else begin
+    UniformSample(EntryAir,Air);
+    UniformSample(EntryEarth,Earth);
+    if AllSamples(Air) then begin
+     Mode:=1;
+    end else if AllSamples(Earth) then begin
+     Mode:=2;
+    end;
+   end;
+  end;
+  Put(Mode,SizeOf(TpvUInt8));
+  if Mode=3 then begin
+   Put(aSync^.Carve[0],Count*SizeOf(TpvInt16));
+   Put(aSync^.Fill[0],Count*SizeOf(TpvInt16));
+   Put(aSync^.Delta[0],Count*SizeOf(TpvInt16));
+  end;
+
+  // The color page
+  if aSync^.HasColor then begin
+   Flag:=1;
+  end else begin
+   Flag:=0;
+  end;
+  Put(Flag,SizeOf(TpvUInt8));
+  if aSync^.HasColor then begin
+   Put(aSync^.Color.Weights[0],Count*SizeOf(TMaterial));
+   Put(aSync^.Color.Grass[0],Count*SizeOf(TpvUInt8));
+  end;
+
+  // The ground of the valid columns, then that of this layer apart from it
+  Put(aSync^.Valid,SizeOf(TpvUInt64));
+  for Column:=0 to PageColumns-1 do begin
+   if (aSync^.Valid and (TpvUInt64(1) shl Column))<>0 then begin
+    Put(aSync^.BaseHeights[Column],SizeOf(TpvFloat));
+    Put(aSync^.BaseMaterials[Column],SizeOf(TMaterial));
+   end;
+  end;
+  Put(aSync^.Exceptions,SizeOf(TpvUInt64));
+  for Column:=0 to PageColumns-1 do begin
+   if (aSync^.Exceptions and (TpvUInt64(1) shl Column))<>0 then begin
+    Put(aSync^.Heights[Column],SizeOf(TpvFloat));
+    Put(aSync^.Materials[Column],SizeOf(TMaterial));
+   end;
+  end;
+
+ end;
+
+ aBytes:=Bytes;
+ aCount:=Position;
+end;
+
+// A page from the bytes EncodeSyncPage wrote; false for bytes of another grid, contract, format or key, for a key outside
+// of the grid, for values that cannot be (a ground of this layer apart from that of a valid column, or on the lowest
+// layer, which holds that of the block; a height that is no number) and for bytes too few or too many
+function TpvScene3DPlanetVolumeData.DecodeSyncPage(const aKey:TpvUInt32;const aBytes:TSyncBytes;const aCount:TpvSizeInt;
+                                                   out aSync:TSyncPage):Boolean;
+var Position:TpvSizeInt;
+    Signature:TVolumeStreamSignature;
+    Value32:TpvUInt32;
+    ValueInt32:TpvInt32;
+    ValueInt64:TpvInt64;
+    Kind,Mode,Flag:TpvUInt8;
+    PageX,PageY,PageZ,Count,Index,Column:TpvInt32;
+    Sample:TSample;
+
+ function Get(out aData;const aSize:TpvSizeInt):Boolean;
+ begin
+  result:=(aSize>=0) and ((Position+aSize)<=aCount);
+  if result and (aSize>0) then begin
+   Move(aBytes[Position],aData,aSize);
+   inc(Position,aSize);
+  end;
+ end;
+
+ function ValidHeight(const aHeight:TpvFloat):Boolean;
+ begin
+  result:=(PpvUInt32(@aHeight)^ and $7f800000)<>$7f800000;
+ end;
+
+begin
+ result:=false;
+ FillChar(aSync,SizeOf(TSyncPage),#0);
+ for Index:=0 to PageSamples-1 do begin
+  aSync.Carve[Index]:=SampleNever;
+  aSync.Fill[Index]:=SampleNever;
+  aSync.Delta[Index]:=0;
+ end;
+ Position:=0;
+
+ // The head
+ if (not Get(Signature,SizeOf(TVolumeStreamSignature))) or
+    (Signature[0]<>SyncPageSignature[0]) or (Signature[1]<>SyncPageSignature[1]) or
+    (Signature[2]<>SyncPageSignature[2]) or (Signature[3]<>SyncPageSignature[3]) then begin
+  exit;
+ end;
+ if (not Get(Value32,SizeOf(TpvUInt32))) or (Value32<>SyncPageVersion) then begin
+  exit;
+ end;
+ if (not Get(Value32,SizeOf(TpvUInt32))) or (Value32<>SyncPageContract) then begin
+  exit;
+ end;
+ if (not Get(Value32,SizeOf(TpvUInt32))) or (Value32<>SyncPageFieldFormat) then begin
+  exit;
+ end;
+ if (not Get(ValueInt32,SizeOf(TpvInt32))) or (ValueInt32<>fColumnResolution) then begin
+  exit;
+ end;
+ if (not Get(ValueInt32,SizeOf(TpvInt32))) or (ValueInt32<>fCountLevels) then begin
+  exit;
+ end;
+ if (not Get(ValueInt64,SizeOf(TpvInt64))) or (ValueInt64<>fBottomMicrometers) then begin
+  exit;
+ end;
+ if (not Get(ValueInt64,SizeOf(TpvInt64))) or (ValueInt64<>fSpanMicrometers) then begin
+  exit;
+ end;
+ if (not Get(Value32,SizeOf(TpvUInt32))) or (Value32<>aKey) then begin
+  exit;
+ end;
+ KeyToPage(aKey,PageX,PageY,PageZ);
+ if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ>=fPageLayers) then begin
+  exit;
+ end;
+ Count:=Min(PageSize,fCountLevels-(PageZ shl PageShift))*PageColumns;
+
+ // The kind: untouched, or a page
+ if not Get(Kind,SizeOf(TpvUInt8)) then begin
+  exit;
+ end;
+ if Kind=0 then begin
+  result:=Position=aCount;
+  exit;
+ end else if Kind<>1 then begin
+  exit;
+ end;
+
+ // The fields
+ if not Get(Mode,SizeOf(TpvUInt8)) then begin
+  exit;
+ end;
+ case Mode of
+  0:begin
+  end;
+  1,2:begin
+   if Mode=1 then begin
+    UniformSample(EntryAir,Sample);
+   end else begin
+    UniformSample(EntryEarth,Sample);
+   end;
+   for Index:=0 to Count-1 do begin
+    aSync.Carve[Index]:=Sample.Carve;
+    aSync.Fill[Index]:=Sample.Fill;
+    aSync.Delta[Index]:=Sample.Delta;
+   end;
+  end;
+  3:begin
+   if (not Get(aSync.Carve[0],Count*SizeOf(TpvInt16))) or
+      (not Get(aSync.Fill[0],Count*SizeOf(TpvInt16))) or
+      (not Get(aSync.Delta[0],Count*SizeOf(TpvInt16))) then begin
+    exit;
+   end;
+  end;
+  else begin
+   exit;
+  end;
+ end;
+
+ // The color page
+ if (not Get(Flag,SizeOf(TpvUInt8))) or (Flag>1) then begin
+  exit;
+ end;
+ if Flag=1 then begin
+  aSync.HasColor:=true;
+  if (not Get(aSync.Color.Weights[0],Count*SizeOf(TMaterial))) or
+     (not Get(aSync.Color.Grass[0],Count*SizeOf(TpvUInt8))) then begin
+   exit;
+  end;
+ end;
+
+ // The ground of the valid columns, then that of this layer apart from it
+ if not Get(aSync.Valid,SizeOf(TpvUInt64)) then begin
+  exit;
+ end;
+ for Column:=0 to PageColumns-1 do begin
+  if (aSync.Valid and (TpvUInt64(1) shl Column))<>0 then begin
+   if (not Get(aSync.BaseHeights[Column],SizeOf(TpvFloat))) or
+      (not Get(aSync.BaseMaterials[Column],SizeOf(TMaterial))) or
+      (not ValidHeight(aSync.BaseHeights[Column])) then begin
+    exit;
+   end;
+  end;
+ end;
+ if (not Get(aSync.Exceptions,SizeOf(TpvUInt64))) or
+    ((aSync.Exceptions and not aSync.Valid)<>0) or
+    ((aSync.Exceptions<>0) and (PageZ=0)) then begin
+  exit;
+ end;
+ for Column:=0 to PageColumns-1 do begin
+  if (aSync.Exceptions and (TpvUInt64(1) shl Column))<>0 then begin
+   if (not Get(aSync.Heights[Column],SizeOf(TpvFloat))) or
+      (not Get(aSync.Materials[Column],SizeOf(TMaterial))) or
+      (not ValidHeight(aSync.Heights[Column])) then begin
+    exit;
+   end;
+  end;
+ end;
+
+ result:=Position=aCount;
+end;
+
+// Puts a page in place of the one at these coordinates, see LoadSyncPage: the pages it needs made first (the one of
+// this layer, and below it one of layer zero that holds the ground of the block where this layer has a ground of its
+// own and nothing is stored below it) and its color page, then the fields, the color page, the valid columns of the
+// block anew from the fields of all its layers with their ground (from the data where it names it, else as it was,
+// else from the maps), each other layer keeping a ground of its own, then the normals and the compaction
+function TpvScene3DPlanetVolumeData.ApplySyncPage(const aPageX,aPageY,aPageZ:TpvInt32;const aSync:TSyncPage):Boolean;
+var Block:PColumnBlock;
+    Page,Other:PPage;
+    OldValid,NewValid,Bit:TpvUInt64;
+    OldHeights,NewHeights:THeights;
+    OldMaterials,NewMaterials:TMaterials;
+    Index,Count,PageZ,Column,OtherX,OtherY,OtherZ:TpvInt32;
+    Slot:TpvUInt32;
+    Untouched,MakeLower,BaseChanged:Boolean;
+    Keys,Around:TPageKeys;
+    CountAround,Missing:TpvSizeInt;
+begin
+ result:=false;
+ if fTransactionActive or (fCountPendingBases>0) or (fCountPendingExceptions>0) then begin
+  exit;
+ end;
+ Count:=Min(PageSize,fCountLevels-(aPageZ shl PageShift))*PageColumns;
+
+ // An untouched page in place of an untouched entry changes nothing
+ Untouched:=(not aSync.HasColor) and (aSync.Exceptions=0);
+ if Untouched then begin
+  for Index:=0 to Count-1 do begin
+   if (aSync.Carve[Index]<>SampleNever) or (aSync.Fill[Index]<>SampleNever) or (aSync.Delta[Index]<>0) then begin
+    Untouched:=false;
+    break;
+   end;
+  end;
+ end;
+ if Untouched and ((GetEntry(aPageX,aPageY,aPageZ) and EntryPageMask)=EntryUntouched) then begin
+  result:=true;
+  exit;
+ end;
+
+ // The ground of the block as it is
+ OldValid:=0;
+ FillChar(OldHeights,SizeOf(THeights),#0);
+ FillChar(OldMaterials,SizeOf(TMaterials),#0);
+ Block:=ColumnBlock(aPageX,aPageY);
+ if assigned(Block) then begin
+  if assigned(Block^.First) then begin
+   OldValid:=PageMaskBits(Block^.First);
+   OldHeights:=Block^.First^.Heights;
+   OldMaterials:=Block^.First^.Materials;
+  end else if length(Block^.Detached)>0 then begin
+   OldValid:=Block^.Detached[0].Valid;
+   OldHeights:=Block^.Detached[0].Heights;
+   OldMaterials:=Block^.Detached[0].Materials;
+  end;
+ end;
+
+ // The pages and the color page it needs, all of them or none
+ MakeLower:=false;
+ if aSync.Exceptions<>0 then begin
+  MakeLower:=true;
+  for PageZ:=0 to aPageZ-1 do begin
+   if assigned(FindPage(aPageX,aPageY,PageZ)) then begin
+    MakeLower:=false;
+    break;
+   end;
+  end;
+ end;
+ Missing:=0;
+ if MakeLower then begin
+  inc(Missing);
+ end;
+ if not assigned(FindPage(aPageX,aPageY,aPageZ)) then begin
+  inc(Missing);
+ end;
+ if Missing>FreePageSlots then begin
+  exit;
+ end;
+ if aSync.HasColor and
+    ((not assigned(FindPage(aPageX,aPageY,aPageZ))) or (FindPage(aPageX,aPageY,aPageZ)^.ColorPage=ColorPageNone)) and
+    (fColorPagePool.CountUsed>=fColorPagePool.MaximumSlots) then begin
+  exit;
+ end;
+ if MakeLower and not assigned(AcquirePage(aPageX,aPageY,0,true)) then begin
+  exit;
+ end;
+ Page:=AcquirePage(aPageX,aPageY,aPageZ,true);
+ if not assigned(Page) then begin
+  exit;
+ end;
+ Block:=ColumnBlock(aPageX,aPageY);
+
+ // The color page
+ if aSync.HasColor then begin
+  if Page^.ColorPage=ColorPageNone then begin
+   if not fColorPagePool.Allocate(Slot) then begin
+    exit;
+   end;
+   Page^.ColorPage:=Slot+1;
+  end;
+  GetSlotColorPage(Page^.ColorPage-1)^:=aSync.Color;
+ end else if Page^.ColorPage<>ColorPageNone then begin
+  fColorPagePool.Release(Page^.ColorPage-1);
+  Page^.ColorPage:=ColorPageNone;
+ end;
+
+ // The fields
+ Page^.Carve:=aSync.Carve;
+ Page^.Fill:=aSync.Fill;
+ Page^.Delta:=aSync.Delta;
+
+ // The valid columns from the fields of all layers, and their ground: from the data where it names it, else as it was,
+ // else from the maps
+ NewValid:=ColumnCoverage(aPageX,aPageY);
+ BaseChanged:=NewValid<>OldValid;
+ NewHeights:=OldHeights;
+ NewMaterials:=OldMaterials;
+ for Column:=0 to PageColumns-1 do begin
+  Bit:=TpvUInt64(1) shl Column;
+  if (NewValid and Bit)<>0 then begin
+   if (aSync.Valid and Bit)<>0 then begin
+    NewHeights[Column]:=aSync.BaseHeights[Column];
+    NewMaterials[Column]:=aSync.BaseMaterials[Column];
+   end else if (OldValid and Bit)=0 then begin
+    NewHeights[Column]:=ColumnHeight((aPageX shl PageShift)+(Column and PageMask),(aPageY shl PageShift)+(Column shr PageShift));
+    ColumnMaterial((aPageX shl PageShift)+(Column and PageMask),(aPageY shl PageShift)+(Column shr PageShift),NewMaterials[Column]);
+   end;
+   if ((OldValid and Bit)<>0) and
+      ((PpvUInt32(@NewHeights[Column])^<>PpvUInt32(@OldHeights[Column])^) or
+       not CompareMem(@NewMaterials[Column],@OldMaterials[Column],SizeOf(TMaterial))) then begin
+    BaseChanged:=true;
+   end;
+  end;
+ end;
+
+ // Every stored page of the block with them: this layer with its own ground where the data names one, each other
+ // layer keeping a ground of its own, each marked for the GPU with its data
+ for PageZ:=0 to fPageLayers-1 do begin
+  Other:=FindPage(aPageX,aPageY,PageZ);
+  if not assigned(Other) then begin
+   continue;
+  end;
+  for Column:=0 to PageColumns-1 do begin
+   Bit:=TpvUInt64(1) shl Column;
+   if (NewValid and Bit)<>0 then begin
+    if Other=Page then begin
+     if (aSync.Exceptions and Bit)<>0 then begin
+      Other^.Heights[Column]:=aSync.Heights[Column];
+      Other^.Materials[Column]:=aSync.Materials[Column];
+     end else begin
+      Other^.Heights[Column]:=NewHeights[Column];
+      Other^.Materials[Column]:=NewMaterials[Column];
+     end;
+    end else if ((OldValid and Bit)=0) or
+                ((PpvUInt32(@Other^.Heights[Column])^=PpvUInt32(@OldHeights[Column])^) and
+                 CompareMem(@Other^.Materials[Column],@OldMaterials[Column],SizeOf(TMaterial))) then begin
+     Other^.Heights[Column]:=NewHeights[Column];
+     Other^.Materials[Column]:=NewMaterials[Column];
+    end;
+   end;
+  end;
+  SetPageMaskBits(Other,NewValid);
+  MarkDirty(GetEntryPointer(aPageX,aPageY,PageZ,false),PageKey(aPageX,aPageY,PageZ),true);
+ end;
+ if assigned(Block) then begin
+  Block^.Detached:=nil;
+ end;
+
+ // The normals of the page and of its neighbors, whose border values changed with it, and with another ground of the
+ // block those of the whole ring of columns of pages around it
+ Keys:=nil;
+ SetLength(Keys,1);
+ Keys[0]:=PageKey(aPageX,aPageY,aPageZ);
+ CountAround:=PagesAround(Keys,1,Around);
+ if BaseChanged then begin
+  Keys[0]:=PageKey(aPageX,aPageY,0);
+  RefreshColumnNormals(Keys,1,Around,CountAround);
+ end else begin
+  for Index:=0 to CountAround-1 do begin
+   KeyToPage(Around[Index],OtherX,OtherY,OtherZ);
+   UpdatePageNormals(OtherX,OtherY,OtherZ);
+  end;
+ end;
+
+ // Given up where it says nothing a uniform entry would not (never where the ground of the block would be lost)
+ ReserveCompaction(1);
+ CompactPage(aPageX,aPageY,aPageZ);
+
+ result:=true;
+end;
+
+// The hash of a page, see the declaration
+function TpvScene3DPlanetVolumeData.SyncPageHash(const aKey:TpvUInt32):TpvUInt64;
+var Sync:TSyncPage;
+    Bytes:TSyncBytes;
+    Count:TpvSizeInt;
+    PageX,PageY,PageZ:TpvInt32;
+begin
+ result:=0;
+ KeyToPage(aKey,PageX,PageY,PageZ);
+ if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ>=fPageLayers) then begin
+  exit;
+ end;
+ if CaptureSyncPage(PageX,PageY,PageZ,Sync) then begin
+  EncodeSyncPage(aKey,@Sync,false,Bytes,Count);
+  result:=TpvHashXXHash64.Process(@Bytes[0],Count,0);
+  // Zero stands for untouched alone
+  if result=0 then begin
+   result:=1;
+  end;
+ end;
+end;
+
+// Whether a page is untouched as SyncPageHash sees it, without copying it
+function TpvScene3DPlanetVolumeData.SyncPageUntouched(const aKey:TpvUInt32):Boolean;
+var PageX,PageY,PageZ,Index,Count,Column:TpvInt32;
+    Entry:TpvUInt32;
+    Page,First:PPage;
+    Bit:TpvUInt64;
+begin
+ result:=true;
+ KeyToPage(aKey,PageX,PageY,PageZ);
+ if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ>=fPageLayers) then begin
+  exit;
+ end;
+ Entry:=GetEntry(PageX,PageY,PageZ) and EntryPageMask;
+ if Entry=EntryUntouched then begin
+  exit;
+ end;
+ if Entry<EntryFirstPage then begin
+  // All air or all earth
+  result:=false;
+  exit;
+ end;
+ Page:=GetSlotPage(Entry-EntryFirstPage);
+ if Page^.ColorPage<>ColorPageNone then begin
+  result:=false;
+  exit;
+ end;
+ Count:=Min(PageSize,fCountLevels-(PageZ shl PageShift))*PageColumns;
+ for Index:=0 to Count-1 do begin
+  if (Page^.Carve[Index]<>SampleNever) or (Page^.Fill[Index]<>SampleNever) or (Page^.Delta[Index]<>0) then begin
+   result:=false;
+   exit;
+  end;
+ end;
+ First:=ColumnBlock(PageX,PageY)^.First;
+ if assigned(First) and (First<>Page) then begin
+  for Column:=0 to PageColumns-1 do begin
+   Bit:=TpvUInt64(1) shl Column;
+   if ((PageMaskBits(First) and Bit)<>0) and
+      ((PpvUInt32(@Page^.Heights[Column])^<>PpvUInt32(@First^.Heights[Column])^) or
+       not CompareMem(@Page^.Materials[Column],@First^.Materials[Column],SizeOf(TMaterial))) then begin
+    result:=false;
+    exit;
+   end;
+  end;
+ end;
+end;
+
+// The keys of the pages that are not untouched from aCursor on, see the declaration: row by row of pages in the order of
+// the keys (layer, then y, then x), rows of tiles without any table and tiles without table skipped whole
+function TpvScene3DPlanetVolumeData.NextSyncPageKeys(var aCursor:TpvUInt64;const aMaximum:TpvSizeInt;var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+var Rows:array of Boolean;
+    EndCursor:TpvUInt64;
+    PageX,PageY,PageZ,TileX,TileY:TpvInt32;
+    Table:PTileTable;
+    Key,Entry:TpvUInt32;
+begin
+ result:=0;
+ EndCursor:=TpvUInt64(fPageLayers) shl KeyShiftZ;
+ if (aMaximum<=0) or (aCursor>=EndCursor) then begin
+  aCursor:=Max(aCursor,EndCursor);
+  SetLength(aKeys,0);
+  exit;
+ end;
+
+ // The rows of tiles with any table
+ Rows:=nil;
+ SetLength(Rows,fTileMapResolution);
+ for TileY:=0 to fTileMapResolution-1 do begin
+  Rows[TileY]:=false;
+  for TileX:=0 to fTileMapResolution-1 do begin
+   if assigned(fTileTables[(TileY*fTileMapResolution)+TileX]) then begin
+    Rows[TileY]:=true;
+    break;
+   end;
+  end;
+ end;
+
+ // From the cursor on, a place beyond the end of a row or of a layer taken as the beginning of the next one
+ PageX:=aCursor and KeyMask;
+ PageY:=(aCursor shr KeyShiftY) and KeyMask;
+ PageZ:=aCursor shr KeyShiftZ;
+ if PageX>=fPagesPerAxis then begin
+  PageX:=0;
+  inc(PageY);
+ end;
+ if PageY>=fPagesPerAxis then begin
+  PageY:=0;
+  inc(PageZ);
+ end;
+ while PageZ<fPageLayers do begin
+  while PageY<fPagesPerAxis do begin
+   TileY:=PageY div fPagesPerTileAxis;
+   if not Rows[TileY] then begin
+    PageY:=(TileY+1)*fPagesPerTileAxis;
+    PageX:=0;
+    continue;
+   end;
+   while PageX<fPagesPerAxis do begin
+    TileX:=PageX div fPagesPerTileAxis;
+    Table:=fTileTables[(TileY*fTileMapResolution)+TileX];
+    if not assigned(Table) then begin
+     PageX:=(TileX+1)*fPagesPerTileAxis;
+     continue;
+    end;
+    Entry:=Table^.Entries[(((PageZ*fPagesPerTileAxis)+(PageY mod fPagesPerTileAxis))*fPagesPerTileAxis)+(PageX mod fPagesPerTileAxis)] and
+           EntryPageMask;
+    if Entry<>EntryUntouched then begin
+     Key:=PageKey(PageX,PageY,PageZ);
+     if not SyncPageUntouched(Key) then begin
+      if length(aKeys)<=result then begin
+       SetLength(aKeys,Min(aMaximum,(result*2)+256));
+      end;
+      aKeys[result]:=Key;
+      inc(result);
+      if result>=aMaximum then begin
+       aCursor:=TpvUInt64(Key)+1;
+       SetLength(aKeys,result);
+       exit;
+      end;
+     end;
+    end;
+    inc(PageX);
+   end;
+   PageX:=0;
+   inc(PageY);
+  end;
+  PageY:=0;
+  inc(PageZ);
+ end;
+ aCursor:=EndCursor;
+ SetLength(aKeys,result);
+end;
+
+// The keys whose hash may have changed, see the declaration
+function TpvScene3DPlanetVolumeData.TakeSyncKeys(var aKeys:TpvUInt32DynamicArray):TpvSizeInt;
+var Keys,Blocks,Sorted:TPageKeys;
+    Count,CountBlocks,Index:TpvSizeInt;
+    PageX,PageY,PageZ,Layer:TpvInt32;
+
+ procedure Add(const aKey:TpvUInt32);
+ begin
+  if length(Keys)<=Count then begin
+   SetLength(Keys,(Count*2)+256);
+  end;
+  Keys[Count]:=aKey;
+  inc(Count);
+ end;
+
+begin
+ SetLength(aKeys,0);
+ if fSyncAll then begin
+  fSyncAll:=false;
+  fSyncKeys:=nil;
+  fCountSyncKeys:=0;
+  result:=-1;
+  exit;
+ end;
+ if fCountSyncKeys=0 then begin
+  result:=0;
+  exit;
+ end;
+
+ // The pages noted, and every page of their blocks that is not an untouched entry
+ Keys:=nil;
+ Count:=0;
+ Blocks:=nil;
+ SetLength(Blocks,fCountSyncKeys);
+ for Index:=0 to fCountSyncKeys-1 do begin
+  KeyToPage(fSyncKeys[Index],PageX,PageY,PageZ);
+  if (PageX<fPagesPerAxis) and (PageY<fPagesPerAxis) and (PageZ<fPageLayers) then begin
+   Add(fSyncKeys[Index]);
+  end;
+  Blocks[Index]:=fSyncKeys[Index] and ((TpvUInt32(1) shl KeyShiftZ)-1);
+ end;
+ CountBlocks:=SortUniqueKeys(Blocks,fCountSyncKeys,Sorted);
+ for Index:=0 to CountBlocks-1 do begin
+  KeyToPage(Sorted[Index],PageX,PageY,PageZ);
+  if (PageX<fPagesPerAxis) and (PageY<fPagesPerAxis) and assigned(GetTileTable(PageX,PageY,false)) then begin
+   for Layer:=0 to fPageLayers-1 do begin
+    if (GetEntry(PageX,PageY,Layer) and EntryPageMask)<>EntryUntouched then begin
+     Add(PageKey(PageX,PageY,Layer));
+    end;
+   end;
+  end;
+ end;
+ fCountSyncKeys:=0;
+
+ // Each once, sorted
+ result:=SortUniqueKeys(Keys,Count,Sorted);
+ SetLength(aKeys,result);
+ for Index:=0 to result-1 do begin
+  aKeys[Index]:=Sorted[Index];
+ end;
+end;
+
+// A page for another copy of the volume: the size of its bytes, its bytes (see EncodeSyncPage) and their xxHash64
+function TpvScene3DPlanetVolumeData.SaveSyncPage(const aKey:TpvUInt32;const aStream:TStream):Boolean;
+var Sync:TSyncPage;
+    Bytes:TSyncBytes;
+    Count:TpvSizeInt;
+    Size:TpvUInt32;
+    Hash:TpvUInt64;
+    PageX,PageY,PageZ:TpvInt32;
+begin
+ result:=false;
+ KeyToPage(aKey,PageX,PageY,PageZ);
+ if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ>=fPageLayers) then begin
+  exit;
+ end;
+ if CaptureSyncPage(PageX,PageY,PageZ,Sync) then begin
+  EncodeSyncPage(aKey,@Sync,true,Bytes,Count);
+ end else begin
+  EncodeSyncPage(aKey,nil,true,Bytes,Count);
+ end;
+ Hash:=TpvHashXXHash64.Process(@Bytes[0],Count,0);
+ Size:=Count;
+ aStream.WriteBuffer(Size,SizeOf(TpvUInt32));
+ aStream.WriteBuffer(Bytes[0],Count);
+ aStream.WriteBuffer(Hash,SizeOf(TpvUInt64));
+ result:=true;
+end;
+
+// A page as SaveSyncPage wrote it, read whole and checked before anything is changed, see the declaration
+function TpvScene3DPlanetVolumeData.LoadSyncPage(const aKey:TpvUInt32;const aStream:TStream):Boolean;
+var Sync:TSyncPage;
+    Bytes:TSyncBytes;
+    Size:TpvUInt32;
+    Hash:TpvUInt64;
+    PageX,PageY,PageZ:TpvInt32;
+begin
+ result:=false;
+ KeyToPage(aKey,PageX,PageY,PageZ);
+ if (PageX>=fPagesPerAxis) or (PageY>=fPagesPerAxis) or (PageZ>=fPageLayers) or fTransactionActive then begin
+  exit;
+ end;
+ if (aStream.Read(Size,SizeOf(TpvUInt32))<>SizeOf(TpvUInt32)) or (Size<SizeOf(TVolumeStreamSignature)) or
+    (Size>SyncPageMaximumBytes) then begin
+  exit;
+ end;
+ Bytes:=nil;
+ SetLength(Bytes,Size);
+ if (aStream.Read(Bytes[0],Size)<>TpvInt64(Size)) or
+    (aStream.Read(Hash,SizeOf(TpvUInt64))<>SizeOf(TpvUInt64)) or
+    (Hash<>TpvHashXXHash64.Process(@Bytes[0],Size,0)) then begin
+  exit;
+ end;
+ if not DecodeSyncPage(aKey,Bytes,Size,Sync) then begin
+  exit;
+ end;
+ result:=ApplySyncPage(PageX,PageY,PageZ,Sync);
+end;
+
 end.
+
