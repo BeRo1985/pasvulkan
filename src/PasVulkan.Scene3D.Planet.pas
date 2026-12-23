@@ -6354,6 +6354,11 @@ type TpvScene3DPlanets=class;
               // last pass of the cull of a frame in its own command buffer: host buffers of the lists, the commands and
               // the bits of the frame, the frame it was taken in, and what the cull worked with
               fVolumeCullCaptureRequested:Boolean;
+              // Where set, the capture waits for the first frame none of whose views looks along this direction (see
+              // RequestVolumeCullCapture)
+              fVolumeCullCaptureAwayCheck:Boolean;
+              fVolumeCullCaptureAwayDirection:TpvVector3;
+              fVolumeCullCaptureAwaySkip:TpvInt32; // frames after the first one looking away before the capture
               fVolumeCullCaptureBuffers:TVolumeCullCaptureBuffers;
               fVolumeCullCaptureFrame:TpvUInt64;
               fVolumeCullCapture:TVolumeCullCapture;
@@ -7359,7 +7364,8 @@ type TpvScene3DPlanets=class;
        // passed over once it is let go)
        procedure SetVolumeHoldPublication(const aHold:Boolean);
        function CountVolumeReadySnapshots:TpvSizeInt;
-       procedure RequestVolumeCullCapture;
+       procedure RequestVolumeCullCapture; overload;
+       procedure RequestVolumeCullCapture(const aAwayDirection:TpvVector3;const aSkipFrames:TpvInt32=0); overload;
        function GetVolumeCullCapture(out aList,aCommands,aVisible:TVolumeWords;out aCapture:TVolumeCullCapture):Boolean;
        // The live meshlets of the update side and the retired chains read back and waited for (for the self test):
        // one bit per meshlet, and per retired chain its first meshlet, its count and its number; false where the
@@ -47415,6 +47421,7 @@ var ViewInstance:TpvScene3DPlanet.TRendererViewInstance;
     Capture:Boolean;
     FrameCounter:TpvUInt64;
     PreviousVisibilityBuffer:TpvVulkanBuffer;
+    Forward:TpvVector3;
 
  // A buffer of the cull of the volume
  function CreateCullBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -47620,7 +47627,26 @@ begin
   aPlanet.fVolumeRender.fLock.Acquire;
   try
    Capture:=ViewInstance.fVolumeCullCaptureRequested;
-   ViewInstance.fVolumeCullCaptureRequested:=false;
+   // A capture that waits for the views to look away from a direction stays requested while any of them still looks
+   // along it (see RequestVolumeCullCapture)
+   if Capture and ViewInstance.fVolumeCullCaptureAwayCheck then begin
+    for Index:=0 to aCountViews-1 do begin
+     Forward:=TpvScene3DRendererInstance(fRendererInstance).Views[aInFlightFrameIndex].Items[aBaseViewIndex+Index].ViewMatrix.Inverse.MulBasis(TpvVector3.Create(0.0,0.0,1.0)).Normalize;
+     if abs(Forward.Dot(ViewInstance.fVolumeCullCaptureAwayDirection))>0.999 then begin
+      Capture:=false;
+     end;
+    end;
+    // The frames to pass over after the first one looking away
+    if Capture and (ViewInstance.fVolumeCullCaptureAwaySkip>0) then begin
+     dec(ViewInstance.fVolumeCullCaptureAwaySkip);
+     Capture:=false;
+    end;
+   end;
+   if Capture then begin
+    ViewInstance.fVolumeCullCaptureRequested:=false;
+    ViewInstance.fVolumeCullCaptureAwayCheck:=false;
+   end;
+   //ViewInstance.fVolumeCullCaptureRequested:=false;
   finally
    aPlanet.fVolumeRender.fLock.Release;
   end;
@@ -63059,6 +63085,40 @@ begin
     RendererViewInstance:=fRendererViewInstances[Index];
     if RendererViewInstance.fRenderPass=TpvScene3DRendererRenderPass.View then begin
      RendererViewInstance.fVolumeCullCaptureRequested:=true;
+     RendererViewInstance.fVolumeCullCaptureAwayCheck:=false;
+     RendererViewInstance.fVolumeCullCaptureFrame:=0;
+    end;
+   end;
+  finally
+   fVolumeRender.fLock.Release;
+  end;
+ finally
+  fRendererViewInstanceListLock.Release;
+ end;
+end;
+
+// A capture as above, taken by the first frame none of whose views looks along aAwayDirection (a direction in the
+// world, as the inverse view matrices give the forward direction), so that a camera moved away from there is caught
+// in exactly the first frame its view shows (or aSkipFrames frames after it), whatever the frames the views follow the
+// camera by
+procedure TpvScene3DPlanet.RequestVolumeCullCapture(const aAwayDirection:TpvVector3;const aSkipFrames:TpvInt32);
+var RendererViewInstance:TpvScene3DPlanet.TRendererViewInstance;
+    Index:TpvSizeInt;
+begin
+ if not assigned(fVolumeRender) then begin
+  exit;
+ end;
+ fRendererViewInstanceListLock.Acquire;
+ try
+  fVolumeRender.fLock.Acquire;
+  try
+   for Index:=0 to fRendererViewInstances.Count-1 do begin
+    RendererViewInstance:=fRendererViewInstances[Index];
+    if RendererViewInstance.fRenderPass=TpvScene3DRendererRenderPass.View then begin
+     RendererViewInstance.fVolumeCullCaptureRequested:=true;
+     RendererViewInstance.fVolumeCullCaptureAwayCheck:=true;
+     RendererViewInstance.fVolumeCullCaptureAwayDirection:=aAwayDirection.Normalize;
+     RendererViewInstance.fVolumeCullCaptureAwaySkip:=Max(aSkipFrames,0);
      RendererViewInstance.fVolumeCullCaptureFrame:=0;
     end;
    end;
