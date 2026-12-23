@@ -118,8 +118,13 @@ layout(set = INSTANCE_DESCRIPTOR_SET, binding = 3, std430) coherent volatile buf
   // Index 1: VkDispatchIndirectCommand y = countIndices
   // Index 2: VkDispatchIndirectCommand z = 1
   // >= Index 3: Indices
-  uint data[]; 
+  uint data[];
 } outputData;
+
+// The visible patches of the workgroup, and the places in the list the workgroup reserved for them (see the end of main)
+shared uint taskGroupCount;
+shared uint taskGroupBase;
+shared uint taskGroupTaken;
 
 #else
 
@@ -141,7 +146,13 @@ void main() {
   const uint localInvocationIndex = uint(gl_LocalInvocationIndex);
 
   // Maximal 8 views at once, for example 2 for VR (for the left und right eyes), 4 for cascaded shadow maps, 6 for cube maps
-  const uint countViews = min(pushConstants.countViews, 8); 
+  const uint countViews = min(pushConstants.countViews, 8);
+
+#if defined(MESH_SHADER_EMULATION)
+  // The place of this invocation among the visible patches of the workgroup (none where it has none) and its index
+  uint taskLocalSlot = 0xffffffffu;
+  uint taskGlobalIndex = 0u;
+#endif
 
   if(localInvocationIndex == 0u){
 
@@ -150,8 +161,9 @@ void main() {
       // Reset VkDispatchIndirectCommand data
     //outputData.data[0u] = 0u; // Cleared by VkCmdFillBuffer to avoid race conditions at this point 
       outputData.data[1u] = pushConstants.invocationVariants;
-      outputData.data[2u] = 1u; 
+      outputData.data[2u] = 1u;
     }
+    taskGroupCount = 0u;
 #else
     taskData.count = 0u; // reset the count of visible positions
 #endif
@@ -353,22 +365,10 @@ void main() {
       // Otherwise, if the grass blade is visible, then store the position of the grass blade for the vertex or mesh shader invocations   
 #if defined(MESH_SHADER_EMULATION)
       
-      // Check if there is still room for the index of the visible grass blade
-      if(outputData.data[0u] < pushConstants.maximalCountIndices){
-
-        // Increment the count of indices and store the index of the visible grass blade
-        uint index = atomicAdd(outputData.data[0u], 1u);
-
-        // Recheck if the index is still in the valid range after the atomic operation, because the atomic operation
-        // can be executed by multiple invocations at the same time => race condition can occur
-        if(index < pushConstants.maximalCountIndices){
-
-          // Store the index of the visible grass blade if the index is still in the valid range after all
-          outputData.data[index + 3u] = globalIndex;
-
-        } 
-
-      }
+      // A place in the places of this workgroup, which reserves them together below (the global count is only ever
+      // touched atomically, by that one reservation)
+      taskLocalSlot = atomicAdd(taskGroupCount, 1u);
+      taskGlobalIndex = globalIndex;
 
 #else
 
@@ -383,13 +383,36 @@ void main() {
 #if defined(MESH_SHADER_EMULATION) 
 
   // Wait for all invocations to finish the culling calculations
-  memoryBarrierBuffer();
+  memoryBarrierShared();
   barrier();
 
-  // Ensure that the index count is not greater than the maximal count of indices in, because as of consequence of possible
-  // race conditions above at the index incrementation  
-  if((localInvocationIndex == 0u) && (outputData.data[0u] > pushConstants.maximalCountTaskIndices)){
-    atomicExchange(outputData.data[0u], pushConstants.maximalCountTaskIndices);
+  // The places of the visible patches of this workgroup reserved together, bounded and atomic: as many as there are
+  // below the limit of the list of the task indices (maximalCountTaskIndices, zero for a view without such a list), the
+  // count read and changed only by atomics, so that the indirect dispatch counts written places only
+  if(localInvocationIndex == 0u){
+    taskGroupBase = 0u;
+    taskGroupTaken = 0u;
+    if(taskGroupCount > 0u){
+      uint currentCount = atomicOr(outputData.data[0u], 0u);
+      while(currentCount < pushConstants.maximalCountTaskIndices){
+        const uint taken = min(taskGroupCount, pushConstants.maximalCountTaskIndices - currentCount);
+        const uint previousCount = atomicCompSwap(outputData.data[0u], currentCount, currentCount + taken);
+        if(previousCount == currentCount){
+          taskGroupBase = currentCount;
+          taskGroupTaken = taken;
+          break;
+        }
+        currentCount = previousCount;
+      }
+    }
+  }
+
+  memoryBarrierShared();
+  barrier();
+
+  // The visible patches with a place store their index there
+  if(taskLocalSlot < taskGroupTaken){
+    outputData.data[taskGroupBase + taskLocalSlot + 3u] = taskGlobalIndex;
   }
 
 #else // !defined(MESH_SHADER_EMULATION)
