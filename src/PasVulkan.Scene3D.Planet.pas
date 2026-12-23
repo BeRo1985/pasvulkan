@@ -2125,6 +2125,10 @@ type TpvScene3DPlanets=class;
                     // pending every frame may be more than MaximumMeshChunks chunks hold, and a batch that never
                     // completes would never publish
                     MaximumCompleteMeshBlocks=2048;
+              // The most bytes the staging (the buffer on the host and the bytes collected on the CPU) is kept at from
+              // one batch to the next: what a far larger batch staged (the import of a whole volume) is given back
+              // once it is done, see BeginBatch
+              const MaximumKeptStagingBytes=TpvInt64(64) shl 20;
               // The most bytes of the work buffer of the cell pass, and so the most blocks of one chunk in it: a batch
               // with more blocks is meshed in chunks one after the other in the same work buffer, whatever way the
               // meshing goes, so that the buffer stays within the limits of an allocation and of the memory of the
@@ -6265,6 +6269,9 @@ type TpvScene3DPlanets=class;
        fScene3D:TObject;
        fIndex:TpvSizeInt;
        fSimulationActive:TPasMPBool32;
+       // Per in-flight frame: whether everything that advances the state of the planet over time (the growth of the
+       // grass, the water, the precipitation, the atmosphere) holds still in that frame, see SetSimulationHeld
+       fSimulationHeld:array[0..MaxInFlightFrames-1] of Boolean;
        // The weather on a switch of its own, next to the planet simulation as a whole: the precipitation map
        // is what the clouds are made of, so with this set it keeps being advected and the cloud fields keep
        // moving over the planet while grass, atmosphere spread and the rest stay still.
@@ -6949,6 +6956,18 @@ type TpvScene3DPlanets=class;
        // is nil while the planet has never had volume, so that nothing of it exists before.
        function GetVolume:TpvScene3DPlanetVolumeData;
        function HasVolume:Boolean;
+       // Whether saved volume data of another grid waits to be converted (once the height map is processed on the
+       // GPU); the volume has no content of its own until then
+       function VolumeLoadPending:Boolean;
+       // Whether the volume has ground of its own to mesh (a page or a uniform entry, journals alone not), so that a
+       // first snapshot of it is published; without it (also after a conversion that left nothing) none comes
+       function VolumeHasGeometry:Boolean;
+       // Holds everything that advances the state of the planet over time (the growth of the grass in either mode,
+       // the water steps with its bodies and drivers, rain and evaporation, the precipitation and the atmosphere) for
+       // an in-flight frame, set before its update; nothing is caught up afterwards. What the frame needs to be drawn
+       // and the volume go on. For a world that waits before it starts (the first build of its volume).
+       procedure SetSimulationHeld(const aInFlightFrameIndex:TpvSizeInt;const aHeld:Boolean);
+       function SimulationHeld(const aInFlightFrameIndex:TpvSizeInt):Boolean;
        // The collision mesh of the volume of a tile of the physics as last published; false where the tile has none
        // (its height map alone, as without volume). Thread safe.
        function GetVolumePhysicsTile(const aTile:TpvSizeInt;out aData:TVolumePhysicsTile):Boolean;
@@ -25853,8 +25872,16 @@ end;
 
 // Begins a batch of strokes: nothing staged, nothing listed. A clearing of the table of the flattenings asked for and
 // not yet recorded (a batch without strokes records none) stays asked for, until a batch with strokes records it.
+// A staging larger than MaximumKeptStagingBytes is given back: every batch begins after the GPU finished the one
+// before (its fence waited for), so nothing reads it any more, and the next batch that needs as much makes it anew.
 procedure TpvScene3DPlanet.TVolumeUpdate.BeginBatch;
 begin
+ if assigned(fStagingBuffer) and (TpvInt64(fStagingBuffer.Size)>MaximumKeptStagingBytes) then begin
+  FreeAndNil(fStagingBuffer);
+ end;
+ if TpvInt64(length(fStagingBytes))>MaximumKeptStagingBytes then begin
+  fStagingBytes:=nil;
+ end;
  fCountStagingBytes:=0;
  fCountUploads:=0;
  fCountBatchStrokes:=0;
@@ -35436,7 +35463,7 @@ begin
  // Bodies in the water: into their slots, every frame and before the settle gate below, since a body that appears,
  // moves or goes wakes the water around it
  if assigned(fWaterBodies) then begin
-  if fPlanet.fWaterBodiesEnabled and fPlanet.fWaterSimulationEnabled then begin
+  if fPlanet.fWaterBodiesEnabled and fPlanet.fWaterSimulationEnabled and not fPlanet.SimulationHeld(aInFlightFrameIndex) then begin
    fWaterBodies.Collect(aInFlightFrameIndex,aDeltaTime);
   end else begin
    fWaterBodies.Clear(aInFlightFrameIndex);
@@ -35444,7 +35471,7 @@ begin
  end;
 
  // Running pumps and driven wheels keep the water around them awake, before the settle gate below as well
- if assigned(fWaterDrivers) and fPlanet.fWaterSimulationEnabled then begin
+ if assigned(fWaterDrivers) and fPlanet.fWaterSimulationEnabled and not fPlanet.SimulationHeld(aInFlightFrameIndex) then begin
   fWaterDrivers.Update(aDeltaTime);
  end;
 
@@ -35454,10 +35481,11 @@ begin
  // substeps into a single frame, spiking the GPU (and through that the frame time again). Capping at
  // MaximumTimeStepsPerFrame*TimeStep lets the water simulation slow down under load instead of piling up.
  MaximumTimeAccumulator:=fTimeStep*Max(1,fPlanet.fWaterRainSettings.fMaximumTimeStepsPerFrame);
- if not fPlanet.fWaterSimulationEnabled then begin
-  // Manual master switch is off: keep the accumulator at zero so the pipe model step loop below is skipped
-  // entirely. The water surface freezes in place but still renders, dropping the per-frame simulation cost to
-  // near zero.
+ if (not fPlanet.fWaterSimulationEnabled) or fPlanet.SimulationHeld(aInFlightFrameIndex) then begin
+  // Manual master switch is off, or the planet holds its simulation in this frame (see SetSimulationHeld; also
+  // without the forced first step of a new water state, which comes once it is released): keep the accumulator at
+  // zero so the pipe model step loop below is skipped entirely. The water surface freezes in place but still
+  // renders, dropping the per-frame simulation cost to near zero.
   fTimeAccumulator:=0.0;
   WaterResting:=true;
  end else if fPlanet.fData.fWaterActive and (fPlanet.fData.fWaterSimulationCountUnderThresholdFrames<fPlanet.fData.fWaterSimulationMaximumCountUnderThresholdFrames) then begin
@@ -53899,6 +53927,8 @@ begin
 
  fSimulationActive:=true;
 
+ FillChar(fSimulationHeld,SizeOf(fSimulationHeld),#0);
+
  fPrecipitationSimulationActive:=false;
 
  fWaitOnceOnPreviousFrameForCheckFirst:=false;
@@ -58902,14 +58932,14 @@ end;
 
 procedure TpvScene3DPlanet.ProcessGrassAgeMapUpdate(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
 begin
- if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and fSimulationActive then begin
+ if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and fSimulationActive and not SimulationHeld(aInFlightFrameIndex) then begin
   fGrassAgeMapUpdate.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex]);
  end;
 end;
 
 procedure TpvScene3DPlanet.ProcessGrassAgeMapSandboxGrowth(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
 begin
- if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and not fSimulationActive then begin
+ if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and not (fSimulationActive or SimulationHeld(aInFlightFrameIndex)) then begin
   fGrassAgeMapSandboxGrowth.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex]);
  end;
 end;
@@ -63133,6 +63163,33 @@ begin
  result:=assigned(fVolume) and fVolume.HasContent;
 end;
 
+function TpvScene3DPlanet.VolumeLoadPending:Boolean;
+begin
+ result:=assigned(fPendingVolumeData);
+end;
+
+procedure TpvScene3DPlanet.SetSimulationHeld(const aInFlightFrameIndex:TpvSizeInt;const aHeld:Boolean);
+begin
+ if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+  fSimulationHeld[aInFlightFrameIndex]:=aHeld;
+ end;
+end;
+
+function TpvScene3DPlanet.SimulationHeld(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+begin
+ result:=(aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) and fSimulationHeld[aInFlightFrameIndex];
+end;
+
+function TpvScene3DPlanet.VolumeHasGeometry:Boolean;
+begin
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolume) and fVolume.HasGeometry;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
 function TpvScene3DPlanet.VolumeQueryHeight(const aDirection:TpvVector3D):TpvDouble;
 begin
  result:=GetHeight(TpvVector3.InlineableCreate(aDirection.x,aDirection.y,aDirection.z),true);
@@ -64056,7 +64113,7 @@ begin
     end;
 
     // Process precipitation simulation
-    if (aInFlightFrameIndex>=0) and assigned(fPrecipitationMapSimulation) and assigned(fPrecipitationMapSimulationTransfer) and (fPrecipitationSimulationSettings.fInterval>1e-6) and (fSimulationActive or fPrecipitationSimulationActive) then begin
+    if (aInFlightFrameIndex>=0) and assigned(fPrecipitationMapSimulation) and assigned(fPrecipitationMapSimulationTransfer) and (fPrecipitationSimulationSettings.fInterval>1e-6) and (fSimulationActive or fPrecipitationSimulationActive) and not SimulationHeld(aInFlightFrameIndex) then begin
      fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.ProcessAtmospherePrecipitationSimulation.PrecipitationSimulation',[0.5,0.75,0.25,1.0]);
      try
       fPrecipitationMapSimulation.Execute(aCommandBuffer,TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex]);
@@ -64086,7 +64143,7 @@ begin
 
     // Process atmosphere simulation using time accumulator
     if fAtmosphereAdditionTextureImageView<>VK_NULL_HANDLE then begin
-     if assigned(fVulkanDevice) and fSimulationActive then begin
+     if assigned(fVulkanDevice) and fSimulationActive and not SimulationHeld(aInFlightFrameIndex) then begin
       fAtmosphereUpdateTimeAccumulator:=fAtmosphereUpdateTimeAccumulator+TpvScene3D(fScene3D).DeltaTimes^[aInFlightFrameIndex];
       if fAtmosphereUpdateTimeAccumulator>=fAtmosphereUpdateTimeInterval then begin
        Steps:=Trunc(fAtmosphereUpdateTimeAccumulator/fAtmosphereUpdateTimeInterval);

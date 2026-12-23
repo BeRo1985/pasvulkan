@@ -497,6 +497,7 @@ type // Raised for volume data that cannot be read or does not fit
        function TakeDirtyTiles(out aTiles:TTileIndices):TpvSizeInt;
        procedure AdvanceFrame;
        function HasContent:Boolean;
+       function HasGeometry:Boolean;
        procedure Clear;
        procedure SaveToStream(const aStream:TStream);
        procedure LoadFromStream(const aStream:TStream);
@@ -2263,10 +2264,17 @@ end;
 
 // Whether there is anything at all: a page, a uniform entry or a journal
 function TpvScene3DPlanetVolumeData.HasContent:Boolean;
+begin
+ result:=(fCountJournals>0) or HasGeometry;
+end;
+
+// Whether there is any ground of its own, which is meshed: a page or a uniform entry (a journal alone is none, its
+// changes were all taken back)
+function TpvScene3DPlanetVolumeData.HasGeometry:Boolean;
 var TileIndex,EntryIndex:TpvSizeInt;
     Table:PTileTable;
 begin
- result:=(fCountPages>0) or (fCountJournals>0);
+ result:=fCountPages>0;
  if not result then begin
   for TileIndex:=0 to length(fTileTables)-1 do begin
    Table:=fTileTables[TileIndex];
