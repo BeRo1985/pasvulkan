@@ -11,6 +11,7 @@
 
 #define MESH_SQUARE_CORNERS 4
 #define MESH_MAXIMUM_MERGED_PAIRS 4
+#define MESH_MAXIMUM_LEVELS 3
 #define MESH_MAXIMUM_ALIASES 16
 #define MESH_MAXIMUM_SQUARES_AROUND 16
 
@@ -68,6 +69,24 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Me
   uvec2 physicsVertices;                        // the vertices of the physics mesh of the surface (16 bytes each, by tiles)
   uint physicsBlockTriangleLimit;               // a test limit of the triangles of a block in the physics pass, which counts as overflowed beyond it (zero for none)
   uint physicsPadding;
+  uvec2 cellOverflow;                           // the keys of the blocks whose cell tables overflowed (MeshCellOverflow), zero for none
+  int meshMode;                                 // MESH_MODE_*
+  int countLevels;                              // the levels of the grids a cell is split over (one without a split, see meshSelectLevelGrid)
+};
+
+// The meshes of the cells of a split (TpvScene3DPlanetVolumeMesher.TMeshMode): every cell at the step of the grid, cells
+// split where they change the topology of the fine samples, every cell that may be split split
+#define MESH_MODE_RIGID 0
+#define MESH_MODE_ADAPTIVE 1
+#define MESH_MODE_FINE 2
+
+// The keys of the blocks whose cell tables overflowed in a batch, so that they are meshed again in more parts (their
+// count, also those beyond the list, and the keys)
+//#define MESH_CELL_OVERFLOW_KEYS 64u
+#define MESH_CELL_OVERFLOW_KEYS 65536u // CellOverflowKeys of TpvScene3DPlanet.TVolumeUpdate, as many as a batch has parts of blocks
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer MeshCellOverflow {
+  uint count;
+  uint keys[MESH_CELL_OVERFLOW_KEYS];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer MeshWords {
@@ -86,18 +105,37 @@ int meshGridStep;
 int meshGridCountMergedPairs;
 bool meshGridFine;
 
-// Selects the grid of the meshing (false) or the grid of the fine columns (true)
+// The grid of the level of a split the cells are worked on (meshSelectLevelGrid; the grid of the meshing at level 0,
+// then half and a quarter of its step): its level, step, corners per axis and cells over the levels. The merged pairs
+// of a finer grid are those of the grid of the fine columns for step 1 and none else (no cell of a finer grid lies next
+// to the edges of the map, where the merged squares are, see RootSplittable of the mesher).
+int meshLevel = 0;
+int meshLevelStep;
+int meshLevelResolution;
+int meshLevelCountCells;
+
+// Selects the grid of the meshing at the selected level (false) or the grid of the fine columns (true)
 void meshSelectGrid(const in bool fine){
-  meshGridFine = fine;
   if(fine){
+    meshGridFine = true;
     meshGridResolution = mesh.fineResolution;
     meshGridStep = 1;
     meshGridCountMergedPairs = mesh.countFineMergedPairs;
   }else{
-    meshGridResolution = mesh.resolution;
-    meshGridStep = mesh.step;
-    meshGridCountMergedPairs = mesh.countMergedPairs;
+    meshLevelStep = mesh.step >> meshLevel;
+    meshLevelResolution = mesh.resolution << meshLevel;
+    meshLevelCountCells = (meshLevel == 0) ? mesh.countCells : ((volume.countLevels - 1) / meshLevelStep);
+    meshGridFine = (meshLevel > 0) && (meshLevelStep == 1);
+    meshGridResolution = meshLevelResolution;
+    meshGridStep = meshLevelStep;
+    meshGridCountMergedPairs = (meshLevel == 0) ? mesh.countMergedPairs : (meshGridFine ? mesh.countFineMergedPairs : 0);
   }
+}
+
+// Selects the grid of a level of a split (0 the grid of the meshing)
+void meshSelectLevelGrid(const in int level){
+  meshLevel = level;
+  meshSelectGrid(false);
 }
 
 // A merged pair of the selected grid

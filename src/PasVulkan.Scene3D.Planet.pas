@@ -282,11 +282,30 @@ type TpvScene3DPlanets=class;
              private
               fVolumePhysicsMode:TVolumePhysicsMode;
               fVolumeRayCastMode:TVolumeRayCastMode;
+              fVolumeMeshMode:TpvScene3DPlanetVolumeMesher.TMeshMode;
+              fVolumeCellOverflowTestLimit:TpvSizeInt;
+              fVolumeHoldCellRetries:Boolean;
+              fVolumeCellPartsTestShift:TpvInt32;
              public
               constructor Create; reintroduce;
              public
               property VolumePhysicsMode:TVolumePhysicsMode read fVolumePhysicsMode write fVolumePhysicsMode;
               property VolumeRayCastMode:TVolumeRayCastMode read fVolumeRayCastMode write fVolumeRayCastMode;
+              // The resolution of the cells of the visible mesh of the volume on a coarser grid (Adaptive by default:
+              // split where the step of the grid would change the topology of the fine samples), taken when the
+              // meshing of the volume is made
+              property VolumeMeshMode:TpvScene3DPlanetVolumeMesher.TMeshMode read fVolumeMeshMode write fVolumeMeshMode;
+              // A test limit of the blocks taken from the list of the blocks whose cell tables overflowed in a batch
+              // (zero for none): the blocks of a batch beyond it are all meshed again, as beyond the end of the list
+              property VolumeCellOverflowTestLimit:TpvSizeInt read fVolumeCellOverflowTestLimit write fVolumeCellOverflowTestLimit;
+              // For tests: the blocks whose cell tables overflowed held back from being meshed again while set (they
+              // keep their previous meshes, and no snapshot of the render data is taken until they are meshed again
+              // after it is cleared)
+              property VolumeHoldCellRetries:Boolean read fVolumeHoldCellRetries write fVolumeHoldCellRetries;
+              // For tests: the binary logarithm of the most parts a block whose cell table overflowed is meshed in
+              // (below zero for TVolumeUpdate.MaximumCellBlockPartsShift): a block that overflows in that many parts
+              // is lost and keeps its previous mesh until it is meshed whole after a later change
+              property VolumeCellPartsTestShift:TpvInt32 read fVolumeCellPartsTestShift write fVolumeCellPartsTestShift;
             end;
             // Change stamps per tile of the ray tracing of the caves
             TVolumeStamps=array of TpvUInt64;
@@ -2094,7 +2113,46 @@ type TpvScene3DPlanets=class;
                     CellBlockSubBlockWord=CellBlockTrianglesWord+(CellBlockTriangles*4);
                     CellBlockOrderedTrianglesWord=CellBlockSubBlockWord+24;
                     CellBlockIncidentEdgesWord=CellBlockOrderedTrianglesWord+CellBlockTriangles;
-                    CellBlockBytes=(CellBlockIncidentEdgesWord+CellBlockIncident)*4;
+                    // The split of the cells (CELL_KEPT_*, CELL_SPLITTABLE_*, CELL_SPLIT_* of planet_volume_cells.comp):
+                    // the windows of the cells of the grid around the block with their margins, then the bits of the
+                    // topology kept by them and by their cells of half the step, the bits of whether they may be split,
+                    // and their splits
+                    CellBlockKeptMargin=3;
+                    CellBlockKeptRoots=(TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockKeptMargin*2))*
+                                       (TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockKeptMargin*2))*
+                                       (TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockKeptMargin*2));
+                    CellBlockSplittableMargin=2;
+                    CellBlockSplittableRoots=(TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockSplittableMargin*2))*
+                                             (TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockSplittableMargin*2))*
+                                             (TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockSplittableMargin*2));
+                    CellBlockSplitMargin=1;
+                    CellBlockSplitRoots=(TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockSplitMargin*2))*
+                                        (TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockSplitMargin*2))*
+                                        (TpvScene3DPlanetVolumeMesher.BlockCells+(CellBlockSplitMargin*2));
+                    CellBlockKeptRootsWord=CellBlockIncidentEdgesWord+CellBlockIncident;
+                    CellBlockKeptChildrenWord=CellBlockKeptRootsWord+((CellBlockKeptRoots+31) div 32);
+                    CellBlockSplittableWord=CellBlockKeptChildrenWord+(((CellBlockKeptRoots*8)+31) div 32);
+                    CellBlockSplitsWord=CellBlockSplittableWord+((CellBlockSplittableRoots+31) div 32);
+                    //CellBlockBytes=(CellBlockIncidentEdgesWord+CellBlockIncident)*4;
+                    // (rounded up to 16 bytes, so that each table in the work buffer is aligned as the shaders
+                    // declare it)
+                    CellBlockEndWord=CellBlockSplitsWord+CellBlockSplitRoots;
+                    CellBlockBytes=((CellBlockEndWord+3) div 4)*16;
+                    // The parts a block is meshed in where its table overflowed (the part in the low 16 bits of its word
+                    // in the list of the parts of the cell pass, the binary logarithm of their count above): that
+                    // logarithm at most, down to parts of one cell of the grid each (whose cells always fit into a
+                    // table: at most 6 x 6 x 6 cells of the finest grid around their edges), and the keys of the blocks
+                    // whose tables overflowed in a batch (MeshCellOverflow)
+                    CellBlockKeyMask=TpvUInt32($ffffff);
+                    //CellBlockPartShift=24;
+                    //CellBlockPartsShift=28;
+                    //MaximumCellBlockPartsShift=4;
+                    CellBlockPartsShift=16;
+                    MaximumCellBlockPartsShift=9;
+                    //CellOverflowKeys=64;
+                    // (as many as the parts of the blocks of a batch can be, so that none is lost: a lost one would keep
+                    // no mesh until its next change)
+                    CellOverflowKeys=65536;
                     // The counts of the polygon part, in words from CellBlockCountsWord
                     CellBlockCountRings=0;
                     CellBlockCountOwnedEdges=1;
@@ -2109,12 +2167,24 @@ type TpvScene3DPlanets=class;
                     CellReferenceRing=1;
                     CellReferenceCenter=2;
                     CellReferenceSurface=3;
-                    CellRingLevel=15;
+                    //CellRingLevel=15;
+                    // A key of the hash table (CELL_KEY_*): the level of the grid of the cell among those of a split
+                    // in its two highest bits, its level of cells relative to one under the block in the six below, its
+                    // square key in the 24 lowest; CellRingZ as that level for the ring vertex of the square
+                    CellKeyLevelShift=30;
+                    CellKeyZShift=24;
+                    CellKeyZMask=63;
+                    CellKeySquareMask=TpvUInt32($ffffff);
+                    CellRingZ=63;
               // The passes of the cell pass (CELL_PASS of planet_volume_cells.comp): clear, gather, rings, list, around,
-              // faces, edges, vertices, finish, polygons, count, order, meshlets, blocks, gradient normals; each
-              // dispatched with the blocks along x and its chunks of 64 items of a block along y, in the order of
-              // CellPassOrder (the gradient normals right after the finish pass)
-              const CountCellPasses=15;
+              // faces, edges, vertices, finish, polygons, count, order, meshlets, blocks, gradient normals, and then (by
+              // their index here, CELL_PASS 16 to 18) the passes of the split: kept, splittable, split; each dispatched
+              // with the blocks along x and its chunks of 64 items of a block along y, in the order of CellPassOrder (the
+              // passes of the split right after the clear pass, only where the cells are split, the gradient normals right
+              // after the finish pass)
+              //const CountCellPasses=15;
+              const CountCellPasses=18;
+                    FirstSplitCellPass=15;
                     CellPassItemsPerChunk=64;
               // The blocks the meshing in the frames works on per chunk of the cell pass (one after the other in the
               // same work buffer), and the most chunks of one batch
@@ -2191,7 +2261,8 @@ type TpvScene3DPlanets=class;
                    TCellPassOrder=array[0..CountCellPasses-1] of TpvInt32;
               // The order the passes run in: the normals (14) right after the finish pass (8), whose positions and
               // normals they read, and before the polygons (9), which split by the normals
-              const CellPassOrder:TCellPassOrder=(0,1,2,3,4,5,6,7,8,14,9,10,11,12,13);
+              //const CellPassOrder:TCellPassOrder=(0,1,2,3,4,5,6,7,8,14,9,10,11,12,13);
+              const CellPassOrder:TCellPassOrder=(0,15,16,17,1,2,3,4,5,6,7,8,14,9,10,11,12,13);
               // The measured sections of the meshing passes: the clears, phase 0 and phase 1 of the square pass, and each
               // pass of the cell pass
               const FirstCellTimingSection=3;
@@ -2401,6 +2472,12 @@ type TpvScene3DPlanets=class;
                     PhysicsVertices:TVkDeviceAddress;
                     PhysicsBlockTriangleLimit:TpvUInt32; // a test limit, see TVolumeUpdate.CreatePhysics
                     PhysicsPadding:TpvUInt32;
+                    // The list of the blocks whose cell tables overflowed (zero for none), the mesh mode
+                    // (TpvScene3DPlanetVolumeMesher.TMeshMode) and the count of the levels of the grids a cell is split
+                    // over (one without a split)
+                    CellOverflow:TVkDeviceAddress;
+                    MeshMode:TpvInt32;
+                    CountLevels:TpvInt32;
                    end;
                    // Per tile keys of the physics mesh (blocks, or the squares of the triangles of its index group), and
                    // counts
@@ -2415,15 +2492,21 @@ type TpvScene3DPlanets=class;
                     Phase:TpvUInt32;
                    end;
                    // The push constants of the cell pass
+                   // (with the parts of the blocks of the list, the chains of the meshlets of the parts and the index
+                   // of the first table of the chunk among those of the batch; zero addresses for blocks in one part
+                   // each, as for the physics mesh)
                    TCellsPushConstants=packed record
                     Info:TVkDeviceAddress;
                     MeshInfo:TVkDeviceAddress;
                     BlockList:TVkDeviceAddress;
                     CellBlocks:TVkDeviceAddress;
+                    UnitParts:TVkDeviceAddress;
+                    PartChains:TVkDeviceAddress;
                     CountBlocks:TpvUInt32;
                     Flags:TpvUInt32;
                     RetireNumber:TpvUInt32;
-                    Unused0:TpvUInt32;
+                    //Unused0:TpvUInt32;
+                    FirstUnit:TpvUInt32;
                    end;
                    // The push constants of the release pass
                    TReleasePushConstants=packed record
@@ -2443,6 +2526,7 @@ type TpvScene3DPlanets=class;
                     CrossingInterpolation:TpvScene3DPlanetVolumeMesher.TCrossingInterpolation;
                     FieldOfParts:Boolean;
                     CellGradientNormals:Boolean;
+                    MeshMode:TpvScene3DPlanetVolumeMesher.TMeshMode;
                    end;
                    // The counts of the pool of meshlets as last copied back after a batch: its capacity, the meshlets
                    // ever handed out, the free ones, those of blocks, those retired (still drawn perhaps), what
@@ -2607,6 +2691,36 @@ type TpvScene3DPlanets=class;
               fMeshBlockKeys:TReadbackKeys;
               fCountMeshBlockKeys:TpvSizeInt;
               fMeshBlockListOffset:TpvSizeInt;
+              // The tables of the blocks of the batch, each block in its parts one after the other (its key, and the
+              // part with the binary logarithm of their count, see CellBlockPartsShift), as staged; the chains of
+              // the meshlets of the parts of the blocks for the last part of each, which publishes them (a block may
+              // be meshed in more parts than a chunk of the cell pass holds); the blocks whose tables overflowed
+              // before with the binary logarithm of the count of their parts, and the list of the keys of the blocks
+              // whose tables overflowed in the last batch with its copy for the host
+              fMeshBlockUnits:TReadbackKeys;
+              fMeshBlockUnitParts:TReadbackKeys;
+              fCountMeshBlockUnits:TpvSizeInt;
+              fMeshBlockPartsOffset:TpvSizeInt;
+              fPartChainsBuffer:TpvVulkanBuffer;
+              // Where the tables of the cell pass are read back for the self test, chunk by chunk (nil for none)
+              fCellBlocksDownloadBuffer:TpvVulkanBuffer;
+              fBlockPartKeys:TReadbackKeys;
+              fBlockPartShifts:TReadbackKeys;
+              fCountBlockParts:TpvSizeInt;
+              fCellOverflowBuffer:TpvVulkanBuffer;
+              fCellOverflowStatusBuffer:TpvVulkanBuffer;
+              fCellOverflowCleared:Boolean;
+              fCellOverflowCopied:Boolean;
+              // The blocks whose cell tables overflowed and that were not meshed again (in the most parts already)
+              // since the start, see VolumeLostMeshBlocks; those of them that keep their previous meshes until they
+              // are meshed whole in a later batch, and the blocks held back from being meshed again (see
+              // TConfiguration.VolumeHoldCellRetries): while there are any, no snapshot of the render data is taken
+              fCountLostMeshBlocks:TpvSizeInt;
+              fLostMeshBlockKeys:TReadbackKeys;
+              fCountLostMeshBlockKeys:TpvSizeInt;
+              fHeldMeshBlockKeys:TReadbackKeys;
+              fCountHeldMeshBlockKeys:TpvSizeInt;
+              fHeldTruncatedBatchSize:TpvSizeInt; // see VolumeHeldTruncatedBatchSize
               fCellBlocksBuffer:TpvVulkanBuffer;
               fKeepCellSolutions:Boolean; // see KeepCellSolutions
               fCellShaderModules:TCellShaderModules;
@@ -2796,6 +2910,11 @@ type TpvScene3DPlanets=class;
               procedure RecordSnapshot(const aCommandBuffer:TpvVulkanCommandBuffer);
               function GrowDeviceBuffer(var aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;const aName:TpvUTF8String):Boolean;
               function CellChunkBlocks:TpvSizeInt;
+              function CountCellChunks:TpvSizeInt;
+              function CellChunkLength(const aFirstBlock:TpvSizeInt):TpvSizeInt;
+              function BlockPartsShift(const aBlockKey:TpvUInt32):TpvUInt32;
+              procedure RaiseBlockParts(const aBlockKey:TpvUInt32);
+              procedure UpdateMeshInfoSplit;
               function CreateDeviceBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String;
                                           const aUsage:TVkBufferUsageFlags=0):TpvVulkanBuffer;
               function CreateHostBuffer(const aSize:TVkDeviceSize;const aUsage:TVkBufferUsageFlags;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -2884,6 +3003,12 @@ type TpvScene3DPlanets=class;
               property CountPendingMeshBlocks:TpvSizeInt read fCountPendingMeshBlockKeys;
               // The pending blocks sorted and each once; their count
               function CountUniquePendingMeshBlocks:TpvSizeInt;
+              // Whether every block keeps the mesh of its last change, so that a snapshot may be taken: none lost to
+              // an overflow of its cell table and none held back
+              function MeshBlocksWhole:Boolean;
+              // The blocks held back from being meshed again pending again, where the configuration no longer holds
+              // them (see TConfiguration.VolumeHoldCellRetries)
+              procedure ReleaseHeldMeshBlocks;
               // The tiles whose physics mesh is still to be made (also those of a batch on the GPU)
               function CountPendingPhysicsTiles:TpvSizeInt;
               // A build of the collision mesh of a tile for the physics pass (taken from the tiles of the collision mesh
@@ -7078,6 +7203,11 @@ type TpvScene3DPlanets=class;
        // mesher, sorted and each once) in a batch of its own, its cell tables read back and waited for (for the self
        // test): CellBlockBytes per block in the order of the keys; false where the volume has no GPU side
        function DownloadVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aCellBlocks:TVolumeWords):Boolean;
+       // The cell pass over one block as DownloadVolumeCellBlocks, in as many parts as the block is meshed in (see
+       // TVolumeUpdate.RaiseBlockParts), again in more parts where a table overflowed: CellBlockBytes per part in
+       // the order of the parts, and their count
+       function DownloadVolumeCellBlockParts(const aBlockKey:TpvUInt32;out aCellBlocks:TVolumeWords;out aCountParts:TpvInt32):Boolean;
+       function DownloadVolumeCellBlocksOfUnits(const aBlockKeys:TVolumeWords;const aCountTables:TpvSizeInt;out aCellBlocks:TVolumeWords):Boolean;
        // The cell pass over blocks of the meshing grid (as for DownloadVolumeCellBlocks) all in one batch without
        // reading anything back, timed (for the self test): the time on the CPU to prepare the batch and the time from
        // the submission to the fence, in seconds; false where the volume has no GPU side
@@ -7118,6 +7248,18 @@ type TpvScene3DPlanets=class;
        // Whether a snapshot of the render data waits to be published, or the frame that published it has not run yet
        // (for the self test, which waits for it)
        function VolumeRenderPending:Boolean;
+       // The blocks whose cell tables overflowed and that were not meshed again (so that they keep no or an old mesh)
+       // since the meshing of the volume was made, for the self test: zero where all were meshed again in more parts
+       function VolumeLostMeshBlocks:TpvSizeInt;
+       // The blocks whose cell tables overflowed held back from being meshed again (see
+       // TConfiguration.VolumeHoldCellRetries), for the self test
+       function VolumeHeldMeshBlocks:TpvSizeInt;
+       // The blocks of a whole batch held back after the list of the overflowed blocks was too short for it, for the
+       // self test: zero for none, below zero where not all blocks of such a batch were held back
+       function VolumeHeldTruncatedBatchSize:TpvSizeInt;
+       // The blocks lost to an overflow of their cell tables that still keep their previous meshes (until they are
+       // meshed whole after a later change), for the self test
+       function VolumeOutstandingLostMeshBlocks:TpvSizeInt;
        // Vertices of the surface the frames draw now by their indices read back and waited for (for the self test): four
        // words each (position and normal as TMeshVertex); false where the planet has no surface on the GPU
        function DownloadVolumeSurfaceVertices(const aIndices:TVolumeWords;out aVertices:TVolumeWords):Boolean;
@@ -7681,7 +7823,8 @@ uses PasVulkan.Scene3D,
      PasVulkan.Scene3D.Renderer,
      PasVulkan.Scene3D.Renderer.Instance,
      PasVulkan.Scene3D.Atmosphere,
-     PasVulkan.VirtualFileSystem;
+     PasVulkan.VirtualFileSystem,
+     PasVulkan.HangWatchdog;
 
 type TVector3Array=TpvDynamicArray<TpvVector3>;
      TIndexArray=TpvDynamicArray<TpvUInt32>;
@@ -7789,7 +7932,10 @@ const VolumeStrokeShaderNames:TVolumeStrokeShaderNames=('planet_volume_stroke_pa
                                                     'planet_volume_cells_order_comp.spv',
                                                     'planet_volume_cells_meshlets_comp.spv',
                                                     'planet_volume_cells_blocks_comp.spv',
-                                                    'planet_volume_cells_gradient_normals_comp.spv');
+                                                    'planet_volume_cells_gradient_normals_comp.spv',
+                                                    'planet_volume_cells_kept_comp.spv',
+                                                    'planet_volume_cells_splittable_comp.spv',
+                                                    'planet_volume_cells_split_comp.spv');
 
 { TpvScene3DPlanet.TConfiguration }
 
@@ -7799,6 +7945,10 @@ begin
  inherited Create;
  fVolumePhysicsMode:=TpvScene3DPlanet.TVolumePhysicsMode.GPU;
  fVolumeRayCastMode:=TpvScene3DPlanet.TVolumeRayCastMode.CPU;
+ fVolumeMeshMode:=TpvScene3DPlanetVolumeMesher.TMeshMode.Adaptive;
+ fVolumeCellOverflowTestLimit:=0;
+ fVolumeHoldCellRetries:=false;
+ fVolumeCellPartsTestShift:=-1;
 end;
 
 { TVolumePhysicsWorker }
@@ -22167,6 +22317,7 @@ begin
  // The grid of the meshing at the step of the surface, with a CPU mesher of the same grid
  SurfaceResolution:=fPlanet.fTileMapResolution*fPlanet.fVisualTileResolution;
  fMesher:=TpvScene3DPlanetVolumeMesher.Create(fData,Max(1,fData.ColumnResolution div SurfaceResolution),SurfaceResolution);
+ fMesher.MeshMode:=fPlanet.fConfiguration.VolumeMeshMode;
  FillChar(fMeshInfo,SizeOf(TMeshInfo),#0);
  fMeshInfo.CountMergedPairs:=Min(fMesher.CountMergedPairs,MaximumMergedPairs);
  for Index:=0 to fMeshInfo.CountMergedPairs-1 do begin
@@ -22217,6 +22368,31 @@ begin
  fMeshInfo.CutMask:=fCutMaskBuffer.DeviceAddress;
  fMeshInfo.TileCutCounts:=fTileCutCountsBuffer.DeviceAddress;
  fMeshInfoBuffer:=CreateDeviceBuffer(SizeOf(TMeshInfo),'TpvScene3DPlanet.TVolumeUpdate.fMeshInfoBuffer');
+ // The list of the blocks whose cell tables overflowed (with its copy for the host)
+ fCellOverflowBuffer:=CreateDeviceBuffer((1+CellOverflowKeys)*SizeOf(TpvUInt32),
+                                         'TpvScene3DPlanet.TVolumeUpdate.fCellOverflowBuffer');
+ fCellOverflowStatusBuffer:=CreateHostBuffer((1+CellOverflowKeys)*SizeOf(TpvUInt32),
+                                             TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                             'TpvScene3DPlanet.TVolumeUpdate.fCellOverflowStatusBuffer');
+ fCellOverflowCleared:=false;
+ fCellOverflowCopied:=false;
+ fCountLostMeshBlocks:=0;
+ fLostMeshBlockKeys:=nil;
+ fCountLostMeshBlockKeys:=0;
+ fHeldMeshBlockKeys:=nil;
+ fCountHeldMeshBlockKeys:=0;
+ fHeldTruncatedBatchSize:=0;
+ fMeshInfo.CellOverflow:=fCellOverflowBuffer.DeviceAddress;
+ fMeshBlockUnits:=nil;
+ fMeshBlockUnitParts:=nil;
+ fCountMeshBlockUnits:=0;
+ fMeshBlockPartsOffset:=0;
+ fPartChainsBuffer:=nil;
+ fCellBlocksDownloadBuffer:=nil;
+ fBlockPartKeys:=nil;
+ fBlockPartShifts:=nil;
+ fCountBlockParts:=0;
+ UpdateMeshInfoSplit;
  fMeshInfoChanged:=true;
  fSquareKeys:=nil;
  fCountSquareKeys:=0;
@@ -22451,6 +22627,9 @@ begin
  FreeAndNil(fCutMaskBuffer);
  FreeAndNil(fTileCutCountsBuffer);
  FreeAndNil(fMeshInfoBuffer);
+ FreeAndNil(fCellOverflowStatusBuffer);
+ FreeAndNil(fCellOverflowBuffer);
+ FreeAndNil(fPartChainsBuffer);
  FreeAndNil(fMesher);
  for StrokePipeline:=Low(TStrokePipeline) to High(TStrokePipeline) do begin
   FreeAndNil(fStrokePipelines[StrokePipeline]);
@@ -22794,6 +22973,12 @@ begin
  fMeshletControlCleared:=false;
  fCountMeshedBlockKeys:=0;
  fCountPendingMeshBlockKeys:=0;
+ // (no previous meshes to keep any more: the blocks held back or lost of the volume before must not hold back the
+ // publication of another one; the count of the lost blocks since the start stays, see VolumeLostMeshBlocks)
+ fCountHeldMeshBlockKeys:=0;
+ fHeldTruncatedBatchSize:=0;
+ fCountLostMeshBlockKeys:=0;
+ fCountLastBatchBlockKeys:=0;
 
  // The square tables of the physics mesh likewise, its cut mask cleared again, and every tile it made or has blocks in
  // made anew (without volume, if none comes back)
@@ -23085,6 +23270,51 @@ begin
   end;
  end;
  fMeshInfo.SmoothSheetCosine:=fMesher.SmoothSheetCosine;
+ UpdateMeshInfoSplit;
+end;
+
+// The split of the cells in the mesh info: the mesh mode and the count of the levels of the grids a cell is split over
+// (the shaders follow the grids of the levels from the grid of the meshing, meshSelectLevelGrid)
+procedure TpvScene3DPlanet.TVolumeUpdate.UpdateMeshInfoSplit;
+begin
+ fMeshInfo.MeshMode:=ord(fMesher.MeshMode);
+ if (fMesher.MeshMode<>TpvScene3DPlanetVolumeMesher.TMeshMode.Rigid) and (fMesher.Step>1) then begin
+  fMeshInfo.CountLevels:=fMesher.LevelMesher(0).CountLevels;
+ end else begin
+  fMeshInfo.CountLevels:=1;
+ end;
+end;
+
+// The binary logarithm of the count of the parts a block is meshed in (zero for one, see RaiseBlockParts)
+function TpvScene3DPlanet.TVolumeUpdate.BlockPartsShift(const aBlockKey:TpvUInt32):TpvUInt32;
+var Index:TpvSizeInt;
+begin
+ result:=0;
+ for Index:=0 to fCountBlockParts-1 do begin
+  if fBlockPartKeys[Index]=aBlockKey then begin
+   result:=fBlockPartShifts[Index];
+   exit;
+  end;
+ end;
+end;
+
+// A block whose cell table overflowed, meshed from now on in twice as many parts (at most 16)
+procedure TpvScene3DPlanet.TVolumeUpdate.RaiseBlockParts(const aBlockKey:TpvUInt32);
+var Index:TpvSizeInt;
+begin
+ for Index:=0 to fCountBlockParts-1 do begin
+  if fBlockPartKeys[Index]=aBlockKey then begin
+   fBlockPartShifts[Index]:=Min(fBlockPartShifts[Index]+1,MaximumCellBlockPartsShift);
+   exit;
+  end;
+ end;
+ if length(fBlockPartKeys)<=fCountBlockParts then begin
+  SetLength(fBlockPartKeys,(fCountBlockParts*2)+16);
+  SetLength(fBlockPartShifts,(fCountBlockParts*2)+16);
+ end;
+ fBlockPartKeys[fCountBlockParts]:=aBlockKey;
+ fBlockPartShifts[fCountBlockParts]:=1;
+ inc(fCountBlockParts);
 end;
 
 // Other parameters of the meshing: the mesher of the grid and the mesh info take them, every block ever meshed is
@@ -23098,6 +23328,7 @@ begin
  fMesher.CrossingInterpolation:=aParameters.CrossingInterpolation;
  fMesher.FieldOfParts:=aParameters.FieldOfParts;
  fMesher.CellGradientNormals:=aParameters.CellGradientNormals;
+ fMesher.MeshMode:=aParameters.MeshMode;
  UpdateMeshInfoParameters;
  fMeshInfoChanged:=true;
  QueueAllMeshedBlocks;
@@ -23113,6 +23344,7 @@ begin
  result.CrossingInterpolation:=fMesher.CrossingInterpolation;
  result.FieldOfParts:=fMesher.FieldOfParts;
  result.CellGradientNormals:=fMesher.CellGradientNormals;
+ result.MeshMode:=fMesher.MeshMode;
 end;
 
 // A block to mesh (each once only after TakePendingMeshBlocks)
@@ -23131,13 +23363,15 @@ end;
 // cells around the edges reach one square, the cut state of a square the squares around its corners, a physically
 // sampled cell a fine column beyond its corners) and around its levels two cells (the cells around the edges reach
 // one level, the fine field of a cell its level above). Near the edges of the map the squares are found around their
-// canonical corners, so that the folds bring in the squares on the other side.
+// canonical corners, so that the folds bring in the squares on the other side. Where the cells are split, two squares
+// and two cells more: the split of a cell depends on the samples of the cells around it and of theirs (the balance of
+// the levels, the cells next to the edges of the map), and the polygons on the splits of the cells around their edges.
 procedure TpvScene3DPlanet.TVolumeUpdate.AddDirtyBlocksOfPage(const aKey:TpvUInt32);
-const SquareMargin=3;
-      CellMargin=2;
+//const SquareMargin=3;
+//      CellMargin=2;
 type TBlockColumns=array of TpvUInt32;
 var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,X,Y,Z,
-    CountSquares,SquareIndex,SquareX,SquareY:TpvInt32;
+    CountSquares,SquareIndex,SquareX,SquareY,SquareMargin,CellMargin:TpvInt32;
     BlockColumns:TBlockColumns;
     CountBlockColumns,Index,Other:TpvSizeInt;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
@@ -23147,6 +23381,13 @@ begin
  fData.KeyToPage(aKey,PageX,PageY,PageZ);
  Resolution:=fMesher.Resolution;
  BlocksPerAxis:=fMesher.BlocksPerAxis;
+ if (fMesher.MeshMode<>TpvScene3DPlanetVolumeMesher.TMeshMode.Rigid) and (fMesher.Step>1) then begin
+  SquareMargin:=5;
+  CellMargin:=4;
+ end else begin
+  SquareMargin:=3;
+  CellMargin:=2;
+ end;
  FirstX:=((PageX shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)-SquareMargin;
  FirstY:=((PageY shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)-SquareMargin;
  LastX:=(((PageX+1) shl TpvScene3DPlanetVolumeData.PageShift) div fMesher.Step)+SquareMargin;
@@ -23372,9 +23613,171 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus;
 type TStatusWords=array[0..MeshletControlWords-1] of TpvUInt32;
      PStatusWords=^TStatusWords;
+     TOverflowWords=array[0..CellOverflowKeys] of TpvUInt32;
+     POverflowWords=^TOverflowWords;
 var MappedPointer:Pointer;
     Words:PStatusWords;
+    OverflowWords:POverflowWords;
+    Index,CountAtMost,Limit,CountKept,Other,HeldBefore:TpvSizeInt;
+    Key,RepairedKey:TpvUInt32;
+    MostPartsShift:TpvInt32;
+    ListComplete,Whole,Repaired:Boolean;
+
+ // A block whose cell table overflowed pending again, or held back while the configuration says so
+ procedure RetryMeshBlock(const aBlockKey:TpvUInt32);
+ begin
+  if fPlanet.fConfiguration.VolumeHoldCellRetries then begin
+   if length(fHeldMeshBlockKeys)<=fCountHeldMeshBlockKeys then begin
+    SetLength(fHeldMeshBlockKeys,(fCountHeldMeshBlockKeys*2)+16);
+   end;
+   fHeldMeshBlockKeys[fCountHeldMeshBlockKeys]:=aBlockKey;
+   inc(fCountHeldMeshBlockKeys);
+  end else begin
+   AddPendingMeshBlock(aBlockKey);
+  end;
+ end;
+
+ // Whether the sorted keys hold a key
+ function ContainsSortedKey(const aKeys:TReadbackKeys;const aCount:TpvSizeInt;const aKey:TpvUInt32):Boolean;
+ var Lower,Upper,Middle:TpvSizeInt;
+ begin
+  result:=false;
+  Lower:=0;
+  Upper:=aCount-1;
+  while Lower<=Upper do begin
+   Middle:=(Lower+Upper) shr 1;
+   if aKeys[Middle]<aKey then begin
+    Lower:=Middle+1;
+   end else if aKeys[Middle]>aKey then begin
+    Upper:=Middle-1;
+   end else begin
+    result:=true;
+    break;
+   end;
+  end;
+ end;
+
 begin
+ RepairedKey:=0;
+ Repaired:=false;
+ // (a test limit of the parts, see TConfiguration.VolumeCellPartsTestShift)
+ MostPartsShift:=MaximumCellBlockPartsShift;
+ if fPlanet.fConfiguration.VolumeCellPartsTestShift>=0 then begin
+  MostPartsShift:=Min(MostPartsShift,fPlanet.fConfiguration.VolumeCellPartsTestShift);
+ end;
+ // The blocks whose cell tables overflowed (which kept their previous meshes) meshed again in twice as many parts
+ if fCellOverflowCopied and assigned(fCellOverflowStatusBuffer) then begin
+  fCellOverflowCopied:=false;
+  MappedPointer:=fCellOverflowStatusBuffer.Memory.MapMemory;
+  if assigned(MappedPointer) then begin
+   try
+    fCellOverflowStatusBuffer.Invalidate(MappedPointer,0,(1+CellOverflowKeys)*SizeOf(TpvUInt32));
+    OverflowWords:=MappedPointer;
+    // (a test limit takes fewer of the list, see TConfiguration.VolumeCellOverflowTestLimit)
+    Limit:=CellOverflowKeys;
+    if fPlanet.fConfiguration.VolumeCellOverflowTestLimit>0 then begin
+     Limit:=Min(Limit,fPlanet.fConfiguration.VolumeCellOverflowTestLimit);
+    end;
+    {if OverflowWords^[0]>Limit then begin
+     inc(fCountLostMeshBlocks,TpvSizeInt(OverflowWords^[0])-Limit);
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus',
+                       IntToStr(OverflowWords^[0])+' blocks overflowed their cell tables, only the first '+
+                       IntToStr(Limit)+' are meshed again in more parts');
+    end;}
+    // (beyond the end of the list the blocks that overflowed are not known: every block of the batch meshed again,
+    // those on the list in more parts, the others in as many as before until they are on the list of a later batch)
+    ListComplete:=OverflowWords^[0]<=TpvUInt32(Limit);
+    if not ListComplete then begin
+     pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus',
+                       IntToStr(OverflowWords^[0])+' blocks overflowed their cell tables, more than the list of '+
+                       IntToStr(Limit)+' holds: all '+IntToStr(fCountLastBatchBlockKeys)+' blocks of the batch are meshed again');
+     // (the blocks of the batch as PrepareCells kept them: RecordCells empties the list of the batch after recording)
+     HeldBefore:=fCountHeldMeshBlockKeys;
+     for Index:=0 to fCountLastBatchBlockKeys-1 do begin
+      //RetryMeshBlock(fLastBatchBlockKeys[Index]);
+      Key:=fLastBatchBlockKeys[Index];
+      // (a block on the list already in the most parts is lost, see below: meshed again it would take the short list
+      // again and again, the blocks not on it never seen)
+      if TpvInt32(BlockPartsShift(Key))>=MostPartsShift then begin
+       Other:=1;
+       while (Other<=Limit) and (OverflowWords^[Other]<>Key) do begin
+        inc(Other);
+       end;
+       if Other<=Limit then begin
+        continue;
+       end;
+      end;
+      RetryMeshBlock(Key);
+     end;
+     // (for the self test: whether all blocks of the batch were held back, see VolumeHeldTruncatedBatchSize)
+     if fPlanet.fConfiguration.VolumeHoldCellRetries and (fHeldTruncatedBatchSize>=0) then begin
+      if (fCountHeldMeshBlockKeys-HeldBefore)=fCountLastBatchBlockKeys then begin
+       fHeldTruncatedBatchSize:=fCountLastBatchBlockKeys;
+      end else begin
+       fHeldTruncatedBatchSize:=-1;
+      end;
+     end;
+    end;
+    CountAtMost:=0;
+    for Index:=1 to Min(TpvSizeInt(OverflowWords^[0]),Limit) do begin
+     //if BlockPartsShift(OverflowWords^[Index])<MaximumCellBlockPartsShift then begin
+     if TpvInt32(BlockPartsShift(OverflowWords^[Index]))<MostPartsShift then begin
+      RaiseBlockParts(OverflowWords^[Index]);
+      //AddPendingMeshBlock(OverflowWords^[Index]);
+      if ListComplete then begin
+       RetryMeshBlock(OverflowWords^[Index]);
+      end;
+     end else begin
+      inc(CountAtMost);
+      // (kept until the block is meshed whole in a later batch, see MeshBlocksWhole)
+      if length(fLostMeshBlockKeys)<=fCountLostMeshBlockKeys then begin
+       SetLength(fLostMeshBlockKeys,(fCountLostMeshBlockKeys*2)+16);
+      end;
+      fLostMeshBlockKeys[fCountLostMeshBlockKeys]:=OverflowWords^[Index];
+      inc(fCountLostMeshBlockKeys);
+     end;
+    end;
+    if CountAtMost>0 then begin
+     inc(fCountLostMeshBlocks,CountAtMost);
+     pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TVolumeUpdate.ReadMeshletStatus',
+                       IntToStr(CountAtMost)+' blocks overflowed their cell tables in the most parts, they keep their '+
+                       'previous meshes');
+    end;
+    // The lost blocks this batch meshed whole (in it, and not on the complete list of those that overflowed) no
+    // longer lost
+    if ListComplete and (fCountLostMeshBlockKeys>0) then begin
+     CountKept:=0;
+     for Index:=0 to fCountLostMeshBlockKeys-1 do begin
+      Key:=fLostMeshBlockKeys[Index];
+      Whole:=ContainsSortedKey(fLastBatchBlockKeys,fCountLastBatchBlockKeys,Key);
+      if Whole then begin
+       for Other:=1 to TpvSizeInt(OverflowWords^[0]) do begin
+        if OverflowWords^[Other]=Key then begin
+         Whole:=false;
+         break;
+        end;
+       end;
+      end;
+      if not Whole then begin
+       fLostMeshBlockKeys[CountKept]:=Key;
+       inc(CountKept);
+      end else begin
+       RepairedKey:=Key;
+       Repaired:=true;
+      end;
+     end;
+     fCountLostMeshBlockKeys:=CountKept;
+     // The last lost block meshed whole: this batch took no snapshot (see ProcessVolumeMeshing), so one block of it
+     // pending once more where nothing else is, so that a batch with a snapshot follows without another change
+     if Repaired and (fCountLostMeshBlockKeys=0) and (fCountHeldMeshBlockKeys=0) and (fCountPendingMeshBlockKeys=0) then begin
+      AddPendingMeshBlock(RepairedKey);
+     end;
+    end;
+   finally
+    fCellOverflowStatusBuffer.Memory.UnmapMemory;
+   end;
+  end;
+ end;
  fLastBatchOverflow:=0;
  if (not fMeshletStatusCopied) or (not assigned(fMeshletStatusBuffer)) then begin
   exit;
@@ -23513,7 +23916,7 @@ procedure TpvScene3DPlanet.TVolumeUpdate.PrepareCells;
 var Index,CountColumnKeys:TpvSizeInt;
     BlocksPerAxis,BlockX,BlockY,Columns:TpvInt32;
     ColumnKeys:TReadbackKeys;
-    Capacity:TpvUInt32;
+    Capacity,PartsShift,Part:TpvUInt32;
 begin
  // Where the last batch ran out of meshlets, its blocks (which kept their previous meshlets) pending again for a pool
  // twice as large; a pool more than three quarters full (live and retired meshlets) grows before it runs out
@@ -23580,7 +23983,29 @@ begin
   BlockY:=TpvInt32(ColumnKeys[Index] div TpvUInt32(BlocksPerAxis));
   AddCornersOfColumns(BlockX*Columns,BlockY*Columns,Columns);
  end;
- fMeshBlockListOffset:=Stage(fMeshBlockKeys[0],fCountMeshBlockKeys*SizeOf(TpvUInt32));
+ // The tables of the blocks: each block in as many parts as it needs (one, or more where its table overflowed before),
+ // its parts one after the other
+ //fMeshBlockListOffset:=Stage(fMeshBlockKeys[0],fCountMeshBlockKeys*SizeOf(TpvUInt32));
+ fCountMeshBlockUnits:=0;
+ for Index:=0 to fCountMeshBlockKeys-1 do begin
+  PartsShift:=BlockPartsShift(fMeshBlockKeys[Index]);
+  if length(fMeshBlockUnits)<(fCountMeshBlockUnits+(TpvSizeInt(1) shl PartsShift)) then begin
+   SetLength(fMeshBlockUnits,((fCountMeshBlockUnits+(TpvSizeInt(1) shl PartsShift))*2)+16);
+   SetLength(fMeshBlockUnitParts,length(fMeshBlockUnits));
+  end;
+  for Part:=0 to (TpvUInt32(1) shl PartsShift)-1 do begin
+   //fMeshBlockUnits[fCountMeshBlockUnits]:=fMeshBlockKeys[Index] or (Part shl CellBlockPartShift) or (PartsShift shl CellBlockPartsShift);
+   fMeshBlockUnits[fCountMeshBlockUnits]:=fMeshBlockKeys[Index];
+   fMeshBlockUnitParts[fCountMeshBlockUnits]:=Part or (PartsShift shl CellBlockPartsShift);
+   inc(fCountMeshBlockUnits);
+  end;
+ end;
+ fMeshBlockListOffset:=Stage(fMeshBlockUnits[0],fCountMeshBlockUnits*SizeOf(TpvUInt32));
+ fMeshBlockPartsOffset:=Stage(fMeshBlockUnitParts[0],fCountMeshBlockUnits*SizeOf(TpvUInt32));
+ // The chains of the meshlets of the parts of the blocks, one entry of four words per table
+ GrowDeviceBuffer(fPartChainsBuffer,
+                  TVkDeviceSize(Max(1,fCountMeshBlockUnits))*16,
+                  'TpvScene3DPlanet.TVolumeUpdate.fPartChainsBuffer');
  // The work buffer for one chunk of the cell pass (see CellChunkBlocks)
  GrowDeviceBuffer(fCellBlocksBuffer,
                   TVkDeviceSize(CellChunkBlocks)*TVkDeviceSize(CellBlockBytes),
@@ -23608,10 +24033,14 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,                             
                                     CellBlockTriangles,                               // order: the triangles
                                     CellBlockSubBlocks,                               // meshlets: the sub-blocks
                                     1,                                                // blocks: the block
-                                    CellBlockVertices);                               // normals: the vertices
+                                    CellBlockVertices,                                // normals: the vertices
+                                    CellBlockKeptRoots*9,                             // kept: the cells of the window and their cells of half the step
+                                    CellBlockSplittableRoots,                         // splittable: the cells of the window
+                                    CellBlockSplitRoots);                             // split: the cells of the window
 var PushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
-    Pass,OrderIndex,ChunkBlocks,FirstBlock,CountChunkBlocks:TpvSizeInt;
+    Pass,OrderIndex,ChunkBlocks,FirstBlock,CountChunkBlocks,Items:TpvSizeInt;
+    Splitting:Boolean;
     BufferCopy:TVkBufferCopy;
     Marker:TpvInt32;
 begin
@@ -23668,6 +24097,11 @@ begin
   aCommandBuffer.CmdFillBuffer(fMeshletRetiredBuffer.Handle,0,MeshletRetiredHeaderWords*SizeOf(TpvUInt32),0);
   fMeshletControlCleared:=true;
  end;
+ // The list of the blocks whose tables overflowed empty at the first time (afterwards emptied after each batch)
+ if not fCellOverflowCleared then begin
+  aCommandBuffer.CmdFillBuffer(fCellOverflowBuffer.Handle,0,VK_WHOLE_SIZE,0);
+  fCellOverflowCleared:=true;
+ end;
 
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
@@ -23705,14 +24139,30 @@ begin
                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
                                         TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
                                         TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT));
+ // The tables of the parts of the blocks in chunks (the parts of a block may lie in several chunks, the last of them
+ // publishes the chains of all, see fPartChainsBuffer); the passes of the split only where the cells are split, the
+ // gather pass then over each cell of the finest grid of a block
+ Splitting:=(fMeshInfo.MeshMode<>ord(TpvScene3DPlanetVolumeMesher.TMeshMode.Rigid)) and (fMeshInfo.CountLevels>1);
  FirstBlock:=0;
- while FirstBlock<fCountMeshBlockKeys do begin
-  CountChunkBlocks:=Min(ChunkBlocks,fCountMeshBlockKeys-FirstBlock);
+ //while FirstBlock<fCountMeshBlockKeys do begin
+ // CountChunkBlocks:=Min(ChunkBlocks,fCountMeshBlockKeys-FirstBlock);
+ while FirstBlock<fCountMeshBlockUnits do begin
+  CountChunkBlocks:=CellChunkLength(FirstBlock);
   PushConstants.BlockList:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fMeshBlockListOffset)+
                            (TVkDeviceAddress(FirstBlock)*SizeOf(TpvUInt32));
+  PushConstants.UnitParts:=fStagingBuffer.DeviceAddress+TVkDeviceAddress(fMeshBlockPartsOffset)+
+                           (TVkDeviceAddress(FirstBlock)*SizeOf(TpvUInt32));
+  PushConstants.PartChains:=fPartChainsBuffer.DeviceAddress;
+  PushConstants.FirstUnit:=FirstBlock;
   PushConstants.CountBlocks:=CountChunkBlocks;
   for OrderIndex:=0 to CountCellPasses-1 do begin
    Pass:=CellPassOrder[OrderIndex];
+   // (the passes of the split run also where the cells are not split, as a pass that does nothing, so that every
+   // chunk has the same passes for the measured sections)
+   Items:=CellPassItems[Pass];
+   if (Pass=1) and Splitting then begin
+    Items:=Items shl ((fMeshInfo.CountLevels-1)*3);
+   end;
    if fSquareTimerQueryStarted then begin
     fSquareTimerQuery.Start(fVulkanDevice.UniversalQueue,aCommandBuffer,'VolumeCells'+IntToStr(Pass));
    end;
@@ -23723,7 +24173,7 @@ begin
                                    0,SizeOf(TCellsPushConstants),@PushConstants);
    aCommandBuffer.CmdDispatch(Max(1,Min(TpvInt64(CountChunkBlocks),
                                         TpvInt64(fVulkanDevice.PhysicalDevice.Properties.limits.maxComputeWorkGroupCount[0]))),
-                              (CellPassItems[Pass]+(CellPassItemsPerChunk-1)) div CellPassItemsPerChunk,
+                              (Items+(CellPassItemsPerChunk-1)) div CellPassItemsPerChunk,
                               1);
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
@@ -23734,6 +24184,17 @@ begin
     fSquareTimerQuery.Stop(fVulkanDevice.UniversalQueue,aCommandBuffer);
    end;
   end;
+  // The tables of the chunk read back for the self test, before the next chunk takes the work buffer
+  if assigned(fCellBlocksDownloadBuffer) and
+     ((TVkDeviceSize(FirstBlock+CountChunkBlocks)*TVkDeviceSize(CellBlockBytes))<=fCellBlocksDownloadBuffer.Size) then begin
+   BufferCopy.srcOffset:=0;
+   BufferCopy.dstOffset:=TVkDeviceSize(FirstBlock)*TVkDeviceSize(CellBlockBytes);
+   BufferCopy.size:=TVkDeviceSize(CountChunkBlocks)*TVkDeviceSize(CellBlockBytes);
+   aCommandBuffer.CmdCopyBuffer(fCellBlocksBuffer.Handle,fCellBlocksDownloadBuffer.Handle,1,@BufferCopy);
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                     0,0,nil,0,nil,0,nil);
+  end;
   inc(FirstBlock,CountChunkBlocks);
  end;
 
@@ -23743,12 +24204,17 @@ begin
  BufferCopy.dstOffset:=0;
  BufferCopy.size:=MeshletControlWords*SizeOf(TpvUInt32);
  aCommandBuffer.CmdCopyBuffer(fMeshletControlBuffer.Handle,fMeshletStatusBuffer.Handle,1,@BufferCopy);
+ // The blocks whose tables overflowed as well (see ReadMeshletStatus), the list emptied for the next batch
+ BufferCopy.size:=(1+CellOverflowKeys)*SizeOf(TpvUInt32);
+ aCommandBuffer.CmdCopyBuffer(fCellOverflowBuffer.Handle,fCellOverflowStatusBuffer.Handle,1,@BufferCopy);
+ fCellOverflowCopied:=true;
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
                                         TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT));
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    0,1,@MemoryBarrier,0,nil,0,nil);
  aCommandBuffer.CmdFillBuffer(fMeshletControlBuffer.Handle,MeshletControlOverflow*SizeOf(TpvUInt32),SizeOf(TpvUInt32),0);
+ aCommandBuffer.CmdFillBuffer(fCellOverflowBuffer.Handle,0,SizeOf(TpvUInt32),0);
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or
                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or
@@ -23901,6 +24367,9 @@ begin
  fPhysicsMeshInfo.PhysicsOutput:=fPhysicsOutputBuffer.DeviceAddress;
  fPhysicsMeshInfo.PhysicsCapacity:=fPhysicsCapacity;
  fPhysicsMeshInfoBuffer:=CreateDeviceBuffer(SizeOf(TMeshInfo),'TpvScene3DPlanet.TVolumeUpdate.fPhysicsMeshInfoBuffer');
+ // The grid of the fine columns, never split
+ fPhysicsMeshInfo.MeshMode:=ord(TpvScene3DPlanetVolumeMesher.TMeshMode.Rigid);
+ fPhysicsMeshInfo.CountLevels:=1;
  fPhysicsMeshInfoChanged:=true;
  SetLength(fPhysicsCut.Mask,CutMaskBytes shr 2);
  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.CreatePhysics',
@@ -24313,7 +24782,10 @@ const CellPassItems:TCellPassItems=(CellBlockSlots,
                                     CellBlockTriangles,
                                     CellBlockSubBlocks,
                                     1,
-                                    CellBlockVertices);
+                                    CellBlockVertices,
+                                    CellBlockKeptRoots*9,
+                                    CellBlockSplittableRoots,
+                                    CellBlockSplitRoots);
 var SquaresPushConstants:TSquaresPushConstants;
     CellsPushConstants:TCellsPushConstants;
     MemoryBarrier:TVkMemoryBarrier;
@@ -24942,6 +25414,23 @@ begin
  result:=fCountPendingMeshBlockKeys;
 end;
 
+function TpvScene3DPlanet.TVolumeUpdate.MeshBlocksWhole:Boolean;
+begin
+ result:=(fCountHeldMeshBlockKeys=0) and (fCountLostMeshBlockKeys=0);
+end;
+
+procedure TpvScene3DPlanet.TVolumeUpdate.ReleaseHeldMeshBlocks;
+var Index:TpvSizeInt;
+begin
+ if (fCountHeldMeshBlockKeys>0) and not fPlanet.fConfiguration.VolumeHoldCellRetries then begin
+  for Index:=0 to fCountHeldMeshBlockKeys-1 do begin
+   AddPendingMeshBlock(fHeldMeshBlockKeys[Index]);
+  end;
+  fCountHeldMeshBlockKeys:=0;
+  fHeldTruncatedBatchSize:=0;
+ end;
+end;
+
 // A snapshot of the render data at the end of the batch, into a free slot of the render data with buffers as large as
 // the update side has them now (after PrepareBatch, which sizes the pool), with the changes for the page mirror
 function TpvScene3DPlanet.TVolumeUpdate.TakeSnapshot:Boolean;
@@ -25194,6 +25683,7 @@ begin
  end;
  if fMeshInfoChanged then begin
   fMeshInfoChanged:=false;
+  UpdateMeshInfoSplit;
   AddUpload(fMeshInfoBuffer,0,fMeshInfo,SizeOf(TMeshInfo));
  end;
 end;
@@ -25219,8 +25709,9 @@ begin
  fSquareTimerQueryStarted:=false;
  if fGPUTimingEnabled then begin
   // A query per section and per pass of every chunk of the cell pass (see CellChunkBlocks)
-  CountQueries:=FirstCellTimingSection+
-                (CountCellPasses*Max(MaximumMeshChunks,(fCountMeshBlockKeys+(CellChunkBlocks-1)) div CellChunkBlocks));
+  //CountQueries:=FirstCellTimingSection+
+  //              (CountCellPasses*Max(MaximumMeshChunks,(fCountMeshBlockKeys+(CellChunkBlocks-1)) div CellChunkBlocks));
+  CountQueries:=FirstCellTimingSection+(CountCellPasses*Max(MaximumMeshChunks,CountCellChunks));
   if assigned(fSquareTimerQuery) and (fSquareTimerQuery.Count<CountQueries) then begin
    FreeAndNil(fSquareTimerQuery);
   end;
@@ -25415,6 +25906,9 @@ begin
                                                         fStrokePipelineLayout,
                                                         nil,
                                                         0);
+  // (the thread is busy, not frozen: under the validation layers the pipelines take seconds each, which the
+  // watchdog of the main loop would take for a hang)
+  pvHangWatchdogHeartbeat;
  end;
  // How long the driver took for them (once per planet, against a cache that knows them far less)
  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TVolumeUpdate.CreateMeshPasses',
@@ -25882,7 +26376,28 @@ begin
  end else begin
   result:=MaximumCellChunkBlocks;
  end;
- result:=Max(1,Min(result,fCountMeshBlockKeys));
+ // (in tables, the parts of the blocks; the parts of a block may lie in several chunks, see fPartChainsBuffer)
+ //result:=Max(1,Min(result,fCountMeshBlockKeys));
+ //result:=Max(1,Min(Max(result,TpvSizeInt(1) shl MaximumCellBlockPartsShift),fCountMeshBlockUnits));
+ result:=Max(1,Min(result,fCountMeshBlockUnits));
+end;
+
+// The tables of the chunk of the cell pass from a table on: as many as a chunk holds (CellChunkBlocks)
+function TpvScene3DPlanet.TVolumeUpdate.CellChunkLength(const aFirstBlock:TpvSizeInt):TpvSizeInt;
+begin
+ result:=Min(CellChunkBlocks,fCountMeshBlockUnits-aFirstBlock);
+end;
+
+// The chunks of the cell pass for the tables of the batch
+function TpvScene3DPlanet.TVolumeUpdate.CountCellChunks:TpvSizeInt;
+var FirstBlock:TpvSizeInt;
+begin
+ result:=0;
+ FirstBlock:=0;
+ while FirstBlock<fCountMeshBlockUnits do begin
+  inc(FirstBlock,Max(1,CellChunkLength(FirstBlock)));
+  inc(result);
+ end;
 end;
 
 // Makes a device buffer at least aSize large, keeping it where it is large enough; true where it was made anew
@@ -26791,15 +27306,18 @@ begin
  FreeAndNil(fOldMeshletRetiredBuffer);
  fOldMeshletCapacity:=0;
 
- // The snapshot of the batch ready to be published, or dropped where the batch ran out of meshlets (its blocks then
- // kept their previous meshes and are meshed again with a larger pool; a block whose cell table overflowed keeps its
- // previous mesh for good, which meshing it again would not change)
+ // The snapshot of the batch ready to be published, or dropped where the batch ran out of meshlets or a cell table
+ // overflowed (its blocks then kept their previous meshes and are meshed again with a larger pool or in more parts;
+ // the changes for the page mirror, the cut and the ray tracing stay for the snapshot of that batch)
  // A pool whose guards met a fault (or whose counts do not add up) publishes nothing any more: the render data stays
  // the last one published before (see ReadMeshletStatus, ProcessVolumeMeshing)
  // A snapshot to publish is set ready only after the readback below, with the revision of the queries of that state
  ReadySnapshotSlot:=-1;
  if fSnapshotSlot>=0 then begin
-  if ((fLastBatchOverflow and MeshletOverflowPool)<>0) or (fMeshletStatus.Faults<>0) then begin
+  //if ((fLastBatchOverflow and MeshletOverflowPool)<>0) or (fMeshletStatus.Faults<>0) then begin
+  // (a cell table that overflowed as well: its block kept its previous mesh beside the new ones of the others, which a
+  // frame must not see before the block is meshed again in more parts)
+  if ((fLastBatchOverflow and (MeshletOverflowPool or MeshletOverflowCells))<>0) or (fMeshletStatus.Faults<>0) then begin
    fPlanet.fVolumeRender.DropSnapshot(fSnapshotSlot);
   end else begin
    // The counts of the ray tracing of the caves taken over before the snapshot is ready, so that it is published
@@ -60955,15 +61473,24 @@ end;
 // many blocks as one chunk of the cell pass holds (TVolumeUpdate.MaximumCellChunkBlocks), whose work buffer then holds
 // the tables of all of them, false for more
 function TpvScene3DPlanet.DownloadVolumeCellBlocks(const aBlockKeys:TVolumeWords;out aCellBlocks:TVolumeWords):Boolean;
+begin
+ result:=DownloadVolumeCellBlocksOfUnits(aBlockKeys,length(aBlockKeys),aCellBlocks);
+end;
+
+// The same with the count of the tables read back from the start of the work buffer (the units of the batch: as many
+// as the blocks, or the parts of a block meshed in parts)
+function TpvScene3DPlanet.DownloadVolumeCellBlocksOfUnits(const aBlockKeys:TVolumeWords;const aCountTables:TpvSizeInt;out aCellBlocks:TVolumeWords):Boolean;
 var HostBuffer:TpvVulkanBuffer;
     Size:TVkDeviceSize;
     Index:TpvSizeInt;
     MappedPointer:Pointer;
+    MemoryBarrier:TVkMemoryBarrier;
 begin
  aCellBlocks:=nil;
  result:=false;
- if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) or
-    (length(aBlockKeys)>TVolumeUpdate.MaximumCellChunkBlocks) then begin
+ //if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) or (aCountTables<=0) or
+ //   (aCountTables>TVolumeUpdate.MaximumCellChunkBlocks) then begin
+ if (not assigned(fVulkanDevice)) or (not assigned(fVolumeUpdate)) or (length(aBlockKeys)=0) or (aCountTables<=0) then begin
   exit;
  end;
  fVolumeLock.Acquire;
@@ -60973,7 +61500,8 @@ begin
   if fVolumeUpdate.fMeshletStatus.Faults<>0 then begin
    exit;
   end;
-  Size:=TVkDeviceSize(length(aBlockKeys))*TVkDeviceSize(TVolumeUpdate.CellBlockBytes);
+  //Size:=TVkDeviceSize(length(aBlockKeys))*TVkDeviceSize(TVolumeUpdate.CellBlockBytes);
+  Size:=TVkDeviceSize(aCountTables)*TVkDeviceSize(TVolumeUpdate.CellBlockBytes);
   HostBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
                                      Size,
                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
@@ -60999,13 +61527,23 @@ begin
    end;
    fVolumeUpdate.PrepareBatch;
    fVolumeUpdate.KeepCellSolutions:=true;
+   // (the tables read back chunk by chunk as the cell pass goes, see RecordCells: the parts of a block may lie in more
+   // chunks than the work buffer holds at once)
+   fVolumeUpdate.fCellBlocksDownloadBuffer:=HostBuffer;
    BeginUpdate;
    try
     fVolumeUpdate.RecordBatch(fVulkanUpdateCommandBuffer);
-    fVolumeUpdate.DownloadCellBlocks(fVulkanUpdateCommandBuffer,HostBuffer,length(aBlockKeys));
+    //fVolumeUpdate.DownloadCellBlocks(fVulkanUpdateCommandBuffer,HostBuffer,length(aBlockKeys));
+    //fVolumeUpdate.DownloadCellBlocks(fVulkanUpdateCommandBuffer,HostBuffer,aCountTables);
+    MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                           TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
+    fVulkanUpdateCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                                                  TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                                  0,1,@MemoryBarrier,0,nil,0,nil);
    finally
     EndUpdate;
     fVolumeUpdate.KeepCellSolutions:=false;
+    fVolumeUpdate.fCellBlocksDownloadBuffer:=nil;
    end;
    fVolumeUpdate.FinishBatch;
    fVolumeUpdate.BeginBatch;
@@ -61026,6 +61564,49 @@ begin
  finally
   fVolumeLock.Release;
  end;
+end;
+
+// The cell pass over one block in its parts and their cell tables read back, waiting for them; where a table of a part
+// overflowed, the block (in more parts since the batch, see TVolumeUpdate.ReadMeshletStatus) once more, until none
+// overflows or the block is in the most parts
+function TpvScene3DPlanet.DownloadVolumeCellBlockParts(const aBlockKey:TpvUInt32;out aCellBlocks:TVolumeWords;out aCountParts:TpvInt32):Boolean;
+var BlockKeys:TVolumeWords;
+    Data:TVolumeWords;
+    PartsShift:TpvUInt32;
+    Part,Words:TpvSizeInt;
+    Overflowed:Boolean;
+begin
+ aCellBlocks:=nil;
+ aCountParts:=0;
+ result:=false;
+ if not assigned(fVolumeUpdate) then begin
+  exit;
+ end;
+ BlockKeys:=nil;
+ SetLength(BlockKeys,1);
+ BlockKeys[0]:=aBlockKey;
+ Words:=TVolumeUpdate.CellBlockBytes div SizeOf(TpvUInt32);
+ repeat
+  fVolumeLock.Acquire;
+  try
+   PartsShift:=fVolumeUpdate.BlockPartsShift(aBlockKey);
+  finally
+   fVolumeLock.Release;
+  end;
+  aCountParts:=TpvInt32(1) shl PartsShift;
+  // (the work buffer holds the tables of the units of the batch from its start, the parts of the one block)
+  if not DownloadVolumeCellBlocksOfUnits(BlockKeys,aCountParts,Data) then begin
+   exit;
+  end;
+  Overflowed:=false;
+  for Part:=0 to aCountParts-1 do begin
+   if Data[(Part*Words)+2]<>0 then begin
+    Overflowed:=true;
+   end;
+  end;
+ until (not Overflowed) or (PartsShift>=TVolumeUpdate.MaximumCellBlockPartsShift);
+ aCellBlocks:=Data;
+ result:=true;
 end;
 
 // The cell pass over blocks of the meshing grid all in one batch, timed
@@ -61250,6 +61831,42 @@ end;
 function TpvScene3DPlanet.VolumeRenderPending:Boolean;
 begin
  result:=assigned(fVolumeRender) and fVolumeRender.HasUnpublished;
+end;
+
+function TpvScene3DPlanet.VolumeLostMeshBlocks:TpvSizeInt;
+begin
+ if assigned(fVolumeUpdate) then begin
+  result:=fVolumeUpdate.fCountLostMeshBlocks;
+ end else begin
+  result:=0;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeHeldMeshBlocks:TpvSizeInt;
+begin
+ if assigned(fVolumeUpdate) then begin
+  result:=fVolumeUpdate.fCountHeldMeshBlockKeys;
+ end else begin
+  result:=0;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeHeldTruncatedBatchSize:TpvSizeInt;
+begin
+ if assigned(fVolumeUpdate) then begin
+  result:=fVolumeUpdate.fHeldTruncatedBatchSize;
+ end else begin
+  result:=0;
+ end;
+end;
+
+function TpvScene3DPlanet.VolumeOutstandingLostMeshBlocks:TpvSizeInt;
+begin
+ if assigned(fVolumeUpdate) then begin
+  result:=fVolumeUpdate.fCountLostMeshBlockKeys;
+ end else begin
+  result:=0;
+ end;
 end;
 
 // Vertices of the surface the frames draw now, read back by their indices
@@ -62055,6 +62672,7 @@ begin
    result.CrossingInterpolation:=TpvScene3DPlanetVolumeMesher.DefaultCrossingInterpolation;
    result.FieldOfParts:=TpvScene3DPlanetVolumeMesher.DefaultFieldOfParts;
    result.CellGradientNormals:=TpvScene3DPlanetVolumeMesher.DefaultCellGradientNormals;
+   result.MeshMode:=fConfiguration.VolumeMeshMode;
   end;
  finally
   fVolumeLock.Release;
@@ -62328,6 +62946,9 @@ procedure TpvScene3DPlanet.ProcessVolumeMeshing;
 var CountPending,Budget:TpvSizeInt;
     Complete:Boolean;
 begin
+ if assigned(fVolumeUpdate) then begin
+  fVolumeUpdate.ReleaseHeldMeshBlocks;
+ end;
  if (not assigned(fVolumeUpdate)) or
     ((fVolumeUpdate.CountPendingMeshBlocks=0) and (fVolumeUpdate.CountPendingPhysicsTiles=0)) then begin
   exit;
@@ -62343,8 +62964,11 @@ begin
  // All of them at once where at most MaximumCompleteMeshBlocks are pending (complete, a snapshot follows), else a
  // budget of them
  // (a batch without blocks to mesh, for the physics mesh alone, takes no snapshot)
- Complete:=(CountPending>0) and (CountPending<=TVolumeUpdate.MaximumCompleteMeshBlocks);
- if Complete then begin
+ //Complete:=(CountPending>0) and (CountPending<=TVolumeUpdate.MaximumCompleteMeshBlocks);
+ // (no snapshot either while a block keeps its previous mesh after an overflow of its cell table: lost, or held back
+ // from being meshed again; the changes for the page mirror, the cut and the ray tracing stay with the next one)
+ Complete:=(CountPending>0) and (CountPending<=TVolumeUpdate.MaximumCompleteMeshBlocks) and fVolumeUpdate.MeshBlocksWhole;
+ if (CountPending>0) and (CountPending<=TVolumeUpdate.MaximumCompleteMeshBlocks) then begin
   Budget:=CountPending;
  end else begin
   Budget:=TVolumeUpdate.MeshBlocksPerChunk*TVolumeUpdate.MaximumMeshChunks;
