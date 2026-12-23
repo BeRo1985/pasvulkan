@@ -16250,6 +16250,12 @@ begin
 
   SetupVulkanDevice(fVulkanDevice);
 
+  // The frames in flight as the application wants them now that it knows the device (SetupVulkanDevice may choose
+  // them by the memory of the device); nothing of the frames exists yet
+  if fDesiredCountInFlightFrames>=1 then begin
+   fCountInFlightFrames:=fDesiredCountInFlightFrames;
+  end;
+
 {$if (defined(fpc) and defined(android)) and not defined(Release)}
   __android_log_write(ANDROID_LOG_VERBOSE,'PasVulkanApplication','Created vulkan device');
 {$ifend}
