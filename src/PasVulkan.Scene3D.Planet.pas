@@ -3119,6 +3119,7 @@ type TpvScene3DPlanets=class;
               procedure RecordWaterStoreys(const aCommandBuffer:TpvVulkanCommandBuffer;const aOutput,aHost:TpvVulkanBuffer;const aCapacity:TpvUInt32;
                                            const aRevision:TpvScene3DPlanetWaterGPU.TRevision=nil);
               procedure PlanWaterRevision;
+              procedure SizeWaterRevision(const aMirror:TpvScene3DPlanetWaterWords);
               procedure ExtractWaterRevision(const aCommandBuffer:TpvVulkanCommandBuffer);
               function WaterGround(const aColumnX,aColumnY:TpvInt32):TpvFloat;
               procedure ConfirmWaterRevision;
@@ -7187,6 +7188,13 @@ type TpvScene3DPlanets=class;
        fWaterConfirmFaultRebuild:Boolean;
 {$endif}
        fWaterGraphClearMarker:TpvUInt64;
+       // The capacity failures of the water topology in a row (two in a row take the water graph out of service until the
+       // volume is cleared, see WaterCapacityFailure), and the clear count they belong to
+       fWaterCapacityClearCount:TpvUInt64;
+       fWaterCapacityFailures:TpvUInt32;
+       fWaterCapacityStopped:Boolean;
+       // A wet water graph taken out of service, kept with its last live amounts until the world is reset
+       fWaterStoppedGraph:TpvScene3DPlanetWaterGPU;
        fVolumePhysicsModeLogged:Boolean; // whether the fall back from the GPU to the CPU for the collision mesh was logged
        fVolumePhysicsFallback:TVolumeStamps; // builds of the physics pass whose output overflowed, made on the CPU instead: tile, serial and revision per build, see HandVolumePhysicsToCPU
        fCountVolumePhysicsFallback:TpvSizeInt; // the builds there
@@ -7410,6 +7418,7 @@ type TpvScene3DPlanets=class;
        // physics pass); nothing of the incomplete output is published
        procedure HandVolumePhysicsToCPU(const aTile:TpvInt32;const aSerial,aRevision:TpvUInt64);
        procedure DispatchVolumePhysics;
+       procedure WaterCapacityFailure(const aMessage:TpvUTF8String;const aQueued:Boolean);
        procedure WaitVolumeMeshBatch;
        procedure ProcessVolumeMeshing;
        function CreateVolumeReadbackBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -26856,6 +26865,129 @@ end;
 // column list. Only interval extraction reads the mutable volume of the batch.
 procedure TpvScene3DPlanet.TVolumeUpdate.PlanWaterRevision;
 var Tiles,Groups,Capacity:TpvUInt32;
+    Prior:TpvScene3DPlanetWaterGPU.TRevision;
+begin
+ if (not assigned(fWaterColumns)) or fPlanet.fWaterCapacityStopped then begin
+  exit;
+ end;
+ try
+  if not fWaterColumns.Prepare(fWaterTexels,fWaterMarks,Tiles,Groups,Capacity) then begin
+   // A complete scan without differences also completes a retry.
+   fPlanet.fWaterGraphRetry:=false;
+   fPlanet.fWaterCapacityFailures:=0;
+   exit;
+  end;
+  if (Groups=0) and not assigned(fPlanet.fWaterGraph) then begin
+   fWaterColumns.Confirm;
+   fPlanet.fWaterGraphRetry:=false;
+   fPlanet.fWaterCapacityFailures:=0;
+   fWaterTexels:=nil;
+   fWaterMarks:=nil;
+   exit;
+  end;
+  if not assigned(fPlanet.fWaterGraph) then begin
+   fPlanet.fWaterGraph:=fPlanet.CreateWaterProcessor(fPlanet.VolumeInt64Native);
+  end;
+  Prior:=fPlanet.fWaterGraph.Predecessor(fPlanet.fWaterMapResolution);
+  fWaterCPU:=fPlanet.fConfiguration.WaterTopologyMode=TpvScene3DPlanet.TWaterTopologyMode.CPU;
+  // The graph itself is sized only once the storeys of each column are known (see SizeWaterRevision)
+  fWaterRevision:=fPlanet.fWaterGraph.BeginExtraction(Prior,fWaterTexels,fWaterMarks,Capacity,
+                                                      TpvScene3DPlanetWaterStoreys.UnitsPerBound(fData.LevelHeight),Tiles,false,fWaterCPU);
+ except
+  on e:EpvScene3DPlanetWaterCapacity do begin
+   RejectWaterRevision;
+   fPlanet.WaterCapacityFailure(e.Message,false);
+  end else begin
+   RejectWaterRevision;
+   raise;
+  end;
+ end;
+end;
+
+// Only the allocation sizes leave the device. Read them at the existing
+// volume fence, before the next batch can replace this extraction's inputs.
+procedure TpvScene3DPlanet.TVolumeUpdate.SizeWaterRevision(const aMirror:TpvScene3DPlanetWaterWords);
+var Prior:TpvScene3DPlanetWaterGPU.TRevision;
+    Limits:TpvScene3DPlanetWaterState.TLimits;
+//  BoundLimit:TpvUInt64;
+    Sizes,Counts:TpvScene3DPlanetWaterWords;
+    Index,Slot:TpvSizeInt;
+    Offset,Capacity:TpvUInt32;
+begin
+ Prior:=fPlanet.fWaterGraph.Predecessor(fPlanet.fWaterMapResolution);
+ Counts:=nil;
+ if fWaterCPU then begin
+  SetLength(Counts,length(fWaterTexels));
+  Slot:=0;
+  Offset:=aMirror[16];
+  for Index:=0 to length(fWaterTexels)-1 do begin
+   if fWaterMarks[Index]<>3 then begin
+    if (Slot>=aMirror[4]) or (aMirror[Offset]<>fWaterTexels[Index]) then begin
+     raise EpvScene3DPlanetWaterStoreys.Create('Incomplete water mirror column list');
+    end;
+    Counts[Index]:=aMirror[Offset+2];
+    inc(Offset,TpvScene3DPlanetWaterState.Strides[0]);
+    inc(Slot);
+   end;
+  end;
+  if Slot<>aMirror[4] then begin
+   raise EpvScene3DPlanetWaterStoreys.Create('Trailing water mirror columns');
+  end;
+ end else if length(fWaterTexels)>0 then begin
+  TpvScene3DPlanetWaterGPU.Read(fWaterRevision.ExtractionSizes,Sizes);
+  if (length(Sizes)<>(length(fWaterTexels)+4)) or (Sizes[2]<>0) or
+     (Sizes[1]<>fWaterRevision.Layout.Header[11]) or (Sizes[0]>Sizes[1]) then begin
+   raise EpvScene3DPlanetWaterStoreys.Create('Incomplete interval extraction for water');
+  end;
+  Counts:=Copy(Sizes,4,length(fWaterTexels));
+  FreeAndNil(fWaterRevision.ExtractionSizes);
+ end;
+ fWaterColumns.Refine(fWaterMarks,Counts,Capacity);
+ if fWaterCPU then begin
+  Limits.Texels:=aMirror[4];
+  Limits.Storeys:=aMirror[5];
+  Limits.Edges:=aMirror[6];
+ end else begin
+  Limits.Texels:=length(fWaterTexels);
+  Limits.Storeys:=Capacity;
+  Limits.Edges:=fWaterColumns.EdgeCapacity;
+ end;
+{// No amount can be trapped before the first source or simulation tick.
+ // Do not accumulate the same empty volume again for every queued edit.
+ if Prior.Dry then begin
+  BoundLimit:=0;
+ end else begin
+  BoundLimit:=TpvUInt64(Prior.BoundLimit)+Prior.Layout.Header[11]+Limits.Storeys;
+ end;
+ if BoundLimit>High(TpvUInt32) then begin
+  raise EpvScene3DPlanetWaterCapacity.Create('Bound water exceeds the address space');
+ end;
+ Limits.BoundAmounts:=TpvUInt32(BoundLimit);}
+ // The extraction is immutable. A wet predecessor may still be waiting
+ // for its transfer. In that case the queue sizes the state later.
+ Limits.BoundAmounts:=0;
+ Limits.Pumps:=Prior.Layout.Header[14];
+ Limits.Falls:=Limits.Edges;
+//fPlanet.fWaterGraph.ReserveState(Prior,fWaterRevision,Limits,fWaterCPU);
+ fWaterRevision.PlanState(Limits);
+ if not fWaterCPU then begin
+  for Index:=0 to 5 do begin
+   fWaterRevision.BlockUpper[Index]:=fWaterColumns.BlockCapacity(Index);
+   if assigned(Prior.Directory) then begin
+    fWaterRevision.ChangedBlocks[Index]:=fWaterColumns.ChangedBlockCapacity(Index);
+    fWaterRevision.Blocks[Index]:=Prior.BlockUpper[Index]+fWaterRevision.ChangedBlocks[Index];
+   end else begin
+    fWaterRevision.ChangedBlocks[Index]:=fWaterRevision.BlockUpper[Index];
+    fWaterRevision.Blocks[Index]:=fWaterRevision.BlockUpper[Index];
+   end;
+  end;
+ end;
+end;
+
+(* The plan of a water revision sized in one, with the storeys bounded by the pages (now PlanWaterRevision and
+   SizeWaterRevision)
+procedure TpvScene3DPlanet.TVolumeUpdate.PlanWaterRevision;
+var Tiles,Groups,Capacity:TpvUInt32;
     Index:TpvInt32;
     Prior:TpvScene3DPlanetWaterGPU.TRevision;
     Limits:TpvScene3DPlanetWaterState.TLimits;
@@ -26914,6 +27046,7 @@ begin
   raise;
  end;
 end;
+*)
 
 procedure TpvScene3DPlanet.TVolumeUpdate.ExtractWaterRevision(const aCommandBuffer:TpvVulkanCommandBuffer);
 begin
@@ -26935,6 +27068,10 @@ procedure TpvScene3DPlanet.TVolumeUpdate.ConfirmWaterRevision;
 var Mirror:TpvScene3DPlanetWaterWords;
 begin
  if not assigned(fWaterRevision) then begin
+  exit;
+ end;
+ if fPlanet.fWaterCapacityStopped then begin
+  RejectWaterRevision;
   exit;
  end;
  Mirror:=nil;
@@ -26962,12 +27099,22 @@ begin
     fWaterHeights:=nil;
    end;
   end;
+  SizeWaterRevision(Mirror);
   fPlanet.fWaterGraph.Confirm(fWaterRevision,Mirror);
   fWaterColumns.Confirm;
   fPlanet.fWaterGraphRetry:=false;
+  fPlanet.fWaterCapacityFailures:=0;
  except
-  RejectWaterRevision;
-  raise;
+//RejectWaterRevision;
+//raise;
+  on e:EpvScene3DPlanetWaterCapacity do begin
+   // A fixed limit of the device or the graph: retried once from scratch, then the water graph is taken out of service
+   RejectWaterRevision;
+   fPlanet.WaterCapacityFailure(e.Message,false);
+  end else begin
+   RejectWaterRevision;
+   raise;
+  end;
  end;
  fWaterTexels:=nil;
  fWaterMarks:=nil;
@@ -27066,19 +27213,31 @@ begin
  // The copy for the host
  if assigned(aRevision) then begin
   TpvScene3DPlanetWaterGPU.Barrier(aCommandBuffer);
-  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
-  exit;
+//fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+//exit;
+  // Only the head and the storey count of each column, for sizing the graph (see SizeWaterRevision)
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=aRevision.ExtractionSizes.Size;
+  aCommandBuffer.CmdCopyBuffer(aOutput.Handle,aRevision.ExtractionSizes.Handle,1,@BufferCopy);
+ end else begin
+  BufferCopy.srcOffset:=0;
+  BufferCopy.dstOffset:=0;
+  BufferCopy.size:=Min(aOutput.Size,aHost.Size);
+  aCommandBuffer.CmdCopyBuffer(aOutput.Handle,aHost.Handle,1,@BufferCopy);
+  fCountWaterStoreysTexels:=0;
+  fWaterStoreysTexels:=nil;
  end;
- BufferCopy.srcOffset:=0;
+{BufferCopy.srcOffset:=0;
  BufferCopy.dstOffset:=0;
  BufferCopy.size:=Min(aOutput.Size,aHost.Size);
- aCommandBuffer.CmdCopyBuffer(aOutput.Handle,aHost.Handle,1,@BufferCopy);
+ aCommandBuffer.CmdCopyBuffer(aOutput.Handle,aHost.Handle,1,@BufferCopy);}
  MemoryBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),TVkAccessFlags(VK_ACCESS_HOST_READ_BIT));
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
                                    0,1,@MemoryBarrier,0,nil,0,nil);
- fCountWaterStoreysTexels:=0;
- fWaterStoreysTexels:=nil;
+//fCountWaterStoreysTexels:=0;
+//fWaterStoreysTexels:=nil;
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 end;
 
@@ -60086,6 +60245,7 @@ begin
 
  WaitVolumeMeshBatch;
  FreeAndNil(fVolumeUpdate);
+ FreeAndNil(fWaterStoppedGraph);
  FreeAndNil(fWaterGraph);
  FreeAndNil(fWaterGraphColumns);
  FreeAndNil(fVolumeRender);
@@ -68005,6 +68165,35 @@ begin
  result:=TpvScene3DPlanetWaterGPU.Create(fVulkanDevice,Queue,fGlobalBufferSharingMode,fGlobalBufferQueueFamilyIndices,aNative);
 end;
 
+// Only fixed address, allocation and class limits reach this path. One
+// fresh extraction may succeed once older revisions have retired. Never
+// replay a revision already queued for a device-side retry.
+procedure TpvScene3DPlanet.WaterCapacityFailure(const aMessage:TpvUTF8String;const aQueued:Boolean);
+begin
+ inc(fWaterCapacityFailures);
+ fWaterCapacityStopped:=aQueued or (fWaterCapacityFailures>=2);
+ fWaterGraphRetry:=not fWaterCapacityStopped;
+ if fWaterCapacityStopped then begin
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaterCapacityFailure',
+                    'Cave water topology unavailable until the volume is cleared. Volume publication continues. '+aMessage);
+  fWaterGraphClearMarker:=0;
+//// This producer owns a topology-only graph. Its destructor waits for
+//// its last submission before disposing of live and pending revisions.
+//FreeAndNil(fWaterGraph);
+  // A dry graph can be released after its timeline. Keep a wet graph,
+  // including its last live amounts, isolated until a world reset.
+  if assigned(fWaterGraph) and assigned(fWaterGraph.Live) and not fWaterGraph.Live.Dry then begin
+   fWaterStoppedGraph:=fWaterGraph;
+   fWaterGraph:=nil;
+  end else begin
+   FreeAndNil(fWaterGraph);
+  end;
+ end else begin
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaterCapacityFailure',
+                    'Retrying cave water topology once after a capacity failure. '+aMessage);
+ end;
+end;
+
 function TpvScene3DPlanet.WaterTopologyPending:Boolean;
 begin
  fVolumeLock.Acquire;
@@ -68023,6 +68212,10 @@ begin
  fVolumeLock.Acquire;
  try
 //result:=assigned(fWaterGraph) and fWaterGraph.DownloadLive(aWords);
+  if fWaterCapacityStopped then begin
+   aFailures:=fWaterCapacityFailures;
+   exit(false);
+  end;
   result:=(not fWaterGraphRetry) and assigned(fWaterGraph) and fWaterGraph.DownloadLive(aWords);
   if assigned(fWaterGraph) then begin
    aFailures:=fWaterGraph.FailureCount;
@@ -70676,10 +70869,25 @@ begin
 
   // The slots freed frames ago may be handed out again
   fVolume.AdvanceFrame;
+  // A new world (a cleared volume) gives the water topology its chance again
+  if fWaterCapacityClearCount<>fVolume.ClearCount then begin
+   FreeAndNil(fWaterStoppedGraph);
+   fWaterCapacityClearCount:=fVolume.ClearCount;
+   fWaterCapacityFailures:=0;
+   fWaterCapacityStopped:=false;
+  end;
   if assigned(fWaterGraph) then begin
    Published:=fVolumeRender.WaterPublished;
-   fWaterGraph.Advance(Published);
-   if (fWaterGraphClearMarker<>0) and (Published>=fWaterGraphClearMarker) and fWaterGraph.Idle then begin
+// fWaterGraph.Advance(Published);
+   try
+    fWaterGraph.Advance(Published);
+   except
+    on e:EpvScene3DPlanetWaterCapacity do begin
+     WaterCapacityFailure(e.Message,true);
+    end;
+   end;
+// if (fWaterGraphClearMarker<>0) and (Published>=fWaterGraphClearMarker) and fWaterGraph.Idle then begin
+   if assigned(fWaterGraph) and (fWaterGraphClearMarker<>0) and (Published>=fWaterGraphClearMarker) and fWaterGraph.Idle then begin
     if not assigned(fWaterGraph.Live) or fWaterGraph.Live.Dry then begin
      FreeAndNil(fWaterGraph);
     end;

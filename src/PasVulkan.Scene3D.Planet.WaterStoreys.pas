@@ -116,6 +116,7 @@ uses SysUtils,
 
 type // Raised for storeys or water that do not fit
      EpvScene3DPlanetWaterStoreys=class(Exception);
+     EpvScene3DPlanetWaterCapacity=class(EpvScene3DPlanetWaterStoreys);
 
      { TpvScene3DPlanetWaterStoreys }
 
