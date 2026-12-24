@@ -63,8 +63,15 @@ uint wsLiveBits(){
   return wsActiveBits() + wsListBitWords();
 }
 
-uint wsPressureOffset(){
+// The bits of each texel which decide the walls (smooth 2, awake 128) as the last setup of the
+// basins saw them, see WS_BASINS
+uint wsWallTexels(){
   return wsLiveBits() + wsListBitWords();
+}
+
+uint wsPressureOffset(){
+  //return wsLiveBits() + wsListBitWords();
+  return wsWallTexels() + WSBuffer(ws.state).w[4];
 }
 
 // The pressure workspace follows the lists and holds a number of solve rows
@@ -82,6 +89,18 @@ const uint WS_PRESSURE_REPORT = 32u;
 // The third word holds the largest number of falls a tick asked for. The host grows the
 // capacity of the falls from it, see TpvScene3DPlanetWaterGPU.GrowLive.
 const uint WS_FALLS_REPORT = 34u;
+// The pressure chunks of the wide sweeps a tick has gone through, reset when a tick starts.
+// The host records as many chunks for the next steps (with one to spare).
+const uint WS_CHUNKS_USED = 43u;
+// Marks the order of the lips in the step workspace as complete, written by the setup after it
+// has sorted them and cleared by the host for a new workspace, see TRevision.LipOrder.
+const uint WS_LIP_ORDER = 44u;
+const uint WS_LIP_ORDER_READY = 0x4c69704fu;
+// Marks the basins, the walls and the cleared free wishes in the step workspace as those of the
+// current walls. The vote of the tick clears it when a texel changes its bits for the walls, the
+// host for a new workspace or an adoption. The wide setup keeps them otherwise, see wsWideSetupRooms.
+const uint WS_BASINS = 45u;
+const uint WS_BASINS_READY = 0x42617331u;
 
 uint wsPressureRows(){
   uint offset = wsPressureOffset();

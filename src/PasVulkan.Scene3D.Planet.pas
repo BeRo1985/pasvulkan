@@ -4758,6 +4758,26 @@ type TpvScene3DPlanets=class;
               {$endif}
               fStoreysStatus:TPlanetDataVulkanBuffers;
               fStoreysViews:TPlanetDataVulkanBuffers;
+              // Counts the changes of the committed state the views copy, and which of them each view
+              // holds, so that an unchanged view is neither copied again nor its surfaces built again
+              // (see TWaterGridSelectPass.ExecuteInterior). The revision and the state buffer last seen.
+              fViewSerial:TpvUInt64;
+              fStoreysViewSerials:array[0..MaxInFlightFrames-1] of TpvUInt64;
+              fViewNumber:TpvUInt64;
+              fViewData:TpvVulkanBuffer;
+              // The metric compensation the last tick ran with, see RestWake in Execute
+              fRestMetricCompensation:TpvUInt32;
+              // Counts the frames that wrote the water map image (interpolated or downsampled), which the
+              // interior surfaces read around the columns of the graph, see ExecuteInterior
+              fWaterMapGeneration:TpvUInt64;
+              // The last map generation for which each slot checked the graph commit serial.
+              fStoreysViewMapGenerations:array[0..MaxInFlightFrames-1] of TpvUInt64;
+              // The gate of the copy into each view, and whether the copy of this frame was left to
+              // it, so that what is built from the view has to ask the device as well
+              fStoreysViewArgs:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              fStoreysViewGated:array[0..MaxInFlightFrames-1] of Boolean;
+              // Whether the view holds the serial of the changes in its word WS_REST_SERIAL
+              fStoreysViewSerialValid:array[0..MaxInFlightFrames-1] of Boolean;
               fStoreysCapacity,fStoreysRoomCount,fSurfaceCapacity:array[0..MaxInFlightFrames-1] of TpvUInt32;
               // Quads the interior surfaces are given, from the largest requirement reported so far with
               // room to grow, never more than fSurfaceCapacity, see TWaterGridSelectPass.ExecuteInterior
@@ -4773,6 +4793,12 @@ type TpvScene3DPlanets=class;
               // reported tick had pressure rows or was unfinished, otherwise one. A tick which needs more
               // resumes in the next frame, so that the number changes only when a tick completes.
               fStepChunks:TpvUInt32;
+              // Reports read since the last line of the lists of the wide sweeps in the log (with the metrics)
+              fListReports:TpvUInt32;
+              // The reports of ticks that rested and of ticks that worked, for the self test of the rest
+              fRestReports,fBusyReports:TpvInt64;
+              // How often each reason kept a tick from resting, see WS_REST_REPORT
+              fRestReasons:array[0..5] of TpvInt64;
               fStepsSinceSettleCheck:TPasMPInt32; // Simulation steps run since the settle check of PrepareSimulation last counted them
               fTimeAccumulator:TpvDouble;
               fLastTimeAccumulator:TpvDouble;
@@ -6297,9 +6323,19 @@ type TpvScene3DPlanets=class;
               //                          const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer);
               //procedure ExecuteInterior(const aCommand:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
               //                          const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;const aTimer:TpvWaterTimestamps);
+              //procedure ExecuteInterior(const aCommand:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
+              //                          const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;
+              //                          var aReport:TpvVulkanBuffer;var aCapacity:TpvUInt32;const aTimer:TpvWaterTimestamps);
+              //procedure ExecuteInterior(const aCommand:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
+              //                          const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;
+              //                          var aReport:TpvVulkanBuffer;var aCapacity:TpvUInt32;
+              //                          var aSerial,aGeneration:TpvUInt64;const aTimer:TpvWaterTimestamps);
               procedure ExecuteInterior(const aCommand:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
                                         const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;
-                                        var aReport:TpvVulkanBuffer;var aCapacity:TpvUInt32;const aTimer:TpvWaterTimestamps);
+                                        var aReport:TpvVulkanBuffer;var aCapacity:TpvUInt32;
+                                        var aSerial,aGeneration,aMapGeneration:TpvUInt64;
+                                        var aArgs:TpvVulkanBuffer;const aDescriptorSets:PVkDescriptorSet;
+                                        const aTimer:TpvWaterTimestamps);
              public
               constructor Create(const aRenderer:TObject;const aRendererInstance:TObject;const aScene3D:TObject); reintroduce;
               destructor Destroy; override;
@@ -6490,6 +6526,14 @@ type TpvScene3DPlanets=class;
               // the quads required and whether they did not fit, read back when the slot comes round
               fInteriorCapacities:array[0..MaxInFlightFrames-1] of TpvUInt32;
               fInteriorReports:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
+              // The view of the water (TWaterSimulation.fStoreysViewSerials) and the height map generation
+              // each interior buffer was built from, so that a buffer of unchanged inputs is kept
+              fInteriorSerials,fInteriorGenerations:array[0..MaxInFlightFrames-1] of TpvUInt64;
+              // and the generation of the water map image, see TWaterSimulation.fWaterMapGeneration
+              fInteriorMapGenerations:array[0..MaxInFlightFrames-1] of TpvUInt64;
+              // The gate of the passes that build each interior buffer: their indirect commands, the
+              // serial of the view they were last built from and their template, see ExecuteInterior
+              fInteriorArgs:array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
               fWaterFallSlots:array[0..MaxInFlightFrames-1] of TWaterFallSlot;
               fGridTimers,fDrawTimers:array[0..MaxInFlightFrames-1] of TpvWaterTimestamps;
               fGridTimerFrames,fDrawTimerFrames:array[0..MaxInFlightFrames-1] of TpvSizeInt;
@@ -6917,6 +6961,14 @@ type TpvScene3DPlanets=class;
        fWaterMetrics:TpvScene3DPlanetWaterMetrics;
        fCaptureWaterGeometry:Boolean;
        fWaterGraphClearMarker:TpvUInt64;
+       // A revision of the water topology did not fit a fixed limit of the device (see
+       // EpvScene3DPlanetWaterCapacity): it was not queued, the live water goes on, and the next
+       // revision is captured only once the queue is idle, so that it is sized from the checked
+       // counts of the live state alone. If that one does not fit either, no further revision is
+       // captured until the world is replaced, while the live water still goes on.
+       fWaterCapacityRetry:Boolean;
+       fWaterCapacityStopped:Boolean;
+       fWaterCapacityFailures:TpvUInt32;
        fWaterReserveTopology:TpvUInt64;
        fWaterReserveBound,fWaterReservePumps:TpvUInt32;
        fWaterReserveFallsTopology:TpvUInt64;
@@ -7128,6 +7180,7 @@ type TpvScene3DPlanets=class;
        // physics pass); nothing of the incomplete output is published
        procedure HandVolumePhysicsToCPU(const aTile:TpvInt32;const aSerial,aRevision:TpvUInt64);
        procedure DispatchVolumePhysics;
+       procedure WaterCapacityFailure(const aMessage:TpvUTF8String;const aQueued:Boolean);
        procedure WaitVolumeMeshBatch;
        procedure ProcessVolumeMeshing;
        function CreateVolumeReadbackBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -7455,6 +7508,9 @@ type TpvScene3DPlanets=class;
        function VolumeInt64Native:Boolean;
        function CreateWaterProcessor(const aNative:Boolean):TpvScene3DPlanetWaterGPU;
        function WaterTopologyPending:Boolean;
+       // How many reported ticks of the water in the caves rested and how many worked so far, see
+       // TpvScene3DPlanetWaterGPU.RecordRestGate
+       procedure GetWaterRestReports(out aRest,aBusy:TpvInt64);
        function WaterSnapshotReady:Boolean;
        procedure ImportWaterFloors(const aGround:TpvScene3DPlanetWaterWords);
        function DownloadWaterTopology(out aWords:TpvScene3DPlanetWaterWords;out aFailures:TpvUInt32):Boolean; overload;
@@ -16726,6 +16782,10 @@ begin
    end;
    FreeAndNil(fPlanet.fWaterGraph);
    fPlanet.fWaterGraphClearMarker:=0;
+   // A replaced world gives the water topology its chance again
+   fPlanet.fWaterCapacityRetry:=false;
+   fPlanet.fWaterCapacityStopped:=false;
+   fPlanet.fWaterCapacityFailures:=0;
    fPlanet.fWaterReserveBound:=0;
    fPlanet.fWaterReservePumps:=0;
    if assigned(fPlanet.fVolumeUpdate) and assigned(fPlanet.fVolumeUpdate.fWaterColumns) then begin
@@ -26134,15 +26194,31 @@ procedure TpvScene3DPlanet.TVolumeUpdate.PlanWaterRevision;
 var Tiles,Groups,Capacity:TpvUInt32;
     Prior:TpvScene3DPlanetWaterGPU.TRevision;
 begin
- if not assigned(fWaterColumns) then begin
+ //if not assigned(fWaterColumns) then begin
+ if (not assigned(fWaterColumns)) or fPlanet.fWaterCapacityStopped then begin
   exit;
  end;
- if not fWaterColumns.Prepare(fWaterTexels,fWaterMarks,Tiles,Groups,Capacity) then begin
+ // After a revision which did not fit, the next one waits for an idle queue. The marks of
+ // the volume stay until then, and its sizes come from the checked live state alone.
+ if fPlanet.fWaterCapacityRetry and assigned(fPlanet.fWaterGraph) and not fPlanet.fWaterGraph.Idle then begin
   exit;
  end;
+ //if not fWaterColumns.Prepare(fWaterTexels,fWaterMarks,Tiles,Groups,Capacity) then begin
+ // // A complete scan without differences also completes a retry
+ // fPlanet.fWaterCapacityRetry:=false;
+ // exit;
+ //end;
  try
+  if not fWaterColumns.Prepare(fWaterTexels,fWaterMarks,Tiles,Groups,Capacity) then begin
+   // A complete scan without differences also completes a retry
+   fPlanet.fWaterCapacityRetry:=false;
+   fPlanet.fWaterCapacityFailures:=0;
+   exit;
+  end;
   if (Groups=0) and not assigned(fPlanet.fWaterGraph) then begin
    fWaterColumns.Confirm;
+   fPlanet.fWaterCapacityRetry:=false;
+   fPlanet.fWaterCapacityFailures:=0;
    fWaterTexels:=nil;
    fWaterMarks:=nil;
    exit;
@@ -26159,8 +26235,15 @@ begin
   fWaterRevision:=fPlanet.fWaterGraph.BeginExtraction(Prior,fWaterTexels,fWaterMarks,Capacity,
                                                       TpvScene3DPlanetWaterStoreys.UnitsPerBound(fData.LevelHeight),Tiles,false,fWaterCPU);
  except
-  RejectWaterRevision;
-  raise;
+  //RejectWaterRevision;
+  //raise;
+  on e:EpvScene3DPlanetWaterCapacity do begin
+   RejectWaterRevision;
+   fPlanet.WaterCapacityFailure(e.Message,false);
+  end else begin
+   RejectWaterRevision;
+   raise;
+  end;
  end;
 end;
 
@@ -26170,7 +26253,7 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.SizeWaterRevision(const aMirror:TpvScene3DPlanetWaterWords;const aRetiring:Boolean);
 var Prior:TpvScene3DPlanetWaterGPU.TRevision;
     Limits:TpvScene3DPlanetWaterState.TLimits;
-    BoundLimit:TpvUInt64;
+    //BoundLimit:TpvUInt64;
     Sizes,Counts:TpvScene3DPlanetWaterWords;
     Index,Slot:TpvSizeInt;
     Offset,Capacity:TpvUInt32;
@@ -26226,17 +26309,21 @@ begin
   Limits.Storeys:=Capacity;
   Limits.Edges:=fWaterColumns.EdgeCapacity;
  end;
- // No amount can be trapped before the first source or simulation tick.
- // Do not accumulate the same empty volume again for every queued edit.
- if Prior.Dry and not (fPlanet.fWaterGraph.Coupled and (Prior.Layout.Header[11]>0)) then begin
-  BoundLimit:=0;
- end else begin
-  BoundLimit:=TpvUInt64(Prior.BoundLimit)+Prior.Layout.Header[11]+Limits.Storeys;
- end;
- if BoundLimit>High(TpvUInt32) then begin
-  raise EpvScene3DPlanetWaterStoreys.Create('Bound water exceeds the address space');
- end;
- Limits.BoundAmounts:=TpvUInt32(BoundLimit);
+ //// No amount can be trapped before the first source or simulation tick.
+ //// Do not accumulate the same empty volume again for every queued edit.
+ //if Prior.Dry and not (fPlanet.fWaterGraph.Coupled and (Prior.Layout.Header[11]>0)) then begin
+ // BoundLimit:=0;
+ //end else begin
+ // BoundLimit:=TpvUInt64(Prior.BoundLimit)+Prior.Layout.Header[11]+Limits.Storeys;
+ //end;
+ //if BoundLimit>High(TpvUInt32) then begin
+ // raise EpvScene3DPlanetWaterStoreys.Create('Bound water exceeds the address space');
+ //end;
+ //Limits.BoundAmounts:=TpvUInt32(BoundLimit);
+ // The bound amounts are reserved from the checked counts of the predecessor, once its
+ // transfer is done, see TpvScene3DPlanetWaterGPU.TryStartGeometry. Carrying the reserve
+ // of a pending predecessor into every successor would grow it with each queued edit.
+ Limits.BoundAmounts:=0;
  Limits.Pumps:=Prior.Layout.Header[14];
  if fPlanet.fWaterGraph.Coupled then begin
   Limits.Pumps:=Max(Limits.Pumps,TpvUInt32(TWaterSimulation.TWaterDrivers.MaxPumps));
@@ -26245,7 +26332,8 @@ begin
  Limits.Falls:=fPlanet.fWaterGraph.FallLimit(Prior,Limits.Edges);
  //fWaterRevision:=fPlanet.fWaterGraph.Allocate(Prior,fWaterTexels,fWaterMarks,Limits,
  //                                             TpvScene3DPlanetWaterStoreys.UnitsPerBound(fData.LevelHeight),Tiles,false);
- fPlanet.fWaterGraph.ReserveState(Prior,fWaterRevision,Limits,fWaterCPU);
+ //fPlanet.fWaterGraph.ReserveState(Prior,fWaterRevision,Limits,fWaterCPU);
+ fWaterRevision.PlanState(Limits);
  if fPlanet.fWaterGraph.Coupled and (Limits.Storeys>0) then begin
   // Every managed node and its one-node ring replace whole 16 x 16
   // patches. A mixed cell can emit one piece for each wet corner room.
@@ -26271,7 +26359,8 @@ begin
   // At a fold a corner can also appear in two reflected neighbours.
   Quads:=(TpvUInt64(Reserved)*WaterGridSize*WaterGridSize)+(TpvUInt64(Limits.Storeys)*6)+(TpvUInt64(Limits.Texels)*18);
   if Quads>(High(TpvUInt32) div 16) then begin
-   raise EpvScene3DPlanetWaterStoreys.Create('Interior surface exceeds the device index range');
+   //raise EpvScene3DPlanetWaterStoreys.Create('Interior surface exceeds the device index range');
+   raise EpvScene3DPlanetWaterCapacity.Create('Interior surface exceeds the device index range');
   end;
   fWaterRevision.SurfaceCapacity:=TpvUInt32(Quads);
  end;
@@ -26316,6 +26405,11 @@ begin
   exit;
  end;
  fPlanet.fWaterMetrics.Collect(fWaterRevision.Timestamps);
+ // A failure in Advance can have discarded this extraction's predecessor while its fence was open.
+ if fPlanet.fWaterCapacityStopped then begin
+  RejectWaterRevision;
+  exit;
+ end;
  Mirror:=nil;
  Retiring:=false;
  try
@@ -26338,6 +26432,8 @@ begin
    //fPlanet.CaptureWaterProbeMap(fWaterRevision.Number,fWaterTexels);
    fPlanet.fWaterGraph.Confirm(fWaterRevision,Mirror);
    fWaterColumns.Confirm;
+   fPlanet.fWaterCapacityRetry:=false;
+   fPlanet.fWaterCapacityFailures:=0;
    fPlanet.CaptureWaterProbeMap(fPlanet.fWaterGraph.Predecessor(fPlanet.fWaterMapResolution).Number,
                                 fWaterColumns.ConfirmedTexels);
    fPlanet.fImportedWaterFloors:=nil;
@@ -26348,9 +26444,20 @@ begin
    PlanWaterRevision;
   until not assigned(fWaterRevision);
  except
-  fWaterHeights:=nil;
-  RejectWaterRevision;
-  raise;
+  //fWaterHeights:=nil;
+  //RejectWaterRevision;
+  //raise;
+  // A revision which does not fit is not queued. The live water goes on, see
+  // WaterCapacityFailure.
+  on e:EpvScene3DPlanetWaterCapacity do begin
+   fWaterHeights:=nil;
+   RejectWaterRevision;
+   fPlanet.WaterCapacityFailure(e.Message,false);
+  end else begin
+   fWaterHeights:=nil;
+   RejectWaterRevision;
+   raise;
+  end;
  end;
  fWaterHeights:=nil;
  fWaterTexels:=nil;
@@ -35417,6 +35524,7 @@ begin
  fStepsThisFrame:=0;
  fStepsSinceSettleCheck:=0;
  fStepChunks:=8;
+ fListReports:=0;
 
  fFlowReadbackTimeAccumulator:=0.0;
 
@@ -35466,6 +35574,7 @@ begin
   FreeAndNil(fStoreysTimers[Index]);
   FreeAndNil(fStoreysStatus[Index]);
   FreeAndNil(fStoreysViews[Index]);
+  FreeAndNil(fStoreysViewArgs[Index]);
  end;
  FreeAndNil(fWaterRipplesSimulation);
 
@@ -35680,6 +35789,42 @@ begin
        // The report of the latest recorded step of this revision. After a fault it keeps the
        // demand which did not fit, since no later step of that tick starts anew.
        TpvScene3DPlanetWaterGPU.Read(fPlanet.fWaterGraph.Live.PressureReport,PressureReport);
+       // A completed tick of the wide sweeps reports the chunks it needed. The next steps get one more,
+       // a tick which needs still more resumes in the next frame.
+       if (Status[0]=0) and (Status[48]=4) and (length(PressureReport)>=12) and
+          (fPlanet.fWaterGraph.Live.Layout.Header[11]>=16384) then begin
+        fStepChunks:=Min(TpvUInt32(8),Max(TpvUInt32(1),PressureReport[11]+1));
+       end;
+       // Whether the latest tick rested, see TpvScene3DPlanetWaterGPU.RecordRestGate
+       if length(PressureReport)>=21 then begin
+        if PressureReport[20]<>0 then begin
+         inc(fRestReports);
+        end else begin
+         inc(fBusyReports);
+        end;
+       end;
+       if length(PressureReport)>=22 then begin
+        for Index:=0 to 5 do begin
+         if (PressureReport[21] and (TpvUInt32(1) shl Index))<>0 then begin
+          inc(fRestReasons[Index]);
+         end;
+        end;
+       end;
+       // With the metrics: the lists of the last round against all storeys and edges, now and then
+       if fPlanet.fWaterMetrics.Enabled and (length(PressureReport)>=12) then begin
+        inc(fListReports);
+        if fListReports>=120 then begin
+         fListReports:=0;
+         pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
+                           'Water lists of the last round: '+IntToStr(PressureReport[3])+' of '+IntToStr(Status[5])+' storeys, '+
+                           IntToStr(PressureReport[4])+' of '+IntToStr(Status[6])+' edges, stage '+IntToStr(Status[48])+
+                           ', rounds '+IntToStr(Status[49])+', passes '+IntToStr(Status[51])+', rows '+IntToStr(Status[53])+
+                           ', chunks used '+IntToStr(PressureReport[11])+', next '+IntToStr(fStepChunks)+', steps in the frame '+IntToStr(fGPUTimerQuerySteps[aInFlightFrameIndex])+
+                           ', reports of rest '+IntToStr(fRestReports)+' and of work '+IntToStr(fBusyReports)+
+                           ' (changed '+IntToStr(fRestReasons[0])+', awake '+IntToStr(fRestReasons[1])+', pumps '+IntToStr(fRestReasons[2])+
+                           ', host '+IntToStr(fRestReasons[3])+', continued '+IntToStr(fRestReasons[4])+', not eligible before '+IntToStr(fRestReasons[5])+')');
+        end;
+       end;
        if (length(PressureReport)>=3) and
           (((Status[0] and TpvUInt32($00800000))<>0) or
            ((TpvUInt64(PressureReport[2])*4)>(TpvUInt64(fPlanet.fWaterGraph.Live.Layout.Header[15])*3))) and
@@ -36861,7 +37006,13 @@ begin
  aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fPipelineLayout.Handle,0,1,@fWaterDescriptorSets[aSource].Handle,0,nil);
  aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(Push),@Push);
  aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStoreysPipeline.Handle);
- aCommandBuffer.CmdDispatch(X,Y,1);
+ //aCommandBuffer.CmdDispatch(X,Y,1);
+ if (aPhase<=2) and aState.Gated and assigned(aState.Working) and assigned(aState.Scratch) then begin
+  // The same grid, or none when the tick rests, see TpvScene3DPlanetWaterGPU.RecordRestGate
+  aCommandBuffer.CmdDispatchIndirect(aState.Scratch.Handle,49*SizeOf(TpvUInt32));
+ end else begin
+  aCommandBuffer.CmdDispatch(X,Y,1);
+ end;
  TpvScene3DPlanetWaterGPU.Barrier(aCommandBuffer);
 end;
 
@@ -36885,6 +37036,7 @@ var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     Timer:TpvWaterTimestamps;
     Waiting,Adopt,SyncWater:Boolean;
     HoldBrush,Edited:Boolean;
+    Restarted:Boolean;
     //DeferredCount:TpvSizeInt;
     Brushes:array[0..15] of TWaterModificationItem;
     BrushCount,BrushIndex,BrushSlot:TpvSizeInt;
@@ -36902,14 +37054,18 @@ var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     LevelBakeLevelStep,StepsBefore:TpvInt32;
     ModificationBufferCount,ModificationBufferIndex:TpvSizeInt;
     MaximumTimeAccumulator,FlowLiveAmountBefore:TpvDouble;
+    CoupleX,CoupleY:TpvUInt32;
+    RestWake:Boolean;
 begin
 
  WaterResting:=false;
+ RestWake:=false;
 
  fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet WaterSimulation',[0.5,0.5,0.5,1.0]);
 
  Storeys:=nil;
  Waiting:=false;
+ Restarted:=false;
  fPushConstants.StoreysInfo:=0;
  fPlanet.fVolumeLock.Acquire;
  try
@@ -37257,6 +37413,7 @@ begin
   fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
   fPlanet.fData.fWaterMetricBaked:=true;
+  RestWake:=true;
 
  end;
 
@@ -37311,6 +37468,7 @@ begin
    // copy, and nothing of it was booked to the surface or published, since it stopped with a
    // fault or is still unfinished. An adoption above has already done the same.
    Storeys.Restart:=false;
+   Restarted:=true;
    if not Adopt then begin
     WaterMark(Timer,aCommandBuffer,TpvWaterPass.Adopt);
     fPlanet.fWaterGraph.RecordAdoption(aCommandBuffer,Storeys);
@@ -37351,6 +37509,17 @@ begin
  DoDownsample:=Adopt or SyncWater or (Edited and assigned(Storeys));
 
  DoInterpolate:=Adopt or SyncWater or (Edited and assigned(Storeys));
+
+ // Events of the host that change the working state or the inputs of the next tick outside of
+ // a tick, so that this tick cannot rest, see TpvScene3DPlanetWaterGPU.RecordRestGate. A metric
+ // bake of this frame or another metric compensation changes the areas the mask pass writes.
+ RestWake:=RestWake or Adopt or Restarted or SyncWater or Edited or
+           (fRestMetricCompensation<>fPushConstants.MetricCompensationEnabled);
+ //fRestMetricCompensation:=fPushConstants.MetricCompensationEnabled;
+ // A frame without a tick must leave its wake for the next gate. RecordRestGate consumes it.
+ if assigned(Storeys) and RestWake then begin
+  Storeys.RestWake:=true;
+ end;
 
  while fTimeAccumulator>=fTimeStep do begin
  
@@ -37515,6 +37684,20 @@ begin
   /////////////////////////////////////////////////////////////////////////////////////////
 
   if assigned(Storeys) and (fPushConstants.FrameIndex<>0) then begin
+   if assigned(Storeys.Working) then begin
+    // The gate of the tick: whether a column lies in a computed surface tile, then whether the
+    // tick rests, see TpvScene3DPlanetWaterGPU.RecordRestGate
+    WaterMark(Timer,aCommandBuffer,TpvWaterPass.Gate);
+    CoupleStoreys(aCommandBuffer,Storeys,6,SourceBufferIndex);
+    CoupleX:=((Max(Storeys.Layout.Header[10],TpvUInt32(1))-1) shr 6)+1;
+    CoupleY:=((CoupleX-1) div 65535)+1;
+    CoupleX:=(CoupleX+CoupleY-1) div CoupleY;
+    fPlanet.fWaterGraph.RecordRestGate(aCommandBuffer,Storeys,RestWake,CoupleX,CoupleY);
+    fRestMetricCompensation:=fPushConstants.MetricCompensationEnabled;
+    RestWake:=false;
+    aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fPipelineLayout.Handle,0,1,@fWaterDescriptorSets[SourceBufferIndex].Handle,0,nil);
+    aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants),@fPushConstants);
+   end;
    WaterMark(Timer,aCommandBuffer,TpvWaterPass.Mask);
    CoupleStoreys(aCommandBuffer,Storeys,0,SourceBufferIndex);
    WaterMark(Timer,aCommandBuffer);
@@ -38148,6 +38331,12 @@ begin
  fLastTimeAccumulator:=fTimeAccumulator;
 
  //DoInterpolate:=true;
+
+ // The water map image changes, which the interior surfaces read as well, see
+ // TWaterGridSelectPass.ExecuteInterior
+ if DoInterpolate or DoDownsample then begin
+  inc(fWaterMapGeneration);
+ end;
 
  if DoInterpolate then begin
 
@@ -38834,14 +39023,55 @@ begin
    end;
   end;
   if assigned(Storeys) and (Storeys.Layout.Header[5]>0) then begin
-   WaterMark(Timer,aCommandBuffer,TpvWaterPass.ViewCopy);
-   fPlanet.fWaterGraph.RecordView(aCommandBuffer,Storeys,fStoreysViews[aInFlightFrameIndex]);
-   WaterMark(Timer,aCommandBuffer);
+   //WaterMark(Timer,aCommandBuffer,TpvWaterPass.ViewCopy);
+   //fPlanet.fWaterGraph.RecordView(aCommandBuffer,Storeys,fStoreysViews[aInFlightFrameIndex]);
+   //WaterMark(Timer,aCommandBuffer);
+   // The committed state changes only with a step, an adoption or a repeated tick, an edit, a
+   // synchronization or a new state buffer (growth, load). Otherwise every view still holds it.
+   //if (fStepsThisFrame>StepsBefore) or Adopt or Restarted or SyncWater or Edited or
+   //   (fViewNumber<>Storeys.Number) or (fViewData<>Storeys.Data) then begin
+   // The steps of a gated simulation count their changes on the device, see WS_REST_SERIAL,
+   // so that a step which rests leaves the views as they are
+   if (((fStepsThisFrame>StepsBefore) and not (Storeys.Gated and assigned(Storeys.Working))) or
+       Adopt or Restarted or SyncWater or Edited or
+       (fViewNumber<>Storeys.Number) or (fViewData<>Storeys.Data)) then begin
+    inc(fViewSerial);
+    fViewNumber:=Storeys.Number;
+    fViewData:=Storeys.Data;
+   end;
+   fStoreysViewGated[aInFlightFrameIndex]:=false;
+   //if (not assigned(fStoreysViews[aInFlightFrameIndex])) or (fStoreysViewSerials[aInFlightFrameIndex]<>fViewSerial) then begin
+   // WaterMark(Timer,aCommandBuffer,TpvWaterPass.ViewCopy);
+   // fPlanet.fWaterGraph.RecordView(aCommandBuffer,Storeys,fStoreysViews[aInFlightFrameIndex]);
+   // WaterMark(Timer,aCommandBuffer);
+   // fStoreysViewSerials[aInFlightFrameIndex]:=fViewSerial;
+   //end;
+   if (not assigned(fStoreysViews[aInFlightFrameIndex])) or (fStoreysViewSerials[aInFlightFrameIndex]<>fViewSerial) then begin
+    WaterMark(Timer,aCommandBuffer,TpvWaterPass.ViewCopy);
+    fPlanet.fWaterGraph.RecordView(aCommandBuffer,Storeys,fStoreysViews[aInFlightFrameIndex],
+                                   fStoreysViewArgs[aInFlightFrameIndex],true);
+    WaterMark(Timer,aCommandBuffer);
+    fStoreysViewSerials[aInFlightFrameIndex]:=fViewSerial;
+    fStoreysViewSerialValid[aInFlightFrameIndex]:=Storeys.Gated and assigned(Storeys.Working);
+   //end else if (fStepsThisFrame>StepsBefore) and Storeys.Gated and assigned(Storeys.Working) then begin
+   // // Steps of this frame, which may all have rested: the device copies only after a change
+   end else if (fStoreysViewMapGenerations[aInFlightFrameIndex]<>fWaterMapGeneration) and Storeys.Gated and assigned(Storeys.Working) then begin
+    // Another slot may have committed the last change, even if this frame has no step.
+    WaterMark(Timer,aCommandBuffer,TpvWaterPass.ViewCopy);
+    fPlanet.fWaterGraph.RecordView(aCommandBuffer,Storeys,fStoreysViews[aInFlightFrameIndex],
+                                   fStoreysViewArgs[aInFlightFrameIndex],not fStoreysViewSerialValid[aInFlightFrameIndex]);
+    WaterMark(Timer,aCommandBuffer);
+    fStoreysViewGated[aInFlightFrameIndex]:=true;
+    fStoreysViewSerialValid[aInFlightFrameIndex]:=true;
+   end;
+   fStoreysViewMapGenerations[aInFlightFrameIndex]:=fWaterMapGeneration;
    fStoreysCapacity[aInFlightFrameIndex]:=Storeys.Layout.Header[4];
    fStoreysRoomCount[aInFlightFrameIndex]:=Storeys.Layout.Header[5];
    fSurfaceCapacity[aInFlightFrameIndex]:=Storeys.SurfaceCapacity;
   end else begin
    FreeAndNil(fStoreysViews[aInFlightFrameIndex]);
+   fStoreysViewGated[aInFlightFrameIndex]:=false;
+   fStoreysViewSerialValid[aInFlightFrameIndex]:=false;
    fStoreysCapacity[aInFlightFrameIndex]:=0;
    fStoreysRoomCount[aInFlightFrameIndex]:=0;
    fSurfaceCapacity[aInFlightFrameIndex]:=0;
@@ -52991,10 +53221,23 @@ end;
 //                                                               const aInFlightFrameIndex:TpvSizeInt;
 //                                                               const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;
 //                                                               const aTimer:TpvWaterTimestamps);
+//procedure TpvScene3DPlanet.TWaterGridSelectPass.ExecuteInterior(const aCommand:TpvVulkanCommandBuffer;
+//                                                               const aInFlightFrameIndex:TpvSizeInt;
+//                                                               const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;
+//                                                               var aReport:TpvVulkanBuffer;var aCapacity:TpvUInt32;
+//                                                               const aTimer:TpvWaterTimestamps);
+//procedure TpvScene3DPlanet.TWaterGridSelectPass.ExecuteInterior(const aCommand:TpvVulkanCommandBuffer;
+//                                                               const aInFlightFrameIndex:TpvSizeInt;
+//                                                               const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;
+//                                                               var aReport:TpvVulkanBuffer;var aCapacity:TpvUInt32;
+//                                                               var aSerial,aGeneration:TpvUInt64;
+//                                                               const aTimer:TpvWaterTimestamps);
 procedure TpvScene3DPlanet.TWaterGridSelectPass.ExecuteInterior(const aCommand:TpvVulkanCommandBuffer;
                                                                const aInFlightFrameIndex:TpvSizeInt;
                                                                const aPlanet:TpvScene3DPlanet;var aInterior:TpvVulkanBuffer;
                                                                var aReport:TpvVulkanBuffer;var aCapacity:TpvUInt32;
+                                                               var aSerial,aGeneration,aMapGeneration:TpvUInt64;
+                                                               var aArgs:TpvVulkanBuffer;const aDescriptorSets:PVkDescriptorSet;
                                                                const aTimer:TpvWaterTimestamps);
 const MinimumInteriorQuads=65536;
 var Simulation:TWaterSimulation;
@@ -53003,17 +53246,29 @@ var Simulation:TWaterSimulation;
     Required,Quads:TpvUInt64;
     Report:TpvScene3DPlanetWaterWords;
     Region:TVkBufferCopy;
+    Kept,Same,Gate:Boolean;
+    Template:array[0..14] of TpvUInt32;
+    RunIndex:TpvInt32;
 
+ // With the gate the size comes from its indirect command, see below
  procedure Run(const aStage,aX,aY:TpvUInt32);
  begin
   fPushConstants.InteriorStage:=aStage;
   aCommand.CmdPushConstants(fPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                             0,SizeOf(TWaterRenderPassPushConstants),@fPushConstants);
-  aCommand.CmdDispatch(aX,aY,1);
+  //aCommand.CmdDispatch(aX,aY,1);
+  if Gate then begin
+   aCommand.CmdDispatchIndirect(aArgs.Handle,TVkDeviceSize(RunIndex)*3*SizeOf(TpvUInt32));
+   inc(RunIndex);
+  end else begin
+   aCommand.CmdDispatch(aX,aY,1);
+  end;
   TpvScene3DPlanetWaterGPU.Barrier(aCommand);
  end;
 
 begin
+ Gate:=false;
+ RunIndex:=0;
  Simulation:=aPlanet.fWaterSimulation;
  if not assigned(Simulation) or not assigned(Simulation.fStoreysViews[aInFlightFrameIndex]) then begin
   FreeAndNil(aInterior);
@@ -53029,9 +53284,12 @@ begin
  // what this view last required with room to grow instead. Its report of this slot is complete,
  // since the slot fence has passed. A requirement which did not fit keeps the previous surfaces of
  // this buffer for one frame (see wiPrefix) and grows the capacity at once.
+ // The surfaces of this buffer can be kept only after a build which fitted, see below.
+ Kept:=false;
  if assigned(aReport) then begin
   TpvScene3DPlanetWaterGPU.Read(aReport,Report);
   if length(Report)>=2 then begin
+   Kept:=Report[0]=0;
    Required:=Report[1];
    if (Report[0]<>0) or ((Required*4)>(TpvUInt64(Simulation.fInteriorQuads)*3)) then begin
     Quads:=Min(TpvUInt64(Limit),Max(TpvUInt64(Simulation.fInteriorQuads)*2,Required+(Required shr 1)));
@@ -53042,10 +53300,12 @@ begin
   end;
  end;
  Capacity:=Min(Limit,Max(Simulation.fInteriorQuads,TpvUInt32(MinimumInteriorQuads)));
+ Kept:=Kept and (aCapacity=Capacity);
  aCapacity:=Capacity;
  //Bytes:=(1056+(6*TpvUInt64(Axis)*Axis)+(8*TpvUInt64(Capacity))+(3*65536))*SizeOf(TpvUInt32);
  Bytes:=(1056+(6*TpvUInt64(Axis)*Axis)+(8*TpvUInt64(Capacity))+(3*Max(TpvUInt32(65536),Axis*Axis)))*SizeOf(TpvUInt32);
  if not assigned(aInterior) or (aInterior.Size<Bytes) then begin
+  Kept:=false;
   // The slot fence has completed. Capacity includes every possible wet
   // corner and the complete dry support ring of the current grid.
   FreeAndNil(aInterior);
@@ -53068,11 +53328,75 @@ begin
  WaterMark(aTimer,aCommand,TpvWaterPass.Camera);
  aCommand.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fInteriorPipelines[0].Handle);
  Run(0,1,1);
+ // The surfaces depend on the view of the water and on the height maps alone, not on the camera.
+ // A buffer built from the same view and the same height map generation, which fitted and has
+ // the same capacity, already holds them, also their report (still the same, as nothing is copied).
+ //if Kept and (aSerial=Simulation.fStoreysViewSerials[aInFlightFrameIndex]) and
+ //   (aGeneration=aPlanet.fData.fHeightMapGeneration) then begin
+ //Same:=Kept and (aSerial=Simulation.fStoreysViewSerials[aInFlightFrameIndex]) and
+ //      (aGeneration=aPlanet.fData.fHeightMapGeneration);
+ // The surfaces read the water map image around the columns as well, which the simulation interpolates
+ // anew in every frame it runs, see TWaterSimulation.fWaterMapGeneration
+ Same:=Kept and (aSerial=Simulation.fStoreysViewSerials[aInFlightFrameIndex]) and
+       (aGeneration=aPlanet.fData.fHeightMapGeneration) and (aMapGeneration=Simulation.fWaterMapGeneration);
+ // A view the device may have copied anew in this frame, see TWaterSimulation.fStoreysViewGated,
+ // asks the device, otherwise the same view needs nothing
+ if Same and not Simulation.fStoreysViewGated[aInFlightFrameIndex] then begin
+  WaterMark(aTimer,aCommand);
+  fPushConstants.InteriorStage:=0;
+  aCommand.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPipeline.Handle);
+  exit;
+ end;
+ aSerial:=Simulation.fStoreysViewSerials[aInFlightFrameIndex];
+ aGeneration:=aPlanet.fData.fHeightMapGeneration;
+ aMapGeneration:=Simulation.fWaterMapGeneration;
  WaterMark(aTimer,aCommand,TpvWaterPass.Interior);
- aCommand.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fInteriorPipelines[1].Handle);
- Run(0,((4*Axis*Axis)+255) shr 8,1);
  Groups:=(Simulation.fStoreysCapacity[aInFlightFrameIndex]+255) shr 8;
  Rows:=(Groups+65534) div 65535;
+ if Simulation.fStoreysViewSerialValid[aInFlightFrameIndex] and assigned(aPlanet.fWaterGraph) and assigned(aDescriptorSets) then begin
+  // The passes below run only when the view holds other changes (its serial, see WS_REST_SERIAL)
+  // than this buffer was built from, or when anything else differs (the host forces them)
+  if not assigned(aArgs) then begin
+   aArgs:=TpvVulkanBuffer.Create(fVulkanDevice,32*SizeOf(TpvUInt32),
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) or
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                 TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                 aPlanet.fGlobalBufferSharingMode,aPlanet.fGlobalBufferQueueFamilyIndices,
+                                 0,TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),0,0,0,0,0,0,[],0,
+                                 pvAllocationGroupIDScene3DPlanetStatic,'Planet.Water.Interior gate');
+   Same:=false;
+  end;
+  Template[0]:=((4*Axis*Axis)+255) shr 8;
+  Template[1]:=1;
+  Template[2]:=1;
+  Template[3]:=(Groups+Rows-1) div Rows;
+  Template[4]:=Rows;
+  Template[5]:=1;
+  Template[6]:=Axis;
+  Template[7]:=Axis;
+  Template[8]:=1;
+  Template[9]:=1;
+  Template[10]:=1;
+  Template[11]:=1;
+  Template[12]:=Axis;
+  Template[13]:=Axis;
+  Template[14]:=1;
+  aCommand.CmdUpdateBuffer(aArgs.Handle,16*SizeOf(TpvUInt32),SizeOf(Template),@Template[0]);
+  //aPlanet.fWaterGraph.RecordGate(aCommand,Simulation.fStoreysViews[aInFlightFrameIndex].DeviceAddress,
+  //                               aArgs.DeviceAddress,15,aArgs,5,16,not Same);
+  // The surfaces also read the water map of the surface around the columns of the graph (the ring of
+  // nodes with their border), which a tick changes outside of the tiles the gate of the tick looks at.
+  // A frame with ticks therefore always builds them (forced), see TWaterSimulation.fStoreysViewGated.
+  aPlanet.fWaterGraph.RecordGate(aCommand,Simulation.fStoreysViews[aInFlightFrameIndex].DeviceAddress,
+                                 aArgs.DeviceAddress,15,aArgs,5,16,true);
+  aCommand.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fPipelineLayout.Handle,0,2,aDescriptorSets,0,nil);
+  Gate:=true;
+ end;
+ aCommand.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fInteriorPipelines[1].Handle);
+ Run(0,((4*Axis*Axis)+255) shr 8,1);
+ //Groups:=(Simulation.fStoreysCapacity[aInFlightFrameIndex]+255) shr 8;
+ //Rows:=(Groups+65534) div 65535;
  Run(1,(Groups+Rows-1) div Rows,Rows);
  Run(2,Axis,Axis);
  Run(3,1,1);
@@ -53174,9 +53498,16 @@ begin
     end;
     //ExecuteInterior(aCommandBuffer,aInFlightFrameIndex,Planet,RendererViewInstance.fInteriorBuffers[aInFlightFrameIndex]);
     //ExecuteInterior(aCommandBuffer,aInFlightFrameIndex,Planet,RendererViewInstance.fInteriorBuffers[aInFlightFrameIndex],Timer);
+    //ExecuteInterior(aCommandBuffer,aInFlightFrameIndex,Planet,RendererViewInstance.fInteriorBuffers[aInFlightFrameIndex],
+    //                RendererViewInstance.fInteriorReports[aInFlightFrameIndex],
+    //                RendererViewInstance.fInteriorCapacities[aInFlightFrameIndex],Timer);
     ExecuteInterior(aCommandBuffer,aInFlightFrameIndex,Planet,RendererViewInstance.fInteriorBuffers[aInFlightFrameIndex],
                     RendererViewInstance.fInteriorReports[aInFlightFrameIndex],
-                    RendererViewInstance.fInteriorCapacities[aInFlightFrameIndex],Timer);
+                    RendererViewInstance.fInteriorCapacities[aInFlightFrameIndex],
+                    RendererViewInstance.fInteriorSerials[aInFlightFrameIndex],
+                    RendererViewInstance.fInteriorGenerations[aInFlightFrameIndex],
+                    RendererViewInstance.fInteriorMapGenerations[aInFlightFrameIndex],
+                    RendererViewInstance.fInteriorArgs[aInFlightFrameIndex],@DescriptorSets[0],Timer);
 
     aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
                                     TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
@@ -56091,6 +56422,7 @@ begin
   FreeAndNil(fWaterGridNodeBuffers[InFlightFrameIndex]);
   FreeAndNil(fInteriorBuffers[InFlightFrameIndex]);
   FreeAndNil(fInteriorReports[InFlightFrameIndex]);
+  FreeAndNil(fInteriorArgs[InFlightFrameIndex]);
   FreeAndNil(fWaterFallSlots[InFlightFrameIndex].Draw);
   FreeAndNil(fWaterFallSlots[InFlightFrameIndex].Download);
   FreeAndNil(fGridTimers[InFlightFrameIndex]);
@@ -64468,12 +64800,14 @@ var Header:TpvScene3DPlanetWaterSave.THeader;
     Index:TpvSizeInt;
     Phase:TpvDouble;
 begin
- if (not assigned(fPendingWaterData)) or assigned(fPendingVolumeData) then begin
+ //if (not assigned(fPendingWaterData)) or assigned(fPendingVolumeData) then begin
+ if (not assigned(fPendingWaterData)) or assigned(fPendingVolumeData) or fWaterCapacityRetry then begin
   exit;
  end;
  if not assigned(fWaterGraph) then begin
   //if assigned(fVolume) and fVolume.HasContent then begin
-  if assigned(fVolume) and fVolume.HasGeometry then begin
+  //if assigned(fVolume) and fVolume.HasGeometry then begin
+  if assigned(fVolume) and fVolume.HasGeometry and not fWaterCapacityStopped then begin
    exit;
   end;
   // A sealed reservoir or a pump may survive the last volume page.
@@ -64481,6 +64815,9 @@ begin
   fWaterGraph:=CreateWaterProcessor(VolumeInt64Native);
   fWaterGraph.CaptureGeometry:=fCaptureWaterGeometry;
   fWaterGraph.Coupled:=true;
+  fWaterGraph.Predecessor(fWaterMapResolution);
+ end;
+ if fWaterCapacityStopped and fWaterGraph.Idle and not assigned(fWaterGraph.Live) then begin
   fWaterGraph.Predecessor(fWaterMapResolution);
  end;
  if not fWaterGraph.DownloadLive(Geometry) then begin
@@ -64546,7 +64883,8 @@ begin
  fVolumeLock.Acquire;
  try
   //if assigned(fPendingWaterData) then begin
-  if assigned(fPendingWaterData) or (fPendingWaterBrushes<>0) then begin
+  //if assigned(fPendingWaterData) or (fPendingWaterBrushes<>0) then begin
+  if assigned(fPendingWaterData) or fWaterCapacityRetry or (fPendingWaterBrushes<>0) then begin
    result:=false;
    exit;
   end;
@@ -64561,11 +64899,65 @@ begin
  result:=result and not VolumeRenderPending;
 end;
 
+// A water topology revision did not fit a fixed limit of the device and was not queued (aQueued
+// false), or a queued one could not reserve its state any more (aQueued true). The live water goes
+// on either way. A first failure retries once the queue is idle, sized from the live state alone;
+// a second one in a row, or a queued one, stops capturing revisions until the world is replaced.
+procedure TpvScene3DPlanet.WaterCapacityFailure(const aMessage:TpvUTF8String;const aQueued:Boolean);
+var Count:TpvSizeInt;
+    Last:TpvScene3DPlanetWaterGPU.TRevision;
+begin
+ if aQueued then begin
+  // DropPending preserves an applying prefix. Discard only the probe maps of the dropped tail.
+  Last:=fWaterGraph.FirstPending;
+  if not assigned(Last) then begin
+   Last:=fWaterGraph.Live;
+  end;
+  while assigned(Last) and assigned(Last.Next) do begin
+   Last:=Last.Next;
+  end;
+  fWaterProbeLock.Acquire;
+  try
+   Count:=length(fWaterProbeMaps);
+   while (Count>0) and ((not assigned(Last)) or (fWaterProbeMaps[Count-1].Number>Last.Number)) do begin
+    dec(Count);
+   end;
+   SetLength(fWaterProbeMaps,Count);
+  finally
+   fWaterProbeLock.Release;
+  end;
+ end;
+ inc(fWaterCapacityFailures);
+ if aQueued or (fWaterCapacityFailures>=2) then begin
+  fWaterCapacityStopped:=true;
+  fWaterCapacityRetry:=false;
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaterCapacityFailure',
+                    'Cave water topology stays at its live revision until the world is replaced, the live water goes on. '+aMessage);
+ end else begin
+  fWaterCapacityRetry:=true;
+  pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaterCapacityFailure',
+                    'Cave water topology revision not queued, retrying from the live state once the queue is idle. '+aMessage);
+ end;
+end;
+
+procedure TpvScene3DPlanet.GetWaterRestReports(out aRest,aBusy:TpvInt64);
+begin
+ if assigned(fWaterSimulation) then begin
+  aRest:=fWaterSimulation.fRestReports;
+  aBusy:=fWaterSimulation.fBusyReports;
+ end else begin
+  aRest:=0;
+  aBusy:=0;
+ end;
+end;
+
 function TpvScene3DPlanet.WaterTopologyPending:Boolean;
 begin
  fVolumeLock.Acquire;
  try
-  result:=assigned(fPendingWaterData) or
+  //result:=assigned(fPendingWaterData) or
+  //        (assigned(fWaterGraph) and (not fWaterGraph.Idle or (assigned(fWaterGraph.Live) and fWaterGraph.Live.Adopt)));
+  result:=assigned(fPendingWaterData) or fWaterCapacityRetry or
           (assigned(fWaterGraph) and (not fWaterGraph.Idle or (assigned(fWaterGraph.Live) and fWaterGraph.Live.Adopt)));
  finally
   fVolumeLock.Release;
@@ -64598,6 +64990,11 @@ begin
  aFailures:=0;
  fVolumeLock.Acquire;
  try
+  if fWaterCapacityStopped or fWaterCapacityRetry then begin
+   aFailures:=fWaterCapacityFailures;
+   result:=false;
+   exit;
+  end;
   result:=assigned(fWaterGraph) and fWaterGraph.DownloadLive(aWords);
   if result and assigned(fWaterGraph.Live.Geometry) then begin
    TpvScene3DPlanetWaterGPU.Read(fWaterGraph.Live.Geometry,aGeometry);
@@ -66079,7 +66476,17 @@ begin
   fVolume.AdvanceFrame;
   if assigned(fWaterGraph) then begin
    Published:=fVolumeRender.WaterPublished;
-   fWaterGraph.Advance(Published);
+   //fWaterGraph.Advance(Published);
+   try
+    fWaterGraph.Advance(Published);
+   except
+    on e:EpvScene3DPlanetWaterCapacity do begin
+     // Their volume is already confirmed, so no later revision could follow them. Keep the
+     // live water and what is already on its way to it, see WaterCapacityFailure.
+     fWaterGraph.DropPending;
+     WaterCapacityFailure(e.Message,true);
+    end;
+   end;
    RefreshWaterProbeMap;
    //if (fWaterGraphClearMarker<>0) and (Published>=fWaterGraphClearMarker) and fWaterGraph.Idle then begin
    if ((fWaterGraphClearMarker<>0) or not assigned(fWaterGraph.Live)) and
@@ -66173,8 +66580,24 @@ begin
   if (not fVolume.HasContent) and (fVolume.CountDirtyKeys=0) and (fVolume.CountGPUInitializations=0) then begin
    if assigned(fWaterGraph) then begin
     fWaterGraphClearMarker:=(fVolumeRender.NextNumber shl 1)-1;
-    fWaterGraph.FinishSurfaceTransfer;
+    //fWaterGraph.FinishSurfaceTransfer;
+    if not (fWaterCapacityStopped or fWaterCapacityRetry) then begin
+     try
+      fWaterGraph.FinishSurfaceTransfer;
+     except
+      on e:EpvScene3DPlanetWaterCapacity do begin
+       // The surface beds are already queued. Rebuild the remaining removal from those beds.
+       fVolumeUpdate.fWaterColumns.Rebuild;
+       WaterCapacityFailure(e.Message,false);
+      end;
+     end;
+    end;
     fWaterGraph.PublishWith(fWaterGraphClearMarker);
+   end;
+   if fWaterCapacityRetry then begin
+    // Keep the column plan until it can retry. Publish the clear now so older revisions can drain.
+    fVolumeRender.RequestClear;
+    exit;
    end;
    FreeAndNil(fVolumeUpdate);
    // And every tile with a collision mesh of the volume is made again (without volume around it, empty)
@@ -67353,7 +67776,16 @@ begin
       end;
      end;
      //fWaterGraph.BeginFrame(fVolumeRender.WaterPublished);
-     fWaterGraph.BeginFrame(fVolumeRender.WaterPublished,assigned(fPendingWaterData));
+     //fWaterGraph.BeginFrame(fVolumeRender.WaterPublished,assigned(fPendingWaterData));
+     try
+      fWaterGraph.BeginFrame(fVolumeRender.WaterPublished,assigned(fPendingWaterData));
+     except
+      on e:EpvScene3DPlanetWaterCapacity do begin
+       // See the same in the volume update
+       fWaterGraph.DropPending;
+       WaterCapacityFailure(e.Message,true);
+      end;
+     end;
      RefreshWaterProbeMap;
     end;
     RestorePendingWater;

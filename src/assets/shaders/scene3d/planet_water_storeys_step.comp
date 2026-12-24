@@ -29,6 +29,65 @@ void main(){
   WSBuffer t = WSBuffer(ws.scratch);
   uint lane = gl_LocalInvocationIndex;
   uint stage;
+  if(ws.phase == 5u){
+    // The gate of a tick of the coupled simulation, before its first pass, see WS_REST_STATE
+    if((lane == 0u) && wsStepCoupled()){
+      uint rest = s.w[WS_REST_STATE];
+      bool wake = (ws.flags & WS_REST_WAKE_FLAG) != 0u;
+      uint reasons = ((s.w[WS_REST_CHANGED] != 0u) ? 1u : 0u) | ((s.w[WS_REST_AWAKE] != 0u) ? 2u : 0u) |
+                     ((s.w[8] != 0u) ? 4u : 0u) | (wake ? 8u : 0u) | (((rest & WS_REST_ELIGIBLE) == 0u) ? 32u : 0u);
+      if((s.w[0] == 0u) && ((s.w[48] == 0u) || (s.w[48] == WS_DONE))){
+        // The tick before changed nothing, if it was eligible and its commit copied no word
+        // that differed. This one is eligible without awake columns, pumps and host events.
+        bool unchanged = ((rest & WS_REST_ELIGIBLE) != 0u) && (s.w[WS_REST_CHANGED] == 0u);
+        bool eligible = (s.w[WS_REST_AWAKE] == 0u) && (s.w[8] == 0u) && !wake;
+        bool resting = unchanged && eligible && (s.w[48] == WS_DONE);
+        s.w[WS_REST_STATE] = (eligible ? WS_REST_ELIGIBLE : 0u) | (resting ? WS_REST_ACTIVE : 0u);
+        s.w[WS_REST_CHANGED] = 0u;
+        if(resting && (ws.scratchWords > (WS_REST_COUPLE_COMMAND + 2u))){
+          // No pass of the tick runs but the commit, which only advances the clock
+          for(uint i = 0u; i < 15u; i++){
+            t.w[i] = 0u;
+          }
+          t.w[17] = 0u;
+          t.w[18] = 0u;
+          t.w[19] = 0u;
+          for(uint i = 22u; i < 31u; i++){
+            t.w[i] = 0u;
+          }
+          for(uint i = WS_LIST_SWEEP; i < (WS_LIST_CONTROL + 3u); i++){
+            t.w[i] = 0u;
+          }
+          t.w[WS_PRESSURE_REPORT] = 0u;
+          t.w[WS_PRESSURE_REPORT + 1u] = 0u;
+          t.w[WS_FALLS_REPORT] = 0u;
+          t.w[WS_CHUNKS_USED] = 0u;
+          t.w[WS_REST_COMMIT_COMMAND] = 1u;
+          t.w[WS_REST_COMMIT_COMMAND + 1u] = 1u;
+          t.w[WS_REST_COMMIT_COMMAND + 2u] = 1u;
+          t.w[WS_REST_COUPLE_COMMAND] = 0u;
+          t.w[WS_REST_COUPLE_COMMAND + 1u] = 0u;
+          t.w[WS_REST_COUPLE_COMMAND + 2u] = 0u;
+        }
+      }else{
+        // A continuation of a tick. Its eligibility stays, unless the host reports an event.
+        s.w[WS_REST_STATE] = wake ? 0u : (rest & WS_REST_ELIGIBLE);
+        reasons |= 16u;
+      }
+      s.w[WS_REST_AWAKE] = 0u;
+      // Whether this tick rests, for the report of the host, see WS_REST_REPORT, and what kept it from
+      // resting: a change in the tick before (1), a column in a computed tile (2), a pump (4), an event
+      // of the host (8), the continuation of a tick (16), a tick before that was not eligible (32)
+      if(ws.scratchWords > (WS_REST_REPORT + 1u)){
+        t.w[WS_REST_REPORT] = s.w[WS_REST_STATE] & WS_REST_ACTIVE;
+        t.w[WS_REST_REPORT + 1u] = reasons;
+      }
+    }
+    return;
+  }
+  if(wsStepCoupled() && ((s.w[WS_REST_STATE] & WS_REST_ACTIVE) != 0u)){
+    return;
+  }
   if(ws.phase == 2u){
     uint edge = ((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * WS_WIDTH) + lane;
     if(edge < s.w[6]){
@@ -42,6 +101,17 @@ void main(){
       // room and another with a wet surface loan still need a full solve.
       uint first = ((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * WS_WIDTH) + lane;
       uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y * WS_WIDTH;
+      // A texel which changes its bits for the walls (smooth or awake) invalidates the basins
+      // the wide setup keeps between ticks, see WS_BASINS
+      if(ws.scratchWords >= wsPressureOffset()){
+        for(uint i = first; i < s.w[4]; i += stride){
+          uint bits = s.w[wsTexel(s, i) + 8u] & 130u;
+          if(t.w[wsWallTexels() + i] != bits){
+            t.w[wsWallTexels() + i] = bits;
+            atomicExchange(t.w[WS_BASINS], 0u);
+          }
+        }
+      }
       bool dry = wsDry(s, first, stride);
       bool smoothOnly = wsSurfaceOnly(s, first, stride);
       if((lane == 0u) && !(dry && smoothOnly)){
@@ -77,6 +147,9 @@ void main(){
     if((lane < 3u) && (ws.scratchWords > (WS_PRESSURE_REPORT + 2u))){
       t.w[WS_PRESSURE_REPORT + lane] = 0u;
     }
+    if((lane == 3u) && (ws.scratchWords > WS_CHUNKS_USED)){
+      t.w[WS_CHUNKS_USED] = 0u;
+    }
     if(lane == 0u){
       //if((ws.scratchWords < 64u) || (s.w[5] > (ws.scratchWords - 64u) / 280u) ||
       //   (s.w[6] > (ws.scratchWords - 64u - 280u * s.w[5]) / 114u)){
@@ -108,8 +181,9 @@ void main(){
     //if((lane == 0u) && hasSources){
     //  wsSources(s, sleeping);
     //}
-    bool sorted = false;
-    if(hasSources && !sleeping){
+    // The directory of a topology on the device is sorted (flag from the host). Check any other one.
+    bool sorted = (ws.flags & 0x20000000u) != 0u;
+    if(hasSources && !sleeping && !sorted){
       sorted = wsSorted(s);
     }
     if((lane == 0u) && hasSources){

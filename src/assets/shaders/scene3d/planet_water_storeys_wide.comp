@@ -343,6 +343,10 @@ void wsWideControl(WSBuffer s, WSBuffer t){
     if(resume){
       t.w[0] = 0u;
     }
+    // The chunks a tick has needed so far, for the number the host records, see WS_CHUNKS_USED
+    if((stage != WS_DONE) && (stage != WS_ERROR)){
+      t.w[WS_CHUNKS_USED]++;
+    }
   }
   s.w[48] = stage;
   wsWideCommand(t, 22u, next);
@@ -356,6 +360,10 @@ void main(){
   WSBuffer s = WSBuffer(ws.state);
   WSBuffer t = WSBuffer(ws.scratch);
   uint lane = gl_LocalInvocationIndex;
+  // A resting tick runs none of its passes, see WS_REST_STATE
+  if(wsStepCoupled() && ((s.w[WS_REST_STATE] & WS_REST_ACTIVE) != 0u)){
+    return;
+  }
   switch(ws.phase){
     //case 1u: wsWideSetupRooms(s, t); break;
     case 1u:
@@ -457,6 +465,8 @@ void main(){
     case WS_LIST_WRITE_EDGES: wsWideListEdges(s, t, true); break;
     case WS_LIST_PUBLISH:
       if(lane == 0u){
+        // The setup of this tick is complete, its basins and walls hold until a wall changes
+        t.w[WS_BASINS] = WS_BASINS_READY;
         wsWideCommand(t, 22u, wsWideCount(s));
         wsWideCommand(t, WS_LIST_SWEEP, 0u);
         wsWideCommand(t, WS_LIST_CONTROL, 0u);

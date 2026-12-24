@@ -113,9 +113,36 @@ type // A provisional set of intervals and its own working set. Queue submission
               // The tick in progress is dropped and repeated from the committed state, since the
               // pressure workspace has been replaced.
               Restart:Boolean;
+              // The directory comes from the topology on the device, sorted by texel. The sources of
+              // a step then look a texel up without the linear search for an unsorted directory.
+              Sorted:Boolean;
+              // The marks of the order of the lips and of the basins in the step workspace have been
+              // cleared for its current buffer and since the last adoption, see WS_LIP_ORDER and
+              // WS_BASINS. The setup builds them once after that.
+              LipOrder:Boolean;
+              // The bound amounts and the rooms of this revision are the counts of its checked
+              // transfer (or of its import or its load), not only the capacities reserved for them.
+              // BoundLimit stays an upper bound of the bound amounts afterwards, since a step only
+              // releases them and a synchronization raises it, see ApplyWaterSync.
+              TransferChecked:Boolean;
+              // The state is planned with the limits of the captured geometry but not reserved
+              // yet. Its bound amounts are reserved once the transfer of the predecessor has been
+              // checked, from its counts, see TryStartGeometry. The geometry of the host for it.
+              NeedsState:Boolean;
+              PendingLimits:TState.TLimits;
+              PendingMirror:TWords;
+              // The most bound amounts this revision can hold, also before its state is reserved,
+              // for the capacity check of its successors, see CheckStateCapacity
+              BoundUpper:TpvUInt64;
+              // The ticks of this revision pass the gate of RecordRestGate, so that the commit and the
+              // passes over the columns read their indirect commands from the step workspace. An event
+              // of the host before the next tick, which leaves no rest to that tick.
+              Gated:Boolean;
+              RestWake:Boolean;
               Next:TRevision;
               destructor Destroy; override;
               procedure ReleaseInputs;
+              procedure PlanState(const aLimits:TState.TLimits);
             end;
             // A fixed topology used for consecutive full-state comparisons.
             TStepCheck=class
@@ -157,10 +184,17 @@ type // A provisional set of intervals and its own working set. Queue submission
        fExactPressureGrowth:Boolean;
        fPressureRestarts:TpvUInt32;
        fInitialFalls:TpvUInt32;
+       fCapacityLimit:TpvUInt64;
        {$ifdef DEBUG}
        fRejectTestSubmit:Boolean;
        {$endif}
-       procedure PrepareMirror(const aRevision:TRevision;const aWords:TWords);
+       //procedure PrepareMirror(const aRevision:TRevision;const aWords:TWords);
+       procedure PrepareMirror(const aPrevious,aRevision:TRevision;const aWords:TWords);
+       function AllocationLimit:TpvUInt64;
+       function WetTransfer(const aPrevious:TRevision):Boolean;
+       procedure CheckStateCapacity(const aPrevious,aRevision:TRevision);
+       procedure CountBlocks(const aRevision:TRevision);
+       function TryStartGeometry(const aPrevious,aRevision:TRevision;const aMirror:TWords):Boolean;
        procedure ReleaseRetired;
        procedure SubmitGeometry(const aPrevious,aRevision:TRevision);
        function SubmitRecorded(const aCommand:TpvVulkanCommandBuffer):TpvUInt64;
@@ -171,6 +205,8 @@ type // A provisional set of intervals and its own working set. Queue submission
        procedure Bind(const aCommand:TpvVulkanCommandBuffer;const aShader:TShader;const aPush:TPush);
        procedure Dispatch(const aCommand:TpvVulkanCommandBuffer;const aShader:TShader;var aPush:TPush;
                           const aPhase,aCount:TpvUInt32;const aIndirect:TpvVulkanBuffer=nil); reintroduce;
+       procedure CheckPoolCapacity(const aBlocks:TCounts);
+       function PrepareStep(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;const aStart:Boolean):TPush;
        procedure ReservePool(const aCommand:TpvVulkanCommandBuffer;const aBlocks:TCounts);
        procedure RecordCopy(const aCommand:TpvVulkanCommandBuffer;const aSource,aTarget:TpvVulkanBuffer);
       public
@@ -196,6 +232,8 @@ type // A provisional set of intervals and its own working set. Queue submission
        //                     const aStart:Boolean;const aChunks:TpvUInt32);
        procedure RecordStep(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
                             const aStart:Boolean;const aChunks:TpvUInt32;const aTimer:TpvWaterTimestamps=nil);
+       procedure RecordRestGate(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
+                                const aWake:Boolean;const aCoupleX,aCoupleY:TpvUInt32);
        //procedure BeginFrame(const aPublished:TpvUInt64);
        procedure BeginFrame(const aPublished:TpvUInt64;const aRestoring:Boolean=false);
        //function BeginSimulation(out aWaiting:Boolean):TRevision;
@@ -209,7 +247,12 @@ type // A provisional set of intervals and its own working set. Queue submission
        //procedure RecordStepStatus(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;var aHost:TpvVulkanBuffer);
        procedure RecordStepStatus(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;var aHost:TpvVulkanBuffer;
                                   const aSample:Boolean=false);
-       procedure RecordView(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;var aView:TpvVulkanBuffer);
+       //procedure RecordView(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;var aView:TpvVulkanBuffer);
+       procedure RecordView(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;var aView,aArgs:TpvVulkanBuffer;
+                            const aForce:Boolean);
+       procedure RecordGate(const aCommand:TpvVulkanCommandBuffer;const aSource,aStored:TVkDeviceAddress;
+                            const aStoredIndex:TpvUInt32;const aArgs:TpvVulkanBuffer;
+                            const aTriples,aTemplate:TpvUInt32;const aForce:Boolean);
        procedure RestoreLive(const aWords:TWords);
        class function PressureRowLimit(const aRevision:TRevision):TpvUInt32; static;
        procedure InitializePressure(const aRevision:TRevision);
@@ -235,6 +278,9 @@ type // A provisional set of intervals and its own working set. Queue submission
        property MetricPending:Boolean read fMetricPending write fMetricPending;
        property Metrics:TpvScene3DPlanetWaterMetrics read fMetrics write fMetrics;
        property CaptureGeometry:Boolean read fCaptureGeometry write fCaptureGeometry;
+       // Bytes a single buffer of the water may have at most, below the limit of the device;
+       // zero for the limit of the device alone. For the tests of a capacity that does not fit.
+       property CapacityLimit:TpvUInt64 read fCapacityLimit write fCapacityLimit;
        function BeginCommands:TpvVulkanCommandBuffer;
        function Submit(const aCommand:TpvVulkanCommandBuffer):TpvUInt64;
        function Completed:TpvUInt64;
@@ -242,6 +288,7 @@ type // A provisional set of intervals and its own working set. Queue submission
        function Predecessor(const aResolution:TpvInt32):TRevision;
        procedure Confirm(var aRevision:TRevision;const aMirror:TWords);
        procedure FinishSurfaceTransfer;
+       procedure DropPending;
        procedure PublishWith(const aNumber:TpvUInt64);
        procedure Advance(const aPublished:TpvUInt64;const aCleared:Boolean=false);
        function Idle:Boolean;
@@ -249,12 +296,14 @@ type // A provisional set of intervals and its own working set. Queue submission
        function DownloadLive(out aWords:TWords{$ifdef DEBUG};const aWhileHeld:Boolean=false{$endif}):Boolean;
        property FailureCount:TpvUInt32 read fFailures;
        property Live:TRevision read fLive;
-       {$ifdef DEBUG}
+       //{$ifdef DEBUG}
+       // Also outside of debug builds, see TpvScene3DPlanet.WaterCapacityFailure
        property FirstPending:TRevision read fFirst;
-       {$endif}
+       //{$endif}
        //procedure CheckStep(const aWater:TWater;const aSteps:TpvInt32);
        procedure CheckStep(const aWater:TWater;const aSteps:TpvInt32;const aSeries:TStepCheck=nil);
        procedure CheckPublication(const aPrevious,aFirst,aSecond:TWater;const aCPU:Boolean);
+       function CheckRest(const aWater:TWater;const aTicks:TpvInt32;const aRestBy:TpvInt32):TpvInt32;
        procedure CheckTopology(const aPrevious,aCurrent:TWater;const aInjectFailure:Boolean;
 //                               const aPacked:TWords=nil;const aUnitsPerBound:TpvUInt32=0);
                                const aPacked:TWords=nil;const aUnitsPerBound:TpvUInt32=0;const aFirstSeed:TpvUInt32=0);
@@ -358,6 +407,18 @@ begin
  FreeAndNil(Texels);
 end;
 
+// Only the captured geometry is known here. The bound amounts are reserved later, from the
+// checked counts of the predecessor, so that no reserve of one pending revision is carried
+// into the next one, see TryStartGeometry.
+procedure TpvScene3DPlanetWaterGPU.TRevision.PlanState(const aLimits:TState.TLimits);
+begin
+ PendingLimits:=aLimits;
+ Layout.Header[11]:=aLimits.Storeys;
+ Layout.Header[14]:=aLimits.Pumps;
+ Layout.Header[15]:=aLimits.Falls;
+ NeedsState:=true;
+end;
+
 constructor TpvScene3DPlanetWaterGPU.Create(const aDevice:TpvVulkanDevice;const aQueue:TpvVulkanQueue;
                                          const aSharing:TVkSharingMode;const aFamilies:TpvVulkanQueueFamilyIndices;
                                          const aNative:Boolean);
@@ -431,10 +492,13 @@ var Required,Preferred:TVkMemoryPropertyFlags;
     Size,Limit:TVkDeviceSize;
     Usage:TVkBufferUsageFlags;
 begin
- Limit:=fDevice.PhysicalDevice.Vulkan11Properties.maxMemoryAllocationSize;
+ //Limit:=fDevice.PhysicalDevice.Vulkan11Properties.maxMemoryAllocationSize;
+ Limit:=AllocationLimit;
  Size:=Max(TpvUInt64(4),aWords)*SizeOf(TpvUInt32);
  if (aWords>High(TpvUInt32)) or ((Limit>0) and (Size>Limit)) then begin
-  raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water buffer %s exceeds device range',[aName]);
+  //raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water buffer %s exceeds device range',[aName]);
+  raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water buffer %s exceeds device range, bytes %d, limit %d',
+                                                [aName,TpvUInt64(Size),TpvUInt64(Limit)]);
  end;
  Usage:=TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or
         TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR);
@@ -590,6 +654,31 @@ begin
  Barrier(aCommand);
 end;
 
+// Rejects a request that cannot fit before the first additional superblock is allocated or
+// any update of the free stacks is recorded
+procedure TpvScene3DPlanetWaterGPU.CheckPoolCapacity(const aBlocks:TCounts);
+var Index:TpvInt32;
+    Count,Needed:TpvUInt32;
+    Total:TpvUInt64;
+begin
+ Total:=length(fBlocks);
+ for Index:=0 to 5 do begin
+  Count:=1024 shr Index;
+  Needed:=aBlocks[Index];
+  if Needed>((MaximumSuperblocks div 4)*Count) then begin
+   raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water block stack exhausted, class %d, requested %d, limit %d',
+                                                 [Index,Needed,(MaximumSuperblocks div 4)*Count]);
+  end;
+  if Needed>fCapacity[Index] then begin
+   inc(Total,((Needed-fCapacity[Index])+(Count-1)) div Count);
+  end;
+ end;
+ if Total>MaximumSuperblocks then begin
+  raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water superblock table exhausted, requested %d, limit %d',
+                                                [Total,TpvUInt64(MaximumSuperblocks)]);
+ end;
+end;
+
 // Counts and stacks live on the device. Growth appends addresses and free slots
 // without copying the data of any group and without disturbing the live stack tops.
 procedure TpvScene3DPlanetWaterGPU.ReservePool(const aCommand:TpvVulkanCommandBuffer;const aBlocks:TCounts);
@@ -602,6 +691,7 @@ var Header:array[0..19] of TpvUInt32;
     Changed:Boolean;
     Command:TWaterCommand;
 begin
+ CheckPoolCapacity(aBlocks);
  Command:=aCommand as TWaterCommand;
  if not assigned(Command.fOwner) then begin
   Command.fOldCapacity:=fCapacity;
@@ -662,6 +752,8 @@ begin
   result.Number:=aWater.TopologyRevision;
   result.Dry:=(aWater.CountStoreys=0) and (aWater.CountBoundAmounts=0) and (aWater.CountPumps=0);
   result.BoundLimit:=aWater.CountBoundAmounts;
+  result.BoundUpper:=Max(aWater.CountBoundAmounts,TpvUInt32(Words[13]));
+  result.TransferChecked:=true;
   result.Layout.Size:=length(Words);
   Move(Words[0],result.Layout.Header[0],SizeOf(result.Layout.Header));
   result.Data:=Upload(Words,'Imported state');
@@ -709,6 +801,7 @@ begin
   result.Push.CountTexels:=N;
   result.Push.TileCapacity:=aTiles;
   result.Push.UnitsPerBound:=aUnitsPerBound;
+  result.Sorted:=not (aExplicit or aMirror);
   if aMirror then begin
    exit;
   end;
@@ -762,6 +855,7 @@ begin
  //aRevision.Layout.Initialize(aPrevious.Layout.Header[1],aRevision.Number,TWater.DefaultParameters,aLimits);
  aRevision.Layout.Initialize(aPrevious.Layout.Header[1],aRevision.Number,fParameters,aLimits);
  aRevision.BoundLimit:=aLimits.BoundAmounts;
+ aRevision.BoundUpper:=aLimits.BoundAmounts;
  Move(aPrevious.Layout.Header[23],aRevision.Layout.Header[23],13*SizeOf(TpvUInt32));
  if not aMirror then begin
   aRevision.Data:=Buffer(aRevision.Layout.Size,'Storeys');
@@ -1125,6 +1219,8 @@ procedure TpvScene3DPlanetWaterGPU.RecordAdoption(const aCommand:TpvVulkanComman
 begin
  RecordCopy(aCommand,aRevision.Data,aRevision.Working);
  aRevision.Adopt:=false;
+ // A tick dropped on the way may have left the setup of the step workspace incomplete
+ aRevision.LipOrder:=false;
 end;
 
 procedure TpvScene3DPlanetWaterGPU.RecordCommit(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision);
@@ -1143,7 +1239,14 @@ begin
  // entries does not dispatch as many invocations; the first 64 still copy the header.
  Count:=Min(Count,TpvUInt32(262144));
  Barrier(aCommand);
- Dispatch(aCommand,TShader.Commit,P,1,Count);
+ //Dispatch(aCommand,TShader.Commit,P,1,Count);
+ if aRevision.Gated and assigned(aRevision.Working) and assigned(aRevision.Scratch) then begin
+  // The gate of the tick has left the same grid, or a single workgroup for the clock of a resting
+  // tick, see RecordRestGate
+  Dispatch(aCommand,TShader.Commit,P,1,46,aRevision.Scratch);
+ end else begin
+  Dispatch(aCommand,TShader.Commit,P,1,Count);
+ end;
 end;
 
 //procedure TpvScene3DPlanetWaterGPU.RecordStepStatus(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
@@ -1174,22 +1277,82 @@ end;
 
 // The frame owns this immutable copy. The directory is copied too, so no
 // graphics reader retains an address into a retired simulation revision.
+// The gate of RecordView and of what is built from such a copy, see phase 3 of the commit shader:
+// aTriples indirect commands at the start of aArgs become those of the template aTemplate words on,
+// when the serial of the changes in the state at aSource differs from the one stored in word
+// aStoredIndex at aStored or aForce, otherwise none
+procedure TpvScene3DPlanetWaterGPU.RecordGate(const aCommand:TpvVulkanCommandBuffer;const aSource,aStored:TVkDeviceAddress;
+                                              const aStoredIndex:TpvUInt32;const aArgs:TpvVulkanBuffer;
+                                              const aTriples,aTemplate:TpvUInt32;const aForce:Boolean);
+var P:TPush;
+begin
+ FillChar(P,SizeOf(P),#0);
+ P.State:=aSource;
+ P.Previous:=aStored;
+ P.Scratch:=aArgs.DeviceAddress;
+ P.CountTexels:=aTriples;
+ P.Iteration:=aStoredIndex;
+ P.UnitsPerBound:=aTemplate;
+ if aForce then begin
+  P.Flags:=1;
+ end;
+ Barrier(aCommand);
+ Dispatch(aCommand,TShader.Commit,P,3,1);
+end;
+
+//procedure TpvScene3DPlanetWaterGPU.RecordView(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
+//                                              var aView:TpvVulkanBuffer);
 procedure TpvScene3DPlanetWaterGPU.RecordView(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
-                                              var aView:TpvVulkanBuffer);
+                                              var aView,aArgs:TpvVulkanBuffer;const aForce:Boolean);
 var Bytes,Offset:TVkDeviceSize;
     Region:TVkBufferCopy;
     Address:TVkDeviceAddress;
+    Force:Boolean;
+    Words,Groups:TpvUInt32;
+    Template:array[0..2] of TpvUInt32;
+    P:TPush;
 begin
  Offset:=(aRevision.Data.Size+15) and not TVkDeviceSize(15);
  Bytes:=Offset;
  if assigned(aRevision.Directory) then begin
   inc(Bytes,aRevision.Directory.Size);
  end;
+ Force:=aForce or not (aRevision.Gated and assigned(aRevision.Working));
  if not assigned(aView) or (aView.Size<Bytes) then begin
   FreeAndNil(aView);
   aView:=Buffer(Bytes shr 2,'Visible water');
+  Force:=true;
+ end;
+ if not Force then begin
+  // Copied again only when a commit changed the state since the last copy into this view, see
+  // WS_REST_SERIAL. The directory and its address in the copy stay.
+  if not assigned(aArgs) then begin
+   aArgs:=Buffer(6,'Visible water gate',false,true);
+  end;
+  Words:=aRevision.Data.Size shr 2;
+  Groups:=Min(TpvUInt32(4096),((Words+63) shr 6));
+  Template[0]:=Groups;
+  Template[1]:=1;
+  Template[2]:=1;
+  Barrier(aCommand);
+  aCommand.CmdUpdateBuffer(aArgs.Handle,3*SizeOf(TpvUInt32),SizeOf(Template),@Template[0]);
+  RecordGate(aCommand,aRevision.Working.DeviceAddress,aView.DeviceAddress,45,aArgs,1,3,false);
+  FillChar(P,SizeOf(P),#0);
+  P.State:=aRevision.Data.DeviceAddress;
+  P.Previous:=aView.DeviceAddress;
+  P.CountTexels:=Words;
+  Dispatch(aCommand,TShader.Commit,P,4,0,aArgs);
+  exit;
  end;
  RecordCopy(aCommand,aRevision.Data,aView);
+ if aRevision.Gated and assigned(aRevision.Working) then begin
+  // The serial of the changes this copy holds, see the gate above
+  Barrier(aCommand);
+  Region.srcOffset:=45*SizeOf(TpvUInt32);
+  Region.dstOffset:=45*SizeOf(TpvUInt32);
+  Region.size:=SizeOf(TpvUInt32);
+  aCommand.CmdCopyBuffer(aRevision.Working.Handle,aView.Handle,1,@Region);
+ end;
  if assigned(aRevision.Directory) then begin
   Region.srcOffset:=0;
   Region.dstOffset:=Offset;
@@ -1225,6 +1388,8 @@ begin
  Move(aWords[0],fLive.Layout.Header[0],SizeOf(fLive.Layout.Header));
  fLive.Layout.Size:=length(aWords);
  fLive.BoundLimit:=aWords[7];
+ fLive.BoundUpper:=Max(aWords[7],aWords[13]);
+ fLive.TransferChecked:=true;
  fLive.Adopt:=true;
  fLive.Dry:=false;
 end;
@@ -1280,6 +1445,127 @@ begin
  result:=true;
 end;
 
+function WaterStepWords(const aTexels,aStoreys,aEdges,aRows:TpvUInt32):TpvUInt64;
+begin
+ // The lists of the live storeys and edges with two bit sets over the storeys follow the
+ // step workspace, see wsListRoomOffset.
+ result:=64+(TpvUInt64(16)*(TpvUInt64(aStoreys)+aEdges))+
+         (TpvUInt64(aStoreys)+aEdges)+
+         (TpvUInt64(2)*((TpvUInt64(aStoreys)+31) shr 5))+
+         aTexels+
+         Max(TpvUInt64(MinimumPressureWords),TpvUInt64(PressureRowWords)*aRows);
+end;
+
+// The push constants of the passes of a tick, with the step workspace in its size, see RecordStep
+function TpvScene3DPlanetWaterGPU.PrepareStep(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
+                                              const aStart:Boolean):TPush;
+var Words:TpvUInt64;
+    Wide:Boolean;
+begin
+ result:=aRevision.Push;
+ Wide:=assigned(aRevision.Working) and (aRevision.Layout.Header[11]>=16384);
+{$ifdef DEBUG}
+ // Exercise both dispatch schedules with the same small test graph.
+ Wide:=Wide or ((result.Flags and $40000000)<>0);
+{$endif}
+ if Wide then begin
+  result.Flags:=result.Flags or $40000000;
+ end;
+ if assigned(aRevision.Working) then begin
+  result.State:=aRevision.Working.DeviceAddress;
+  result.Flags:=result.Flags or $80000000;
+ end;
+ // A sorted directory needs no check of its order in the sources, see wsSorted
+ if aRevision.Sorted then begin
+  result.Flags:=result.Flags or $20000000;
+ end;
+ // The complete step workspace and the solve rows chosen so far, see wsPressureRows. A
+ // revision without a choice (the comparisons of single passes) reserves every row.
+ if aRevision.PressureRows=0 then begin
+  aRevision.PressureRows:=PressureRowLimit(aRevision);
+ end;
+ //// The lists of the live storeys and edges with two bit sets over the storeys follow the
+ //// step workspace, see wsListRoomOffset.
+ //Words:=64+(TpvUInt64(16)*(TpvUInt64(aRevision.Layout.Header[11])+aRevision.Layout.Header[12]))+
+ //       (TpvUInt64(aRevision.Layout.Header[11])+aRevision.Layout.Header[12])+
+ //       (TpvUInt64(2)*((TpvUInt64(aRevision.Layout.Header[11])+31) shr 5))+
+ //       aRevision.Layout.Header[10]+
+ //       Max(TpvUInt64(MinimumPressureWords),TpvUInt64(PressureRowWords)*aRevision.PressureRows);
+ Words:=WaterStepWords(aRevision.Layout.Header[10],aRevision.Layout.Header[11],aRevision.Layout.Header[12],aRevision.PressureRows);
+ // The step shaders read the last word as their solve rows, see wsPressureRows. Only the
+ // topology passes use it for the tile capacity.
+ result.TileCapacity:=aRevision.PressureRows;
+ if aStart then begin
+  aRevision.Dry:=false;
+  if (not assigned(aRevision.Scratch)) or (aRevision.Scratch.Size<(Words*4)) then begin
+   // A new workspace holds no rest of the tick before, see RecordRestGate
+   aRevision.RestWake:=true;
+   if assigned(aRevision.Scratch) and aRevision.PressureScratch then begin
+    // Frames in flight may still read the outgrown workspace
+    SetLength(aRevision.RetiredScratches,length(aRevision.RetiredScratches)+1);
+    aRevision.RetiredScratches[length(aRevision.RetiredScratches)-1]:=aRevision.Scratch;
+    aRevision.Scratch:=nil;
+   end else begin
+    FreeAndNil(aRevision.Scratch);
+   end;
+   aRevision.Scratch:=Buffer(Words,'Pressure scratch',false,true);
+   aRevision.PressureScratch:=true;
+   aRevision.LipOrder:=false;
+  end;
+ end;
+ result.Scratch:=aRevision.Scratch.DeviceAddress;
+ result.ScratchWords:=aRevision.Scratch.Size shr 2;
+ // A new workspace, or one the topology passes have used before, holds no order of the lips and
+ // no basins yet, see WS_LIP_ORDER and WS_BASINS
+ if not aRevision.LipOrder then begin
+  Barrier(aCommand);
+  aCommand.CmdFillBuffer(aRevision.Scratch.Handle,44*SizeOf(TpvUInt32),2*SizeOf(TpvUInt32),0);
+  aRevision.LipOrder:=true;
+ end;
+ Barrier(aCommand);
+end;
+
+// The gate of a tick of the coupled simulation, recorded before its first pass over the columns:
+// the indirect commands of the commit and of those passes (aCoupleX by aCoupleY workgroups) for a
+// full tick, which the gate replaces when the tick rests, see WS_REST_STATE. aWake reports an event
+// of the host that the tick has to follow (an edit, an adoption, a synchronization, a repeated tick).
+procedure TpvScene3DPlanetWaterGPU.RecordRestGate(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
+                                                  const aWake:Boolean;const aCoupleX,aCoupleY:TpvUInt32);
+var P:TPush;
+    Commands:array[0..5] of TpvUInt32;
+    Count,X,Y:TpvUInt32;
+    Index:TpvInt32;
+begin
+ if not assigned(aRevision.Working) then begin
+  aRevision.Gated:=false;
+  exit;
+ end;
+ P:=PrepareStep(aCommand,aRevision,true);
+ if aWake or aRevision.RestWake then begin
+  P.Flags:=P.Flags or $10000000;
+ end;
+ aRevision.RestWake:=false;
+ // The grid of RecordCommit
+ Count:=1;
+ for Index:=10 to 15 do begin
+  Count:=Max(Count,aRevision.Layout.Header[Index]);
+ end;
+ Count:=Min(Count,TpvUInt32(262144));
+ X:=((Count-1) shr 6)+1;
+ Y:=((X-1) div 65535)+1;
+ X:=(X+Y-1) div Y;
+ Commands[0]:=X;
+ Commands[1]:=Y;
+ Commands[2]:=1;
+ Commands[3]:=aCoupleX;
+ Commands[4]:=aCoupleY;
+ Commands[5]:=1;
+ aCommand.CmdUpdateBuffer(aRevision.Scratch.Handle,46*SizeOf(TpvUInt32),SizeOf(Commands),@Commands[0]);
+ Barrier(aCommand);
+ Dispatch(aCommand,TShader.Step,P,5,1);
+ aRevision.Gated:=true;
+end;
+
 //procedure TpvScene3DPlanetWaterGPU.RecordStep(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
 //                                              const aStart:Boolean;const aChunks:TpvUInt32);
 procedure TpvScene3DPlanetWaterGPU.RecordStep(const aCommand:TpvVulkanCommandBuffer;const aRevision:TRevision;
@@ -1316,16 +1602,20 @@ var P:TPush;
   procedure RunLists;
   var ListPhase:TpvUInt32;
   begin
+   WaterMark(aTimer,aCommand,TpvWaterPass.Lists);
    for ListPhase:=35 to 43 do begin
     RunPhase(ListPhase);
    end;
+   WaterMark(aTimer,aCommand,TpvWaterPass.Step);
   end;
  begin
   if aFirst then begin
    Dispatch(aCommand,TShader.Wide,P,0,1);
+   WaterMark(aTimer,aCommand,TpvWaterPass.Setup);
    for Phase:=1 to 3 do begin
     RunPhase(Phase);
    end;
+   WaterMark(aTimer,aCommand,TpvWaterPass.Step);
   end else begin
    Dispatch(aCommand,TShader.Wide,P,34,1);
   end;
@@ -1351,6 +1641,9 @@ var P:TPush;
   end;
  end;
 begin
+ P:=PrepareStep(aCommand,aRevision,aStart);
+ Wide:=(P.Flags and $40000000)<>0;
+ (*
  P:=aRevision.Push;
  Wide:=assigned(aRevision.Working) and (aRevision.Layout.Header[11]>=16384);
 {$ifdef DEBUG}
@@ -1364,6 +1657,10 @@ begin
   P.State:=aRevision.Working.DeviceAddress;
   P.Flags:=P.Flags or $80000000;
  end;
+ // A sorted directory needs no check of its order in the sources, see wsSorted
+ if aRevision.Sorted then begin
+  P.Flags:=P.Flags or $20000000;
+ end;
  //Words:=64+(TpvUInt64(280)*aRevision.Layout.Header[11])+(TpvUInt64(114)*aRevision.Layout.Header[12]);
  // The complete step workspace and the solve rows chosen so far, see wsPressureRows. A
  // revision without a choice (the comparisons of single passes) reserves every row.
@@ -1375,6 +1672,7 @@ begin
  Words:=64+(TpvUInt64(16)*(TpvUInt64(aRevision.Layout.Header[11])+aRevision.Layout.Header[12]))+
         (TpvUInt64(aRevision.Layout.Header[11])+aRevision.Layout.Header[12])+
         (TpvUInt64(2)*((TpvUInt64(aRevision.Layout.Header[11])+31) shr 5))+
+        aRevision.Layout.Header[10]+
         Max(TpvUInt64(MinimumPressureWords),TpvUInt64(PressureRowWords)*aRevision.PressureRows);
  // The step shaders read the last word as their solve rows, see wsPressureRows. Only the
  // topology passes use it for the tile capacity.
@@ -1382,6 +1680,8 @@ begin
  if aStart then begin
   aRevision.Dry:=false;
   if (not assigned(aRevision.Scratch)) or (aRevision.Scratch.Size<(Words*4)) then begin
+   // A new workspace holds no rest of the tick before, see RecordRestGate
+   aRevision.RestWake:=true;
    //FreeAndNil(aRevision.Scratch);
    if assigned(aRevision.Scratch) and aRevision.PressureScratch then begin
     // Frames in flight may still read the outgrown workspace
@@ -1393,11 +1693,21 @@ begin
    end;
    aRevision.Scratch:=Buffer(Words,'Pressure scratch',false,true);
    aRevision.PressureScratch:=true;
+   aRevision.LipOrder:=false;
   end;
  end;
  P.Scratch:=aRevision.Scratch.DeviceAddress;
  P.ScratchWords:=aRevision.Scratch.Size shr 2;
+ // A new workspace, or one the topology passes have used before, holds no order of the lips and
+ // no basins yet, see WS_LIP_ORDER and WS_BASINS
+ if not aRevision.LipOrder then begin
+  Barrier(aCommand);
+  //aCommand.CmdFillBuffer(aRevision.Scratch.Handle,44*SizeOf(TpvUInt32),SizeOf(TpvUInt32),0);
+  aCommand.CmdFillBuffer(aRevision.Scratch.Handle,44*SizeOf(TpvUInt32),2*SizeOf(TpvUInt32),0);
+  aRevision.LipOrder:=true;
+ end;
  Barrier(aCommand);
+ *)
  if aStart then begin
   if assigned(aRevision.Working) then begin
    WaterMark(aTimer,aCommand,TpvWaterPass.Sources);
@@ -1439,17 +1749,25 @@ begin
   RecordStatus(aCommand,aRevision);
  end;
  // The demand of the pressure workspace for GrowPressure, see WS_PRESSURE_REPORT
- // and of the falls for GrowLive, see WS_FALLS_REPORT
+ // and of the falls for GrowLive, see WS_FALLS_REPORT, with the lengths of the lists of
+ // the last round of the wide sweeps for the metrics, see WS_LIST_ROOMS
  //if not assigned(aRevision.PressureReport) then begin
  // aRevision.PressureReport:=Buffer(2,'Pressure report',true);
  //end;
- if not assigned(aRevision.PressureReport) then begin
-  aRevision.PressureReport:=Buffer(3,'Pressure report',true);
+ // and the chunks the tick has needed, see WS_CHUNKS_USED (word 11)
+ //if not assigned(aRevision.PressureReport) then begin
+ // aRevision.PressureReport:=Buffer(12,'Pressure report',true);
+ //end;
+ // and whether the tick rested (word 20) and what kept it from resting (word 21), see WS_REST_REPORT
+ if (not assigned(aRevision.PressureReport)) or (aRevision.PressureReport.Size<(22*SizeOf(TpvUInt32))) then begin
+  FreeAndNil(aRevision.PressureReport);
+  aRevision.PressureReport:=Buffer(22,'Pressure report',true);
  end;
  Region.srcOffset:=32*SizeOf(TpvUInt32);
  Region.dstOffset:=0;
  //Region.size:=2*SizeOf(TpvUInt32);
- Region.size:=3*SizeOf(TpvUInt32);
+ //Region.size:=12*SizeOf(TpvUInt32);
+ Region.size:=22*SizeOf(TpvUInt32);
  aCommand.CmdCopyBuffer(aRevision.Scratch.Handle,aRevision.PressureReport.Handle,1,@Region);
  Barrier(aCommand);
 end;
@@ -1843,11 +2161,116 @@ begin
  end;
 end;
 
+// The rest of the coupled simulation, see RecordRestGate: aTicks ticks of aWater behind the gate, beside
+// the same ticks without it. The committed state of both is the same after every tick, bit for bit, and
+// so is the working state but for its words of the rest. The host reports an event before the first
+// tick and before the tick aTicks/2, a column in a computed surface tile is simulated before the tick
+// aTicks/2+4; none of these ticks may rest. With aRestBy>0 a tick before aRestBy has to rest, and one
+// again before aRestBy ticks after each of the two. The result is the number of ticks that rested.
+function TpvScene3DPlanetWaterGPU.CheckRest(const aWater:TWater;const aTicks:TpvInt32;const aRestBy:TpvInt32):TpvInt32;
+var Words,Gated,Reference:TWords;
+    Revisions:array[0..1] of TRevision;
+    Index,Tick,WakeTick,AwakeTick,LastBusy:TpvInt32;
+    Command:TpvVulkanCommandBuffer;
+    Rest,Wake:Boolean;
+    One:TpvUInt32;
+
+ function Ticked(const aRevision:TRevision;const aGate,aWake,aAwake:Boolean):Boolean;
+ var Report:TWords;
+ begin
+  Command:=BeginCommands;
+  try
+   if aGate then begin
+    if aAwake then begin
+     // What the pass over the columns records for a column in a computed tile, see WS_REST_AWAKE
+     One:=1;
+     Barrier(Command);
+     Command.CmdUpdateBuffer(aRevision.Working.Handle,42*SizeOf(TpvUInt32),SizeOf(One),@One);
+    end;
+    RecordRestGate(Command,aRevision,aWake,1,1);
+   end;
+   RecordStep(Command,aRevision,true,1);
+   RecordCommit(Command,aRevision);
+   Barrier(Command);
+   Wait(Submit(Command));
+  finally
+   FreeAndNil(Command);
+  end;
+  result:=false;
+  if aGate then begin
+   Read(aRevision.PressureReport,Report);
+   result:=(length(Report)>=21) and (Report[20]<>0);
+  end;
+ end;
+
+begin
+ result:=0;
+ Words:=TState.Pack(aWater);
+ Revisions[0]:=nil;
+ Revisions[1]:=nil;
+ try
+  for Index:=0 to 1 do begin
+   Revisions[Index]:=TRevision.Create;
+   Move(Words[0],Revisions[Index].Layout.Header[0],SizeOf(Revisions[Index].Layout.Header));
+   Revisions[Index].Layout.Size:=length(Words);
+   Revisions[Index].Push.CountTexels:=Words[4];
+   Revisions[Index].Data:=Upload(Words,'Rest check');
+   Revisions[Index].Working:=Upload(Words,'Rest check working');
+   Revisions[Index].Push.State:=Revisions[Index].Data.DeviceAddress;
+   Revisions[Index].Status:=Buffer(TState.HeaderWords,'Rest check status',true);
+  end;
+  WakeTick:=aTicks div 2;
+  AwakeTick:=WakeTick+4;
+  LastBusy:=0;
+  for Tick:=1 to aTicks do begin
+   Wake:=(Tick=1) or (Tick=WakeTick);
+   Rest:=Ticked(Revisions[0],true,Wake,Tick=AwakeTick);
+   Ticked(Revisions[1],false,false,false);
+   if (Tick=1) or (Tick=WakeTick) or (Tick=AwakeTick) then begin
+    LastBusy:=Tick;
+    if Rest then begin
+     raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water tick %d rested after an event',[Tick]);
+    end;
+   end;
+   if Rest then begin
+    inc(result);
+   end else if (aRestBy>0) and (Tick>=(LastBusy+aRestBy)) then begin
+    raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water tick %d did not rest',[Tick]);
+   end;
+   Read(Revisions[0].Data,Gated);
+   Read(Revisions[1].Data,Reference);
+   if (Gated[0]<>0) or (length(Gated)<>length(Reference)) then begin
+    raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water rest check fault %.8x at tick %d',[Gated[0],Tick]);
+   end;
+   for Index:=0 to length(Gated)-1 do begin
+    if Gated[Index]<>Reference[Index] then begin
+     raise EpvScene3DPlanetWaterStoreys.CreateFmt('Resting water tick %d, committed word %d: %.8x expected %.8x',
+                                                  [Tick,Index,Gated[Index],Reference[Index]]);
+    end;
+   end;
+   Read(Revisions[0].Working,Gated);
+   Read(Revisions[1].Working,Reference);
+   for Index:=0 to length(Gated)-1 do begin
+    if ((Index<42) or (Index>45)) and (Gated[Index]<>Reference[Index]) then begin
+     raise EpvScene3DPlanetWaterStoreys.CreateFmt('Resting water tick %d, working word %d: %.8x expected %.8x',
+                                                  [Tick,Index,Gated[Index],Reference[Index]]);
+    end;
+   end;
+  end;
+ finally
+  FreeAndNil(Revisions[1]);
+  FreeAndNil(Revisions[0]);
+ end;
+end;
+
 // Two changes may reach the queue before either mesh is published. Exercise
 // that order with wet geometry, then repeat with the host geometry provider.
 procedure TpvScene3DPlanetWaterGPU.CheckPublication(const aPrevious,aFirst,aSecond:TWater;const aCPU:Boolean);
 var Words:TWords;
     InitialFailures:TpvUInt32;
+    Submitted,Expected:TpvUInt64;
+    Caught:Boolean;
+    Attempt:TpvInt32;
 
  procedure SetPoolAvailable(const aAvailable:Boolean);
  var Command:TpvVulkanCommandBuffer;
@@ -1880,7 +2303,11 @@ var Words:TWords;
  end;
 
  //procedure Stage(const aBefore,aAfter:TWater;const aNumber:TpvUInt64);
- procedure Stage(const aBefore,aAfter:TWater;const aNumber:TpvUInt64;const aDiscard:Boolean=false);
+ //procedure Stage(const aBefore,aAfter:TWater;const aNumber:TpvUInt64;const aDiscard:Boolean=false);
+ // A planned revision reserves its state as the volume producer does, see PlanState. A limit
+ // narrows the bytes of a single buffer while it is confirmed.
+ procedure Stage(const aBefore,aAfter:TWater;const aNumber:TpvUInt64;const aDiscard:Boolean=false;
+                 const aPlanned:Boolean=false;const aLimit:TpvUInt64=0);
  var Texels,Marks,Extract,Mirror:TWords;
      Limits:TState.TLimits;
      Prior,Item:TRevision;
@@ -1897,7 +2324,14 @@ var Words:TWords;
   Limits.BoundAmounts:=aBefore.CountStoreys+aBefore.CountBoundAmounts+aAfter.CountStoreys;
   Limits.Pumps:=aBefore.CountPumps;
   Limits.Falls:=aAfter.CountEdges;
-  Item:=Allocate(Prior,Texels,Marks,Limits,0,4,true);
+  //Item:=Allocate(Prior,Texels,Marks,Limits,0,4,true);
+  if aPlanned then begin
+   Limits.BoundAmounts:=0;
+   Item:=BeginExtraction(Prior,Texels,Marks,Limits.Storeys,0,4,true,aCPU and not aDiscard);
+   Item.PlanState(Limits);
+  end else begin
+   Item:=Allocate(Prior,Texels,Marks,Limits,0,4,true);
+  end;
   try
    Mirror:=nil;
    //if aCPU then begin
@@ -1951,7 +2385,13 @@ var Words:TWords;
     end;
     exit;
    end;
-   Confirm(Item,Mirror);
+   //Confirm(Item,Mirror);
+   fCapacityLimit:=aLimit;
+   try
+    Confirm(Item,Mirror);
+   finally
+    fCapacityLimit:=0;
+   end;
    if aNumber<>0 then begin
     PublishWith(aNumber);
    end;
@@ -2761,6 +3201,74 @@ begin
   end;
   ReleaseLive;
  end;
+ // Planned states as the volume producer reserves them. Both revisions reach the queue before
+ // either mesh is published. The second waits for the checked transfer of the first and then
+ // reserves the bound amounts of that one transfer, not the reserve of the first again.
+ fLive:=Import(aPrevious);
+ Stage(aPrevious,aFirst,0,false,true);
+ Stage(aFirst,aSecond,0,false,true);
+ if (not assigned(fFirst)) or fFirst.NeedsState or (not assigned(fFirst.Next)) or (not fFirst.Next.NeedsState) then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('A planned water state did not wait for the transfer of its wet predecessor');
+ end;
+ PublishWith(21);
+ UntilRevision(21,aSecond);
+ Expected:=TpvUInt64(aFirst.CountBoundAmounts)+aFirst.CountStoreys+aSecond.CountStoreys;
+ if fLive.Layout.Header[13]<>Expected then begin
+  raise EpvScene3DPlanetWaterStoreys.CreateFmt('Planned water state reserved %d bound amounts, %d expected',
+                                               [fLive.Layout.Header[13],Expected]);
+ end;
+ ReleaseLive;
+ // A planned state which does not fit is not queued, and nothing of it reaches the device or
+ // the live water. The next revision is sized from the live state again and fits.
+ fLive:=Import(aPrevious);
+ Submitted:=fSubmitted;
+ Caught:=false;
+ try
+  Stage(aPrevious,aFirst,22,false,true,TState.HeaderWords*SizeOf(TpvUInt32));
+ except
+  on E:EpvScene3DPlanetWaterCapacity do begin
+   Caught:=true;
+  end;
+ end;
+ if (not Caught) or (not Idle) or assigned(fLast) or (fSubmitted<>Submitted) or (fLive.Number<>aPrevious.TopologyRevision) or
+    (not DownloadLive(Words)) then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('A water state which did not fit reached the queue or the live water');
+ end;
+ TState.Compare(aPrevious,Words,false);
+ Stage(aPrevious,aFirst,22,false,true);
+ UntilRevision(22,aFirst);
+ // A queued planned state which cannot be reserved any more, once its wet predecessor has been
+ // checked, is given up with all after it. The live water stays exactly as transferred.
+ Stage(aFirst,aSecond,23,false,true);
+ Stage(aSecond,aFirst,0,false,true);
+ if (not assigned(fLast)) or (not fLast.NeedsState) then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('A planned water state did not wait for the transfer of its wet predecessor');
+ end;
+ Caught:=false;
+ fCapacityLimit:=TState.HeaderWords*SizeOf(TpvUInt32);
+ try
+  try
+   for Attempt:=1 to 8 do begin
+    Wait(fSubmitted);
+    Advance(23);
+   end;
+  except
+   on E:EpvScene3DPlanetWaterCapacity do begin
+    Caught:=true;
+   end;
+  end;
+ finally
+  fCapacityLimit:=0;
+ end;
+ if Caught then begin
+  DropPending;
+ end;
+ if (not Caught) or (not Idle) or assigned(fFirst) or (fLive.Number<>aSecond.TopologyRevision) or
+    (not DownloadLive(Words)) then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('A queued water state which could not be reserved was not given up cleanly');
+ end;
+ TState.Compare(aSecond,Words,true);
+ ReleaseLive;
  CheckBakedArea;
  if not aCPU then begin
   CheckIdleStep;
@@ -2789,12 +3297,16 @@ end;
 
 // A CPU-built topology is another producer of the same immutable geometry.
 // Leave space for the bound amounts and pumps of the eventual live predecessor.
-procedure TpvScene3DPlanetWaterGPU.PrepareMirror(const aRevision:TRevision;const aWords:TWords);
+//procedure TpvScene3DPlanetWaterGPU.PrepareMirror(const aRevision:TRevision;const aWords:TWords);
+procedure TpvScene3DPlanetWaterGPU.PrepareMirror(const aPrevious,aRevision:TRevision;const aWords:TWords);
 var Words:TWords;
     Kind,Count:TpvInt32;
     Prior:TRevision;
 begin
- Prior:=Predecessor(aRevision.Layout.Header[1]);
+ //Prior:=Predecessor(aRevision.Layout.Header[1]);
+ // The direct predecessor, also when the state of this revision is reserved only after
+ // further revisions have been queued behind it
+ Prior:=aPrevious;
  SetLength(Words,aRevision.Layout.Size);
  Move(aRevision.Layout.Header[0],Words[0],SizeOf(aRevision.Layout.Header));
  for Kind:=0 to 6 do begin
@@ -2840,31 +3352,205 @@ begin
  end;
 end;
 
-procedure TpvScene3DPlanetWaterGPU.Confirm(var aRevision:TRevision;const aMirror:TWords);
-var Previous,Pending:TRevision;
+// The bytes a single buffer of the water may have, see CapacityLimit
+function TpvScene3DPlanetWaterGPU.AllocationLimit:TpvUInt64;
+begin
+ result:=fDevice.PhysicalDevice.Vulkan11Properties.maxMemoryAllocationSize;
+ if (fCapacityLimit>0) and ((result=0) or (fCapacityLimit<result)) then begin
+  result:=fCapacityLimit;
+ end;
+end;
+
+// A transfer from a predecessor without water binds nothing. Coupled to the surface, the rooms
+// of a predecessor which looked dry when it was captured can receive water before the transfer.
+function TpvScene3DPlanetWaterGPU.WetTransfer(const aPrevious:TRevision):Boolean;
+begin
+ //result:=(not aPrevious.Dry) or (fCoupled and (aPrevious.Layout.Header[11]>0));
+ // A queued empty domain may still inherit trapped amounts from the surface beds.
+ // Its Dry flag was captured before their adoption. Wait for the actual transfer.
+ result:=(not aPrevious.Dry) or
+         (fCoupled and ((aPrevious.Layout.Header[11]>0) or
+                        ((not aPrevious.TransferChecked) and (aPrevious.BoundUpper>0))));
+end;
+
+// Rejects a planned state that cannot be reserved, before the revision is queued. A transfer
+// keeps the bound amounts of its predecessor, binds at most one remainder per old room and one
+// excess per new room (phases 25 to 30 of the transfer). The counts of a checked predecessor are
+// used as they are, the capacities of one which is still pending as the most it can hold. The
+// state reserved later from the checked counts is never larger than the one checked here.
+procedure TpvScene3DPlanetWaterGPU.CheckStateCapacity(const aPrevious,aRevision:TRevision);
+var Limits:TState.TLimits;
+    Bound,OldBound,OldStoreys,Words,N,S0,S1,M,ScratchWords,Limit:TpvUInt64;
+    Rows,ViewWords,StepWords:TpvUInt64;
+    Index:TpvInt32;
+begin
+ Limits:=aRevision.PendingLimits;
+ if aPrevious.NeedsState then begin
+  OldBound:=aPrevious.BoundUpper;
+ end else begin
+  OldBound:=Max(aPrevious.BoundUpper,TpvUInt64(aPrevious.Layout.Header[13]));
+ end;
+ if WetTransfer(aPrevious) then begin
+  if aPrevious.TransferChecked and not aPrevious.NeedsState then begin
+   Bound:=TpvUInt64(aPrevious.BoundLimit)+aPrevious.Layout.Header[5];
+  end else begin
+   Bound:=OldBound+aPrevious.Layout.Header[11];
+  end;
+  inc(Bound,Limits.Storeys);
+ end else begin
+  Bound:=0;
+ end;
+ aRevision.BoundUpper:=Bound;
+ Limit:=AllocationLimit;
+ Words:=TState.HeaderWords;
+ for Index:=0 to 6 do begin
+  case Index of
+   0:begin
+    N:=Limits.Texels;
+   end;
+   1:begin
+    N:=Limits.Storeys;
+   end;
+   2:begin
+    N:=Limits.Edges;
+   end;
+   3:begin
+    N:=Bound;
+   end;
+   4:begin
+    N:=Max(Limits.Pumps,aPrevious.Layout.Header[14]);
+   end;
+   5:begin
+    N:=Limits.Falls;
+   end;
+   else begin
+    N:=TpvUInt64(Limits.Edges)*2;
+   end;
+  end;
+  inc(Words,N*TState.Strides[Index]);
+ end;
+ N:=aRevision.Push.CountTexels;
+ S0:=aPrevious.Layout.Header[11];
+ S1:=Limits.Storeys;
+ M:=Max(N,Max(S1,S0+OldBound));
+ ScratchWords:=128+(2*M)+(2*((M+63) shr 6))+(8*S0)+(3*S1);
+ if (Bound>High(TpvUInt32)) or (Words>High(TpvUInt32)) or ((Limit>0) and ((Words*SizeOf(TpvUInt32))>Limit)) then begin
+  raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water state of revision %d exceeds device range, bytes %d, bound amounts %d, limit %d',
+                                                [aRevision.Number,Words*SizeOf(TpvUInt32),Bound,Limit]);
+ end;
+ if (ScratchWords>High(TpvUInt32)) or ((Limit>0) and ((ScratchWords*SizeOf(TpvUInt32))>Limit)) then begin
+  raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water topology scratch of revision %d exceeds device range, bytes %d, limit %d',
+                                                [aRevision.Number,ScratchWords*SizeOf(TpvUInt32),Limit]);
+ end;
+ if fCoupled and ((S1>0) or (Bound>0) or (Limits.Pumps>0)) then begin
+  // The first step and the immutable view must also fit before this state can become live.
+  Rows:=Max(S1,((TpvUInt64(2)*Limits.Edges)+(PressureArcsPerRow-1)) div PressureArcsPerRow);
+  Rows:=Max(TpvUInt64(MinimumPressureRows),Min(TpvUInt64(fInitialPressureRows),Rows));
+  StepWords:=WaterStepWords(Limits.Texels,Limits.Storeys,Limits.Edges,TpvUInt32(Rows));
+  if (StepWords>High(TpvUInt32)) or ((Limit>0) and ((StepWords*SizeOf(TpvUInt32))>Limit)) then begin
+   raise EpvScene3DPlanetWaterCapacity.Create('Water step workspace exceeds device range');
+  end;
+  ViewWords:=((Words+3) and not TpvUInt64(3))+aRevision.DirectoryWords;
+  if (S1>0) and ((ViewWords>High(TpvUInt32)) or ((Limit>0) and ((ViewWords*SizeOf(TpvUInt32))>Limit))) then begin
+   raise EpvScene3DPlanetWaterCapacity.Create('Visible water exceeds device range');
+  end;
+ end;
+end;
+
+// Several provisional successors may still hold replaced groups. Shared blocks are counted
+// once, changed groups of each queued batch separately, only those queued before this one.
+procedure TpvScene3DPlanetWaterGPU.CountBlocks(const aRevision:TRevision);
+var Pending:TRevision;
     Index:TpvInt32;
     Required:TpvUInt64;
 begin
+ for Index:=0 to 5 do begin
+  Required:=TpvUInt64(fLive.BlockUpper[Index])+aRevision.ChangedBlocks[Index];
+  Pending:=fFirst;
+  while assigned(Pending) and (Pending<>aRevision) do begin
+   inc(Required,Pending.ChangedBlocks[Index]);
+   Pending:=Pending.Next;
+  end;
+  if Required>High(TpvUInt32) then begin
+   //raise EpvScene3DPlanetWaterStoreys.Create('Pending water groups exceed the pool address space');
+   raise EpvScene3DPlanetWaterCapacity.Create('Pending water groups exceed the pool address space');
+  end;
+  aRevision.Blocks[Index]:=Max(aRevision.Blocks[Index],TpvUInt32(Required));
+ end;
+end;
+
+// Reserves a planned state and starts the geometry of the revision. A transfer from a wet
+// predecessor is sized only once that predecessor has been checked, from its counts, so that
+// every reserve covers a single transfer: the bound amounts kept, one remainder per old room and
+// one excess per new room. False while it has to wait for that.
+function TpvScene3DPlanetWaterGPU.TryStartGeometry(const aPrevious,aRevision:TRevision;const aMirror:TWords):Boolean;
+var Limits:TState.TLimits;
+    Required:TpvUInt64;
+begin
+ result:=false;
+ if aRevision.NeedsState then begin
+  if aPrevious.NeedsState then begin
+   exit;
+  end;
+  Limits:=aRevision.PendingLimits;
+  if WetTransfer(aPrevious) then begin
+   if not aPrevious.TransferChecked then begin
+    exit;
+   end;
+   Required:=TpvUInt64(aPrevious.BoundLimit)+aPrevious.Layout.Header[5]+Limits.Storeys;
+   if Required>High(TpvUInt32) then begin
+    raise EpvScene3DPlanetWaterCapacity.Create('Bound water exceeds the address space');
+   end;
+   Limits.BoundAmounts:=TpvUInt32(Required);
+  end else begin
+   Limits.BoundAmounts:=0;
+  end;
+  Limits.Pumps:=Max(Limits.Pumps,aPrevious.Layout.Header[14]);
+ end;
+ try
+  if aRevision.NeedsState then begin
+   ReserveState(aPrevious,aRevision,Limits,length(aMirror)>0);
+  end;
+  if length(aMirror)>0 then begin
+   PrepareMirror(aPrevious,aRevision,aMirror);
+  end else begin
+   SubmitGeometry(aPrevious,aRevision);
+  end;
+ except
+  if aRevision.NeedsState then begin
+   FreeAndNil(aRevision.Data);
+   FreeAndNil(aRevision.Status);
+   FreeAndNil(aRevision.Scratch);
+  end;
+  raise;
+ end;
+ aRevision.NeedsState:=false;
+ aRevision.PendingMirror:=nil;
+ result:=true;
+end;
+
+procedure TpvScene3DPlanetWaterGPU.Confirm(var aRevision:TRevision;const aMirror:TWords);
+var Previous:TRevision;
+begin
  Previous:=Predecessor(aRevision.Layout.Header[1]);
  aRevision.Publication:=High(TpvUInt64);
- if length(aMirror)>0 then begin
-  PrepareMirror(aRevision,aMirror);
- end else begin
-  // Several provisional successors may still hold replaced groups. Shared
-  // blocks are counted once, changed groups of each queued batch separately.
-  for Index:=0 to 5 do begin
-   Required:=TpvUInt64(fLive.BlockUpper[Index])+aRevision.ChangedBlocks[Index];
-   Pending:=fFirst;
-   while assigned(Pending) do begin
-    inc(Required,Pending.ChangedBlocks[Index]);
-    Pending:=Pending.Next;
-   end;
-   if Required>High(TpvUInt32) then begin
-    raise EpvScene3DPlanetWaterStoreys.Create('Pending water groups exceed the pool address space');
-   end;
-   aRevision.Blocks[Index]:=Max(aRevision.Blocks[Index],TpvUInt32(Required));
-  end;
-  SubmitGeometry(Previous,aRevision);
+ //if length(aMirror)>0 then begin
+ // PrepareMirror(aRevision,aMirror);
+ //end else begin
+ // ...
+ // SubmitGeometry(Previous,aRevision);
+ //end;
+ // Everything that cannot fit is rejected here, before the revision is queued, so that a
+ // revision which waits for the transfer of its predecessor cannot fail later for a limit.
+ if aRevision.NeedsState then begin
+  CheckStateCapacity(Previous,aRevision);
+ end;
+ if length(aMirror)=0 then begin
+  CountBlocks(aRevision);
+  CheckPoolCapacity(aRevision.Blocks);
+ end;
+ if not TryStartGeometry(Previous,aRevision,aMirror) then begin
+  aRevision.PendingMirror:=aMirror;
  end;
  if assigned(fLast) then begin
   fLast.Next:=aRevision;
@@ -2889,19 +3575,52 @@ begin
  end;
  Prior:=fLast;
  FillChar(Limits,SizeOf(Limits),#0);
- if Prior.BoundLimit>(High(TpvUInt32)-Prior.Layout.Header[11]) then begin
-  raise EpvScene3DPlanetWaterStoreys.Create('Final water transfer exceeds the address space');
- end;
- Limits.BoundAmounts:=Prior.BoundLimit+Prior.Layout.Header[11];
+ //if Prior.BoundLimit>(High(TpvUInt32)-Prior.Layout.Header[11]) then begin
+ // raise EpvScene3DPlanetWaterStoreys.Create('Final water transfer exceeds the address space');
+ //end;
+ //Limits.BoundAmounts:=Prior.BoundLimit+Prior.Layout.Header[11];
+ // The bound amounts follow from the checked counts of the predecessor, see TryStartGeometry
  Limits.Pumps:=Prior.Layout.Header[14];
  Empty:=nil;
  SetLength(Empty,TState.HeaderWords);
  Item:=BeginExtraction(Prior,nil,nil,0,Prior.Push.UnitsPerBound,0,false,true);
  try
-  ReserveState(Prior,Item,Limits,true);
+  //ReserveState(Prior,Item,Limits,true);
+  Item.PlanState(Limits);
   Confirm(Item,Empty);
  finally
   FreeAndNil(Item);
+ end;
+end;
+
+// Gives up the revisions which have not reached their transfer yet, after the device has passed
+// everything submitted for them. The live state and the transfers already on the queue stay. The
+// provisional blocks of the dropped revisions stay with the pool until it is destroyed. Only for
+// a capacity which cannot be met any more, after which no further revision is captured.
+procedure TpvScene3DPlanetWaterGPU.DropPending;
+var Item,Next,Kept:TRevision;
+begin
+ if fSubmitted>0 then begin
+  Wait(fSubmitted);
+ end;
+ // Predecessors already replaced on the device are done with as well
+ ReleaseRetired;
+ Kept:=nil;
+ Item:=fFirst;
+ while assigned(Item) and Item.Applying do begin
+  Kept:=Item;
+  Item:=Item.Next;
+ end;
+ if assigned(Kept) then begin
+  Kept.Next:=nil;
+ end else begin
+  fFirst:=nil;
+ end;
+ fLast:=Kept;
+ while assigned(Item) do begin
+  Next:=Item.Next;
+  FreeAndNil(Item);
+  Item:=Next;
  end;
 end;
 
@@ -3049,6 +3768,7 @@ begin
    FreeAndNil(Item.Scratch);
    FreeAndNil(Item.ImportedFloors);
    Item.BoundLimit:=Status[7];
+   Item.TransferChecked:=true;
    fLive:=Item;
    fFirst:=Item.Next;
    Item.Next:=nil;
@@ -3068,6 +3788,12 @@ begin
    Item:=fFirst;
    continue;
   end;
+  if Item.NeedsState then begin
+   // Its state is reserved once its predecessor is checked, see TryStartGeometry
+   if not TryStartGeometry(Prior,Item,Item.PendingMirror) then begin
+    exit;
+   end;
+  end;
   if not Item.Prepared then begin
    if not assigned(Item.Command) then begin
     SubmitGeometry(Prior,Item);
@@ -3086,7 +3812,8 @@ begin
      for Index:=0 to 5 do begin
       NewSize:=TpvUInt64(fCapacity[Index])+Status[40+Index];
       if NewSize>High(TpvUInt32) then begin
-       raise EpvScene3DPlanetWaterStoreys.Create('Water block request exceeds the address space');
+       //raise EpvScene3DPlanetWaterStoreys.Create('Water block request exceeds the address space');
+       raise EpvScene3DPlanetWaterCapacity.Create('Water block request exceeds the address space');
       end;
       Item.Blocks[Index]:=NewSize;
      end;

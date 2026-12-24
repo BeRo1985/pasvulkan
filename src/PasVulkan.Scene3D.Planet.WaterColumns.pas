@@ -604,7 +604,8 @@ begin
   inc(Count);
  end;
  if Capacity>High(TpvUInt32) then begin
-  raise EpvScene3DPlanetWaterStoreys.Create('Water column capacity exceeds the device index range');
+  //raise EpvScene3DPlanetWaterStoreys.Create('Water column capacity exceeds the device index range');
+  raise EpvScene3DPlanetWaterCapacity.Create('Water column capacity exceeds the device index range');
  end;
  aCapacity:=TpvUInt32(Capacity);
  SetLength(aTexels,Count);
@@ -701,7 +702,8 @@ begin
   end;
  end;
  if Total>High(TpvUInt32) then begin
-  raise EpvScene3DPlanetWaterStoreys.Create('Water edge capacity exceeds the device index range');
+  //raise EpvScene3DPlanetWaterStoreys.Create('Water edge capacity exceeds the device index range');
+  raise EpvScene3DPlanetWaterCapacity.Create('Water edge capacity exceeds the device index range');
  end;
  fLimits.Edges:=TpvUInt32(Total);
 end;

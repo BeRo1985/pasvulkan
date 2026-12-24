@@ -264,12 +264,22 @@ void wsSetup(WSBuffer s, WSBuffer t){
   for(uint i = lane; i < s.w[5]; i += WS_WIDTH){
 #endif
     uint room = wsStorey(s, i);
+#ifdef WS_WIDE
+    // With unchanged walls the basins and the sleeping storeys of the last setup still hold
+    if(t.w[WS_BASINS] != WS_BASINS_READY){
+#endif
     t.w[wsStepRoom(i) + 10u] = i;
     // Reserve the impossible previous pressure flag for a sleeping room. Cache the tile state
     // before any storey in this texel can signal a pressure change in the same word.
     t.w[wsStepRoom(i) + 5u] = wsStepAwake(s, wsTexel(s, s.w[room])) ? 0u : WS_NONE;
+#ifdef WS_WIDE
+    }
+#endif
     uint first = s.w[room + 8u];
-    uint count = s.w[room + 9u];
+    //uint count = s.w[room + 9u];
+    // The order of the lips depends on the topology alone. It stays in the workspace until the host
+    // clears the mark, for a new workspace or a new revision, see WS_LIP_ORDER.
+    uint count = (t.w[WS_LIP_ORDER] != WS_LIP_ORDER_READY) ? s.w[room + 9u] : 0u;
     uint order = wsLipOrder(s, first);
     for(uint k = 0u; k < count; k++){
       uint e = s.w[wsAdjacency(s, first + k)];
@@ -290,15 +300,32 @@ void wsSetup(WSBuffer s, WSBuffer t){
 }
 
 void wsWideSetupEdges(WSBuffer s, WSBuffer t){
+  // Every storey has its order of the lips after the dispatch of the storeys
+  if(gl_GlobalInvocationID.x == 0u){
+    t.w[WS_LIP_ORDER] = WS_LIP_ORDER_READY;
+  }
   for(uint i = wsWideIndex(); i < s.w[6]; i += wsWideStride()){
 #else
   wsSync();
+  // Every storey has its order of the lips, and every lane has read the mark
+  if(lane == 0u){
+    t.w[WS_LIP_ORDER] = WS_LIP_ORDER_READY;
+  }
   for(uint i = lane; i < s.w[6]; i += WS_WIDTH){
 #endif
     uint edge = wsEdge(s, i);
     uint a = s.w[edge];
     uint b = s.w[edge + 1u];
     uint e = wsStepEdge(i);
+#ifdef WS_WIDE
+    // With unchanged walls an edge keeps its wall, its basin and its free wishes, which the
+    // last tick cleared after it used them (see wsWideFinishEdges). Only the marks are new.
+    bool keep = t.w[WS_BASINS] == WS_BASINS_READY;
+    if(keep && wsStepWall(t, e)){
+      continue;
+    }
+    if(!keep){
+#endif
     t.w[e + 3u] = 0u;
 #ifdef WS_WIDE
     // A later round of a coupled tick keeps the free wishes of the first round. An edge
@@ -326,6 +353,7 @@ void wsWideSetupEdges(WSBuffer s, WSBuffer t){
       }
     }
 #ifdef WS_WIDE
+    }
     // An edge with memory, a transfer, a kind other than free or a lip below a floor
     // activates both storeys for the lists of the first round (see wsWideMarkRooms).
     {
@@ -339,6 +367,9 @@ void wsWideSetupEdges(WSBuffer s, WSBuffer t){
         wsActivate(t, a);
         wsActivate(t, b);
       }
+    }
+    if(keep){
+      continue;
     }
 #endif
     for(;;){
@@ -364,8 +395,17 @@ void wsWideSetupRoots(WSBuffer s, WSBuffer t){
 #endif
     uint room = wsStorey(s, i);
     uint r = wsStepRoom(i);
+    //uint root = wsBasin(t, i);
+    //atomicExchange(t.w[r + 10u], root);
+#ifdef WS_WIDE
+    // The roots of kept basins are already compressed
+    if(t.w[WS_BASINS] != WS_BASINS_READY){
+#endif
     uint root = wsBasin(t, i);
     atomicExchange(t.w[r + 10u], root);
+#ifdef WS_WIDE
+    }
+#endif
     if(t.w[r + 5u] == WS_NONE){
       t.w[r + 2u] = 0u;
       continue;

@@ -8,11 +8,50 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+// Whether a lane of the workgroup copied a word that differed
+//shared bool csChanged;
+shared uint csChanged;
+
+bool csCopy(WSBuffer dst, WSBuffer src, uint index){
+  uint value = src.w[index];
+  if(dst.w[index] != value){
+    dst.w[index] = value;
+    return true;
+  }
+  return false;
+}
+
 void main(){
   WSBuffer src = WSBuffer(ws.state);
   WSBuffer dst = WSBuffer(ws.previous);
   uint i = wtIndex();
-  if(ws.phase == 2u){
+  if(ws.phase == 3u){
+    // The gate of a copy of the committed state or of what is built from such a copy: the
+    // ws.countTexels indirect commands at ws.scratch become those of the template behind them
+    // (ws.unitsPerBound words on) when the serial of the changes (word WS_REST_SERIAL of the
+    // state) differs from the one stored (word ws.iteration at ws.previous) or the host forces
+    // it (bit 0 of the flags), otherwise none
+    if(i == 0u){
+      WSBuffer args = WSBuffer(ws.scratch);
+      uint serial = src.w[WS_REST_SERIAL];
+      bool run = ((ws.flags & 1u) != 0u) || (dst.w[ws.iteration] != serial);
+      if(run){
+        dst.w[ws.iteration] = serial;
+      }
+      for(uint k = 0u; k < (ws.countTexels * 3u); k++){
+        args.w[k] = run ? args.w[ws.unitsPerBound + k] : 0u;
+      }
+    }
+  }else if(ws.phase == 4u){
+    // The copy of ws.countTexels words of the committed state behind such a gate. The address of
+    // the directory in the copy and its serial (see phase 3) stay.
+    uint threads = (gl_NumWorkGroups.x * gl_NumWorkGroups.y) << 6u;
+    for(uint w = i; w < ws.countTexels; w += threads){
+      if((w != 36u) && (w != 37u) && (w != WS_REST_SERIAL)){
+        dst.w[w] = src.w[w];
+      }
+    }
+  }else if(ws.phase == 2u){
     // Capacities and pressure decisions are made before surface adoption.
     // Use the very same baked sample and fixed-point conversion as wcMetric.
     if(i < src.w[4]){
@@ -40,17 +79,32 @@ void main(){
         }
       }
     }
-  }else if((src.w[0] == 0u) && (src.w[48] == 4u)){
-    // A pressure solve may continue in another submission. Publish only
-    // complete ticks. Keep the directory, layout and geometry immutable.
+  }else if((ws.phase == 1u) && ((src.w[WS_REST_STATE] & WS_REST_ACTIVE) != 0u) && (src.w[48] == 4u)){
+    // A resting tick only advances the clock of the committed state, see WS_REST_STATE
     if(i == 0u){
       uint next = dst.w[40] + 1u;
       dst.w[40] = next;
       dst.w[41] += uint(next == 0u);
     }
+  }else if((src.w[0] == 0u) && (src.w[48] == 4u)){
+    // A pressure solve may continue in another submission. Publish only
+    // complete ticks. Keep the directory, layout and geometry immutable.
+    if(gl_LocalInvocationIndex == 0u){
+      //csChanged = false;
+      csChanged = 0u;
+    }
+    barrier();
+    if(i == 0u){
+      uint next = dst.w[40] + 1u;
+      dst.w[40] = next;
+      dst.w[41] += uint(next == 0u);
+    }
+    // Every copied word that differs counts as a change, see WS_REST_CHANGED
+    bool changed = false;
     if(i < 64u){
       if(((i >= 7u) && (i <= 9u)) || (i >= 48u)){
-        dst.w[i] = src.w[i];
+        //dst.w[i] = src.w[i];
+        changed = csCopy(dst, src, i) || changed;
       }
     }
     // Copy the same words word by word, so that neighboring lanes touch neighboring
@@ -61,33 +115,49 @@ void main(){
     for(uint w = i; w < words; w += threads){
       uint k = w % 12u;
       if(((k >= 3u) && (k <= 8u)) || (k == 11u)){
-        dst.w[src.w[16] + w] = src.w[src.w[16] + w];
+        //dst.w[src.w[16] + w] = src.w[src.w[16] + w];
+        changed = csCopy(dst, src, src.w[16] + w) || changed;
       }
     }
     words = src.w[5] * 10u;
     for(uint w = i; w < words; w += threads){
       uint k = w % 10u;
       if((k >= 3u) && (k < 8u)){
-        dst.w[src.w[17] + w] = src.w[src.w[17] + w];
+        //dst.w[src.w[17] + w] = src.w[src.w[17] + w];
+        changed = csCopy(dst, src, src.w[17] + w) || changed;
       }
     }
     words = src.w[6] * 18u;
     for(uint w = i; w < words; w += threads){
       if((w % 18u) >= 5u){
-        dst.w[src.w[18] + w] = src.w[src.w[18] + w];
+        //dst.w[src.w[18] + w] = src.w[src.w[18] + w];
+        changed = csCopy(dst, src, src.w[18] + w) || changed;
       }
     }
     words = src.w[7] * 5u;
     for(uint w = i; w < words; w += threads){
-      dst.w[src.w[19] + w] = src.w[src.w[19] + w];
+      //dst.w[src.w[19] + w] = src.w[src.w[19] + w];
+      changed = csCopy(dst, src, src.w[19] + w) || changed;
     }
     words = src.w[8] * 9u;
     for(uint w = i; w < words; w += threads){
-      dst.w[src.w[20] + w] = src.w[src.w[20] + w];
+      //dst.w[src.w[20] + w] = src.w[src.w[20] + w];
+      changed = csCopy(dst, src, src.w[20] + w) || changed;
     }
     words = src.w[9] * 7u;
     for(uint w = i; w < words; w += threads){
-      dst.w[src.w[21] + w] = src.w[src.w[21] + w];
+      //dst.w[src.w[21] + w] = src.w[src.w[21] + w];
+      changed = csCopy(dst, src, src.w[21] + w) || changed;
+    }
+    if(changed){
+      //csChanged = true;
+      atomicOr(csChanged, 1u);
+    }
+    barrier();
+    //if((gl_LocalInvocationIndex == 0u) && csChanged){
+    if((gl_LocalInvocationIndex == 0u) && (csChanged != 0u)){
+      atomicOr(src.w[WS_REST_CHANGED], 1u);
+      atomicAdd(src.w[WS_REST_SERIAL], 1u);
     }
     /*
     if(i < src.w[4]){

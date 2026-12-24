@@ -348,11 +348,44 @@ void wcEdit(WSBuffer s, uint t, uint top, uint key){
   }
 }
 
+shared uint wcWake;
+
 void main(){
   if((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) == 0u){
     return;
   }
   WSBuffer s = WSBuffer(pushConstants.storeysInfo);
+  if(pushConstants.levelStage == 6u){
+    // Whether any column of the graph lies in a surface tile computed by this tick, the input
+    // of the gate of the tick, see WS_REST_AWAKE. The same test as the awake bit of wcMask.
+    uint column = gl_GlobalInvocationID.x + (gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u);
+    // A pump can draw from a computed surface tile outside the entire graph, even with no
+    // water in transit. With storeys attached only wcPumps can perform that transfer.
+    if(gl_LocalInvocationIndex == 0u){
+      wcWake = uint((column == 0u) && (waterDrivers.header.x != 0u));
+    }
+    barrier();
+    if(column < s.w[4]){
+      uint key = s.w[wsTexel(s, column)];
+      ivec2 position = ivec2(key % s.w[1], key / s.w[1]);
+      //if(((pushConstants.tileMode == 0u) || waterTileComputedAt(position)) && (s.w[WS_REST_AWAKE] == 0u)){
+      //  atomicOr(s.w[WS_REST_AWAKE], 1u);
+      //}
+      if((pushConstants.tileMode == 0u) || waterTileComputedAt(position)){
+        atomicOr(wcWake, 1u);
+      }
+    }
+    barrier();
+    if((gl_LocalInvocationIndex == 0u) && (wcWake != 0u)){
+      atomicOr(s.w[WS_REST_AWAKE], 1u);
+    }
+    return;
+  }
+  // A resting tick leaves the working state and the surface values as they are, see WS_REST_STATE
+  if(((pushConstants.levelStage <= 2u) || (pushConstants.levelStage == 4u)) &&
+     ((s.w[WS_REST_STATE] & WS_REST_ACTIVE) != 0u)){
+    return;
+  }
   if((pushConstants.levelStage == 0u) && all(equal(gl_WorkGroupID, uvec3(0u))) &&
      (pushConstants.frameIndex != 0u) && (s.w[0] == 0u) &&
      ((s.w[48] == 0u) || (s.w[48] == 4u))){

@@ -143,6 +143,12 @@ void wsFinishEdges(WSBuffer s, WSBuffer t){
     }
     t.w[wsStepEdge(i) + 12u] = drop;
     t.w[wsStepEdge(i) + 13u] = falling;
+#ifdef WS_WIDE
+    // The free wishes of this tick are used. Every edge starts the next tick with none, also
+    // when its kept basins skip the setup of the edges, see WS_BASINS.
+    wsWrite64(t, wsStepEdge(i) + 8u, vc1Zero());
+    wsWrite64(t, wsStepEdge(i) + 10u, vc1Zero());
+#endif
   }
   uint total;
 #ifdef WS_WIDE

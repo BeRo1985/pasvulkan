@@ -71,7 +71,9 @@ uses SysUtils,
 type TpvWaterPass=(None,Extract,Reserve,Grow,Pool,AllocateGroups,Topology,Remap,Search,Publish,Release,
                    Adopt,Edit,Mask,Import,Step,PreparePressure,BuildPressure,Pressure,FinishPressure,
                    Pumps,ExportDepth,Commit,SyncApply,SyncCapture,Probes,ViewCopy,GI,
-                   Camera,Interior,Falls,Surface,Cave,Sheets,IdleEdges,Sources,Activity);
+                   //Camera,Interior,Falls,Surface,Cave,Sheets,IdleEdges,Sources,Activity);
+                   //Camera,Interior,Falls,Surface,Cave,Sheets,IdleEdges,Sources,Activity,Setup,Lists);
+                   Camera,Interior,Falls,Surface,Cave,Sheets,IdleEdges,Sources,Activity,Setup,Lists,Gate);
 
      // The owner retains the pool for exactly the lifetime of the existing
      // frame slot or topology revision. No timer owns the planet.
@@ -411,7 +413,7 @@ const Names:array[TpvWaterPass] of TpvUTF8String=(
        'none','extract','reserve','grow','pool','allocateGroups','topology','remap','search','publish','release',
        'adopt','edit','mask','import','step','preparePressure','buildPressure','pressure','finishPressure',
        'pumps','exportDepth','commit','syncApply','syncCapture','probes','viewCopy','gi',
-       'camera','interior','falls','surface','cave','sheets','idleEdges','sources','activity');
+       'camera','interior','falls','surface','cave','sheets','idleEdges','sources','activity','setup','lists','gate');
 var Times:TTimings;
     Missed,SampleMisses,Samples:TpvUInt64;
     SnapshotText:TpvUTF8String;

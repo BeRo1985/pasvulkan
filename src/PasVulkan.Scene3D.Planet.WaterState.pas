@@ -118,7 +118,8 @@ begin
   end;
   inc(Total,Count*Strides[Index]);
   if (Total>High(TpvUInt32)) or (Total>(TpvUInt64(High(TpvSizeInt)) div SizeOf(TpvUInt32))) then begin
-   raise EpvScene3DPlanetWaterStoreys.Create('Water state address range exhausted');
+   //raise EpvScene3DPlanetWaterStoreys.Create('Water state address range exhausted');
+   raise EpvScene3DPlanetWaterCapacity.Create('Water state address range exhausted');
   end;
  end;
  Size:=TpvUInt32(Total);

@@ -36,6 +36,28 @@ layout(push_constant) uniform WSPush {
 // 0 fault bits, 1 map width, 2..3 revision, 4..9 counts, 10..15 capacities,
 // 16..22 array offsets, 23 solver, 24..35 parameters, 36..47 topology, 48..63 step.
 // In the adjacency array the edge indices of each storey are in ascending order.
+
+// Rest of a coupled simulation, in words 42..45 of its private working state only (never committed,
+// never compared): a tick may be left out when the tick before it changed nothing, no column of the
+// graph lay in a computed surface tile in either tick, no pump holds water and the host reported no
+// event. A tick is a function of the state and of these inputs alone, so the left out tick would
+// have produced the very same state and surface values. WS_REST_SERIAL counts the commits that
+// changed anything, for the copies of the committed state.
+const uint WS_REST_AWAKE = 42u;
+const uint WS_REST_STATE = 43u;
+const uint WS_REST_CHANGED = 44u;
+const uint WS_REST_SERIAL = 45u;
+const uint WS_REST_ACTIVE = 1u;
+const uint WS_REST_ELIGIBLE = 2u;
+// Indirect commands in the step workspace (words of its header) for the commit and for the passes
+// over the columns that couple the graph with the surface, written by the host for every tick and
+// replaced by the gate of the tick when it rests
+const uint WS_REST_COMMIT_COMMAND = 46u;
+const uint WS_REST_COUPLE_COMMAND = 49u;
+// Whether the last tick rested, copied with the pressure report to the host
+const uint WS_REST_REPORT = 52u;
+// The flag of the push constants with which the host reports an event before a tick
+const uint WS_REST_WAKE_FLAG = 0x10000000u;
 uint wsTexel(WSBuffer s, uint i){
   return s.w[16] + (i * 12u);
 }
