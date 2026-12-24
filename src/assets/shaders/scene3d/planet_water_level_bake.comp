@@ -204,9 +204,11 @@ float getRunSpeed(const in ivec2 texel, const in float column, const in uint slo
 // The decision is made once per workgroup, with each of those activity texels read by its own invocation. Done
 // per invocation, or serially by one invocation, the check costs about as much as the bake it is meant to save.
 
-shared bool sharedWorkGroupNeedsBake;
+//shared bool sharedWorkGroupNeedsBake;
+shared uint sharedWorkGroupNeedsBake;
 shared bool sharedWaterLevelNearStoreys;
 
+/*
 bool workGroupNeedsBake(const in ivec2 workGroup){
   const uint localIndex = gl_LocalInvocationIndex;
   if(localIndex == 0u){
@@ -233,6 +235,37 @@ bool workGroupNeedsBake(const in ivec2 workGroup){
     barrier();
   }
   return sharedWorkGroupNeedsBake;
+}
+*/
+
+bool workGroupNeedsBake(const in ivec2 workGroup){
+  const uint localIndex = gl_LocalInvocationIndex;
+  // The decision to skip the reduction must be the same for the entire workgroup.
+  if((pushConstants.activityThreshold <= 0.0) ||
+     ((uint(workGroup.y) % max(pushConstants.refreshPeriod, 1u)) == pushConstants.refreshPhase)){
+    return true;
+  }
+  if(localIndex == 0u){
+    sharedWorkGroupNeedsBake = 0u;
+  }
+  memoryBarrierShared();
+  barrier();
+  const int activityResolution = int(pushConstants.activityResolution);
+  const float activityScale = float(activityResolution) / float(int(pushConstants.resolution));
+  const ivec2 firstTexel = (workGroup * WORKGROUP_SIZE) - ivec2(pushConstants.levelStep);
+  const ivec2 lastTexel = (workGroup * WORKGROUP_SIZE) + ivec2((WORKGROUP_SIZE - 1) + pushConstants.levelStep);
+  const ivec2 firstActivityTexel = ivec2(floor(vec2(firstTexel) * activityScale));
+  // Bounded to what one workgroup can read in one go, should a huge stencil ever be configured
+  const ivec2 countActivityTexels = clamp((ivec2(floor(vec2(lastTexel) * activityScale)) - firstActivityTexel) + ivec2(1), ivec2(1), ivec2(WORKGROUP_SIZE));
+  if(localIndex < uint(countActivityTexels.x * countActivityTexels.y)){
+    const ivec2 activityTexel = firstActivityTexel + ivec2(int(localIndex) % countActivityTexels.x, int(localIndex) / countActivityTexels.x);
+    if(imageLoad(uImageWaterActivityMap, wrapOctahedralTexelCoordinates(activityTexel, ivec2(activityResolution))).x >= pushConstants.activityThreshold){
+      atomicOr(sharedWorkGroupNeedsBake, 1u);
+    }
+  }
+  memoryBarrierShared();
+  barrier();
+  return sharedWorkGroupNeedsBake != 0u;
 }
 
 void main(){

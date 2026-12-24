@@ -4413,7 +4413,8 @@ type TpvScene3DPlanets=class;
                      fPendingWakeAll:Boolean;
                      fInitialClearPending:Boolean;
                      fStepsSinceLastUpdate:TpvUInt32; // Simulation steps run since the previous tile frame
-                     fUsed:Boolean; // Whether the previous frame ran in the tiled mode; switching into it wakes every tile
+                     //fUsed:Boolean; // Whether the previous frame ran in the tiled mode; switching into it wakes every tile
+                     fUsed:Boolean; // Valid lists since entering tiled mode, set only after a tile update
                     public
                      constructor Create(const aWaterSimulation:TWaterSimulation); reintroduce;
                      destructor Destroy; override;
@@ -4801,7 +4802,7 @@ type TpvScene3DPlanets=class;
               fRestReasons:array[0..5] of TpvInt64;
               fStepsSinceSettleCheck:TPasMPInt32; // Simulation steps run since the settle check of PrepareSimulation last counted them
               fTimeAccumulator:TpvDouble;
-              fLastTimeAccumulator:TpvDouble;
+              //fLastTimeAccumulator:TpvDouble;
               fTimeStep:TpvDouble;
               fRippleTimeAccumulator:TpvDouble; // Own accumulator of the ripple subsystem, which steps independently of the settle gate of the pipe model above
               fWaterRipplesSimulation:TWaterRipplesSimulation;
@@ -35548,7 +35549,8 @@ begin
 
  fTimeAccumulator:=0.0;
 
- fLastTimeAccumulator:=-1.0;
+ //fLastTimeAccumulator:=-1.0;
+ fInterpolationPushConstants.Factor:=-1.0;
 
  fRippleTimeAccumulator:=0.0;
 
@@ -37054,6 +37056,7 @@ var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     LevelBakeLevelStep,StepsBefore:TpvInt32;
     ModificationBufferCount,ModificationBufferIndex:TpvSizeInt;
     MaximumTimeAccumulator,FlowLiveAmountBefore:TpvDouble;
+    InterpolationFactor:TpvFloat;
     CoupleX,CoupleY:TpvUInt32;
     RestWake:Boolean;
 begin
@@ -37131,10 +37134,16 @@ begin
                    ((fPlanet.fWaterRainSettings.fRainIntensity<>0.0) or
                     (fPlanet.fWaterRainSettings.fEvaporation<>0.0)));
  if assigned(fWaterTiles) then begin
-  if TilesActive and ((not fWaterTiles.fUsed) or fPlanet.fData.fWaterFirst) then begin
+  //if TilesActive and ((not fWaterTiles.fUsed) or fPlanet.fData.fWaterFirst) then begin
+  // fWaterTiles.WakeAll;
+  //end;
+  //fWaterTiles.fUsed:=TilesActive;
+  if (not TilesActive) or fPlanet.fData.fWaterFirst then begin
+   fWaterTiles.fUsed:=false;
+  end;
+  if TilesActive and not fWaterTiles.fUsed then begin
    fWaterTiles.WakeAll;
   end;
-  fWaterTiles.fUsed:=TilesActive;
  end;
 
  fTimeStep:=fPlanet.fWaterRainSettings.fTimeStep;
@@ -37424,13 +37433,18 @@ begin
  TilesStepping:=false;
  if TilesActive and (fTimeAccumulator>=fTimeStep) then begin
   TilesStepping:=fWaterTiles.Update(aCommandBuffer,aInFlightFrameIndex);
+  fWaterTiles.fUsed:=TilesStepping;
   if not TilesStepping then begin
    fWaterTiles.WakeAll;
   end;
  end;
- // The lists stay valid between tile frames, so the passes that also run on frames without a step can use them
- // too, once the first tile frame has initialized them
- TilesReady:=TilesActive and not fWaterTiles.fInitialClearPending and not SyncWater;
+ //// The lists stay valid between tile frames, so the passes that also run on frames without a step can use them
+ //// too, once the first tile frame has initialized them
+ //TilesReady:=TilesActive and not fWaterTiles.fInitialClearPending and not SyncWater;
+ // Between ticks an edit or adoption can write outside the old update list. Its wake only
+ // reaches the list at the next tile update. Refresh the image over the whole map meanwhile.
+ TilesReady:=TilesActive and fWaterTiles.fUsed and not fWaterTiles.fInitialClearPending and
+             not SyncWater and (TilesStepping or not (Adopt or Edited));
 
  if assigned(fWaterTiles) then begin
   fPushConstants.TileResolution:=fWaterTiles.fTileResolution;
@@ -37508,7 +37522,8 @@ begin
 
  DoDownsample:=Adopt or SyncWater or (Edited and assigned(Storeys));
 
- DoInterpolate:=Adopt or SyncWater or (Edited and assigned(Storeys));
+ //DoInterpolate:=Adopt or SyncWater or (Edited and assigned(Storeys));
+ DoInterpolate:=Adopt or SyncWater or Edited;
 
  // Events of the host that change the working state or the inputs of the next tick outside of
  // a tick, so that this tick cannot rest, see TpvScene3DPlanetWaterGPU.RecordRestGate. A metric
@@ -38325,10 +38340,20 @@ begin
 
  // The water map image the surface is drawn from, interpolated between the last two steps. Before the bake below,
  // which reads it, so that the surface drawn in this frame is the water of this frame.
- if fTimeAccumulator<>fLastTimeAccumulator then begin
+ //if fTimeAccumulator<>fLastTimeAccumulator then begin
+ // DoInterpolate:=true;
+ //end;
+ //fLastTimeAccumulator:=fTimeAccumulator;
+ // At a tick boundary the accumulator is zero both while stepping and on entering rest.
+ // The image must switch from the previous to the latest sample even without another tick.
+ if WaterResting then begin
+  InterpolationFactor:=1.0;
+ end else begin
+  InterpolationFactor:=fTimeAccumulator/fTimeStep;
+ end;
+ if InterpolationFactor<>fInterpolationPushConstants.Factor then begin
   DoInterpolate:=true;
  end;
- fLastTimeAccumulator:=fTimeAccumulator;
 
  //DoInterpolate:=true;
 
@@ -38344,13 +38369,14 @@ begin
   fInterpolationPushConstants.TopRadius:=fPlanet.fTopRadius;
   fInterpolationPushConstants.PlanetHeightMapResolution:=fPlanet.fHeightMapResolution;
   fInterpolationPushConstants.WaterHeightMapResolution:=fPlanet.fWaterMapResolution;
-  // Between the previous step (0) and the last one (1). Water that has stopped stepping shows its last step; its
-  // accumulator is zero then, which would show the step before the last one.
-  if WaterResting then begin
-   fInterpolationPushConstants.Factor:=1.0;
-  end else begin
-   fInterpolationPushConstants.Factor:=fTimeAccumulator/fTimeStep;
-  end;
+  //// Between the previous step (0) and the last one (1). Water that has stopped stepping shows its last step; its
+  //// accumulator is zero then, which would show the step before the last one.
+  //if WaterResting then begin
+  // fInterpolationPushConstants.Factor:=1.0;
+  //end else begin
+  // fInterpolationPushConstants.Factor:=fTimeAccumulator/fTimeStep;
+  //end;
+  fInterpolationPushConstants.Factor:=InterpolationFactor;
   // In the tiled mode only the tiles of the update list: everywhere else both buffers hold the same water, which
   // the image already shows
   if TilesReady then begin
@@ -38511,6 +38537,7 @@ begin
   // The gate needs the activity map of this very step, and it is only kept up to date while the calm-surface
   // normal uses it. Ripples are not part of the activity at all, so they would go stale behind the gate.
   LevelBakeGated:=(fLevelBakeFullBakes<=0) and
+                  not (Adopt or Edited or SyncWater) and
                   fPlanet.fWaterSurfaceLevelActivityGating and
                   fPlanet.fWaterCalmSurfaceNormal and
                   not (fPlanet.fWaterRipplesActive and (fPlanet.fWaterRippleMapResolution>0));
