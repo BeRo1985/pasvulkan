@@ -108,8 +108,8 @@ type // Words of a bit mask
        // The pages copied beyond each side of the tile, and the vertices of the physics
        const RegionPages=2;
              RegionPhysicsVertices=8;
-       // The levels of pages around a page with something in it whose blocks are meshed (the band of a cut square
-       // reaches that far from the page of the change)
+       // The levels of pages around a page with something in it whose blocks are meshed, for the local field only
+       // (the ground band is visited independently of the depth of the pages, see Build)
        const BlockPageLevels=2;
       private
        type TVertexKeys=array of TpvInt32;
@@ -531,12 +531,21 @@ class function TpvScene3DPlanetVolumePhysicsTileBuilder.SquareRootResidual(const
 var t,High,Low,Square,Cross,Rest:TpvFloat;
 begin
  t:=aC*TpvFloat(4097.0);
- High:=t-(t-aC);
+ // Keep each rounding of meshSquareRootResidual, also with extended x87 intermediates.
+ // In one expression the subtraction in parentheses may be exact and High then equals aC.
+ //High:=t-(t-aC);
+ High:=t-aC;
+ High:=t-High;
  Low:=aC-High;
  Square:=High*High;
- Cross:=(High*Low)*TpvFloat(2.0);
+ //Cross:=(High*Low)*TpvFloat(2.0);
+ Cross:=High*Low;
+ Cross:=Cross*TpvFloat(2.0);
  Rest:=Low*Low;
- result:=((aX-Square)-Cross)-Rest;
+ //result:=((aX-Square)-Cross)-Rest;
+ result:=aX-Square;
+ result:=result-Cross;
+ result:=result-Rest;
 end;
 
 class function TpvScene3DPlanetVolumePhysicsTileBuilder.ExactSquareRoot(const aX:TpvFloat):TpvFloat;
@@ -572,7 +581,13 @@ begin
  x:=Vertex.x;
  y:=Vertex.y;
  z:=Vertex.z;
- Squared:=((x*x)+(y*y))+(z*z);
+ // Round each product and each sum as in the precise expression of meshPhysicsVertexHeight.
+ //Squared:=((x*x)+(y*y))+(z*z);
+ x:=x*x;
+ y:=y*y;
+ z:=z*z;
+ Squared:=x+y;
+ Squared:=Squared+z;
  result:=ExactSquareRoot(Squared);
 end;
 
@@ -584,7 +599,7 @@ function TpvScene3DPlanetVolumePhysicsTileBuilder.ColumnHeight(const aColumnX,aC
 var //Direction:TpvVector3D;
     //u,v:TpvDouble;
     Last:TpvInt32;
-    Ratio,x,y,fx,fy,OneMinusX,OneMinusY,Lower,Upper:TpvFloat;
+    Ratio,x,y,fx,fy,OneMinusX,OneMinusY,Left,Right,Lower,Upper:TpvFloat;
     ix,iy:TpvInt32;
 begin
  //Direction:=TpvScene3DPlanetVolumeData.ColumnDirectionAt(aColumnX,aColumnY,aResolution);
@@ -615,9 +630,20 @@ begin
  fy:=y-TpvFloat(iy);
  OneMinusX:=TpvFloat(1.0)-fx;
  OneMinusY:=TpvFloat(1.0)-fy;
- Lower:=(PhysicsVertexHeight(ix,iy)*OneMinusX)+(PhysicsVertexHeight(ix+1,iy)*fx);
- Upper:=(PhysicsVertexHeight(ix,iy+1)*OneMinusX)+(PhysicsVertexHeight(ix+1,iy+1)*fx);
- result:=(Lower*OneMinusY)+(Upper*fy);
+ // Each product rounds before the addition in volumeColumnHeightHook. One bit here
+ // can change the side of a level in SampleSpecial and with it the cut of a whole square.
+ //Lower:=(PhysicsVertexHeight(ix,iy)*OneMinusX)+(PhysicsVertexHeight(ix+1,iy)*fx);
+ //Upper:=(PhysicsVertexHeight(ix,iy+1)*OneMinusX)+(PhysicsVertexHeight(ix+1,iy+1)*fx);
+ //result:=(Lower*OneMinusY)+(Upper*fy);
+ Left:=PhysicsVertexHeight(ix,iy)*OneMinusX;
+ Right:=PhysicsVertexHeight(ix+1,iy)*fx;
+ Lower:=Left+Right;
+ Left:=PhysicsVertexHeight(ix,iy+1)*OneMinusX;
+ Right:=PhysicsVertexHeight(ix+1,iy+1)*fx;
+ Upper:=Left+Right;
+ Lower:=Lower*OneMinusY;
+ Upper:=Upper*fy;
+ result:=Lower+Upper;
 end;
 
 // The square of the physics along one axis that a coordinate of the surface of the columns lies in, and where within
@@ -827,12 +853,46 @@ begin
  end;
 end;
 
-// Whether a block can have triangles. Near the ground (one of its corner columns with the ground within twice the band
-// of its levels): where one of its squares is cut (the band of a cut square is meshed, with its ring), or where the
-// sign of the field changes among its samples away from the ground (a room under the band; at the ground of a square
-// not cut the height map stands for the surface). Elsewhere: where the sign of the field changes among the samples of
-// the block and one cell around it (every triangle crosses such a change).
+// Whether a block can have triangles. A ring belongs to the block that contains the start of the band of its square,
+// even where the whole block has one sign. Any other triangle needs a change of sign along an edge of a cell the block
+// owns. (The four corner columns were no safe bound of the ground inside the block, and the squares around the block
+// were not the ones whose ring it owns.)
 function TpvScene3DPlanetVolumePhysicsTileBuilder.BlockMayHaveSurface(const aMesher:TpvScene3DPlanetVolumeMesher;
+                                                                     const aBlockX,aBlockY,aBlockZ,aBlockColumns:TpvInt32):Boolean;
+var X0,Y0,Z0,X,Y,Level,Low,High,Start:TpvInt32;
+    Positive:Boolean;
+begin
+ X0:=aBlockX*aBlockColumns;
+ Y0:=aBlockY*aBlockColumns;
+ Z0:=aBlockZ*aBlockColumns;
+ result:=true;
+ if (aBlockX=0) or (aBlockY=0) or (aBlockX=(aMesher.BlocksPerAxis-1)) or (aBlockY=(aMesher.BlocksPerAxis-1)) then begin
+  exit;
+ end;
+ for Y:=Y0 div fStep to ((Y0+aBlockColumns) div fStep)-1 do begin
+  for X:=X0 div fStep to ((X0+aBlockColumns) div fStep)-1 do begin
+   if aMesher.SquareCut(X,Y) and not aMesher.SquareSpecial(X,Y) and aMesher.SquareBand(X,Y,Low,High) then begin
+    Start:=Min(Max(((Low+(fStep-1)) div fStep)-1,0),aMesher.CountCells-1);
+    if (Start div TpvScene3DPlanetVolumeMesher.BlockCells)=aBlockZ then begin
+     exit;
+    end;
+   end;
+  end;
+ end;
+ Positive:=fVolume.GetValue(X0,Y0,Z0)>0.0;
+ for Y:=Y0 to Y0+aBlockColumns do begin
+  for X:=X0 to X0+aBlockColumns do begin
+   for Level:=Z0 to Z0+aBlockColumns do begin
+    if (fVolume.GetValue(X,Y,Level)>0.0)<>Positive then begin
+     exit;
+    end;
+   end;
+  end;
+ end;
+ result:=false;
+end;
+
+{function TpvScene3DPlanetVolumePhysicsTileBuilder.BlockMayHaveSurface(const aMesher:TpvScene3DPlanetVolumeMesher;
                                                                      const aBlockX,aBlockY,aBlockZ,aBlockColumns:TpvInt32):Boolean;
 var X0,Y0,Z0,ColumnX,ColumnY,Level,Corner,SquareX,SquareY:TpvInt32;
     Low,High,Height,Apart,Value,Plain:TpvDouble;
@@ -898,7 +958,7 @@ begin
   end;
  end;
  result:=false;
-end;
+end;}
 
 // The squares of the physics drawn in a tile at the finest step (as many as the tile has pairs of triangles)
 class function TpvScene3DPlanetVolumePhysicsTileBuilder.TileSquareCount(const aTileX,aTileY,aTileResolution,aTileMapResolution:TpvInt32):TpvInt32;
@@ -1250,6 +1310,7 @@ function TpvScene3DPlanetVolumePhysicsTileBuilder.Build(out aCutTriangles:TpvSce
 var Mesher:TpvScene3DPlanetVolumeMesher;
     Block:TpvScene3DPlanetVolumeMesher.TBlock;
     CountVertices,TriangleIndex,Corner,X,Y,Z,First,Last,BlocksPerTile,BlockColumns,SurfaceIndex:TpvInt32;
+    GroundFirst,GroundLast,GroundX,GroundY,Ground:TpvInt32;
     Triangle:TpvScene3DPlanetVolumeMesher.PTriangle;
     Position,Normal:TpvVector3D;
 begin
@@ -1292,10 +1353,30 @@ begin
   BlocksPerTile:=Max(1,(fPhysicsTileResolution*(fVolume.ColumnResolution div fPhysicsResolution)) div BlockColumns);
   for Y:=fTileY*BlocksPerTile to ((fTileY+1)*BlocksPerTile)-1 do begin
    for X:=fTileX*BlocksPerTile to ((fTileX+1)*BlocksPerTile)-1 do begin
+    if not VolumeNear(((X*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift)-1,
+                      ((Y*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift)-1,
+                      (((X+1)*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift),
+                      (((Y+1)*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift),0,63) then begin
+     continue;
+    end;
+    // The layers the ground band of this column of blocks can reach, whatever the depth of the pages around it
+    GroundFirst:=0;
+    GroundLast:=Mesher.BlockLayers-1;
+    if (X>0) and (Y>0) and (X<(Mesher.BlocksPerAxis-1)) and (Y<(Mesher.BlocksPerAxis-1)) then begin
+     GroundFirst:=High(TpvInt32);
+     GroundLast:=Low(TpvInt32);
+     for GroundY:=Y*BlockColumns to (Y+1)*BlockColumns do begin
+      for GroundX:=X*BlockColumns to (X+1)*BlockColumns do begin
+       Ground:=Floor((fVolume.ColumnHeight(GroundX,GroundY)-fVolume.BottomRadius)/fVolume.LevelHeight);
+       GroundFirst:=Min(GroundFirst,(Ground-2-fStep) div BlockColumns);
+       GroundLast:=Max(GroundLast,(Ground+3) div BlockColumns);
+      end;
+     end;
+    end;
     for Z:=0 to Mesher.BlockLayers-1 do begin
      First:=((Z*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift)-BlockPageLevels;
      Last:=(((Z+1)*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift)+BlockPageLevels;
-     if not VolumeNear(((X*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift)-1,
+     if ((Z<GroundFirst) or (Z>GroundLast)) and not VolumeNear(((X*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift)-1,
                        ((Y*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift)-1,
                        (((X+1)*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift),
                        (((Y+1)*BlockColumns) shr TpvScene3DPlanetVolumeData.PageShift),
