@@ -19,7 +19,7 @@
 // 0 (clear): the hash table of the block emptied and its counts set to zero.
 // 1 (gather): per cell of the block the cells around the crossed edges it owns, into the hash table (keyed by their
 //   square key and their level of cells relative to the block, from one under its lowest to one over its highest), the
-//   ring vertices of those that take them (keyed by their square key and CELL_RING_LEVEL), and the owned edges whose
+//   ring vertices of those that take them (keyed by their square key and CELL_RING_Z), and the owned edges whose
 //   polygon has a vertex from every cell around it, each with the cells around it in their order of IncidentCells.
 // 2 (rings): per (square of the block, side or corner of it) for a cut square that is not worked on whose band starts
 //   within the block the triangles of its ring along that side or at that corner, with their ring vertices in the hash
@@ -53,6 +53,22 @@
 // 15 (physics): per triangle its positions into the output of the physics mesh (MeshPhysicsOutput), in place of the
 //   passes 10 to 13, for the physics mesh of the volume with a mesh info of its own (the vertices of the surface on
 //   the physics mesh of the surface).
+//
+// 16 (kept), 17 (splittable), 18 (split): where the cells are split (the mesh modes Adaptive and Fine of the mesh info,
+//   CellSplit of the mesher), dispatched right after the clear pass: the topology the cells of the grid of the meshing
+//   and their cells of half its step keep, whether a cell may be split, and the split of each cell one cell around the
+//   block, in the table of the block. The cells of the mesh are then the cells of the grid of the meshing that are not
+//   split, and within a split one its cells of half its step that are not split themselves or their cells of a quarter
+//   of its step: the gather pass goes over the cells of the finest grid within the block and meshes the cell of the mesh
+//   each lies in once; an edge around which a cell of its grid is split is no edge of the mesh, a coarser cell around an
+//   edge gives its one vertex (AncestorVertex), a cell is keyed with the level of its grid (CELL_KEY_*), and each pass
+//   that works on a cell selects the grid of its level (meshSelectLevel).
+//
+// A block is meshed in one table, or where that overflowed before in up to 512 parts (the list of the parts beside the
+// list of the blocks, see CELL_BLOCK_PARTS_SHIFT), each table of the cells of the grid of the meshing in a range of the
+// block, down to a single cell of that grid, whose cells always fit. The parts of a block may lie in several chunks
+// one after the other: each part leaves the chain of its meshlets in the part chains, the last one publishes the
+// meshlets of all (or gives all back, where any of them overflowed).
 //
 // A corner of a triangle is a reference: the index of a vertex of a cell, the slot of a ring vertex in the hash table,
 // the index of a center vertex (of a polygon of more than four corners) or the index of a vertex of the surface of the
@@ -100,12 +116,57 @@ layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 #define CELL_BLOCK_RINGS 1024u
 #define CELL_BLOCK_CENTERS 2048u
 #define CELL_BLOCK_TRIANGLES 8192u
-#define CELL_BLOCK_BYTES 831632u
+//#define CELL_BLOCK_BYTES 831632u
+#define CELL_BLOCK_BYTES 838944u // a multiple of 16, so that each table is aligned as MeshCellBlock declares
 #define CELL_SUB_BLOCKS 8u
 #define CELL_BLOCK_EDGES_OFFSET 77840u // the byte offset of the crossings within the cell table
 #define CELL_EMPTY 0xffffffffu
-#define CELL_RING_LEVEL 15u        // the level of a key in the hash table that stands for the ring vertex of its square
+//#define CELL_RING_LEVEL 15u        // the level of a key in the hash table that stands for the ring vertex of its square
 #define CELL_RING_LISTED 0xfffffffeu // the list index of a slot that holds a ring vertex
+
+// A key of the hash table: the level of the grid of the cell among those of a split in its two highest bits, its level
+// of cells relative to the lowest of the block on that grid (one under the block) in the six bits below, and its square
+// key on that grid in the 24 lowest (up to 4096 squares per axis); CELL_RING_Z as its level of cells (on the grid of the
+// mesh) for the ring vertex of its square. A key with all bits set is no key (the level 3 does not exist).
+#define CELL_KEY_LEVEL_SHIFT 30u
+#define CELL_KEY_Z_SHIFT 24u
+#define CELL_KEY_Z_MASK 63u
+#define CELL_KEY_SQUARE_MASK 0xffffffu
+#define CELL_RING_Z 63u
+
+// The edge of a cell around an owned edge for a cell of the mesh that is coarser than the owner (CELL_ORDERED_EDGE_SHIFT):
+// the crossed edge of it nearest to the owned edge stands for it (AncestorVertex), worked out in pass 4
+
+// The split of the cells (CellSplit of the mesher), per block in the windows of the cells of the grid of the mesh around
+// it that the passes 16 to 18 work them out for: the topology kept by the cells of the grid of the mesh and by their
+// cells of half its step, as bits, three cells around the block; whether a cell may be split, as bits, two cells around
+// it; the split of a cell, one cell around it (SplitCell, SplitChildShift)
+#define CELL_KEPT_MARGIN 3
+#define CELL_KEPT_SIDE (MESH_BLOCK_CELLS + (CELL_KEPT_MARGIN * 2))
+#define CELL_KEPT_ROOTS (CELL_KEPT_SIDE * CELL_KEPT_SIDE * CELL_KEPT_SIDE)
+#define CELL_SPLITTABLE_MARGIN 2
+#define CELL_SPLITTABLE_SIDE (MESH_BLOCK_CELLS + (CELL_SPLITTABLE_MARGIN * 2))
+#define CELL_SPLITTABLE_ROOTS (CELL_SPLITTABLE_SIDE * CELL_SPLITTABLE_SIDE * CELL_SPLITTABLE_SIDE)
+#define CELL_SPLIT_MARGIN 1
+#define CELL_SPLIT_SIDE (MESH_BLOCK_CELLS + (CELL_SPLIT_MARGIN * 2))
+#define CELL_SPLIT_ROOTS (CELL_SPLIT_SIDE * CELL_SPLIT_SIDE * CELL_SPLIT_SIDE)
+#define CELL_SPLIT_CELL 1u
+#define CELL_SPLIT_CHILD_SHIFT 1u
+
+// The parts a block is meshed in (in its word of the list of the parts: the part in the low 16 bits, the binary
+// logarithm of their count above), each of the cells of the grid of the mesh in a range of their indices within the
+// block (x + 8y + 64z), and the bits of the key of the block itself; the entry of a table in the part chains (the
+// head and the count of the chain of its meshlets, whether its cells or the pool overflowed)
+#define CELL_BLOCK_KEY_MASK 0xffffffu
+//#define CELL_BLOCK_PART_SHIFT 24u
+//#define CELL_BLOCK_PARTS_SHIFT 28u
+#define CELL_BLOCK_PARTS_SHIFT 16u
+#define CELL_BLOCK_PART_MASK 0xffffu
+#define CELL_PART_CELL_OVERFLOW 1u
+#define CELL_PART_POOL_OVERFLOW 2u
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer MeshPartChains {
+  uvec4 entries[];
+};
 
 // The kinds of references of the corners of triangles, in their two highest bits
 #define CELL_REFERENCE_CELL 0u
@@ -185,13 +246,17 @@ layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Me
   uint unused5;
   uint orderedTriangles[CELL_BLOCK_TRIANGLES];
   uint incidentEdges[CELL_BLOCK_INCIDENT];
+  uint keptRoots[(CELL_KEPT_ROOTS + 31) / 32];
+  uint keptChildren[((CELL_KEPT_ROOTS * 8) + 31) / 32];
+  uint splittable[(CELL_SPLITTABLE_ROOTS + 31) / 32];
+  uint splits[CELL_SPLIT_ROOTS];
 };
 
-// A cell around an owned edge: its key in the hash table (the square key shifted by 4 over the level relative to the
-// block, up to 28 bits for the 4096 squares per axis of the finest grid), and whether it takes the ring vertex of its
-// square; in its order around the edge its index among the cells around it with the edge of it that the owned edge is
-#define CELL_INCIDENT_KEY_MASK 0x0fffffffu
-#define CELL_INCIDENT_RING 0x80000000u
+// A cell around an owned edge: its key in the hash table (see CELL_KEY_*; the key of the ring vertex of its square for
+// one that takes it, the key of the coarser cell of the mesh it lies within for one that lies within one); in its
+// order around the edge its index among the cells around it with the edge of it that the owned edge is
+//#define CELL_INCIDENT_KEY_MASK 0x0fffffffu
+//#define CELL_INCIDENT_RING 0x80000000u
 #define CELL_ORDERED_INDEX_MASK 0xffffu
 #define CELL_ORDERED_EDGE_SHIFT 16u
 
@@ -222,10 +287,13 @@ layout(push_constant) uniform PushConstants {
   uvec2 meshInfo;
   uvec2 blockList;
   uvec2 cellBlocks;
+  uvec2 unitParts;  // the parts of the blocks of the list (zero for blocks in one part each)
+  uvec2 partChains; // MeshPartChains, by the index of a table among those of the batch (zero without parts)
   uint countBlocks;
   uint flags; // CELL_FLAG_*
   uint retireNumber; // the number of the next snapshot of the render data, which the old meshlets of a block are no longer in
-  uint unused0;
+  //uint unused0;
+  uint firstUnit; // the index of the first table of the chunk among those of the batch
 } pushConstants;
 
 // Pass 6 keeps the point of least error in cell coordinates and the projection weight of each vertex in place of the
@@ -674,9 +742,7 @@ bool meshSquareBandCells(const in uint state, out int low, out int high){
   return low <= high;
 }
 
-// Where the vertex of a cell for an edge comes from (CellVertexForEdge): 0 from the cell itself, 1 from the ring of its
-// square (within the band of a cut square that is not worked on), 2 none (within the band of a square that is not
-// cut, where the surface of the height map is the surface)
+/*
 int meshCellVertexSource(const in MeshSquare square, const in int z){
   uint state = meshSquareState(square);
   int low;
@@ -686,8 +752,464 @@ int meshCellVertexSource(const in MeshSquare square, const in int z){
   }
   return 0;
 }
+*/
 
-// Whether a triangle is folded against the normals of its corners (IsFolded)
+// The mesh info of the grid of the meshing as the pass started with it, the first of the levels of a split (see
+// meshSelectLevel)
+MeshInfo meshRoot;
+
+// Selects the grid of a level of the split (0 the grid of the meshing, then half and a quarter of its step) for the
+// functions on corners, squares and cells (meshSelectLevelGrid: the mesh info stays the one of the grid of the meshing,
+// whose step and resolution the grid of the level follows from)
+void meshSelectLevel(const in int level){
+  meshSelectLevelGrid(level);
+}
+
+// Where the vertex of a cell for an edge comes from (CellVertexForEdge, BandProvider of the mesher): 0 from the cell
+// itself, 1 from the ring of its square of the grid of the meshing (within the band of a cut square that is not
+// worked on; aRingKey the key of that square), 2 none (within the band of a square that is not cut, where the surface
+// of the height map is the surface). The cell on the grid of its level (selected, and selected again on return), its
+// square of the grid of the meshing by its coordinates shifted by the level (the last corner of a fold moved inwards),
+// within the band where it overlaps the levels of the band of fine samples, not where it only touches them.
+int meshCellVertexSource(const in MeshSquare providerSquare, const in int z, const in int providerLevel, out uint ringKey){
+  ivec2 at = providerSquare.coordinates >> providerLevel;
+  int r = meshRoot.resolution;
+  int stepSize = meshRoot.step >> providerLevel;
+  if((at.x == (r - 1)) && ((at.y * 2) == (r - 2))){
+    at.x--;
+  }else if((at.y == (r - 1)) && ((at.x * 2) == (r - 2))){
+    at.y--;
+  }
+  meshSelectLevel(0);
+  MeshSquare rootSquare = meshSquareAt(at);
+  uint state = meshSquareState(rootSquare);
+  ringKey = rootSquare.key;
+  meshSelectLevel(providerLevel);
+  int low = int(state & MESH_SQUARE_BAND_MASK);
+  int high = int((state >> MESH_SQUARE_BAND_BITS) & MESH_SQUARE_BAND_MASK);
+  if((((z + 1) * stepSize) > low) && ((z * stepSize) < high) && ((state & MESH_SQUARE_SPECIAL) == 0u)){
+    return ((state & MESH_SQUARE_CUT) != 0u) ? 1 : 2;
+  }
+  return 0;
+}
+
+// The lowest level of cells of the table of a block on the grid of a level of the split (one under the block)
+int cellLowestZ(const in ivec3 block, const in int level){
+  return (block.z * (MESH_BLOCK_CELLS << level)) - 1;
+}
+
+// The key in the hash table of a cell of a level of the split (see CELL_KEY_*), and of the ring vertex of a square of
+// the grid of the meshing
+uint cellTableKey(const in uint squareKey, const in int level, const in int z, const in ivec3 block){
+  return (uint(level) << CELL_KEY_LEVEL_SHIFT) | (uint(z - cellLowestZ(block, level)) << CELL_KEY_Z_SHIFT) | squareKey;
+}
+uint cellRingKey(const in uint squareKey){
+  return (CELL_RING_Z << CELL_KEY_Z_SHIFT) | squareKey;
+}
+
+// The parts of a key of the hash table: the level of the split, whether it stands for a ring vertex, the level of cells
+// and the square key
+int cellKeyLevel(const in uint key){
+  return int(key >> CELL_KEY_LEVEL_SHIFT);
+}
+bool cellKeyRing(const in uint key){
+  return ((key >> CELL_KEY_Z_SHIFT) & CELL_KEY_Z_MASK) == CELL_RING_Z;
+}
+int cellKeyZ(const in uint key, const in ivec3 block){
+  return cellLowestZ(block, cellKeyLevel(key)) + int((key >> CELL_KEY_Z_SHIFT) & CELL_KEY_Z_MASK);
+}
+uint cellKeySquare(const in uint key){
+  return key & CELL_KEY_SQUARE_MASK;
+}
+
+// Whether 2 x 2 x 2 cells of 27 signs (bit i + 3j + 9k for earth at the sample (i, j, k)) keep the topology of the one
+// cell of their outer corners (TopologyKeptOfSigns of the mesher, rule for rule)
+int cellSign27(const in uint signs, const in int i, const in int j, const in int k){
+  return int((signs >> uint(i + (j * 3) + (k * 9))) & 1u);
+}
+int cellSignOnPlane(const in uint signs, const in int axis, const in int plane, const in int u, const in int v){
+  return (axis == 0) ? cellSign27(signs, plane, u, v) : ((axis == 1) ? cellSign27(signs, u, plane, v) : cellSign27(signs, u, v, plane));
+}
+// The samples of the 27 with a neighbor up along x (i < 2), y (j < 2) and z (k < 2)
+#define CELL_MASK_LOW_X 0x36db6dbu
+#define CELL_MASK_LOW_Y 0xfc7e3fu
+#define CELL_MASK_LOW_Z 0x3ffffu
+const int CELL_RIM_U[8] = int[8](0, 1, 2, 2, 2, 1, 0, 0);
+const int CELL_RIM_V[8] = int[8](0, 0, 0, 1, 2, 2, 2, 1);
+bool cellTopologyKeptOfSigns(const in uint signs){
+  if((signs == 0u) || (signs == 0x7ffffffu)){
+    return true;
+  }
+  // No square of the samples crossed four times
+  for(int axis = 0; axis < 3; axis++){
+    for(int plane = 0; plane < 3; plane++){
+      for(int v = 0; v < 2; v++){
+        for(int u = 0; u < 2; u++){
+          int a = cellSignOnPlane(signs, axis, plane, u, v);
+          int b = cellSignOnPlane(signs, axis, plane, u + 1, v);
+          int c = cellSignOnPlane(signs, axis, plane, u, v + 1);
+          int d = cellSignOnPlane(signs, axis, plane, u + 1, v + 1);
+          if((a == d) && (b == c) && (a != b)){
+            return false;
+          }
+        }
+      }
+    }
+  }
+  // The one cell: no face crossed four times, at most one group
+  float values[CELL_CORNERS];
+  bool parentEarth = false;
+  bool parentAir = false;
+  for(int corner = 0; corner < CELL_CORNERS; corner++){
+    if(cellSign27(signs, (corner & 1) * 2, ((corner >> 1) & 1) * 2, (corner >> 2) * 2) != 0){
+      values[corner] = -1.0;
+      parentEarth = true;
+    }else{
+      values[corner] = 1.0;
+      parentAir = true;
+    }
+  }
+  bool crossed[CELL_EDGES];
+  int groups[CELL_EDGES];
+  cellGroupCrossedEdges(values, -1, crossed, groups);
+  for(int face = 0; face < CELL_FACES; face++){
+    int count = 0;
+    for(int side = 0; side < 4; side++){
+      if(crossed[cellFaceEdges[(face * 4) + side]]){
+        count++;
+      }
+    }
+    if(count == 4){
+      return false;
+    }
+  }
+  int countGroups = 0;
+  for(int edge = 0; edge < CELL_EDGES; edge++){
+    if(crossed[edge] && (groups[edge] == edge)){
+      countGroups++;
+    }
+  }
+  if(countGroups > 1){
+    return false;
+  }
+  // Its edges: the middle sample with both ends where they agree
+  for(int edge = 0; edge < CELL_EDGES; edge++){
+    int p = cellEdgeCorners[edge].x;
+    int q = cellEdgeCorners[edge].y;
+    int a = cellSign27(signs, (p & 1) * 2, ((p >> 1) & 1) * 2, (p >> 2) * 2);
+    int b = cellSign27(signs, (q & 1) * 2, ((q >> 1) & 1) * 2, (q >> 2) * 2);
+    int c = cellSign27(signs, (p & 1) + (q & 1), ((p >> 1) & 1) + ((q >> 1) & 1), (p >> 2) + (q >> 2));
+    if((a == b) && (c != a)){
+      return false;
+    }
+  }
+  // Its faces: per side one region by sides that reaches the rim
+  for(int axis = 0; axis < 3; axis++){
+    for(int plane = 0; plane <= 2; plane += 2){
+      int middle = cellSignOnPlane(signs, axis, plane, 1, 1);
+      if((cellSignOnPlane(signs, axis, plane, 0, 1) != middle) && (cellSignOnPlane(signs, axis, plane, 2, 1) != middle) &&
+         (cellSignOnPlane(signs, axis, plane, 1, 0) != middle) && (cellSignOnPlane(signs, axis, plane, 1, 2) != middle)){
+        return false;
+      }
+      for(int earth = 0; earth < 2; earth++){
+        int count = 0;
+        for(int index = 0; index < 8; index++){
+          if((cellSignOnPlane(signs, axis, plane, CELL_RIM_U[index], CELL_RIM_V[index]) == earth) &&
+             (cellSignOnPlane(signs, axis, plane, CELL_RIM_U[(index + 1) & 7], CELL_RIM_V[(index + 1) & 7]) != earth)){
+            count++;
+          }
+        }
+        if(count > 1){
+          return false;
+        }
+      }
+    }
+  }
+  // The regions by faces of each side, one where the corners of the one cell have that side and none else, each with an
+  // Euler characteristic of one
+  // As masks of the 27 bits, so that the loops stay short for the driver (which unrolls fixed loops): the samples with a
+  // neighbor up along x, y and z (CELL_MASK_LOW_*); a region grown by faces by shifts until it grows no more, a region
+  // per lowest sample of a side not reached yet; the samples, edges, squares and cubes of a side counted by masks
+  for(int earth = 0; earth < 2; earth++){
+    uint side = (earth != 0) ? signs : (~signs & 0x7ffffffu);
+    uint remaining = side;
+    int countComponents = 0;
+    for(int guard = 0; (guard < 27) && (remaining != 0u); guard++){
+      uint region = 1u << uint(findLSB(remaining));
+      for(int round = 0; round < 27; round++){
+        uint grown = region |
+                     ((region & CELL_MASK_LOW_X) << 1u) | ((region >> 1u) & CELL_MASK_LOW_X) |
+                     ((region & CELL_MASK_LOW_Y) << 3u) | ((region >> 3u) & CELL_MASK_LOW_Y) |
+                     ((region & CELL_MASK_LOW_Z) << 9u) | ((region >> 9u) & CELL_MASK_LOW_Z);
+        grown &= side;
+        if(grown == region){
+          break;
+        }
+        region = grown;
+      }
+      remaining &= ~region;
+      countComponents++;
+    }
+    if(((earth == 1) && (countComponents != (parentEarth ? 1 : 0))) || ((earth == 0) && (countComponents != (parentAir ? 1 : 0)))){
+      return false;
+    }
+    if(countComponents > 0){
+      uint edgesX = side & (side >> 1u) & CELL_MASK_LOW_X;
+      uint edgesY = side & (side >> 3u) & CELL_MASK_LOW_Y;
+      uint edgesZ = side & (side >> 9u) & CELL_MASK_LOW_Z;
+      uint squaresXY = edgesX & (edgesX >> 3u) & CELL_MASK_LOW_Y;
+      uint squaresXZ = edgesX & (edgesX >> 9u) & CELL_MASK_LOW_Z;
+      uint squaresYZ = edgesY & (edgesY >> 9u) & CELL_MASK_LOW_Z;
+      uint cubes = squaresXY & (squaresXY >> 9u) & CELL_MASK_LOW_Z;
+      int euler = bitCount(side) - (bitCount(edgesX) + bitCount(edgesY) + bitCount(edgesZ)) +
+                  (bitCount(squaresXY) + bitCount(squaresXZ) + bitCount(squaresYZ)) - bitCount(cubes);
+      if(euler != 1){
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Whether the cell of the grid of a level of the split at coordinates of that grid keeps the topology of the samples of
+// the grid of the next level (TopologyKept of the mesher): the 27 samples of its 2 x 2 x 2 cells there, the fine samples
+// at the corners of that grid (within the map, two squares of the grid of the meshing and more from its edges)
+bool cellTopologyKept(const in int level, const in ivec3 coordinates){
+  int childStep = meshRoot.step >> (level + 1);
+  ivec3 cachedPage = ivec3(-1);
+  uint cachedEntry = 0u;
+  uint signs = 0u;
+  for(int k = 0; k < 3; k++){
+    for(int j = 0; j < 3; j++){
+      for(int i = 0; i < 3; i++){
+        ivec3 sampleCoordinates = ((coordinates * 2) + ivec3(i, j, k)) * childStep;
+        if(volumeGetValueCached(uTextureHeightMap, sampleCoordinates, cachedPage, cachedEntry) < 0.0){
+          signs |= 1u << uint(i + (j * 3) + (k * 9));
+        }
+      }
+    }
+  }
+  return cellTopologyKeptOfSigns(signs);
+}
+
+// The index of a cell of the grid of the meshing in a window of the cells around a block (a margin of cells around
+// it), -1 outside of it
+int cellWindowIndex(const in ivec3 block, const in ivec3 root, const in int margin){
+  int side = MESH_BLOCK_CELLS + (margin * 2);
+  ivec3 local = root - ((block * MESH_BLOCK_CELLS) - ivec3(margin));
+  if(any(lessThan(local, ivec3(0))) || any(greaterThanEqual(local, ivec3(side)))){
+    return -1;
+  }
+  return (((local.z * side) + local.y) * side) + local.x;
+}
+
+// Whether a cell of the grid of the meshing keeps the topology of the fine samples (TopologyKept of the mesher at its
+// level), from the bits of pass 16 within their window (every cell the passes 17 and 18 ask for lies within it; the
+// topology is worked out in pass 16 alone, so that the passes stay small for the driver)
+bool cellOwnTopologyKept(const in MeshCellBlock cellBlock, const in ivec3 block, const in ivec3 root){
+  int index = cellWindowIndex(block, root, CELL_KEPT_MARGIN);
+  return (index >= 0) && (((cellBlock.keptRoots[index >> 5] >> uint(index & 31)) & 1u) != 0u);
+}
+
+// Whether a cell of the grid of the meshing keeps the topology of the fine samples, its cells of half its step each as
+// well where there are three levels (RootTopologyKept), from the bits of pass 16
+bool cellRootTopologyKept(const in MeshCellBlock cellBlock, const in ivec3 block, const in ivec3 root){
+  int index = cellWindowIndex(block, root, CELL_KEPT_MARGIN);
+  if(index < 0){
+    return false;
+  }
+  bool kept = ((cellBlock.keptRoots[index >> 5] >> uint(index & 31)) & 1u) != 0u;
+  if(meshRoot.countLevels > 2){
+    kept = kept && (((cellBlock.keptChildren[index >> 2] >> uint((index & 3) << 3)) & 0xffu) == 0xffu);
+  }
+  return kept;
+}
+
+// Whether a cell of the grid of the meshing of half its step keeps the topology of the fine samples, from the bits of
+// pass 16 (its cell of the grid of the meshing within their window)
+bool cellChildTopologyKept(const in MeshCellBlock cellBlock, const in ivec3 block, const in ivec3 child){
+  int index = cellWindowIndex(block, child >> 1, CELL_KEPT_MARGIN);
+  if(index < 0){
+    return false;
+  }
+  int bit = (index * 8) + (child.x & 1) + ((child.y & 1) << 1) + ((child.z & 1) << 2);
+  return ((cellBlock.keptChildren[bit >> 5] >> uint(bit & 31)) & 1u) != 0u;
+}
+
+// Whether a cell of the grid of the meshing may be split (RootSplittable of the mesher, rule for rule)
+bool cellRootSplittable(const in MeshCellBlock cellBlock, const in ivec3 block, const in ivec3 root){
+  int resolution = meshRoot.resolution;
+  if((root.x < 2) || (root.y < 2) || (root.x > (resolution - 3)) || (root.y > (resolution - 3)) ||
+     (root.z < 0) || (root.z >= meshRoot.countCells)){
+    return false;
+  }
+  MeshSquare square = meshSquareAt(root.xy);
+  if((!square.valid) || square.merged || any(notEqual(square.coordinates, root.xy))){
+    return false;
+  }
+  // (also within the band of a square that is not worked on, see meshCellVertexSource)
+  /*
+  uint state = meshSquareState(square);
+  int bandLow;
+  int bandHigh;
+  if(meshSquareBandCells(state, bandLow, bandHigh) && (root.z >= bandLow) && (root.z <= bandHigh) &&
+     ((state & MESH_SQUARE_SPECIAL) == 0u)){
+    return false;
+  }
+  */
+  /*
+  for(int offsetZ = -1; offsetZ <= 1; offsetZ++){
+    for(int offsetY = -1; offsetY <= 1; offsetY++){
+      for(int offsetX = -1; offsetX <= 1; offsetX++){
+        ivec3 neighbor = root + ivec3(offsetX, offsetY, offsetZ);
+        if((neighbor.z >= 0) && (neighbor.z < meshRoot.countCells) &&
+           ((neighbor.x < 2) || (neighbor.y < 2) || (neighbor.x > (resolution - 3)) || (neighbor.y > (resolution - 3))) &&
+           !cellRootTopologyKept(cellBlock, block, neighbor)){
+          return false;
+        }
+      }
+    }
+  }
+  */
+  return true;
+}
+
+// Whether a cell of the grid of the meshing is always split down to the grid of the fine columns (RootAlwaysSplit of
+// the mesher, rule for rule): within two squares of the edges of the map, also within the band and by coordinates
+// whose square is mirrored or merged (pass 1 gathers its finer cells on squares of their own)
+bool cellRootAlwaysSplit(const in ivec3 root){
+  int resolution = meshRoot.resolution;
+  if((meshRoot.meshMode == MESH_MODE_RIGID) || (meshRoot.countLevels < 2) ||
+     (root.x < 0) || (root.y < 0) || (root.x >= resolution) || (root.y >= resolution) ||
+     (root.z < 0) || (root.z >= meshRoot.countCells) ||
+     !((root.x < 2) || (root.y < 2) || (root.x > (resolution - 3)) || (root.y > (resolution - 3)))){
+    return false;
+  }
+  /*
+  int selectedLevel = meshLevel;
+  meshSelectLevelGrid(0);
+  MeshSquare square = meshSquareAt(root.xy);
+  bool result = square.valid;
+  if(result){
+    uint state = meshSquareState(square);
+    int bandLow;
+    int bandHigh;
+    result = !(meshSquareBandCells(state, bandLow, bandHigh) && (root.z >= bandLow) && (root.z <= bandHigh) &&
+               ((state & MESH_SQUARE_SPECIAL) == 0u));
+  }
+  meshSelectLevelGrid(selectedLevel);
+  return result;
+  */
+  return true;
+}
+
+// The split of a cell always split (all its cells of half the step split as well where there are three levels)
+uint cellSplitAll(){
+  return CELL_SPLIT_CELL | ((meshRoot.countLevels > 2) ? (0xffu << CELL_SPLIT_CHILD_SHIFT) : 0u);
+}
+
+// Whether a cell of the grid of the meshing may be split, from the bits of pass 17 within their window
+bool cellRootSplittableOf(const in MeshCellBlock cellBlock, const in ivec3 block, const in ivec3 root){
+  int index = cellWindowIndex(block, root, CELL_SPLITTABLE_MARGIN);
+  if(index < 0){
+    return false;
+  }
+  return ((cellBlock.splittable[index >> 5] >> uint(index & 31)) & 1u) != 0u;
+}
+
+// The split of a cell of the grid of the meshing (CellSplit of the mesher, rule for rule)
+uint cellSplitCompute(const in MeshCellBlock cellBlock, const in ivec3 block, const in ivec3 root){
+  uint result = 0u;
+  if(cellRootAlwaysSplit(root)){
+    return cellSplitAll();
+  }
+  if((meshRoot.meshMode == MESH_MODE_RIGID) || (meshRoot.countLevels < 2) || !cellRootSplittableOf(cellBlock, block, root)){
+    return 0u;
+  }
+  if(meshRoot.meshMode == MESH_MODE_FINE){
+    result = CELL_SPLIT_CELL;
+    if(meshRoot.countLevels > 2){
+      result |= 0xffu << CELL_SPLIT_CHILD_SHIFT;
+    }
+  }else if(meshRoot.countLevels > 2){
+    for(int child = 0; child < 8; child++){
+      if(!cellChildTopologyKept(cellBlock, block, (root * 2) + ivec3(child & 1, (child >> 1) & 1, child >> 2))){
+        result |= 1u << (CELL_SPLIT_CHILD_SHIFT + uint(child));
+      }
+    }
+    bool balance = false;
+    if(result == 0u){
+      int countCells1 = (volume.countLevels - 1) / (meshRoot.step >> 1);
+      for(int z = (root.z * 2) - 1; (z <= ((root.z * 2) + 2)) && !balance; z++){
+        if((z < 0) || (z >= countCells1)){
+          continue;
+        }
+        for(int y = (root.y * 2) - 1; (y <= ((root.y * 2) + 2)) && !balance; y++){
+          for(int x = (root.x * 2) - 1; (x <= ((root.x * 2) + 2)) && !balance; x++){
+            ivec3 child = ivec3(x, y, z);
+            // (also next to a cell always split, whose cells of half the step are all split)
+            if(any(notEqual(child >> 1, root)) &&
+               (cellRootAlwaysSplit(child >> 1) ||
+                (cellRootSplittableOf(cellBlock, block, child >> 1) && !cellChildTopologyKept(cellBlock, block, child)))){
+              balance = true;
+            }
+          }
+        }
+      }
+    }
+    if((result != 0u) || balance || !cellOwnTopologyKept(cellBlock, block, root)){
+      result |= CELL_SPLIT_CELL;
+    }
+  }else if(!cellOwnTopologyKept(cellBlock, block, root)){
+    result = CELL_SPLIT_CELL;
+  }
+  return result;
+}
+
+// The split of a cell of the grid of the meshing, from the splits of pass 18 within their window (zero outside of it,
+// where every cell is one that may not be split: next to the edges of the map, or under other coordinates over a fold)
+uint cellSplitOf(const in MeshCellBlock cellBlock, const in ivec3 block, const in ivec3 root){
+  if((meshRoot.meshMode == MESH_MODE_RIGID) || (meshRoot.countLevels < 2)){
+    return 0u;
+  }
+  int index = cellWindowIndex(block, root, CELL_SPLIT_MARGIN);
+  if(index < 0){
+    //return 0u;
+    // (a cell next to the edges of the map under other coordinates over a fold is always split, see
+    // cellRootAlwaysSplit; any other cell out of the window is not reached)
+    return cellRootAlwaysSplit(root) ? cellSplitAll() : 0u;
+  }
+  return cellBlock.splits[index];
+}
+
+// Where a cell of the grid of a level of the split stands in the mesh (LeafStatus of the mesher): zero for a cell of the
+// mesh, the count of the levels up to the coarser cell of the mesh it lies within, below zero for a cell split itself
+int cellLeafStatus(const in MeshCellBlock cellBlock, const in ivec3 block, const in int level, const in ivec3 coordinates){
+  if((meshRoot.meshMode == MESH_MODE_RIGID) || (meshRoot.countLevels < 2)){
+    return 0;
+  }
+  uint bits = cellSplitOf(cellBlock, block, coordinates >> level);
+  if(level == 0){
+    return ((bits & CELL_SPLIT_CELL) != 0u) ? -1 : 0;
+  }else if(level == 1){
+    if((bits & CELL_SPLIT_CELL) == 0u){
+      return 1;
+    }
+    if(meshRoot.countLevels > 2){
+      uint child = uint((coordinates.x & 1) + ((coordinates.y & 1) << 1) + ((coordinates.z & 1) << 2));
+      if(((bits >> (CELL_SPLIT_CHILD_SHIFT + child)) & 1u) != 0u){
+        return -1;
+      }
+    }
+    return 0;
+  }else{
+    if((bits & CELL_SPLIT_CELL) == 0u){
+      return 2;
+    }
+    uint child = uint(((coordinates.x >> 1) & 1) + (((coordinates.y >> 1) & 1) << 1) + (((coordinates.z >> 1) & 1) << 2));
+    return (((bits >> (CELL_SPLIT_CHILD_SHIFT + child)) & 1u) == 0u) ? 1 : 0;
+  }
+}
 bool cellIsFolded(const in vec3 positionA, const in vec3 positionB, const in vec3 positionC,
                   const in vec3 normalA, const in vec3 normalB, const in vec3 normalC){
   vec3 face = cross(positionB - positionA, positionC - positionA);
@@ -889,34 +1411,66 @@ void meshletHashInsert(const in uint base, const in uint generation, const in ui
 
 #endif
 
-// The listed cell of an index, with the values of its corners from the list
-MeshCell listedCell(const in MeshCellBlock cellBlock, const in uint index, const in int lowestZ, out uint slot){
+// The listed cell of an index, with the values of its corners from the list, with the grid of its level of the split
+// selected
+MeshCell listedCell(const in MeshCellBlock cellBlock, const in uint index, const in ivec3 block, out uint slot){
   slot = cellBlock.list[index];
   uint key = cellBlock.keys[slot];
-  return meshCellWithValues(meshSquareOfKey(key >> 4u), lowestZ + int(key & 15u),
+  meshSelectLevel(cellKeyLevel(key));
+  return meshCellWithValues(meshSquareOfKey(cellKeySquare(key)), cellKeyZ(key, block),
                             cellBlock.cellValues[index * 2u], cellBlock.cellValues[(index * 2u) + 1u]);
+}
+
+// Whether a cell of the grid of the meshing within a block (by its index x + 8y + 64z there) belongs to the part of
+// the block the pass meshes
+bool cellInPart(const in uint rootIndex, const in uint part, const in uint partsShift){
+  return (rootIndex >> (9u - partsShift)) == part;
 }
 
 void main(){
   volume = VolumeInfo(pushConstants.info);
-  mesh = MeshInfo(pushConstants.meshInfo);
+  meshRoot = MeshInfo(pushConstants.meshInfo);
+  mesh = meshRoot;
   meshSelectGrid(false);
   uint item = (gl_WorkGroupID.y * gl_WorkGroupSize.x) + gl_LocalInvocationIndex;
   int blocksPerAxis = (mesh.resolution + (MESH_BLOCK_CELLS - 1)) / MESH_BLOCK_CELLS;
 
   for(uint blockIndex = gl_WorkGroupID.x; blockIndex < pushConstants.countBlocks; blockIndex += gl_NumWorkGroups.x){
     MeshCellBlock cellBlock = MeshCellBlock(volumeAddressOffset(pushConstants.cellBlocks, blockIndex * CELL_BLOCK_BYTES));
-    uint blockKey = MeshBlockList(pushConstants.blockList).keys[blockIndex];
+    // The key of the block, the part of it this table meshes and the binary logarithm of the count of its parts
+    uint blockEntry = MeshBlockList(pushConstants.blockList).keys[blockIndex];
+    uint blockKey = blockEntry & CELL_BLOCK_KEY_MASK;
+    //uint blockPart = (blockEntry >> CELL_BLOCK_PART_SHIFT) & 15u;
+    //uint blockPartsShift = blockEntry >> CELL_BLOCK_PARTS_SHIFT;
+    uint blockPart = 0u;
+    uint blockPartsShift = 0u;
+    if(any(notEqual(pushConstants.unitParts, uvec2(0u)))){
+      uint partEntry = MeshBlockList(pushConstants.unitParts).keys[blockIndex];
+      blockPart = partEntry & CELL_BLOCK_PART_MASK;
+      blockPartsShift = partEntry >> CELL_BLOCK_PARTS_SHIFT;
+    }
     ivec3 block = ivec3(int(blockKey % uint(blocksPerAxis)),
                         int((blockKey / uint(blocksPerAxis)) % uint(blocksPerAxis)),
                         int(blockKey / uint(blocksPerAxis * blocksPerAxis)));
-    int lowestZ = (block.z * MESH_BLOCK_CELLS) - 1;
+    //int lowestZ = (block.z * MESH_BLOCK_CELLS) - 1;
+    meshSelectLevelGrid(0);
 
 #if CELL_PASS == 0
 
-    // The table emptied
+    // The table emptied, and the bits of the split (where the cells are split)
     if(item < CELL_BLOCK_SLOTS){
       cellBlock.keys[item] = CELL_EMPTY;
+    }
+    if((meshRoot.meshMode != MESH_MODE_RIGID) && (meshRoot.countLevels > 1)){
+      if(item < uint((CELL_KEPT_ROOTS + 31) / 32)){
+        cellBlock.keptRoots[item] = 0u;
+      }
+      if(item < uint(((CELL_KEPT_ROOTS * 8) + 31) / 32)){
+        cellBlock.keptChildren[item] = 0u;
+      }
+      if(item < uint((CELL_SPLITTABLE_ROOTS + 31) / 32)){
+        cellBlock.splittable[item] = 0u;
+      }
     }
     if(item == 0u){
       cellBlock.countVertices = 0u;
@@ -940,10 +1494,39 @@ void main(){
 
 #elif CELL_PASS == 1
 
-    // The cells around the crossed edges a cell of the block owns
-    ivec3 coordinates = (block * MESH_BLOCK_CELLS) + ivec3(int(item & 7u), int((item >> 3u) & 7u), int(item >> 6u));
-    if((item < uint(MESH_BLOCK_CELLS * MESH_BLOCK_CELLS * MESH_BLOCK_CELLS)) &&
-       (coordinates.x < mesh.resolution) && (coordinates.y < mesh.resolution) && (coordinates.z < mesh.countCells)){
+    // The cells around the crossed edges a cell of the mesh within the block owns (MeshEdges): per cell of the grid of
+    // the meshing in the part of the block, where it is split, per cell of the finest grid within it the cell of the
+    // mesh it lies in, once (by its lowest finest cell); an edge around which a cell of its grid is split is no edge of
+    // the mesh, the owner of an edge is the lowest of the cells of the mesh of its grid around it
+    bool splitting = (meshRoot.meshMode != MESH_MODE_RIGID) && (meshRoot.countLevels > 1);
+    uint leavesShift = splitting ? (uint(meshRoot.countLevels - 1) * 3u) : 0u;
+    uint rootIndex = item >> leavesShift;
+    uint finest = item & ((1u << leavesShift) - 1u);
+    ivec3 rootCoordinates = (block * MESH_BLOCK_CELLS) + ivec3(int(rootIndex & 7u), int((rootIndex >> 3u) & 7u), int(rootIndex >> 6u));
+    int level = 0;
+    ivec3 coordinates = rootCoordinates;
+    bool meshed = (rootIndex < uint(MESH_BLOCK_CELLS * MESH_BLOCK_CELLS * MESH_BLOCK_CELLS)) &&
+                  (rootCoordinates.x < mesh.resolution) && (rootCoordinates.y < mesh.resolution) &&
+                  (rootCoordinates.z < mesh.countCells) && cellInPart(rootIndex, blockPart, blockPartsShift);
+    if(meshed && splitting){
+      uint split = cellSplitOf(cellBlock, block, rootCoordinates);
+      uint child = (meshRoot.countLevels > 2) ? (finest >> 3u) : finest;
+      uint grandchild = (meshRoot.countLevels > 2) ? (finest & 7u) : 0u;
+      if((split & CELL_SPLIT_CELL) == 0u){
+        meshed = finest == 0u;
+      }else if((meshRoot.countLevels > 2) && (((split >> (CELL_SPLIT_CHILD_SHIFT + child)) & 1u) != 0u)){
+        level = 2;
+        coordinates = (((rootCoordinates * 2) + ivec3(int(child & 1u), int((child >> 1u) & 1u), int(child >> 2u))) * 2) +
+                      ivec3(int(grandchild & 1u), int((grandchild >> 1u) & 1u), int(grandchild >> 2u));
+      }else{
+        level = 1;
+        coordinates = (rootCoordinates * 2) + ivec3(int(child & 1u), int((child >> 1u) & 1u), int(child >> 2u));
+        meshed = grandchild == 0u;
+      }
+      meshSelectLevel(level);
+      meshed = meshed && (coordinates.z < meshLevelCountCells);
+    }
+    if(meshed){
       MeshSquare square = meshSquareAt(coordinates.xy);
       if(square.valid && all(equal(square.coordinates, coordinates.xy))){
         MeshCell cell = meshCellAt(square, coordinates.z);
@@ -967,9 +1550,23 @@ void main(){
             if(countCells < 3){
               continue;
             }
-            uvec2 owner = cells[0];
-            for(int index = 1; index < countCells; index++){
-              if(cellKeyLess(cells[index], owner)){
+            // The place of each cell around it in the mesh (zero for a cell of the mesh, the levels up to the coarser
+            // cell of the mesh it lies within, below zero for a split one)
+            int statuses[CELL_MAXIMUM_INCIDENT];
+            bool minimal = true;
+            for(int index = 0; index < countCells; index++){
+              statuses[index] = cellLeafStatus(cellBlock, block, level,
+                                               ivec3(int(cells[index].x % uint(meshLevelResolution)),
+                                                     int(cells[index].x / uint(meshLevelResolution)),
+                                                     int(cells[index].y)));
+              minimal = minimal && (statuses[index] >= 0);
+            }
+            if(!minimal){
+              continue;
+            }
+            uvec2 owner = uvec2(0xffffffffu);
+            for(int index = 0; index < countCells; index++){
+              if((statuses[index] == 0) && cellKeyLess(cells[index], owner)){
                 owner = cells[index];
               }
             }
@@ -978,26 +1575,41 @@ void main(){
             }
 
             // The cells around it into the table (their vertices are worked out either way, as on the CPU), or the
-            // ring vertex of the square of one that takes it; the polygon only where every cell gives a vertex
+            // ring vertex of the square of one that takes it, or the coarser cell of the mesh one lies within; the
+            // polygon only where every cell gives a vertex
             bool polygon = true;
-            uint rings = 0u;
+            uint providers[CELL_MAXIMUM_INCIDENT];
             for(int index = 0; index < countCells; index++){
-              int z = int(cells[index].y);
-              int source = meshCellVertexSource(meshSquareOfKey(cells[index].x), z);
+              int status = statuses[index];
+              int providerLevel = level - status;
+              ivec3 provider = ivec3(int(cells[index].x % uint(meshLevelResolution)),
+                                     int(cells[index].x / uint(meshLevelResolution)),
+                                     int(cells[index].y)) >> status;
+              meshSelectLevel(providerLevel);
+              MeshSquare providerSquare = meshSquareAt(provider.xy);
+              //int source = (providerLevel == 0) ? meshCellVertexSource(providerSquare, provider.z) : 0;
+              uint ringKey;
+              int source = meshCellVertexSource(providerSquare, provider.z, providerLevel, ringKey);
               if(source == 0){
-                insertCell(cellBlock, (cells[index].x << 4u) | uint(z - lowestZ));
+                providers[index] = cellTableKey(providerSquare.key, providerLevel, provider.z, block);
               }else if(source == 1){
-                insertCell(cellBlock, (cells[index].x << 4u) | CELL_RING_LEVEL);
-                rings |= 1u << uint(index);
+                //providers[index] = cellRingKey(providerSquare.key);
+                providers[index] = cellRingKey(ringKey);
               }else{
+                providers[index] = CELL_EMPTY;
                 polygon = false;
               }
+              if(providers[index] != CELL_EMPTY){
+                insertCell(cellBlock, providers[index]);
+              }
+              meshSelectLevel(level);
             }
             if(!polygon){
               continue;
             }
 
-            // The owned edge with the cells around it
+            // The owned edge with the cells that give the vertices around it, and the keys of the cells of its grid
+            // around it in place of their angles (which pass 4 works out from them)
             uint first = atomicAdd(cellBlock.countIncident, uint(countCells));
             uint ownedIndex = atomicAdd(cellBlock.countOwnedEdges, 1u);
             if(((first + uint(countCells)) > CELL_BLOCK_INCIDENT) || (ownedIndex >= CELL_BLOCK_OWNED_EDGES)){
@@ -1005,11 +1617,11 @@ void main(){
               continue;
             }
             for(int index = 0; index < countCells; index++){
-              cellBlock.incident[first + uint(index)] = (cells[index].x << 4u) | uint(int(cells[index].y) - lowestZ) |
-                                                        (((rings & (1u << uint(index))) != 0u) ? CELL_INCIDENT_RING : 0u);
+              cellBlock.incident[first + uint(index)] = providers[index];
+              cellBlock.incidentAngles[first + uint(index)] = uintBitsToFloat(cellTableKey(cells[index].x, level, int(cells[index].y), block));
             }
             ivec2 corners = cellEdgeCorners[edge];
-            cellBlock.ownedEdges[ownedIndex] = uvec4((ownKey.x << 4u) | uint(coordinates.z - lowestZ),
+            cellBlock.ownedEdges[ownedIndex] = uvec4(cellTableKey(ownKey.x, level, coordinates.z, block),
                                                      uint(edge) | (uint(countCells) << 4u) | (first << 10u) |
                                                      ((cell.values[corners.x] < 0.0) ? (1u << 23u) : 0u) |
                                                      (uint(corners.x >> 2) << 24u) | (uint(corners.y >> 2) << 25u),
@@ -1034,9 +1646,10 @@ void main(){
       int bandHigh;
       if(square.valid && all(equal(square.coordinates, squareCoordinates)) && ((state & MESH_SQUARE_CUT) != 0u) &&
          ((state & MESH_SQUARE_SPECIAL) == 0u) && meshSquareBandCells(state, bandLow, bandHigh) &&
-         (bandLow >= (block.z * MESH_BLOCK_CELLS)) && (bandLow < ((block.z + 1) * MESH_BLOCK_CELLS))){
+         (bandLow >= (block.z * MESH_BLOCK_CELLS)) && (bandLow < ((block.z + 1) * MESH_BLOCK_CELLS)) &&
+         cellInPart(squareIndex + (uint(bandLow - (block.z * MESH_BLOCK_CELLS)) << 6u), blockPart, blockPartsShift)){
         uint subBlock = subBlockOf(block, ivec3(squareCoordinates, bandLow));
-        uint ringSlot = insertCell(cellBlock, (square.key << 4u) | CELL_RING_LEVEL);
+        uint ringSlot = insertCell(cellBlock, cellRingKey(square.key));
         vec3 ringPosition;
         vec3 ringNormal;
         meshRingVertex(square, ringPosition, ringNormal);
@@ -1160,8 +1773,8 @@ void main(){
               // the order of the corners of the first where either is at a fold, else (or where that leaves it open)
               // by the direction up
               if(sharedCorners >= 2){
-                uint previousSlot = insertCell(cellBlock, (previousKey << 4u) | CELL_RING_LEVEL);
-                uint slot = insertCell(cellBlock, (around.key << 4u) | CELL_RING_LEVEL);
+                uint previousSlot = insertCell(cellBlock, cellRingKey(previousKey));
+                uint slot = insertCell(cellBlock, cellRingKey(around.key));
                 int orientation = (previousAtFold || meshSquareAtFold(around)) ?
                                   meshCornerOrientation(previousCorners, around.corners, cornerKey) : 0;
                 if(orientation > 0){
@@ -1197,14 +1810,14 @@ void main(){
     if(item < CELL_BLOCK_SLOTS){
       uint key = cellBlock.keys[item];
       if(key == CELL_EMPTY){
-      }else if((key & 15u) == CELL_RING_LEVEL){
+      }else if(cellKeyRing(key)){
         uint ring = atomicAdd(cellBlock.countRings, 1u);
         if(ring >= CELL_BLOCK_RINGS){
           atomicOr(cellBlock.overflow, CELL_OVERFLOW_RINGS);
         }else{
           vec3 position;
           vec3 normal;
-          meshRingVertex(meshSquareOfKey(key >> 4u), position, normal);
+          meshRingVertex(meshSquareOfKey(cellKeySquare(key)), position, normal);
           cellBlock.rings[ring * 2u] = vec4(position, 0.0);
           cellBlock.rings[(ring * 2u) + 1u] = vec4(normal, 0.0);
           cellBlock.cells[item] = uvec4(ring, 0u, 0u, CELL_RING_LISTED);
@@ -1216,7 +1829,8 @@ void main(){
         }else{
           cellBlock.list[index] = item;
           cellBlock.cells[item] = uvec4(0u, 0u, 0u, index);
-          MeshCell cell = meshCellAt(meshSquareOfKey(key >> 4u), lowestZ + int(key & 15u));
+          meshSelectLevel(cellKeyLevel(key));
+          MeshCell cell = meshCellAt(meshSquareOfKey(cellKeySquare(key)), cellKeyZ(key, block));
           cellBlock.cellValues[index * 2u] = vec4(cell.values[0], cell.values[1], cell.values[2], cell.values[3]);
           cellBlock.cellValues[(index * 2u) + 1u] = vec4(cell.values[4], cell.values[5], cell.values[6], cell.values[7]);
         }
@@ -1227,16 +1841,20 @@ void main(){
 
     // The cells around an owned edge in their order around it (MeshEdges: by the angle of their centers around the
     // axis from its earth end to its air end, stable as the insertion sort of the CPU), each with the edge of it that
-    // the owned edge is
+    // the owned edge is; in place of each the key of the cell that gives its vertex (itself, the ring vertex of its
+    // square, or the coarser cell of the mesh it lies within, whose crossed edge nearest to the owned edge stands for
+    // it then, AncestorVertex)
     if((cellBlock.overflow == 0u) && (item < min(cellBlock.countOwnedEdges, CELL_BLOCK_OWNED_EDGES))){
       uvec4 owned = cellBlock.ownedEdges[item];
-      int ownerZ = lowestZ + int(owned.x & 15u);
+      int level = cellKeyLevel(owned.x);
+      meshSelectLevel(level);
+      int ownerZ = cellKeyZ(owned.x, block);
       int countCells = int((owned.y >> 4u) & 63u);
       uint first = (owned.y >> 10u) & 8191u;
       uvec2 sampleA = uvec2(owned.z, uint(ownerZ + int((owned.y >> 24u) & 1u)));
       uvec2 sampleB = uvec2(owned.w, uint(ownerZ + int((owned.y >> 25u) & 1u)));
-      vec3 positionA = meshCornerDirection(sampleA.x) * volumeLevelRadius(int(sampleA.y) * mesh.step);
-      vec3 positionB = meshCornerDirection(sampleB.x) * volumeLevelRadius(int(sampleB.y) * mesh.step);
+      vec3 positionA = meshCornerDirection(sampleA.x) * volumeLevelRadius(int(sampleA.y) * meshLevelStep);
+      vec3 positionB = meshCornerDirection(sampleB.x) * volumeLevelRadius(int(sampleB.y) * meshLevelStep);
       bool earthFirst = ((owned.y >> 23u) & 1u) != 0u;
       vec3 earth = earthFirst ? positionA : positionB;
       vec3 air = earthFirst ? positionB : positionA;
@@ -1244,20 +1862,59 @@ void main(){
       vec3 middle = (air + earth) * 0.5;
       vec3 firstAxis = normalize(cross(axis, (abs(axis.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
       vec3 secondAxis = cross(axis, firstAxis);
+      // The samples of the owned edge on the grid of its level, doubled and summed (twice its middle)
+      ivec3 doubledMiddle = ivec3(meshCornerCoordinates(sampleA.x) + meshCornerCoordinates(sampleB.x), int(sampleA.y + sampleB.y));
       for(int index = 0; index < countCells; index++){
-        uint entry = cellBlock.incident[first + uint(index)];
-        int z = lowestZ + int(entry & 15u);
-        MeshSquare square = meshSquareOfKey((entry & CELL_INCIDENT_KEY_MASK) >> 4u);
+        // The cell of the grid of the owner around the edge by its key (pass 1 left it in place of its angle), and the
+        // cell that gives its vertex (pass 1 put it in its place: itself, the ring vertex of its square, or the coarser
+        // cell of the mesh it lies within)
+        uint entry = floatBitsToUint(cellBlock.incidentAngles[first + uint(index)]);
+        uint provider = cellBlock.incident[first + uint(index)];
+        int z = cellKeyZ(entry, block);
+        MeshSquare square = meshSquareOfKey(cellKeySquare(entry));
         MeshCell cell = meshCellWithValues(square, z, vec4(0.0), vec4(0.0));
         vec3 offset = cellMap(cell, vec3(0.5)) - middle;
         cellBlock.incidentAngles[first + uint(index)] = atan(dot(offset, secondAxis), dot(offset, firstAxis));
         uint localEdge = uint(CELL_NO_VERTEX);
-        for(int edge = 0; edge < CELL_EDGES; edge++){
-          uvec2 from = cellSample(cell, cellEdgeCorners[edge].x);
-          uvec2 to = cellSample(cell, cellEdgeCorners[edge].y);
-          if((all(equal(from, sampleA)) && all(equal(to, sampleB))) || (all(equal(from, sampleB)) && all(equal(to, sampleA)))){
-            localEdge = uint(edge);
-            break;
+        //if(cellKeyLevel(provider) < level){
+        // (a ring vertex of a square is no coarser cell)
+        if(!cellKeyRing(provider) && (cellKeyLevel(provider) < level)){
+          // A coarser cell of the mesh: its crossed edge nearest to the middle of the owned edge (AncestorVertex), in
+          // its own coordinates on the grid of the owner doubled (integers), the first of those as near
+          int shift = level - cellKeyLevel(provider);
+          ivec3 origin = ivec3(square.coordinates, z) >> shift;
+          ivec3 middleLocal = doubledMiddle - (origin << (shift + 1));
+          uint providerSlot = findCell(cellBlock, provider);
+          if((providerSlot != CELL_EMPTY) && (cellBlock.cells[providerSlot].w < CELL_BLOCK_CELLS)){
+            uint listIndex = cellBlock.cells[providerSlot].w;
+            vec4 valuesLow = cellBlock.cellValues[listIndex * 2u];
+            vec4 valuesHigh = cellBlock.cellValues[(listIndex * 2u) + 1u];
+            float values[CELL_CORNERS] = float[CELL_CORNERS](valuesLow.x, valuesLow.y, valuesLow.z, valuesLow.w,
+                                                             valuesHigh.x, valuesHigh.y, valuesHigh.z, valuesHigh.w);
+            int bestDistance = 0;
+            for(int edge = 0; edge < CELL_EDGES; edge++){
+              ivec2 corners = cellEdgeCorners[edge];
+              if((values[corners.x] < 0.0) == (values[corners.y] < 0.0)){
+                continue;
+              }
+              ivec3 edgeMiddle = (ivec3(corners.x & 1, (corners.x >> 1) & 1, corners.x >> 2) +
+                                  ivec3(corners.y & 1, (corners.y >> 1) & 1, corners.y >> 2)) << shift;
+              ivec3 delta = middleLocal - edgeMiddle;
+              int distance = (delta.x * delta.x) + (delta.y * delta.y) + (delta.z * delta.z);
+              if((localEdge == uint(CELL_NO_VERTEX)) || (distance < bestDistance)){
+                localEdge = uint(edge);
+                bestDistance = distance;
+              }
+            }
+          }
+        }else if(!cellKeyRing(provider)){
+          for(int edge = 0; edge < CELL_EDGES; edge++){
+            uvec2 from = cellSample(cell, cellEdgeCorners[edge].x);
+            uvec2 to = cellSample(cell, cellEdgeCorners[edge].y);
+            if((all(equal(from, sampleA)) && all(equal(to, sampleB))) || (all(equal(from, sampleB)) && all(equal(to, sampleA)))){
+              localEdge = uint(edge);
+              break;
+            }
           }
         }
         cellBlock.incidentEdges[first + uint(index)] = localEdge;
@@ -1280,8 +1937,18 @@ void main(){
     // The joined face of a listed cell
     if((cellBlock.overflow == 0u) && (item < min(cellBlock.countListed, CELL_BLOCK_CELLS))){
       uint slot;
-      MeshCell cell = listedCell(cellBlock, item, lowestZ, slot);
-      cellBlock.cells[slot].z = uint(cellJoinedFace(cell) + 1);
+      MeshCell cell = listedCell(cellBlock, item, block, slot);
+      MeshCell neighbor;
+      int joinedFace = cellJoinedFace(cell, neighbor);
+      // Where the cells are split, only with a neighbor that is a cell of the mesh of the same grid (JoinedFace)
+      if((joinedFace >= 0) && (meshRoot.meshMode != MESH_MODE_RIGID) && (meshRoot.countLevels > 1)){
+        int level = cellKeyLevel(cellBlock.keys[slot]);
+        if((cellLeafStatus(cellBlock, block, level, ivec3(neighbor.square.coordinates, neighbor.z)) != 0) ||
+           (cellLeafStatus(cellBlock, block, level, ivec3(cell.square.coordinates, cell.z)) != 0)){
+          joinedFace = -1;
+        }
+      }
+      cellBlock.cells[slot].z = uint(joinedFace + 1);
     }
 
 #elif CELL_PASS == 6
@@ -1291,7 +1958,7 @@ void main(){
       uint index = item / uint(CELL_EDGES);
       int edge = int(item % uint(CELL_EDGES));
       uint slot;
-      MeshCell cell = listedCell(cellBlock, index, lowestZ, slot);
+      MeshCell cell = listedCell(cellBlock, index, block, slot);
       if((cell.values[cellEdgeCorners[edge].x] < 0.0) != (cell.values[cellEdgeCorners[edge].y] < 0.0)){
         vec3 gradient;
         float fraction = cellCrossing(cell, edge, gradient);
@@ -1304,7 +1971,7 @@ void main(){
     // The vertices of a listed cell
     if((cellBlock.overflow == 0u) && (item < min(cellBlock.countListed, CELL_BLOCK_CELLS))){
       uint slot;
-      MeshCell cell = listedCell(cellBlock, item, lowestZ, slot);
+      MeshCell cell = listedCell(cellBlock, item, block, slot);
       MeshCellCrossings crossings = MeshCellCrossings(volumeAddressOffset(pushConstants.cellBlocks,
                                                                           (blockIndex * CELL_BLOCK_BYTES) + CELL_BLOCK_EDGES_OFFSET +
                                                                           (item * uint(CELL_EDGES) * 16u)));
@@ -1344,7 +2011,7 @@ void main(){
       vec4 stored = cellBlock.vertices[vectorIndex];
       uint bits = floatBitsToUint(stored.w);
       uint slot;
-      MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
+      MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, block, slot);
       vec3 position;
       vec3 normal;
       uint projectWeightSteps = (bits >> CELL_PROJECT_WEIGHT_SHIFT) & CELL_PROJECT_WEIGHT_MASK;
@@ -1377,12 +2044,27 @@ void main(){
     // (of two equal ones the flatter), else a fan around its middle as a center vertex
     if((cellBlock.overflow == 0u) && (item < min(cellBlock.countOwnedEdges, CELL_BLOCK_OWNED_EDGES))){
       uvec4 owned = cellBlock.ownedEdges[item];
-      uint ownerSquareKey = owned.x >> 4u;
-      int ownerZ = lowestZ + int(owned.x & 15u);
+      uint ownerSquareKey = cellKeySquare(owned.x);
+      int ownerLevel = cellKeyLevel(owned.x);
+      int ownerZ = cellKeyZ(owned.x, block);
       uint ownerEdge = owned.y & 15u;
+      // The cell of the grid of the meshing the owner lies in, for its sub-block
+      int ownerResolution = meshRoot.resolution << ownerLevel;
+      ivec3 ownerRoot = ivec3(int(ownerSquareKey % uint(ownerResolution)), int(ownerSquareKey / uint(ownerResolution)), ownerZ) >> ownerLevel;
       int countCells = int((owned.y >> 4u) & 63u);
       uint first = (owned.y >> 10u) & 8191u;
       bool complete = true;
+      // The same ring vertex at two opposite corners of four: a way there and back on both sides, no polygon (as
+      // AddPolygon of the mesher)
+      if(countCells == 4){
+        for(uint k = 0u; k < 2u; k++){
+          uint a = cellBlock.incident[first + (cellBlock.incidentOrdered[first + k] & CELL_ORDERED_INDEX_MASK)];
+          uint b = cellBlock.incident[first + (cellBlock.incidentOrdered[first + k + 2u] & CELL_ORDERED_INDEX_MASK)];
+          if(cellKeyRing(a) && (a == b)){
+            complete = false;
+          }
+        }
+      }
       int count = 0;
       // A vertex left out as the same corner at the same place is kept by a bridge without area between the corners
       // before and after it, so that the edges of the mesh stay paired (as AddPolygon on the CPU)
@@ -1393,12 +2075,12 @@ void main(){
         uint ordered = cellBlock.incidentOrdered[first + uint(index)];
         uint entry = cellBlock.incident[first + (ordered & CELL_ORDERED_INDEX_MASK)];
         uint reference;
-        if((entry & CELL_INCIDENT_RING) != 0u){
-          uint slot = findCell(cellBlock, (((entry & CELL_INCIDENT_KEY_MASK) >> 4u) << 4u) | CELL_RING_LEVEL);
+        if(cellKeyRing(entry)){
+          uint slot = findCell(cellBlock, entry);
           complete = complete && (slot != CELL_EMPTY);
           reference = (CELL_REFERENCE_RING << 30u) | (slot & CELL_REFERENCE_INDEX_MASK);
         }else{
-          uint slot = findCell(cellBlock, entry & CELL_INCIDENT_KEY_MASK);
+          uint slot = findCell(cellBlock, entry);
           uint localEdge = (ordered >> CELL_ORDERED_EDGE_SHIFT) & 15u;
           uint vertex = uint(CELL_NO_VERTEX);
           if((slot != CELL_EMPTY) && (localEdge < uint(CELL_EDGES))){
@@ -1431,7 +2113,7 @@ void main(){
       if(complete && (count == 2) && (countBridges > 0)){
         // Fewer than three places left (a polygon across the middle of a fold, between two pairs of mirrored vertices):
         // the corners as they were, without area, as a fan (as AddPolygon on the CPU)
-        uint subBlock = subBlockOf(block, ivec3(int(ownerSquareKey % uint(mesh.resolution)), int(ownerSquareKey / uint(mesh.resolution)), ownerZ));
+        uint subBlock = subBlockOf(block, ownerRoot);
         uint sequence[6];
         int countSequence = 0;
         for(int index = 0; index < 2; index++){
@@ -1447,7 +2129,7 @@ void main(){
         }
       }
       if(complete && (count >= 3)){
-        uint subBlock = subBlockOf(block, ivec3(int(ownerSquareKey % uint(mesh.resolution)), int(ownerSquareKey / uint(mesh.resolution)), ownerZ));
+        uint subBlock = subBlockOf(block, ownerRoot);
 
         // The bridges without area, before the polygon itself
         for(int bridge = 0; bridge < countBridges; bridge++){
@@ -1515,7 +2197,8 @@ void main(){
             vec3 centerPosition = positionSum / float(count);
             vec3 centerNormal = (length(normalSum) > 1e-20) ? normalize(normalSum) : normalize(positionSum);
             cellBlock.centers[center * 2u] = vec4(centerPosition, uintBitsToFloat(ownerSquareKey));
-            cellBlock.centers[(center * 2u) + 1u] = vec4(centerNormal, uintBitsToFloat(uint(ownerZ) | (ownerEdge << 16u)));
+            // (the level of the grid of the owner in bits 24 to 25)
+            cellBlock.centers[(center * 2u) + 1u] = vec4(centerNormal, uintBitsToFloat(uint(ownerZ) | (ownerEdge << 16u) | (uint(ownerLevel) << 24u)));
             uint centerReference = (CELL_REFERENCE_CENTER << 30u) | center;
             uint previousReference = cellBlock.incidentOrdered[first];
             vec3 previousPosition = positions[0];
@@ -1649,6 +2332,63 @@ void main(){
       }
     }
 
+#elif CELL_PASS == 16
+
+    // The topology kept (TopologyKept of the mesher) per cell of the grid of the meshing in the window two cells around
+    // the block (the ninth item of each) and per cell of half its step within it (the first eight, where there are three
+    // levels), as bits, for the passes 17 and 18 (only where the cells are split); the cells next to the edges of the
+    // map and beyond them are not needed
+    uint rootIndex = item / 9u;
+    uint test = item % 9u;
+    if((meshRoot.meshMode != MESH_MODE_RIGID) && (meshRoot.countLevels > 1) && (rootIndex < uint(CELL_KEPT_ROOTS))){
+      ivec3 local = ivec3(int(rootIndex % uint(CELL_KEPT_SIDE)),
+                          int((rootIndex / uint(CELL_KEPT_SIDE)) % uint(CELL_KEPT_SIDE)),
+                          int(rootIndex / uint(CELL_KEPT_SIDE * CELL_KEPT_SIDE)));
+      ivec3 root = (block * MESH_BLOCK_CELLS) - ivec3(CELL_KEPT_MARGIN) + local;
+      if((root.x >= 1) && (root.y >= 1) && (root.x <= (meshRoot.resolution - 2)) && (root.y <= (meshRoot.resolution - 2)) &&
+         (root.z >= 0) && (root.z < meshRoot.countCells)){
+        // (one call of the test of the topology for both, see cellOwnTopologyKept)
+        if((test == 8u) || (meshRoot.countLevels > 2)){
+          int level = (test < 8u) ? 1 : 0;
+          ivec3 coordinates = (test < 8u) ? ((root * 2) + ivec3(int(test & 1u), int((test >> 1u) & 1u), int(test >> 2u))) : root;
+          if(cellTopologyKept(level, coordinates)){
+            if(test < 8u){
+              uint bit = (rootIndex * 8u) + test;
+              atomicOr(cellBlock.keptChildren[bit >> 5u], 1u << (bit & 31u));
+            }else{
+              atomicOr(cellBlock.keptRoots[rootIndex >> 5u], 1u << (rootIndex & 31u));
+            }
+          }
+        }
+      }
+    }
+
+#elif CELL_PASS == 17
+
+    // Whether a cell of the grid of the meshing in the window two cells around the block may be split (RootSplittable),
+    // as bits, for pass 18
+    if((meshRoot.meshMode != MESH_MODE_RIGID) && (meshRoot.countLevels > 1) && (item < uint(CELL_SPLITTABLE_ROOTS))){
+      ivec3 local = ivec3(int(item % uint(CELL_SPLITTABLE_SIDE)),
+                          int((item / uint(CELL_SPLITTABLE_SIDE)) % uint(CELL_SPLITTABLE_SIDE)),
+                          int(item / uint(CELL_SPLITTABLE_SIDE * CELL_SPLITTABLE_SIDE)));
+      ivec3 root = (block * MESH_BLOCK_CELLS) - ivec3(CELL_SPLITTABLE_MARGIN) + local;
+      if(cellRootSplittable(cellBlock, block, root)){
+        atomicOr(cellBlock.splittable[item >> 5u], 1u << (item & 31u));
+      }
+    }
+
+#elif CELL_PASS == 18
+
+    // The split of a cell of the grid of the meshing in the window one cell around the block (CellSplit), for the
+    // passes that mesh the cells of the split
+    if((meshRoot.meshMode != MESH_MODE_RIGID) && (meshRoot.countLevels > 1) && (item < uint(CELL_SPLIT_ROOTS))){
+      ivec3 local = ivec3(int(item % uint(CELL_SPLIT_SIDE)),
+                          int((item / uint(CELL_SPLIT_SIDE)) % uint(CELL_SPLIT_SIDE)),
+                          int(item / uint(CELL_SPLIT_SIDE * CELL_SPLIT_SIDE)));
+      ivec3 root = (block * MESH_BLOCK_CELLS) - ivec3(CELL_SPLIT_MARGIN) + local;
+      cellBlock.splits[item] = cellSplitCompute(cellBlock, block, root);
+    }
+
 #elif CELL_PASS == 14
 
     // The normals of the vertices, dispatched right after the finish pass (8, whose positions and normals it reads)
@@ -1667,7 +2407,7 @@ void main(){
         // Left in place (a finished normal has CELL_NORMAL_FINISHED there): of a cell that is not sampled physically,
         // as meshFinishCellVertex works it out there (CellNormal)
         uint slot;
-        MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, lowestZ, slot);
+        MeshCell cell = listedCell(cellBlock, cellBlock.cells[bits >> 16u].w, block, slot);
         normal = cellNormalOfSamples(cell, stored.xyz);
       }
       if((mesh.flags & MESH_FLAG_CELL_GRADIENT_NORMALS) != 0u){
@@ -1721,13 +2461,95 @@ void main(){
     // The new meshlets are live from now on, the old ones are not, but frames may still draw them until the render data
     // of a snapshot without them is published: they are retired with the number of the next snapshot, and the release
     // pass of a later batch gives them back to the pool once that is safe.
-    if(item == 0u){
+    // A block meshed in parts (the tables of its parts one after the other, perhaps over several chunks) is published by
+    // its last part, with the new meshlets of all its parts in one chain: each part leaves the chain of its meshlets in
+    // the part chains for a later chunk, the last part takes those of the parts in earlier chunks from there and those in
+    // its own chunk from their tables; where the table of a part overflowed, the key of the block on the list of those to
+    // be meshed in more parts
+    uint countParts = 1u << blockPartsShift;
+    bool withPartChains = any(notEqual(pushConstants.partChains, uvec2(0u)));
+    if((item == 0u) && withPartChains && (countParts > 1u)){
+      MeshPartChains(pushConstants.partChains).entries[pushConstants.firstUnit + blockIndex] =
+        uvec4(cellBlock.newHead,
+              cellBlock.newCount,
+              ((cellBlock.overflow != 0u) ? CELL_PART_CELL_OVERFLOW : 0u) | ((cellBlock.meshletOverflow != 0u) ? CELL_PART_POOL_OVERFLOW : 0u),
+              0u);
+    }
+    //if((item == 0u) && (blockPart == 0u)){
+    if((item == 0u) && ((blockPart + 1u) == countParts) && ((countParts == 1u) || withPartChains)){
       MeshMeshletControl control = MeshMeshletControl(mesh.meshletControl);
       uvec2 table;
       int entryWord = meshBlockEntryWord(block, table);
-      if((cellBlock.overflow != 0u) || (cellBlock.meshletOverflow != 0u) || (entryWord < 0)){
+      bool cellOverflow = false;
+      bool poolOverflow = false;
+      // (the parts before this one: in this chunk as far as it reaches back, else in an earlier one)
+      for(uint part = 0u; part < countParts; part++){
+        uint back = blockPart - part;
+        if(back <= blockIndex){
+          MeshCellBlock partBlock = MeshCellBlock(volumeAddressOffset(pushConstants.cellBlocks, (blockIndex - back) * CELL_BLOCK_BYTES));
+          cellOverflow = cellOverflow || (partBlock.overflow != 0u);
+          poolOverflow = poolOverflow || (partBlock.meshletOverflow != 0u);
+        }else{
+          uint partFlags = MeshPartChains(pushConstants.partChains).entries[(pushConstants.firstUnit + blockIndex) - back].z;
+          cellOverflow = cellOverflow || ((partFlags & CELL_PART_CELL_OVERFLOW) != 0u);
+          poolOverflow = poolOverflow || ((partFlags & CELL_PART_POOL_OVERFLOW) != 0u);
+        }
+      }
+      if(cellOverflow || poolOverflow || (entryWord < 0)){
+        //for(uint part = 1u; part < countParts; part++){
+        // MeshCellBlock partBlock = MeshCellBlock(volumeAddressOffset(pushConstants.cellBlocks, (blockIndex + part) * CELL_BLOCK_BYTES));
+        // freeMeshletChain(MeshMeshletControl(mesh.meshletControl), partBlock.newHead, partBlock.newCount);
+        //}
+        for(uint part = 0u; (part + 1u) < countParts; part++){
+          uint back = blockPart - part;
+          uvec2 chain;
+          if(back <= blockIndex){
+            MeshCellBlock partBlock = MeshCellBlock(volumeAddressOffset(pushConstants.cellBlocks, (blockIndex - back) * CELL_BLOCK_BYTES));
+            chain = uvec2(partBlock.newHead, partBlock.newCount);
+          }else{
+            chain = MeshPartChains(pushConstants.partChains).entries[(pushConstants.firstUnit + blockIndex) - back].xy;
+          }
+          freeMeshletChain(MeshMeshletControl(mesh.meshletControl), chain.x, chain.y);
+        }
+        if(cellOverflow && any(notEqual(mesh.cellOverflow, uvec2(0u)))){
+          MeshCellOverflow overflowList = MeshCellOverflow(mesh.cellOverflow);
+          uint overflowIndex = atomicAdd(overflowList.count, 1u);
+          if(overflowIndex < MESH_CELL_OVERFLOW_KEYS){
+            overflowList.keys[overflowIndex] = blockKey;
+          }
+        }
+      }else{
+        // The chains of the other parts behind the chain of the last
+        uint capacity = meshPoolCapacity(control);
+        //for(uint part = 1u; part < countParts; part++){
+        // MeshCellBlock partBlock = MeshCellBlock(volumeAddressOffset(pushConstants.cellBlocks, (blockIndex + part) * CELL_BLOCK_BYTES));
+        for(uint part = 0u; (part + 1u) < countParts; part++){
+          uint back = blockPart - part;
+          uvec2 chain;
+          if(back <= blockIndex){
+            MeshCellBlock partBlock = MeshCellBlock(volumeAddressOffset(pushConstants.cellBlocks, (blockIndex - back) * CELL_BLOCK_BYTES));
+            chain = uvec2(partBlock.newHead, partBlock.newCount);
+          }else{
+            chain = MeshPartChains(pushConstants.partChains).entries[(pushConstants.firstUnit + blockIndex) - back].xy;
+          }
+          if((chain.y == 0u) || (chain.x == MESH_MESHLET_NONE)){
+            continue;
+          }
+          if((cellBlock.newCount == 0u) || (cellBlock.newHead == MESH_MESHLET_NONE)){
+            cellBlock.newHead = chain.x;
+          }else{
+            uint tail = cellBlock.newHead;
+            for(uint visited = 1u; (visited < min(cellBlock.newCount, capacity)) && (meshMeshlet(tail).next != MESH_MESHLET_NONE); visited++){
+              tail = meshMeshlet(tail).next;
+            }
+            meshMeshlet(tail).next = chain.x;
+          }
+          cellBlock.newCount += chain.y;
+        }
+      }
+      if((cellBlock.overflow != 0u) || (cellBlock.meshletOverflow != 0u) || cellOverflow || poolOverflow || (entryWord < 0)){
         freeMeshletChain(control, cellBlock.newHead, cellBlock.newCount);
-        atomicOr(control.overflow, (cellBlock.meshletOverflow != 0u) ? MESH_OVERFLOW_POOL : MESH_OVERFLOW_CELLS);
+        atomicOr(control.overflow, poolOverflow ? MESH_OVERFLOW_POOL : MESH_OVERFLOW_CELLS);
       }else{
         MeshWords entry = MeshWords(table);
         MeshWords live = MeshWords(mesh.meshletLive);

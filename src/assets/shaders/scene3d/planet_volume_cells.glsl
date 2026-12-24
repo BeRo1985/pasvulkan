@@ -107,13 +107,13 @@ MeshCell meshCellAt(const in MeshSquare square, const in int z){
   uint cachedEntry = 0u;
   for(int corner = 0; corner < CELL_CORNERS; corner++){
     uint cornerKey = square.corners[corner & 3];
-    ivec2 cornerCoordinates = ivec2(int(cornerKey % uint(mesh.resolution)), int(cornerKey / uint(mesh.resolution)));
-    cell.values[corner] = volumeGetValueCached(uTextureHeightMap, ivec3(cornerCoordinates * mesh.step, (z + (corner >> 2)) * mesh.step),
+    ivec2 cornerCoordinates = ivec2(int(cornerKey % uint(meshLevelResolution)), int(cornerKey / uint(meshLevelResolution)));
+    cell.values[corner] = volumeGetValueCached(uTextureHeightMap, ivec3(cornerCoordinates * meshLevelStep, (z + (corner >> 2)) * meshLevelStep),
                                                cachedPage, cachedEntry);
   }
   meshSquareDirections(square, cell.directions);
-  cell.radiusBelow = volumeLevelRadius(z * mesh.step);
-  cell.radiusAbove = volumeLevelRadius((z + 1) * mesh.step);
+  cell.radiusBelow = volumeLevelRadius(z * meshLevelStep);
+  cell.radiusAbove = volumeLevelRadius((z + 1) * meshLevelStep);
   return cell;
 }
 
@@ -127,8 +127,8 @@ MeshCell meshCellWithValues(const in MeshSquare square, const in int z, const in
   cell.values = float[CELL_CORNERS](valuesLow.x, valuesLow.y, valuesLow.z, valuesLow.w,
                                     valuesHigh.x, valuesHigh.y, valuesHigh.z, valuesHigh.w);
   meshSquareDirections(square, cell.directions);
-  cell.radiusBelow = volumeLevelRadius(z * mesh.step);
-  cell.radiusAbove = volumeLevelRadius((z + 1) * mesh.step);
+  cell.radiusBelow = volumeLevelRadius(z * meshLevelStep);
+  cell.radiusAbove = volumeLevelRadius((z + 1) * meshLevelStep);
   return cell;
 }
 
@@ -285,7 +285,7 @@ int meshIncidentCells(const in uvec2 sampleA, const in uvec2 sampleB, out uvec2 
       }else{
         other = levelA - layer;
       }
-      if((other < 0) || (other >= mesh.countCells)){
+      if((other < 0) || (other >= meshLevelCountCells)){
         continue;
       }
       uvec2 key = uvec2(square.key, uint(other));
@@ -356,11 +356,13 @@ int cellAcrossFace(const in MeshCell cell, const in int face, out MeshCell neigh
 }
 
 // The face of a cell on which its earth corners are joined, -1 for none (JoinedFace): the double face of the cell
-// and that of its neighbor across it, worked out in one loop
-int cellJoinedFace(const in MeshCell cell){
+// and that of its neighbor across it, worked out in one loop; the neighbor where there is a joined face (for the check
+// of the mesh where the cells are split)
+int cellJoinedFace(const in MeshCell cell, out MeshCell neighbor){
   float values[CELL_CORNERS] = cell.values;
   int doubleFace = -1;
   int neighborFace = -1;
+  neighbor = cell;
   for(int round = 0; round < 2; round++){
     int face = cellDoubleFace(values);
     if(round == 0){
@@ -368,7 +370,6 @@ int cellJoinedFace(const in MeshCell cell){
         return -1;
       }
       doubleFace = face;
-      MeshCell neighbor;
       neighborFace = cellAcrossFace(cell, face, neighbor);
       if(neighborFace < 0){
         return -1;
@@ -620,13 +621,13 @@ vec3 meshFineGradient(const in MeshFineCell fine, const in vec3 position){
 // fine cell around the point, or over the corners of the cell where those fine samples would cross a fold of the
 // map, and for a square along a fold or a merged one
 vec3 cellNormalOfSamples(const in MeshCell cell, const in vec3 point){
-  ivec3 origin = ivec3(cell.square.coordinates * mesh.step, cell.z * mesh.step);
-  vec3 fine = point * float(mesh.step);
-  ivec3 fineCell = clamp(ivec3(floor(fine)), ivec3(0), ivec3(mesh.step - 1));
+  ivec3 origin = ivec3(cell.square.coordinates * meshLevelStep, cell.z * meshLevelStep);
+  vec3 fine = point * float(meshLevelStep);
+  ivec3 fineCell = clamp(ivec3(floor(fine)), ivec3(0), ivec3(meshLevelStep - 1));
   fine -= vec3(fineCell);
   bool inside = (!cell.square.physical) &&
-                ((mesh.step == 1) || (((origin.x + fineCell.x + 1) < mesh.fineResolution) && ((origin.y + fineCell.y + 1) < mesh.fineResolution)));
-  bool fineSamples = inside && (mesh.step > 1);
+                ((meshLevelStep == 1) || (((origin.x + fineCell.x + 1) < mesh.fineResolution) && ((origin.y + fineCell.y + 1) < mesh.fineResolution)));
+  bool fineSamples = inside && (meshLevelStep > 1);
   vec3 normals[CELL_CORNERS];
   ivec3 cachedPage = ivec3(-1);
   uint cachedEntry = 0u;
@@ -638,8 +639,8 @@ vec3 cellNormalOfSamples(const in MeshCell cell, const in vec3 point){
       level = origin.z + fineCell.z + (corner >> 2);
     }else{
       uint cornerKey = cell.square.corners[corner & 3];
-      column = ivec2(int(cornerKey % uint(mesh.resolution)), int(cornerKey / uint(mesh.resolution))) * mesh.step;
-      level = (cell.z + (corner >> 2)) * mesh.step;
+      column = ivec2(int(cornerKey % uint(meshLevelResolution)), int(cornerKey / uint(meshLevelResolution))) * meshLevelStep;
+      level = (cell.z + (corner >> 2)) * meshLevelStep;
     }
     normals[corner] = meshSampleNormal(column, level, cachedPage, cachedEntry);
   }
@@ -650,8 +651,8 @@ vec3 cellNormalOfSamples(const in MeshCell cell, const in vec3 point){
 // The field at a point of a cell that is not sampled physically (CellField); the fine cell of the point is worked
 // out from the integer origin of the cell and the point within it apart, so that float keeps the share within it
 float cellField(const in MeshCell cell, const in vec3 point){
-  ivec3 origin = ivec3(cell.square.coordinates * mesh.step, cell.z * mesh.step);
-  vec3 local = point * float(mesh.step);
+  ivec3 origin = ivec3(cell.square.coordinates * meshLevelStep, cell.z * meshLevelStep);
+  vec3 local = point * float(meshLevelStep);
   ivec3 offset = ivec3(floor(local));
   ivec3 fineCell = origin + offset;
   float values[CELL_CORNERS];
@@ -663,7 +664,7 @@ float cellField(const in MeshCell cell, const in vec3 point){
   uint cachedEntry = 0u;
   if((!cell.square.physical) &&
      (fineCell.x >= 0) && (fineCell.y >= 0) && ((fineCell.x + 1) < mesh.fineResolution) && ((fineCell.y + 1) < mesh.fineResolution) &&
-     ((mesh.step > 1) || (((cell.square.coordinates.x + 1) < mesh.resolution) && ((cell.square.coordinates.y + 1) < mesh.resolution)))){
+     ((meshLevelStep > 1) || (((cell.square.coordinates.x + 1) < meshLevelResolution) && ((cell.square.coordinates.y + 1) < meshLevelResolution)))){
     weight = local - vec3(offset);
     for(int corner = 0; corner < CELL_CORNERS; corner++){
       ivec2 column = meshCanonicalFineColumn(fineCell.xy + ivec2(corner & 1, (corner >> 1) & 1));
@@ -690,7 +691,7 @@ float cellField(const in MeshCell cell, const in vec3 point){
     for(int corner = 0; corner < CELL_CORNERS; corner++){
       if(ofParts){
         bool isFixed;
-        parts[corner] = volumeGetPartsCached(uTextureHeightMap, ivec3(meshCornerCoordinates(cell.square.corners[corner & 3]) * mesh.step, (cell.z + (corner >> 2)) * mesh.step),
+        parts[corner] = volumeGetPartsCached(uTextureHeightMap, ivec3(meshCornerCoordinates(cell.square.corners[corner & 3]) * meshLevelStep, (cell.z + (corner >> 2)) * meshLevelStep),
                                              cachedPage, cachedEntry, isFixed);
         anyFixed = anyFixed || isFixed;
       }else{
@@ -706,8 +707,8 @@ float cellField(const in MeshCell cell, const in vec3 point){
 // both, as the central differences of the field give it in the limit; where the field of the cell comes from its
 // corners (see cellField) from those
 vec3 cellPartsGradient(const in MeshCell cell, const in vec3 point){
-  ivec3 origin = ivec3(cell.square.coordinates * mesh.step, cell.z * mesh.step);
-  vec3 local = point * float(mesh.step);
+  ivec3 origin = ivec3(cell.square.coordinates * meshLevelStep, cell.z * meshLevelStep);
+  vec3 local = point * float(meshLevelStep);
   ivec3 offset = ivec3(floor(local));
   ivec3 fineCell = origin + offset;
   vec3 weight = local - vec3(offset);
@@ -717,12 +718,12 @@ vec3 cellPartsGradient(const in MeshCell cell, const in vec3 point){
   uint cachedEntry = 0u;
   if(!((!cell.square.physical) &&
        (fineCell.x >= 0) && (fineCell.y >= 0) && ((fineCell.x + 1) < mesh.fineResolution) && ((fineCell.y + 1) < mesh.fineResolution) &&
-       ((mesh.step > 1) || (((cell.square.coordinates.x + 1) < mesh.resolution) && ((cell.square.coordinates.y + 1) < mesh.resolution))))){
+       ((meshLevelStep > 1) || (((cell.square.coordinates.x + 1) < meshLevelResolution) && ((cell.square.coordinates.y + 1) < meshLevelResolution))))){
     // The corners of the cell
     bool anyFixed = false;
     for(int corner = 0; corner < CELL_CORNERS; corner++){
       bool isFixed;
-      parts[corner] = volumeGetPartsCached(uTextureHeightMap, ivec3(meshCornerCoordinates(cell.square.corners[corner & 3]) * mesh.step, (cell.z + (corner >> 2)) * mesh.step),
+      parts[corner] = volumeGetPartsCached(uTextureHeightMap, ivec3(meshCornerCoordinates(cell.square.corners[corner & 3]) * meshLevelStep, (cell.z + (corner >> 2)) * meshLevelStep),
                                            cachedPage, cachedEntry, isFixed);
       anyFixed = anyFixed || isFixed;
     }
@@ -759,7 +760,7 @@ vec3 cellPartsGradient(const in MeshCell cell, const in vec3 point){
       gradient[axis] = (gradient[axis] + patchGradient[axis]) * 0.5;
     }
   }
-  return gradient * float(mesh.step);
+  return gradient * float(meshLevelStep);
 }
 
 // The crossing on the cubic of a stretch along an edge (the first with a change of sign) from its two values and the
@@ -829,14 +830,14 @@ float cellCrossing(const in MeshCell cell, const in int edge, out vec3 gradient)
   ivec3 delta = ivec3(cornerB & 1, (cornerB >> 1) & 1, cornerB >> 2) - ivec3(cornerA & 1, (cornerA >> 1) & 1, cornerA >> 2);
   vec3 from = vec3(float(cornerA & 1), float((cornerA >> 1) & 1), float(cornerA >> 2));
   vec3 along = vec3(delta);
-  ivec3 start = ivec3((cell.square.coordinates.x + (cornerA & 1)) * mesh.step,
-                      (cell.square.coordinates.y + ((cornerA >> 1) & 1)) * mesh.step,
-                      (cell.z + (cornerA >> 2)) * mesh.step);
+  ivec3 start = ivec3((cell.square.coordinates.x + (cornerA & 1)) * meshLevelStep,
+                      (cell.square.coordinates.y + ((cornerA >> 1) & 1)) * meshLevelStep,
+                      (cell.z + (cornerA >> 2)) * meshLevelStep);
   bool fine = (!cell.square.physical) &&
-              ((mesh.step == 1) ||
-               (((start.x + ((mesh.step - 1) * delta.x)) < mesh.fineResolution) && ((start.y + ((mesh.step - 1) * delta.y)) < mesh.fineResolution) &&
+              ((meshLevelStep == 1) ||
+               (((start.x + ((meshLevelStep - 1) * delta.x)) < mesh.fineResolution) && ((start.y + ((meshLevelStep - 1) * delta.y)) < mesh.fineResolution) &&
                 (start.x < mesh.fineResolution) && (start.y < mesh.fineResolution)));
-  int count = cell.physical ? ((delta.z != 0) ? mesh.step : (mesh.step * 2)) : (fine ? mesh.step : 1);
+  int count = cell.physical ? ((delta.z != 0) ? meshLevelStep : (meshLevelStep * 2)) : (fine ? meshLevelStep : 1);
   ivec3 cachedPage = ivec3(-1);
   uint cachedEntry = 0u;
   float window0 = 0.0;
@@ -914,18 +915,18 @@ float cellCrossing(const in MeshCell cell, const in int edge, out vec3 gradient)
       int level;
       bool sampled = true;
       if(index == 0){
-        column = meshCornerCoordinates(cell.square.corners[cornerA & 3]) * mesh.step;
+        column = meshCornerCoordinates(cell.square.corners[cornerA & 3]) * meshLevelStep;
         level = start.z;
       }else if(index == count){
-        column = meshCornerCoordinates(cell.square.corners[cornerB & 3]) * mesh.step;
-        level = (cell.z + (cornerB >> 2)) * mesh.step;
+        column = meshCornerCoordinates(cell.square.corners[cornerB & 3]) * meshLevelStep;
+        level = (cell.z + (cornerB >> 2)) * meshLevelStep;
       }else if((index > 0) && (index < count)){
         column = meshCanonicalFineColumn(start.xy + (delta.xy * index));
         level = start.z + (delta.z * index);
       }else{
         ivec3 beyond = start + (delta * index);
         sampled = fine && (beyond.z >= 0) && (beyond.z < volume.countLevels) &&
-                  ((mesh.step == 1) || ((beyond.x >= 0) && (beyond.x < mesh.fineResolution) && (beyond.y >= 0) && (beyond.y < mesh.fineResolution)));
+                  ((meshLevelStep == 1) || ((beyond.x >= 0) && (beyond.x < mesh.fineResolution) && (beyond.y >= 0) && (beyond.y < mesh.fineResolution)));
         column = meshCanonicalFineColumn(beyond.xy);
         level = beyond.z;
         if(index < 0){
@@ -979,11 +980,11 @@ float cellCrossing(const in MeshCell cell, const in int edge, out vec3 gradient)
           ivec2 endColumn;
           int endLevel;
           if(sampleIndex == 0){
-            endColumn = meshCornerCoordinates(cell.square.corners[cornerA & 3]) * mesh.step;
+            endColumn = meshCornerCoordinates(cell.square.corners[cornerA & 3]) * meshLevelStep;
             endLevel = start.z;
           }else if(sampleIndex == count){
-            endColumn = meshCornerCoordinates(cell.square.corners[cornerB & 3]) * mesh.step;
-            endLevel = (cell.z + (cornerB >> 2)) * mesh.step;
+            endColumn = meshCornerCoordinates(cell.square.corners[cornerB & 3]) * meshLevelStep;
+            endLevel = (cell.z + (cornerB >> 2)) * meshLevelStep;
           }else{
             endColumn = meshCanonicalFineColumn(start.xy + (delta.xy * sampleIndex));
             endLevel = start.z + (delta.z * sampleIndex);
@@ -1034,7 +1035,7 @@ float cellCrossing(const in MeshCell cell, const in int edge, out vec3 gradient)
       // For the field of the parts that slope exactly
       gradient = cellPartsGradient(cell, point);
     }else{
-      float deltaStep = 0.02 / float(mesh.step);
+      float deltaStep = 0.02 / float(meshLevelStep);
       float differences[6];
       for(int side = 0; side < 6; side++){
         vec3 offset = vec3(0.0);
@@ -1226,7 +1227,7 @@ void meshComputeCellVertices(const in MeshCell cell, const in int joinedFace, co
     result.solutions[vertexIndex] = solution;
     float projectWeight = 0.0;
     if((mesh.flags & MESH_FLAG_SURFACE_PROJECTION) != 0u){
-      if((mesh.step > 1) || cell.square.merged){
+      if((meshLevelStep > 1) || cell.square.merged){
         projectWeight = 1.0;
       }else{
         float blend = clamp((spread - (mesh.smoothSheetCosine - CELL_SMOOTH_SHEET_BAND)) / (2.0 * CELL_SMOOTH_SHEET_BAND), 0.0, 1.0);

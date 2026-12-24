@@ -723,6 +723,7 @@ begin
  for Index:=0 to 5 do begin
   Count:=1024 shr Index;
   Needed:=aBlocks[Index];
+  // Both limits are checked before anything is recorded, see CheckPoolCapacity
   if Needed>((MaximumSuperblocks div 4)*Count) then begin
    raise EpvScene3DPlanetWaterStoreys.Create('Water block stack exhausted');
   end;
@@ -773,6 +774,66 @@ begin
   raise;
  end;
 end;
+
+{function TpvScene3DPlanetWaterGPU.Allocate(const aPrevious:TRevision;const aTexels,aMarks:TWords;const aLimits:TState.TLimits;
+                                           const aUnitsPerBound,aTiles:TpvUInt32;const aExplicit:Boolean):TRevision;
+begin
+ result:=BeginExtraction(aPrevious,aTexels,aMarks,aLimits.Storeys,aUnitsPerBound,aTiles,aExplicit,false);
+ try
+  // Explicit geometry and test submissions already know the final capacities.
+  FreeAndNil(result.ExtractionSizes);
+  ReserveState(aPrevious,result,aLimits,false);
+ except
+  FreeAndNil(result);
+  raise;
+ end;
+end;
+
+// Keep the conservative page bound confined to the packed interval buffer.
+// The volume producer can size the graph from the counts after its own fence.
+function TpvScene3DPlanetWaterGPU.BeginExtraction(const aPrevious:TRevision;const aTexels,aMarks:TWords;
+                                                 const aCapacity,aUnitsPerBound,aTiles:TpvUInt32;const aExplicit,aMirror:Boolean):TRevision;
+var N,D:TpvUInt64;
+    Resolution:TpvUInt32;
+begin
+ result:=TRevision.Create;
+ try
+  N:=length(aTexels);
+  if (N*2)<>TpvUInt64(length(aMarks)) then begin
+   raise EpvScene3DPlanetWaterStoreys.Create('Water texel list and marks have different sizes');
+  end;
+  Resolution:=aPrevious.Layout.Header[1];
+  result.Number:=aPrevious.Number+1;
+  result.Dry:=aPrevious.Dry;
+  result.Layout.Header[1]:=Resolution;
+  result.Layout.Header[11]:=aCapacity;
+  result.Push.CountTexels:=N;
+  result.Push.TileCapacity:=aTiles;
+  result.Push.UnitsPerBound:=aUnitsPerBound;
+  result.Sorted:=not (aExplicit or aMirror);
+  if aMirror then begin
+   exit;
+  end;
+  D:=(Resolution+63) shr 6;
+  D:=D*D;
+  result.Groups:=Min(N,TpvUInt64(aTiles)*64);
+  result.DirectoryWords:=4+D+(TpvUInt64(aTiles)*256)+result.Groups;
+  result.Directory:=Buffer(result.DirectoryWords,'Tile heads');
+  if (N>0) and not aExplicit then begin
+   result.ExtractionSizes:=Buffer(4+N,'Interval counts',true);
+  end;
+  result.Texels:=Upload(aTexels,'Texel indices');
+  result.Marks:=Upload(aMarks,'Texel marks');
+  result.Extraction:=Buffer(4+(2*N)+(TpvUInt64(aCapacity)*(1+Ord(aExplicit))),'Intervals',aExplicit);
+  result.Push.Texels:=result.Texels.DeviceAddress;
+  result.Push.Marks:=result.Marks.DeviceAddress;
+  result.Push.Extraction:=result.Extraction.DeviceAddress;
+  result.Push.Auxiliary:=result.Directory.DeviceAddress;
+ except
+  FreeAndNil(result);
+  raise;
+ end;
+end;}
 
 function TpvScene3DPlanetWaterGPU.Allocate(const aPrevious:TRevision;const aTexels,aMarks:TWords;const aLimits:TState.TLimits;
                                            const aUnitsPerBound,aTiles:TpvUInt32;const aExplicit:Boolean):TRevision;

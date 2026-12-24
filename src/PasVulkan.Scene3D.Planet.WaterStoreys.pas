@@ -116,6 +116,7 @@ uses SysUtils,
 
 type // Raised for storeys or water that do not fit
      EpvScene3DPlanetWaterStoreys=class(Exception);
+     //EpvScene3DPlanetWaterCapacity=class(EpvScene3DPlanetWaterStoreys);
 
      // Raised for a fixed address, allocation or pool limit of the device that a water state or
      // its blocks would exceed, before anything of it is recorded or allocated

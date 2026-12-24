@@ -113,6 +113,18 @@ unit PasVulkan.Scene3D.Planet.VolumeMesh;
 //
 // Meshlets. The triangles of a block go into sub-blocks of 4 x 4 x 4 cells, each split greedily into meshlets of at
 // most 128 vertices and 256 triangles; a block has as many meshlets as that needs.
+//
+// Split cells (MeshMode). On a coarser grid a connection thinner than its step can fall between its corners and leave
+// parts of the mesh on their own. With the mesh mode Adaptive a cell is split into the 2 x 2 x 2 cells of the grid of
+// half its step where its step does not keep the topology the samples of that grid give (TopologyKeptOfSigns), and
+// those once more on the grid of a quarter of its step, at most to the grid of the fine columns; two cells side by side
+// differ by one level at most where both may be split. Cells in the band of a square that is not worked on stay at
+// their step, cells within two squares of the edges of the map are split down to the grid of the fine columns (with
+// its own folds; RootAlwaysSplit). The meshers of the finer grids (LevelMesher) work out the cells there,
+// their vertices go into the block of this one. The polygons are those of the edges of the cells of the mesh around
+// which no cell is split, the owner the lowest of the cells of the mesh of the grid of the edge; a coarser cell around
+// such an edge stands there with its one vertex (AncestorVertex), twice where the edge lies within one of its faces,
+// which makes the polygon a triangle. The mesh mode Fine splits every cell that may be split, for comparisons.
 
 interface
 
@@ -230,6 +242,17 @@ type // The cut of the surface by the volume as the shaders read it from the cut
               Corners
              );
 
+            // The resolution of the cells of a coarser grid (see the unit comment): every cell at its step (Rigid),
+            // a cell split into the cells of the grids of half and of a quarter of its step where its step would
+            // change the topology the fine samples give (Adaptive), or every cell that can be split at the finest of
+            // these steps (Fine, for comparisons)
+            TMeshMode=
+             (
+              Rigid,
+              Adaptive,
+              Fine
+             );
+
        // The defaults of the parameters a mesher starts with (see the properties of the same names)
        const DefaultSharpFeatures=true;
              DefaultCrossingInterpolation=TCrossingInterpolation.Linear;
@@ -237,6 +260,14 @@ type // The cut of the surface by the volume as the shaders read it from the cut
              DefaultSurfaceProjection=true;
              DefaultFieldOfParts=true;
              DefaultCellGradientNormals=false;
+             DefaultMeshMode=TMeshMode.Rigid;
+
+       // The most grids a cell is split over (its own and those of half and of a quarter of its step), and the bits of
+       // the split of a cell of the grid of the mesher: the cell split (bit 0), and each of its eight cells of the grid
+       // of half its step split as well (bit 1 + its index, x + 2y + 4z)
+       const MaximumMeshLevels=3;
+             SplitCell=1;
+             SplitChildShift=1;
 
        // The offset in level heights from a point of the projection onto the fine surface to where the exact gradient
        // of the field of the parts is taken (see ProjectionGradientAt): a hundredth of a level along a fixed slanted
@@ -456,6 +487,12 @@ type // The cut of the surface by the volume as the shaders read it from the cut
             PMergedPair=^TMergedPair;
             TMergedPairs=array of TMergedPair;
 
+            // The meshers of the grids a cell is split over, the first the mesher itself
+            TLevelMeshers=array[0..MaximumMeshLevels-1] of TpvScene3DPlanetVolumeMesher;
+
+            // Values worked out once per key (the splits of cells, whether a cell keeps the topology)
+            TSplitValues=array of TpvUInt32;
+
       private
        fData:TpvScene3DPlanetVolumeData;
        fStep:TpvInt32;
@@ -490,7 +527,27 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        fFine:TpvScene3DPlanetVolumeMesher;
        fSurfacePath:TSurfacePath;
        fFoldPathIndex:TpvInt32;
+       fMeshMode:TMeshMode;
+       fRoot:TpvScene3DPlanetVolumeMesher;
+       fLevel:TpvInt32;
+       fCountLevels:TpvInt32;
+       fLevelMeshers:TLevelMeshers;
+       fSplitTable:TKeyTable;
+       fSplitValues:TSplitValues;
+       fCountSplitValues:TpvInt32;
        procedure SetFoldSampling(const aFoldSampling:TFoldSampling);
+       procedure SetMeshMode(const aMeshMode:TMeshMode);
+       procedure EnsureLevels;
+       function CachedSplitValue(const aKey:TpvUInt64;out aValue:TpvUInt32):Boolean;
+       procedure StoreSplitValue(const aKey:TpvUInt64;const aValue:TpvUInt32);
+       class function TopologyKeptOfSigns(const aSigns:TpvUInt32):Boolean; static;
+       function TopologyKept(const aLevel,aX,aY,aZ:TpvInt32):Boolean;
+       function RootTopologyKept(const aX,aY,aZ:TpvInt32):Boolean;
+       function RootSplittable(const aX,aY,aZ:TpvInt32):Boolean;
+       function RootAlwaysSplit(const aX,aY,aZ:TpvInt32):Boolean;
+       function LeafStatus(const aLevel,aX,aY,aZ:TpvInt32):TpvInt32;
+       function AncestorVertex(const aCell:PCell;const aSampleA,aSampleB:TpvUInt64;const aResolution,aShift:TpvInt32):TpvInt32;
+       procedure MeshLeaves(const aX,aY,aZ:TpvInt32);
        function PlainSquareAt(const aX,aY:TpvInt32):TSquare;
        function FoldFlipped(const aK,aJ,aCornerK,aCornerJ:TpvInt32;const aTransposed:Boolean):Boolean;
        procedure FindMergedSquares;
@@ -546,6 +603,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        function SquareAtFold(const aSquare:TSquare):Boolean;
        function CornerOrientation(const aFirst,aSecond:TSquare;const aCorner:TpvUInt32):TpvInt32;
        function VolumeSquareCutForSurface(const aX,aY:TpvInt32):Boolean;
+       function BandProvider(const aCell:PCell;out aVertex:TpvInt32):Boolean;
        function CellVertexForEdge(const aCell:PCell;const aSampleA,aSampleB:TpvUInt64):TpvInt32;
        function IncidentCells(const aSampleA,aSampleB:TpvUInt64;out aCells:TCellKeys):TpvInt32;
        procedure CornerPosition(const aIndex:TpvInt32;out aPosition,aNormal:TpvVector3D);
@@ -584,6 +642,13 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        procedure MeshBlock(const aBlockX,aBlockY,aBlockZ:TpvInt32;out aBlock:TBlock);
        function BlocksPerAxis:TpvInt32;
        function BlockLayers:TpvInt32;
+       // The split of the cell of the grid at coordinates within the map (SplitCell, SplitChildShift; zero where it
+       // is not split, always with the mesh mode Rigid)
+       function CellSplit(const aX,aY,aZ:TpvInt32):TpvUInt32;
+       // The mesher of the grid of a level of the split (0 the mesher itself, then half and a quarter of its step)
+       function LevelMesher(const aLevel:TpvInt32):TpvScene3DPlanetVolumeMesher;
+       procedure GroundBlocks(const aBlockX,aBlockY,aPhysicsResolution:TpvInt32;
+                              const aRanges:TpvVector4DynamicArray;out aFirst,aLast:TpvInt32);
       public
        property Data:TpvScene3DPlanetVolumeData read fData;
        property Step:TpvInt32 read fStep;
@@ -625,6 +690,12 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        // The smallest cosine between the gradients at the crossings of a vertex on the grid of the fine columns for
        // its sheet to count as smoothly curved and to be moved onto the surface (DefaultSmoothSheetCosine by default)
        property SmoothSheetCosine:TpvDouble read fSmoothSheetCosine write fSmoothSheetCosine;
+       // The resolution of the cells (Rigid by default; see TMeshMode)
+       property MeshMode:TMeshMode read fMeshMode write SetMeshMode;
+       // The grids the cells are split over (one for a mesher of the grid of the fine columns), and the level of the
+       // grid of this mesher among those of the mesher it belongs to (0 for a mesher of its own)
+       property CountLevels:TpvInt32 read fCountLevels;
+       property Level:TpvInt32 read fLevel;
        // The parameters of the meshing (the properties above) taken over from another mesher, so that both mesh alike
        procedure AssignParameters(const aFrom:TpvScene3DPlanetVolumeMesher);
      end;
@@ -879,6 +950,18 @@ begin
  fSmoothSheetCosine:=DefaultSmoothSheetCosine;
  fSurfacePath:=nil;
 
+ // A mesher of its own, without the meshers of the finer grids of a split until it splits (EnsureLevels)
+ fMeshMode:=DefaultMeshMode;
+ fRoot:=self;
+ fLevel:=0;
+ fCountLevels:=1;
+ fLevelMeshers[0]:=self;
+ fLevelMeshers[1]:=nil;
+ fLevelMeshers[2]:=nil;
+ fSplitTable:=TKeyTable.Create;
+ fSplitValues:=nil;
+ fCountSplitValues:=0;
+
  // The squares merged in pairs, and the mesher of the grid of the fine columns that the physical sampling of a
  // coarser grid locates its points in
  fMergedPairs:=nil;
@@ -895,6 +978,13 @@ end;
 destructor TpvScene3DPlanetVolumeMesher.Destroy;
 var Index:TpvInt32;
 begin
+ if fRoot=self then begin
+  for Index:=1 to MaximumMeshLevels-1 do begin
+   FreeAndNil(fLevelMeshers[Index]);
+  end;
+ end;
+ FreeAndNil(fSplitTable);
+ fSplitValues:=nil;
  FreeAndNil(fFine);
  fMergedPairs:=nil;
  fSurfacePath:=nil;
@@ -912,12 +1002,89 @@ end;
 
 // Forgets everything worked out so far, as after a change of the volume
 procedure TpvScene3DPlanetVolumeMesher.ClearCaches;
+var Index:TpvInt32;
 begin
  fSquareTable.Clear;
  fSquareStates:=nil;
  fCountSquareStates:=0;
  fCellTable.Clear;
  fCountCellEntries:=0;
+ fSplitTable.Clear;
+ fCountSplitValues:=0;
+ if fRoot=self then begin
+  for Index:=1 to MaximumMeshLevels-1 do begin
+   if assigned(fLevelMeshers[Index]) then begin
+    fLevelMeshers[Index].ClearCaches;
+   end;
+  end;
+ end;
+end;
+
+// Switches the resolution of the cells, which changes their splits
+procedure TpvScene3DPlanetVolumeMesher.SetMeshMode(const aMeshMode:TMeshMode);
+begin
+ if fMeshMode<>aMeshMode then begin
+  fMeshMode:=aMeshMode;
+  ClearCaches;
+ end;
+end;
+
+// The meshers of the finer grids of a split: for a coarser grid those of half and of a quarter of its step (at most
+// two finer grids, none finer than the grid of the fine columns), each with the parameters of this one and its
+// vertices and triangles in the block of this one
+procedure TpvScene3DPlanetVolumeMesher.EnsureLevels;
+var Index,LevelStep:TpvInt32;
+begin
+ if fRoot<>self then begin
+  exit;
+ end;
+ if fCountLevels=1 then begin
+  LevelStep:=fStep;
+  while (fCountLevels<MaximumMeshLevels) and (LevelStep>1) do begin
+   LevelStep:=LevelStep shr 1;
+   fLevelMeshers[fCountLevels]:=TpvScene3DPlanetVolumeMesher.Create(fData,LevelStep,fSurfaceResolution);
+   fLevelMeshers[fCountLevels].fRoot:=self;
+   fLevelMeshers[fCountLevels].fLevel:=fCountLevels;
+   inc(fCountLevels);
+  end;
+ end;
+ for Index:=1 to fCountLevels-1 do begin
+  fLevelMeshers[Index].AssignParameters(self);
+  fLevelMeshers[Index].fMeshMode:=fMeshMode;
+ end;
+end;
+
+// The mesher of the grid of a level of the split
+function TpvScene3DPlanetVolumeMesher.LevelMesher(const aLevel:TpvInt32):TpvScene3DPlanetVolumeMesher;
+begin
+ if (fRoot.fCountLevels=1) and (fRoot.fStep>1) then begin
+  fRoot.EnsureLevels;
+ end;
+ result:=fRoot.fLevelMeshers[aLevel];
+end;
+
+// A value worked out before for a key (a split or a test of the topology), false where there is none
+function TpvScene3DPlanetVolumeMesher.CachedSplitValue(const aKey:TpvUInt64;out aValue:TpvUInt32):Boolean;
+var Index:TpvInt32;
+begin
+ Index:=fSplitTable.Find(aKey);
+ result:=Index>=0;
+ if result then begin
+  aValue:=fSplitValues[Index];
+ end else begin
+  aValue:=0;
+ end;
+end;
+
+// Keeps a value worked out for a key
+procedure TpvScene3DPlanetVolumeMesher.StoreSplitValue(const aKey:TpvUInt64;const aValue:TpvUInt32);
+begin
+ if length(fSplitValues)<=fCountSplitValues then begin
+  SetLength(fSplitValues,(fCountSplitValues*2)+256);
+ end;
+ fSplitValues[fCountSplitValues]:=aValue;
+ fSplitTable.Add(aKey,fCountSplitValues);
+ inc(fCountSplitValues);
 end;
 
 // Switches the sampling of the cells along the folds, which changes the values of their corners and their bands
@@ -1226,6 +1393,9 @@ begin
  fFieldOfParts:=aFrom.fFieldOfParts;
  fCellGradientNormals:=aFrom.fCellGradientNormals;
  fSmoothSheetCosine:=aFrom.fSmoothSheetCosine;
+ if fRoot=self then begin
+  SetMeshMode(aFrom.fMeshMode);
+ end;
 end;
 
 // The fine field at a point: trilinear over the fine cell it lies in
@@ -1949,6 +2119,17 @@ begin
  Radius:=TpvFloat(fData.BottomRadius)+Radius;
  Ground:=fData.GetComposeHeight(aColumnX,aColumnY,aLevel);
  Distance:=Radius-Ground;
+ // A stored fine height can put the sample on the other side of the bare physics surface.
+ // In this case the sheet may not collapse to a ring, even on a page with no local correction.
+ if fPhysicsSurface then begin
+  Plain:=Radius-TpvFloat(fData.ColumnHeight(aColumnX,aColumnY));
+  if (Distance<=-Minimum)<>(Plain<=-Minimum) then begin
+   aByCorrection:=false;
+   aDifference:=Distance-Plain;
+   result:=true;
+   exit;
+  end;
+ end;
  if Distance<-Range then begin
   Distance:=-Range;
  end else if Distance>Range then begin
@@ -2513,6 +2694,48 @@ begin
  result:=(fCountCells+(BlockCells-1)) div BlockCells;
 end;
 
+// All layers a ground crossing or ring of this block column can occupy. A page may cut an entire
+// square, from its lowest to its highest ground, however far the edit is from either end. The
+// block that owns a crossing has the crossed edge among its own edges. Include its last corners,
+// the interpolation footprint of the physics grid and the padding of ComputeBand and BandCells.
+// At folds and before the first height readback use the full range.
+procedure TpvScene3DPlanetVolumeMesher.GroundBlocks(const aBlockX,aBlockY,aPhysicsResolution:TpvInt32;
+                                                   const aRanges:TpvVector4DynamicArray;out aFirst,aLast:TpvInt32);
+var Pitch,LastX,LastY,X,Y,Index,Span:TpvInt32;
+    Bounds:TpvVector4;
+    Lowest,Highest:TpvDouble;
+begin
+ aFirst:=0;
+ aLast:=BlockLayers-1;
+ Pitch:=(aPhysicsResolution div fData.TileMapResolution) div 2;
+ if (Pitch<1) or (length(aRanges)<>sqr(Pitch*fData.TileMapResolution)) or
+    (aBlockX<=0) or (aBlockY<=0) or (aBlockX>=(BlocksPerAxis-1)) or (aBlockY>=(BlocksPerAxis-1)) then begin
+  exit;
+ end;
+ Span:=BlockCells*aPhysicsResolution;
+ LastX:=((((aBlockX+1)*Span) div fResolution)+1) div 2;
+ LastY:=((((aBlockY+1)*Span) div fResolution)+1) div 2;
+ if (LastX>=(aPhysicsResolution div 2)) or (LastY>=(aPhysicsResolution div 2)) then begin
+  exit;
+ end;
+ Lowest:=fData.TopRadius;
+ Highest:=fData.BottomRadius;
+ for Y:=(aBlockY*Span) div (2*fResolution) to LastY do begin
+  for X:=(aBlockX*Span) div (2*fResolution) to LastX do begin
+   Index:=((((Y div Pitch)*fData.TileMapResolution)+(X div Pitch))*Pitch*Pitch)+((Y mod Pitch)*Pitch)+(X mod Pitch);
+   Bounds:=aRanges[Index];
+   if (Bounds.w<>1.0) or (Bounds.y<Bounds.x) then begin
+    exit;
+   end;
+   Lowest:=Min(Lowest,TpvDouble(Bounds.x));
+   Highest:=Max(Highest,TpvDouble(Bounds.y));
+  end;
+ end;
+ // The ring starts at ceil((ground-1)/step)-1. Allow one further fine level for rounding.
+ aFirst:=Max(0,Min(aLast,(Floor((Lowest-fData.BottomRadius)/fData.LevelHeight)-2-fStep) div (BlockCells*fStep)));
+ aLast:=Max(aFirst,Min(aLast,(Floor((Highest-fData.BottomRadius)/fData.LevelHeight)+3) div (BlockCells*fStep)));
+end;
+
 // The band of a square in cells: the cells that overlap its band of fine levels
 function TpvScene3DPlanetVolumeMesher.BandCells(const aSquare:TSquare;out aLow,aHigh:TpvInt32):Boolean;
 var State:PSquareState;
@@ -3070,6 +3293,11 @@ end;
 function TpvScene3DPlanetVolumeMesher.AddVertex(const aKey:TpvUInt64;const aPosition,aNormal:TpvVector3D):TpvInt32;
 var Vertex:PVertex;
 begin
+ // The vertices of the meshers of the finer grids of a split go into the block of the mesher they belong to
+ if fRoot<>self then begin
+  result:=fRoot.AddVertex(aKey,aPosition,aNormal);
+  exit;
+ end;
  result:=fBlockTable.Find(aKey);
  if result>=0 then begin
   exit;
@@ -3312,6 +3540,16 @@ begin
  if aCell^.DoubleFace>=0 then begin
   Neighbor:=CellAcrossFace(aCell,aCell^.DoubleFace,NeighborFace);
   if assigned(Neighbor) and (Neighbor^.DoubleFace=NeighborFace) then begin
+   // Where the cells are split, only with a neighbor that is a cell of the mesh itself (of the same grid, not split
+   // and not within a coarser cell), so that both decide alike
+   if (fRoot.fMeshMode<>TMeshMode.Rigid) and (fRoot.fCountLevels>1) and
+      ((fRoot.LeafStatus(fLevel,
+                         TpvInt32((Neighbor^.Key shr 10) mod TpvUInt64(fResolution)),
+                         TpvInt32((Neighbor^.Key shr 10) div TpvUInt64(fResolution)),
+                         Neighbor^.Z)<>0) or
+       (fRoot.LeafStatus(fLevel,aCell^.Square.X,aCell^.Square.Y,aCell^.Z)<>0)) then begin
+    exit;
+   end;
    result:=aCell^.DoubleFace;
   end;
  end;
@@ -3372,7 +3610,7 @@ begin
  end;
  Joined:=JoinedFace(aCell);
  if Joined>=0 then begin
-  inc(fBlock.CountJoined);
+  inc(fRoot.fBlock.CountJoined);
  end;
  GroupCrossedEdges(aCell^.Values,Joined,Crossed,Groups);
 
@@ -3536,7 +3774,10 @@ begin
   // inside its bend; next to an edge or a corner they spread, and the vertex stays sharp). Around the cosine of a
   // smoothly curved sheet blended in over SmoothSheetBand (smoothstep of the spread), the vertex as far from its point
   // towards its projection, in the steps of the weight the GPU keeps (ProjectionWeightSteps)
-  Key:=(TpvUInt64(VertexKindCell) shl 62) or (aCell^.Key shl 4) or TpvUInt64(Component);
+  // The level of the grid of the cell among those of a split in the bits from 58 on, zero for a cell of the mesher
+  // itself
+  //Key:=(TpvUInt64(VertexKindCell) shl 62) or (aCell^.Key shl 4) or TpvUInt64(Component);
+  Key:=(TpvUInt64(VertexKindCell) shl 62) or (TpvUInt64(fLevel) shl 58) or (aCell^.Key shl 4) or TpvUInt64(Component);
   PointPosition:=CellMap(aCell,Solution.x,Solution.y,Solution.z);
   Position:=PointPosition;
   ProjectionWeight:=0.0;
@@ -3594,9 +3835,9 @@ begin
   end else begin
    Root:=AddVertex(Key,Position,CellNormal(aCell,Solution.x,Solution.y,Solution.z));
   end;
-  fBlock.Vertices[Root].Solution:=Solution;
-  fBlock.Vertices[Root].Projected:=Projected;
-  fBlock.Vertices[Root].FullyProjected:=Projected and (ProjectionWeight>=1.0);
+  fRoot.fBlock.Vertices[Root].Solution:=Solution;
+  fRoot.fBlock.Vertices[Root].Projected:=Projected;
+  fRoot.fBlock.Vertices[Root].FullyProjected:=Projected and (ProjectionWeight>=1.0);
   for Other:=0 to CellEdges-1 do begin
    if Crossed[Other] and (Groups[Other]=Component) then begin
     aCell^.EdgeVertices[Other]:=Root;
@@ -3977,6 +4218,10 @@ procedure TpvScene3DPlanetVolumeMesher.CornerPosition(const aIndex:TpvInt32;out 
 var Vertex:PVertex;
     Index,X,Y:TpvInt32;
 begin
+ if fRoot<>self then begin
+  fRoot.CornerPosition(aIndex,aPosition,aNormal);
+  exit;
+ end;
  if aIndex>=0 then begin
   Vertex:=@fBlock.Vertices[aIndex];
   aPosition:=Vertex^.Position;
@@ -4010,6 +4255,10 @@ end;
 procedure TpvScene3DPlanetVolumeMesher.AddTriangle(const aA,aB,aC,aSubBlock:TpvInt32);
 var Triangle:PTriangle;
 begin
+ if fRoot<>self then begin
+  fRoot.AddTriangle(aA,aB,aC,aSubBlock);
+  exit;
+ end;
  if (aA=aB) or (aB=aC) or (aC=aA) then begin
   exit;
  end;
@@ -4067,6 +4316,13 @@ var Corners:TPolygon;
  end;
 
 begin
+ // The same ring vertex at two opposite corners of four (finer cells of one coarse square around an edge at the pole,
+ // see BandProvider): a way there and back on both sides, no polygon
+ if (aCount=4) and
+    (((aPolygon[0]=aPolygon[2]) and ((fBlock.Vertices[aPolygon[0]].Key shr 62)=VertexKindRing)) or
+     ((aPolygon[1]=aPolygon[3]) and ((fBlock.Vertices[aPolygon[1]].Key shr 62)=VertexKindRing))) then begin
+  exit;
+ end;
  // Without corners that repeat one after the other, also two vertices at the same place (the mirrored vertices of the
  // cells of the middle of a fold), as polygonSameCorner of planet_volume_cells.comp
  // A vertex left out that way is no other corner (its neighbours still use it), so it is kept in the mesh by a bridge
@@ -4151,7 +4407,7 @@ begin
    end;
    exit;
   end;
-  inc(fBlock.CountQuartered);
+  inc(fRoot.fBlock.CountQuartered);
  end;
 
  // Around the middle
@@ -4253,12 +4509,45 @@ begin
  end;
 end;
 
+// Whether a cell of the grid of this level lies within the band of its square of the grid of the meshing that is not
+// worked on, and then its vertex for every edge (aVertex): the ring vertex of that square where it is cut, none else
+// (there the surface of the height map is the surface). The square of the grid of the meshing the cell lies in by its
+// coordinates shifted by the level (the last corner of a fold moved inwards as VolumeSquareCutForSurface does), as
+// that grid finds it (mirrored and merged squares); the cell within the band where it overlaps the levels of the band
+// of fine samples, not where it only touches them (the ceiling of a room right under the band, the body right over
+// it), on every level alike, so that finer cells of one square of the meshing give the one ring of that square.
+function TpvScene3DPlanetVolumeMesher.BandProvider(const aCell:PCell;out aVertex:TpvInt32):Boolean;
+var X,Y,Low,High:TpvInt32;
+    Square:TSquare;
+begin
+ result:=false;
+ aVertex:=-1;
+ X:=aCell^.Square.X shr fLevel;
+ Y:=aCell^.Square.Y shr fLevel;
+ if (X=(fRoot.fResolution-1)) and ((Y*2)=(fRoot.fResolution-2)) then begin
+  dec(X);
+ end else if (Y=(fRoot.fResolution-1)) and ((X*2)=(fRoot.fResolution-2)) then begin
+  dec(Y);
+ end;
+ Square:=fRoot.SquareAt(X,Y);
+ if Square.Valid and fRoot.SquareBand(Square.X,Square.Y,Low,High) and
+    (((aCell^.Z+1)*fStep)>Low) and ((aCell^.Z*fStep)<High) and
+    not fRoot.SquareSpecial(Square.X,Square.Y) then begin
+  if fRoot.SquareCut(Square.X,Square.Y) then begin
+   aVertex:=fRoot.RingVertex(Square);
+  end;
+  result:=true;
+ end;
+end;
+
 // The vertex a cell gives for its edge between two samples: within the band of its square the vertex of dual
 // contouring for a special square, the ring vertex for another cut square and none for a square that is not cut
-// (there the surface of the height map is the surface); outside of the band always the vertex of dual contouring
+// (there the surface of the height map is the surface, see BandProvider); outside of the band always the vertex of
+// dual contouring
 function TpvScene3DPlanetVolumeMesher.CellVertexForEdge(const aCell:PCell;const aSampleA,aSampleB:TpvUInt64):TpvInt32;
-var EdgeIndex,Edge,BandLow,BandHigh:TpvInt32;
-    Square:TSquare;
+var EdgeIndex,Edge:TpvInt32;
+    //BandLow,BandHigh:TpvInt32;
+    //Square:TSquare;
     SampleFrom,SampleTo:TpvUInt64;
 begin
  result:=-1;
@@ -4274,14 +4563,19 @@ begin
  if Edge<0 then begin
   exit;
  end;
- Square:=aCell^.Square;
- if BandCells(Square,BandLow,BandHigh) and (aCell^.Z>=BandLow) and (aCell^.Z<=BandHigh) then begin
+ {Square:=aCell^.Square;
+ // The cells of the finer grids of a split lie outside of the band or in the band of a square that is worked on (see
+ // RootSplittable)
+ if (fLevel=0) and BandCells(Square,BandLow,BandHigh) and (aCell^.Z>=BandLow) and (aCell^.Z<=BandHigh) then begin
   if not SquareSpecial(Square.X,Square.Y) then begin
    if SquareCut(Square.X,Square.Y) then begin
     result:=RingVertex(Square);
    end;
    exit;
   end;
+ end;}
+ if BandProvider(aCell,result) then begin
+  exit;
  end;
  if not aCell^.Computed then begin
   ComputeCellVertices(aCell);
@@ -4292,21 +4586,29 @@ end;
 // The polygons of the crossed edges of a cell that this cell owns (of the cells around an edge the one with the
 // lowest key), each ordered by the angle of the cells around the edge, facing from its earth end to its air end
 procedure TpvScene3DPlanetVolumeMesher.MeshEdges(const aCell:PCell);
-var EdgeIndex,CountCells,CellIndex,Other,CountCorners:TpvInt32;
+type TStatuses=array of TpvInt32;
+var EdgeIndex,CountCells,CellIndex,Other,CountCorners,Status,AncestorLevel,Shift:TpvInt32;
     SampleA,SampleB,SampleEarth,SampleAir,Owner:TpvUInt64;
     Cells:TCellKeys;
     Around:TCellKeys;
     Angles:TAngles;
     Corners:TPolygon;
+    Statuses,AroundStatuses:TStatuses;
     Axis,Middle,FirstAxis,SecondAxis,Offset,Center:TpvVector3D;
     Cell:PCell;
     Square:TSquare;
     SwapKey:TpvUInt64;
     SwapAngle:TpvDouble;
+    SwapStatus:TpvInt32;
+    Split,Minimal:Boolean;
+    Ancestor:TpvScene3DPlanetVolumeMesher;
 begin
  Angles:=nil;
  Corners:=nil;
  Around:=nil;
+ Statuses:=nil;
+ AroundStatuses:=nil;
+ Split:=(fRoot.fMeshMode<>TMeshMode.Rigid) and (fRoot.fCountLevels>1);
  for EdgeIndex:=0 to CellEdges-1 do begin
   if (aCell^.Values[EdgeCorners[EdgeIndex][0]]<0.0)=(aCell^.Values[EdgeCorners[EdgeIndex][1]]<0.0) then begin
    continue;
@@ -4314,11 +4616,36 @@ begin
   SampleA:=aCell^.Samples[EdgeCorners[EdgeIndex][0]];
   SampleB:=aCell^.Samples[EdgeCorners[EdgeIndex][1]];
 
-  // The cells around the edge, and whether this one owns it
+  // The cells around the edge, and whether this one owns it. Where the cells are split, each cell of this grid around
+  // the edge is a cell of the mesh itself (0), lies within a coarser cell of the mesh (the count of the levels up to
+  // it), or is split itself (below zero): then the edge is no edge of the mesh (the finer cells mesh its parts), and
+  // else the owner is the lowest of the cells of the mesh of this grid around it (the coarser cells around it stand
+  // there with their one vertex, as two corners of the polygon where the edge lies within a face of theirs, which
+  // makes it a triangle).
   CountCells:=IncidentCells(SampleA,SampleB,Cells);
+  if length(Statuses)<CountCells then begin
+   SetLength(Statuses,(CountCells*2)+16);
+  end;
+  Minimal:=true;
+  for CellIndex:=0 to CountCells-1 do begin
+   if Split then begin
+    Statuses[CellIndex]:=fRoot.LeafStatus(fLevel,
+                                          TpvInt32((Cells[CellIndex] shr 10) mod TpvUInt64(fResolution)),
+                                          TpvInt32((Cells[CellIndex] shr 10) div TpvUInt64(fResolution)),
+                                          TpvInt32(Cells[CellIndex] and $3ff));
+    if Statuses[CellIndex]<0 then begin
+     Minimal:=false;
+    end;
+   end else begin
+    Statuses[CellIndex]:=0;
+   end;
+  end;
+  if not Minimal then begin
+   continue;
+  end;
   Owner:=High(TpvUInt64);
   for CellIndex:=0 to CountCells-1 do begin
-   if Cells[CellIndex]<Owner then begin
+   if (Statuses[CellIndex]=0) and (Cells[CellIndex]<Owner) then begin
     Owner:=Cells[CellIndex];
    end;
   end;
@@ -4346,6 +4673,7 @@ begin
    SetLength(Around,(CountCells*2)+16);
    SetLength(Angles,(CountCells*2)+16);
    SetLength(Corners,(CountCells*2)+16);
+   SetLength(AroundStatuses,(CountCells*2)+16);
   end;
   for CellIndex:=0 to CountCells-1 do begin
    Square:=SquareAt(TpvInt32((Cells[CellIndex] shr 10) mod TpvUInt64(fResolution)),
@@ -4354,6 +4682,7 @@ begin
    Center:=CellMap(Cell,0.5,0.5,0.5);
    Offset:=Center-Middle;
    Around[CellIndex]:=Cells[CellIndex];
+   AroundStatuses[CellIndex]:=Statuses[CellIndex];
    Angles[CellIndex]:=ArcTan2(Offset.Dot(SecondAxis),Offset.Dot(FirstAxis));
   end;
   for CellIndex:=1 to CountCells-1 do begin
@@ -4362,6 +4691,9 @@ begin
     SwapKey:=Around[Other];
     Around[Other]:=Around[Other-1];
     Around[Other-1]:=SwapKey;
+    SwapStatus:=AroundStatuses[Other];
+    AroundStatuses[Other]:=AroundStatuses[Other-1];
+    AroundStatuses[Other-1]:=SwapStatus;
     SwapAngle:=Angles[Other];
     Angles[Other]:=Angles[Other-1];
     Angles[Other-1]:=SwapAngle;
@@ -4371,13 +4703,26 @@ begin
 
   // The polygon of their vertices, none if a cell has none for this edge. The vertices of every cell around the edge
   // are worked out either way, so that which cells of a block have their vertices worked out does not depend on the
-  // order around the edge (the GPU works them out for the same cells).
+  // order around the edge (the GPU works them out for the same cells). A cell within a coarser cell of the mesh gives
+  // the vertex of that one (AncestorVertex), where the edge lies on its side or within it.
   CountCorners:=0;
   for CellIndex:=0 to CountCells-1 do begin
-   Square:=SquareAt(TpvInt32((Around[CellIndex] shr 10) mod TpvUInt64(fResolution)),
-                    TpvInt32((Around[CellIndex] shr 10) div TpvUInt64(fResolution)));
-   Cell:=CellAt(Square,TpvInt32(Around[CellIndex] and $3ff));
-   Corners[CellIndex]:=CellVertexForEdge(Cell,SampleA,SampleB);
+   Status:=AroundStatuses[CellIndex];
+   if Status>0 then begin
+    AncestorLevel:=fLevel-Status;
+    Ancestor:=fRoot.fLevelMeshers[AncestorLevel];
+    Shift:=Status;
+    Square:=Ancestor.SquareAt(TpvInt32((Around[CellIndex] shr 10) mod TpvUInt64(fResolution)) shr Shift,
+                              TpvInt32((Around[CellIndex] shr 10) div TpvUInt64(fResolution)) shr Shift);
+    Cell:=Ancestor.CellAt(Square,TpvInt32(Around[CellIndex] and $3ff) shr Shift);
+    //Corners[CellIndex]:=Ancestor.AncestorVertex(Cell,Middle);
+    Corners[CellIndex]:=Ancestor.AncestorVertex(Cell,SampleA,SampleB,fResolution,Shift);
+   end else begin
+    Square:=SquareAt(TpvInt32((Around[CellIndex] shr 10) mod TpvUInt64(fResolution)),
+                     TpvInt32((Around[CellIndex] shr 10) div TpvUInt64(fResolution)));
+    Cell:=CellAt(Square,TpvInt32(Around[CellIndex] and $3ff));
+    Corners[CellIndex]:=CellVertexForEdge(Cell,SampleA,SampleB);
+   end;
    if (CountCorners>=0) and (Corners[CellIndex]>=0) then begin
     inc(CountCorners);
    end else begin
@@ -4385,8 +4730,70 @@ begin
    end;
   end;
   if CountCorners>=3 then begin
-   AddPolygon(Corners,CountCorners,(TpvUInt64(VertexKindCenter) shl 62) or (aCell^.Key shl 4) or TpvUInt64(EdgeIndex),
-              SubBlockOf(aCell^.Square.X,aCell^.Square.Y,aCell^.Z));
+   // The middle keyed by the owner with the level of its grid, as the vertices of the cells; in the sub-block of the
+   // cell of the mesher itself the owner lies in
+   //AddPolygon(Corners,CountCorners,(TpvUInt64(VertexKindCenter) shl 62) or (aCell^.Key shl 4) or TpvUInt64(EdgeIndex),
+   //           SubBlockOf(aCell^.Square.X,aCell^.Square.Y,aCell^.Z));
+   fRoot.AddPolygon(Corners,CountCorners,
+                    (TpvUInt64(VertexKindCenter) shl 62) or (TpvUInt64(fLevel) shl 58) or (aCell^.Key shl 4) or TpvUInt64(EdgeIndex),
+                    fRoot.SubBlockOf(aCell^.Square.X shr fLevel,aCell^.Square.Y shr fLevel,aCell^.Z shr fLevel));
+  end;
+ end;
+end;
+
+// The vertex of a cell of the mesh for an edge of a finer grid on its side or within it (MeshEdges): within the band of
+// its square as CellVertexForEdge (the ring vertex for a cut square that is not worked on, none for a square that is
+// not cut), else its vertex of dual contouring. A cell next to a finer one keeps the topology (RootSplittable,
+// TopologyKept) and has one vertex then; else of its vertices the one of its crossed edge nearest to the middle of the
+// edge (the samples aSampleA and aSampleB of the grid of aResolution corners per axis, aShift levels finer), measured
+// in the coordinates of the cell on that finer grid doubled, in integers (as the GPU measures it, pass 4), the first
+// of those as near; none where it has no crossed edge.
+//function TpvScene3DPlanetVolumeMesher.AncestorVertex(const aCell:PCell;const aPosition:TpvVector3D):TpvInt32;
+function TpvScene3DPlanetVolumeMesher.AncestorVertex(const aCell:PCell;const aSampleA,aSampleB:TpvUInt64;
+                                                     const aResolution,aShift:TpvInt32):TpvInt32;
+var EdgeIndex,MiddleX,MiddleY,MiddleZ,CornerA,CornerB,DeltaX,DeltaY,DeltaZ:TpvInt32;
+    //BandLow,BandHigh:TpvInt32;
+    Distance,BestDistance:TpvInt64;
+    CornerKeyA,CornerKeyB:TpvUInt32;
+    //Square:TSquare;
+begin
+ result:=-1;
+ {Square:=aCell^.Square;
+ if (fLevel=0) and BandCells(Square,BandLow,BandHigh) and (aCell^.Z>=BandLow) and (aCell^.Z<=BandHigh) then begin
+  if not SquareSpecial(Square.X,Square.Y) then begin
+   if SquareCut(Square.X,Square.Y) then begin
+    result:=RingVertex(Square);
+   end;
+   exit;
+  end;
+ end;}
+ if BandProvider(aCell,result) then begin
+  exit;
+ end;
+ if not aCell^.Computed then begin
+  ComputeCellVertices(aCell);
+ end;
+ // Twice the middle of the edge, relative to the cell, on the finer grid
+ CornerKeyA:=TpvUInt32(aSampleA shr 10);
+ CornerKeyB:=TpvUInt32(aSampleB shr 10);
+ MiddleX:=(TpvInt32(CornerKeyA mod TpvUInt32(aResolution))+TpvInt32(CornerKeyB mod TpvUInt32(aResolution)))-
+          (aCell^.Square.X shl (aShift+1));
+ MiddleY:=(TpvInt32(CornerKeyA div TpvUInt32(aResolution))+TpvInt32(CornerKeyB div TpvUInt32(aResolution)))-
+          (aCell^.Square.Y shl (aShift+1));
+ MiddleZ:=(TpvInt32(aSampleA and $3ff)+TpvInt32(aSampleB and $3ff))-(aCell^.Z shl (aShift+1));
+ BestDistance:=0;
+ for EdgeIndex:=0 to CellEdges-1 do begin
+  if aCell^.EdgeVertices[EdgeIndex]>=0 then begin
+   CornerA:=EdgeCorners[EdgeIndex][0];
+   CornerB:=EdgeCorners[EdgeIndex][1];
+   DeltaX:=MiddleX-(((CornerA and 1)+(CornerB and 1)) shl aShift);
+   DeltaY:=MiddleY-((((CornerA shr 1) and 1)+((CornerB shr 1) and 1)) shl aShift);
+   DeltaZ:=MiddleZ-(((CornerA shr 2)+(CornerB shr 2)) shl aShift);
+   Distance:=(TpvInt64(DeltaX)*DeltaX)+(TpvInt64(DeltaY)*DeltaY)+(TpvInt64(DeltaZ)*DeltaZ);
+   if (result<0) or (Distance<BestDistance) then begin
+    result:=aCell^.EdgeVertices[EdgeIndex];
+    BestDistance:=Distance;
+   end;
   end;
  end;
 end;
@@ -4679,10 +5086,545 @@ begin
  end;
 end;
 
+// Whether the 2 x 2 x 2 cells of 27 signs (bit i + 3j + 9k set for earth at the sample (i, j, k)) have the topology of
+// the one cell of their eight outer corners, so that this cell may stand for them. Conservative, any doubt keeps them
+// apart: no face of a cell crossed four times (where the side of a sheet is open to choice), at most one group of
+// crossed edges of the one cell; on each of its edges the middle sample on the side of both ends where they agree;
+// on each of its faces the samples of each side one region (by sides) that reaches the rim; in the whole the samples
+// of each side one region (by faces) exactly where the corners of the one cell have that side, each without a tunnel
+// (the Euler characteristic of the cubes, squares, edges and samples of a side is one).
+class function TpvScene3DPlanetVolumeMesher.TopologyKeptOfSigns(const aSigns:TpvUInt32):Boolean;
+type TPoint3=array[0..2] of TpvInt32;
+     TVisited=array[0..26] of Boolean;
+     TStack=array[0..26] of TpvInt32;
+     TRim=array[0..7] of TpvInt32;
+// The samples around the rim of a face of 3 x 3 samples in their order, by their two coordinates on the face
+const RimU:TRim=(0,1,2,2,2,1,0,0);
+      RimV:TRim=(0,0,0,1,2,2,2,1);
+var Axis,Plane,U,V,P,Q,Corner,EdgeIndex,FaceIndex,Side,CountGroups,Index,Other,Count,Earth:TpvInt32;
+    Euler,I,J,K,CountComponents,Top,Current,Neighbor:TpvInt32;
+    A,B,C,D:TpvUInt32;
+    Values:TCellValues;
+    Crossed:TCellEdgeFlags;
+    Groups:TCellEdgeGroups;
+    Point:TPoint3;
+    Visited:TVisited;
+    Stack:TStack;
+    ParentEarth,ParentAir:Boolean;
+
+ // The sign of the sample (i, j, k): 1 for earth
+ function S(const aI,aJ,aK:TpvInt32):TpvUInt32;
+ begin
+  result:=(aSigns shr (aI+(aJ*3)+(aK*9))) and 1;
+ end;
+
+ // The sign of the sample at (aU, aV) of the plane aPlane across the axis aAxis
+ function OnPlane(const aAxis,aPlane,aU,aV:TpvInt32):TpvUInt32;
+ begin
+  case aAxis of
+   0:begin
+    result:=S(aPlane,aU,aV);
+   end;
+   1:begin
+    result:=S(aU,aPlane,aV);
+   end;
+   else begin
+    result:=S(aU,aV,aPlane);
+   end;
+  end;
+ end;
+
+begin
+ // All of one side
+ if (aSigns=0) or (aSigns=TpvUInt32($7ffffff)) then begin
+  result:=true;
+  exit;
+ end;
+ result:=false;
+
+ // No square of the samples crossed four times
+ for Axis:=0 to 2 do begin
+  for Plane:=0 to 2 do begin
+   for V:=0 to 1 do begin
+    for U:=0 to 1 do begin
+     A:=OnPlane(Axis,Plane,U,V);
+     B:=OnPlane(Axis,Plane,U+1,V);
+     C:=OnPlane(Axis,Plane,U,V+1);
+     D:=OnPlane(Axis,Plane,U+1,V+1);
+     if (A=D) and (B=C) and (A<>B) then begin
+      exit;
+     end;
+    end;
+   end;
+  end;
+ end;
+
+ // The one cell: no face crossed four times, at most one group
+ ParentEarth:=false;
+ ParentAir:=false;
+ for Corner:=0 to CellCorners-1 do begin
+  if S((Corner and 1)*2,((Corner shr 1) and 1)*2,(Corner shr 2)*2)<>0 then begin
+   Values[Corner]:=-1.0;
+   ParentEarth:=true;
+  end else begin
+   Values[Corner]:=1.0;
+   ParentAir:=true;
+  end;
+ end;
+ GroupCrossedEdges(Values,-1,Crossed,Groups);
+ for FaceIndex:=0 to CellFaces-1 do begin
+  Count:=0;
+  for Side:=0 to FaceSides-1 do begin
+   if Crossed[FaceEdges[FaceIndex][Side]] then begin
+    inc(Count);
+   end;
+  end;
+  if Count=4 then begin
+   exit;
+  end;
+ end;
+ CountGroups:=0;
+ for EdgeIndex:=0 to CellEdges-1 do begin
+  if Crossed[EdgeIndex] and (Groups[EdgeIndex]=EdgeIndex) then begin
+   inc(CountGroups);
+  end;
+ end;
+ if CountGroups>1 then begin
+  exit;
+ end;
+
+ // Its edges: the middle sample with both ends where they agree
+ for EdgeIndex:=0 to CellEdges-1 do begin
+  P:=EdgeCorners[EdgeIndex][0];
+  Q:=EdgeCorners[EdgeIndex][1];
+  A:=S((P and 1)*2,((P shr 1) and 1)*2,(P shr 2)*2);
+  B:=S((Q and 1)*2,((Q shr 1) and 1)*2,(Q shr 2)*2);
+  C:=S((P and 1)+(Q and 1),((P shr 1) and 1)+((Q shr 1) and 1),(P shr 2)+(Q shr 2));
+  if (A=B) and (C<>A) then begin
+   exit;
+  end;
+ end;
+
+ // Its faces: per side one region by sides that reaches the rim (the middle sample has a neighbor of its side)
+ for Axis:=0 to 2 do begin
+  Plane:=0;
+  while Plane<=2 do begin
+   A:=OnPlane(Axis,Plane,1,1);
+   if (OnPlane(Axis,Plane,0,1)<>A) and (OnPlane(Axis,Plane,2,1)<>A) and
+      (OnPlane(Axis,Plane,1,0)<>A) and (OnPlane(Axis,Plane,1,2)<>A) then begin
+    exit;
+   end;
+   for Earth:=0 to 1 do begin
+    // The regions of the rim of this side: the changes of side around the rim, two per region where both sides are
+    // there
+    Count:=0;
+    for Index:=0 to 7 do begin
+     U:=RimU[Index];
+     V:=RimV[Index];
+     P:=RimU[(Index+1) and 7];
+     Q:=RimV[(Index+1) and 7];
+     if (OnPlane(Axis,Plane,U,V)=TpvUInt32(Earth)) and (OnPlane(Axis,Plane,P,Q)<>TpvUInt32(Earth)) then begin
+      inc(Count);
+     end;
+    end;
+    // Two regions of this side on the rim or more: joined through the middle they would cut the other side apart
+    if Count>1 then begin
+     exit;
+    end;
+   end;
+   inc(Plane,2);
+  end;
+ end;
+
+ // The regions by faces of each side, which have to be one where the corners of the one cell have that side and none
+ // else, and their Euler characteristic
+ for Earth:=0 to 1 do begin
+  for Index:=0 to 26 do begin
+   Visited[Index]:=false;
+  end;
+  CountComponents:=0;
+  for Index:=0 to 26 do begin
+   if Visited[Index] or (((aSigns shr Index) and 1)<>TpvUInt32(Earth)) then begin
+    continue;
+   end;
+   inc(CountComponents);
+   Top:=0;
+   Stack[0]:=Index;
+   Visited[Index]:=true;
+   while Top>=0 do begin
+    Current:=Stack[Top];
+    dec(Top);
+    Point[0]:=Current mod 3;
+    Point[1]:=(Current div 3) mod 3;
+    Point[2]:=Current div 9;
+    for Axis:=0 to 2 do begin
+     for Side:=0 to 1 do begin
+      Other:=Point[Axis]+((Side*2)-1);
+      if (Other<0) or (Other>2) then begin
+       continue;
+      end;
+      case Axis of
+       0:begin
+        Neighbor:=Current+((Side*2)-1);
+       end;
+       1:begin
+        Neighbor:=Current+(((Side*2)-1)*3);
+       end;
+       else begin
+        Neighbor:=Current+(((Side*2)-1)*9);
+       end;
+      end;
+      if (not Visited[Neighbor]) and (((aSigns shr Neighbor) and 1)=TpvUInt32(Earth)) then begin
+       Visited[Neighbor]:=true;
+       inc(Top);
+       Stack[Top]:=Neighbor;
+      end;
+     end;
+    end;
+   end;
+  end;
+  if ((Earth=1) and (CountComponents<>ord(ParentEarth))) or ((Earth=0) and (CountComponents<>ord(ParentAir))) then begin
+   exit;
+  end;
+  if CountComponents>0 then begin
+   Euler:=0;
+   for K:=0 to 2 do begin
+    for J:=0 to 2 do begin
+     for I:=0 to 2 do begin
+      if S(I,J,K)<>TpvUInt32(Earth) then begin
+       continue;
+      end;
+      // The sample, and the edges, squares and cubes of which it is the lowest corner
+      inc(Euler);
+      if (I<2) and (S(I+1,J,K)=TpvUInt32(Earth)) then begin
+       dec(Euler);
+      end;
+      if (J<2) and (S(I,J+1,K)=TpvUInt32(Earth)) then begin
+       dec(Euler);
+      end;
+      if (K<2) and (S(I,J,K+1)=TpvUInt32(Earth)) then begin
+       dec(Euler);
+      end;
+      if (I<2) and (J<2) and (S(I+1,J,K)=TpvUInt32(Earth)) and (S(I,J+1,K)=TpvUInt32(Earth)) and
+         (S(I+1,J+1,K)=TpvUInt32(Earth)) then begin
+       inc(Euler);
+      end;
+      if (I<2) and (K<2) and (S(I+1,J,K)=TpvUInt32(Earth)) and (S(I,J,K+1)=TpvUInt32(Earth)) and
+         (S(I+1,J,K+1)=TpvUInt32(Earth)) then begin
+       inc(Euler);
+      end;
+      if (J<2) and (K<2) and (S(I,J+1,K)=TpvUInt32(Earth)) and (S(I,J,K+1)=TpvUInt32(Earth)) and
+         (S(I,J+1,K+1)=TpvUInt32(Earth)) then begin
+       inc(Euler);
+      end;
+      if (I<2) and (J<2) and (K<2) and
+         (S(I+1,J,K)=TpvUInt32(Earth)) and (S(I,J+1,K)=TpvUInt32(Earth)) and (S(I+1,J+1,K)=TpvUInt32(Earth)) and
+         (S(I,J,K+1)=TpvUInt32(Earth)) and (S(I+1,J,K+1)=TpvUInt32(Earth)) and (S(I,J+1,K+1)=TpvUInt32(Earth)) and
+         (S(I+1,J+1,K+1)=TpvUInt32(Earth)) then begin
+       dec(Euler);
+      end;
+     end;
+    end;
+   end;
+   if Euler<>1 then begin
+    exit;
+   end;
+  end;
+ end;
+
+ result:=true;
+end;
+
+// Whether the cell of the grid of a level of the split at coordinates of that grid keeps the topology of the samples of
+// the grid of the next level (its 2 x 2 x 2 cells there, TopologyKeptOfSigns), worked out once per cell
+function TpvScene3DPlanetVolumeMesher.TopologyKept(const aLevel,aX,aY,aZ:TpvInt32):Boolean;
+var Child:TpvScene3DPlanetVolumeMesher;
+    Key:TpvUInt64;
+    Value,Signs:TpvUInt32;
+    I,J,K:TpvInt32;
+begin
+ Child:=fLevelMeshers[aLevel+1];
+ Key:=(TpvUInt64(aLevel) shl 56) or
+      (((TpvUInt64(aY)*TpvUInt64(fLevelMeshers[aLevel].fResolution))+TpvUInt64(aX)) shl 12) or TpvUInt64(aZ);
+ if CachedSplitValue(Key,Value) then begin
+  result:=Value<>0;
+  exit;
+ end;
+ Signs:=0;
+ for K:=0 to 2 do begin
+  for J:=0 to 2 do begin
+   for I:=0 to 2 do begin
+    if Child.CornerValue(Child.CornerKey((aX*2)+I,(aY*2)+J),(aZ*2)+K)<0.0 then begin
+     Signs:=Signs or (TpvUInt32(1) shl (I+(J*3)+(K*9)));
+    end;
+   end;
+  end;
+ end;
+ result:=TopologyKeptOfSigns(Signs);
+ StoreSplitValue(Key,ord(result));
+end;
+
+// Whether a cell of the grid of the mesher keeps the topology of the fine samples, its cells of half its step each as
+// well where there are three levels
+function TpvScene3DPlanetVolumeMesher.RootTopologyKept(const aX,aY,aZ:TpvInt32):Boolean;
+var Child:TpvInt32;
+begin
+ result:=true;
+ if fCountLevels>2 then begin
+  for Child:=0 to 7 do begin
+   if not TopologyKept(1,(aX*2)+(Child and 1),(aY*2)+((Child shr 1) and 1),(aZ*2)+(Child shr 2)) then begin
+    result:=false;
+    exit;
+   end;
+  end;
+ end;
+ result:=TopologyKept(0,aX,aY,aZ);
+end;
+
+// Whether a cell of the grid of the mesher may be split: within the map two squares or more from its edges (whose
+// squares are no 2 x 2 squares of the finer grids along the folds, and which merge squares; those are always split
+// instead, see RootAlwaysSplit), on a square of its own canonical coordinates that is not merged. Also within the band
+// of a square that is not worked on: its finer cells there give the ring vertex of that square or none, as the cell
+// itself would (BandProvider).
+function TpvScene3DPlanetVolumeMesher.RootSplittable(const aX,aY,aZ:TpvInt32):Boolean;
+var Square:TSquare;
+    //BandLow,BandHigh,OffsetX,OffsetY,OffsetZ,NeighborX,NeighborY,NeighborZ:TpvInt32;
+    Key:TpvUInt64;
+    Value:TpvUInt32;
+begin
+ result:=false;
+ if (aX<2) or (aY<2) or (aX>(fResolution-3)) or (aY>(fResolution-3)) or (aZ<0) or (aZ>=fCountCells) then begin
+  exit;
+ end;
+ Key:=(TpvUInt64(1) shl 62) or (((TpvUInt64(aY)*TpvUInt64(fResolution))+TpvUInt64(aX)) shl 12) or TpvUInt64(aZ);
+ if CachedSplitValue(Key,Value) then begin
+  result:=Value<>0;
+  exit;
+ end;
+ Square:=SquareAt(aX,aY);
+ result:=Square.Valid and (not Square.Merged) and (Square.X=aX) and (Square.Y=aY);
+ {if Square.Valid and (not Square.Merged) and (Square.X=aX) and (Square.Y=aY) and
+    (not (BandCells(Square,BandLow,BandHigh) and (aZ>=BandLow) and (aZ<=BandHigh) and not SquareSpecial(aX,aY))) then begin
+  result:=true;
+  for OffsetZ:=-1 to 1 do begin
+   for OffsetY:=-1 to 1 do begin
+    for OffsetX:=-1 to 1 do begin
+     NeighborX:=aX+OffsetX;
+     NeighborY:=aY+OffsetY;
+     NeighborZ:=aZ+OffsetZ;
+     if result and (NeighborZ>=0) and (NeighborZ<fCountCells) and
+        ((NeighborX<2) or (NeighborY<2) or (NeighborX>(fResolution-3)) or (NeighborY>(fResolution-3))) and
+        not RootTopologyKept(NeighborX,NeighborY,NeighborZ) then begin
+      result:=false;
+     end;
+    end;
+   end;
+  end;
+ end;}
+ StoreSplitValue(Key,ord(result));
+end;
+
+// Whether a cell of the grid of the mesher is always split down to the grid of the fine columns (in the mesh modes
+// Adaptive and Fine): a cell within two squares of the edges of the map, whose squares are no 2 x 2 squares of the
+// finer grids (see RootSplittable), also within the band and also by coordinates whose square is mirrored or merged
+// (its finer cells are meshed by their own squares, see MeshBlock). The grid of the fine columns there has its own
+// folds and merged squares, and a coarse cell there that does not keep the topology of the fine samples would meet
+// finer cells of the cells beside it without a crossing for their edges on its side (AncestorVertex); within the band
+// of a square that is not worked on its finer cells give the ring vertex of that square or none (BandProvider).
+function TpvScene3DPlanetVolumeMesher.RootAlwaysSplit(const aX,aY,aZ:TpvInt32):Boolean;
+begin
+ result:=false;
+ if (fMeshMode=TMeshMode.Rigid) or (fStep<=1) or (aX<0) or (aY<0) or (aX>=fResolution) or (aY>=fResolution) or
+    (aZ<0) or (aZ>=fCountCells) or
+    not ((aX<2) or (aY<2) or (aX>(fResolution-3)) or (aY>(fResolution-3))) then begin
+  exit;
+ end;
+ result:=true;
+end;
+
+// The split of a cell of the grid of the mesher (see the declaration): in the mesh mode Fine every cell that may be
+// split, in the mode Adaptive a cell that does not keep the topology of the fine samples (RootTopologyKept, a cell of
+// half its step split where that one does not keep it), and a cell next to a cell of a quarter of its step (the 26
+// cells of half its step around it, of the cells around it, split themselves), so that two cells side by side differ
+// by one level at most where both may be split
+function TpvScene3DPlanetVolumeMesher.CellSplit(const aX,aY,aZ:TpvInt32):TpvUInt32;
+var Key:TpvUInt64;
+    Child,X,Y,Z:TpvInt32;
+    Balance:Boolean;
+    Level1:TpvScene3DPlanetVolumeMesher;
+begin
+ result:=0;
+ if (fMeshMode=TMeshMode.Rigid) or (fStep<=1) then begin
+  exit;
+ end;
+ if fCountLevels<2 then begin
+  EnsureLevels;
+ end;
+ Key:=(TpvUInt64(2) shl 62) or (((TpvUInt64(aY)*TpvUInt64(fResolution))+TpvUInt64(aX)) shl 12) or TpvUInt64(aZ);
+ if CachedSplitValue(Key,result) then begin
+  exit;
+ end;
+ if RootAlwaysSplit(aX,aY,aZ) then begin
+  result:=SplitCell;
+  if fCountLevels>2 then begin
+   result:=result or (TpvUInt32($ff) shl SplitChildShift);
+  end;
+ end else if RootSplittable(aX,aY,aZ) then begin
+  if fMeshMode=TMeshMode.Fine then begin
+   result:=SplitCell;
+   if fCountLevels>2 then begin
+    result:=result or (TpvUInt32($ff) shl SplitChildShift);
+   end;
+  end else if fCountLevels>2 then begin
+   for Child:=0 to 7 do begin
+    if not TopologyKept(1,(aX*2)+(Child and 1),(aY*2)+((Child shr 1) and 1),(aZ*2)+(Child shr 2)) then begin
+     result:=result or (TpvUInt32(1) shl (SplitChildShift+Child));
+    end;
+   end;
+   Balance:=false;
+   if result=0 then begin
+    Level1:=fLevelMeshers[1];
+    for Z:=(aZ*2)-1 to (aZ*2)+2 do begin
+     if (Z<0) or (Z>=Level1.fCountCells) then begin
+      continue;
+     end;
+     for Y:=(aY*2)-1 to (aY*2)+2 do begin
+      for X:=(aX*2)-1 to (aX*2)+2 do begin
+       {if (not Balance) and
+          (((X shr 1)<>aX) or ((Y shr 1)<>aY) or ((Z shr 1)<>aZ)) and
+          RootSplittable(X shr 1,Y shr 1,Z shr 1) and
+          not TopologyKept(1,X,Y,Z) then begin
+        Balance:=true;
+       end;}
+       {if (not Balance) and
+          (((X shr 1)<>aX) or ((Y shr 1)<>aY) or ((Z shr 1)<>aZ)) and
+          (RootAlwaysSplit(X shr 1,Y shr 1,Z shr 1) or
+           (RootSplittable(X shr 1,Y shr 1,Z shr 1) and not TopologyKept(1,X,Y,Z))) then begin
+        Balance:=true;
+       end;}
+       // (also next to a cell always split, whose cells of half the step are all split)
+       if (not Balance) and
+          (((X shr 1)<>aX) or ((Y shr 1)<>aY) or ((Z shr 1)<>aZ)) and
+          (RootAlwaysSplit(X shr 1,Y shr 1,Z shr 1) or
+           (RootSplittable(X shr 1,Y shr 1,Z shr 1) and not TopologyKept(1,X,Y,Z))) then begin
+        Balance:=true;
+       end;
+      end;
+     end;
+    end;
+   end;
+   if (result<>0) or Balance or not TopologyKept(0,aX,aY,aZ) then begin
+    result:=result or SplitCell;
+   end;
+  end else if not TopologyKept(0,aX,aY,aZ) then begin
+   result:=SplitCell;
+  end;
+ end;
+ StoreSplitValue(Key,result);
+end;
+
+// Where a cell of the grid of a level of the split at coordinates of that grid stands in the mesh: zero for a cell of
+// the mesh itself, the count of the levels up to the coarser cell of the mesh it lies within, below zero for a cell
+// that is split
+function TpvScene3DPlanetVolumeMesher.LeafStatus(const aLevel,aX,aY,aZ:TpvInt32):TpvInt32;
+var Bits:TpvUInt32;
+    Child:TpvInt32;
+begin
+ result:=0;
+ if (fMeshMode=TMeshMode.Rigid) or (fCountLevels<2) then begin
+  exit;
+ end;
+ Bits:=CellSplit(aX shr aLevel,aY shr aLevel,aZ shr aLevel);
+ case aLevel of
+  0:begin
+   if (Bits and SplitCell)<>0 then begin
+    result:=-1;
+   end;
+  end;
+  1:begin
+   if (Bits and SplitCell)=0 then begin
+    result:=1;
+   end else if fCountLevels>2 then begin
+    Child:=(aX and 1)+((aY and 1) shl 1)+((aZ and 1) shl 2);
+    if ((Bits shr (SplitChildShift+Child)) and 1)<>0 then begin
+     result:=-1;
+    end;
+   end;
+  end;
+  else begin
+   if (Bits and SplitCell)=0 then begin
+    result:=2;
+   end else begin
+    Child:=((aX shr 1) and 1)+(((aY shr 1) and 1) shl 1)+(((aZ shr 1) and 1) shl 2);
+    if ((Bits shr (SplitChildShift+Child)) and 1)=0 then begin
+     result:=1;
+    end;
+   end;
+  end;
+ end;
+end;
+
+// The polygons of the cells of the finer grids within a split cell of the grid of the mesher: of each of its cells
+// of half its step, or where that one is split as well of each of its cells of a quarter of its step, with a change of
+// sign at its corners
+procedure TpvScene3DPlanetVolumeMesher.MeshLeaves(const aX,aY,aZ:TpvInt32);
+var Bits:TpvUInt32;
+    Child,Grandchild,X,Y,Z,GrandX,GrandY,GrandZ,CornerIndex:TpvInt32;
+    Mesher:TpvScene3DPlanetVolumeMesher;
+    Cell:PCell;
+    FineSquare:TSquare;
+    Positive,Negative:Boolean;
+begin
+ Bits:=CellSplit(aX,aY,aZ);
+ for Child:=0 to 7 do begin
+  X:=(aX*2)+(Child and 1);
+  Y:=(aY*2)+((Child shr 1) and 1);
+  Z:=(aZ*2)+(Child shr 2);
+  for Grandchild:=0 to 7 do begin
+   if (fCountLevels>2) and (((Bits shr (SplitChildShift+Child)) and 1)<>0) then begin
+    Mesher:=fLevelMeshers[2];
+    GrandX:=(X*2)+(Grandchild and 1);
+    GrandY:=(Y*2)+((Grandchild shr 1) and 1);
+    GrandZ:=(Z*2)+(Grandchild shr 2);
+   end else if Grandchild=0 then begin
+    Mesher:=fLevelMeshers[1];
+    GrandX:=X;
+    GrandY:=Y;
+    GrandZ:=Z;
+   end else begin
+    break;
+   end;
+   if GrandZ>=Mesher.fCountCells then begin
+    continue;
+   end;
+   //Cell:=Mesher.CellAt(Mesher.SquareAt(GrandX,GrandY),GrandZ);
+   // (a finer cell on the square of its own canonical coordinates only, as pass 1 of the GPU gathers them: within a
+   // cell always split by coordinates whose square is mirrored or merged, see RootAlwaysSplit)
+   FineSquare:=Mesher.SquareAt(GrandX,GrandY);
+   if (not FineSquare.Valid) or (FineSquare.X<>GrandX) or (FineSquare.Y<>GrandY) then begin
+    continue;
+   end;
+   Cell:=Mesher.CellAt(FineSquare,GrandZ);
+   Positive:=false;
+   Negative:=false;
+   for CornerIndex:=0 to CellCorners-1 do begin
+    if Cell^.Values[CornerIndex]<0.0 then begin
+     Negative:=true;
+    end else begin
+     Positive:=true;
+    end;
+   end;
+   if Positive and Negative then begin
+    Mesher.MeshEdges(Cell);
+   end;
+  end;
+ end;
+end;
+
 // The mesh of a block: the polygons of the crossed edges its cells own, the rings of its cut squares whose band
 // starts within it, and its meshlets
 procedure TpvScene3DPlanetVolumeMesher.MeshBlock(const aBlockX,aBlockY,aBlockZ:TpvInt32;out aBlock:TBlock);
-var X,Y,Z,BandLow,BandHigh,CornerIndex:TpvInt32;
+var X,Y,Z,BandLow,BandHigh,CornerIndex,Index:TpvInt32;
     Square:TSquare;
     Cell:PCell;
     Positive,Negative:Boolean;
@@ -4702,11 +5644,25 @@ begin
  fBlockTable.Clear;
  fCellTable.Clear;
  fCountCellEntries:=0;
+ // The meshers of the finer grids of a split with the parameters of this one, their cells forgotten as well
+ if (fMeshMode<>TMeshMode.Rigid) and (fStep>1) then begin
+  EnsureLevels;
+  for Index:=1 to fCountLevels-1 do begin
+   fLevelMeshers[Index].fCellTable.Clear;
+   fLevelMeshers[Index].fCountCellEntries:=0;
+  end;
+ end;
 
  for Y:=aBlockY*BlockCells to Min(((aBlockY+1)*BlockCells)-1,fResolution-1) do begin
   for X:=aBlockX*BlockCells to Min(((aBlockX+1)*BlockCells)-1,fResolution-1) do begin
    Square:=SquareAt(X,Y);
    if (not Square.Valid) or (Square.X<>X) or (Square.Y<>Y) then begin
+    // (the finer cells within a cell always split there may lie on squares of their own, see MeshLeaves)
+    if RootAlwaysSplit(X,Y,0) then begin
+     for Z:=aBlockZ*BlockCells to Min(((aBlockZ+1)*BlockCells)-1,fCountCells-1) do begin
+      MeshLeaves(X,Y,Z);
+     end;
+    end;
     continue;
    end;
 
@@ -4722,7 +5678,11 @@ begin
       Positive:=true;
      end;
     end;
-    if Positive and Negative then begin
+    // A split cell by the cells of the finer grids within it (see CellSplit), also one with eight corners of the
+    // same side, whose fine samples may change their side within it
+    if (CellSplit(X,Y,Z) and SplitCell)<>0 then begin
+     MeshLeaves(X,Y,Z);
+    end else if Positive and Negative then begin
      MeshEdges(Cell);
     end;
    end;

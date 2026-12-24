@@ -121,6 +121,13 @@ bool specialSample(const in ivec3 sampleCoordinate){
   precise float levelOffset = float(sampleCoordinate.z) * volume.levelHeight;
   precise float radius = volume.bottomRadius + levelOffset;
   precise float distance = clamp(radius - volumeComposeHeight(uTextureHeightMap, sampleCoordinate), -VOLUME_GROUND_RANGE, VOLUME_GROUND_RANGE);
+  // Same topology test as SampleSpecial. The band itself is measured on the physics grid.
+  if((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u){
+    precise float baseDistance = radius - volumeHeightMapColumnHeight(uTextureHeightMap, sampleCoordinate.xy);
+    if((distance <= -VOLUME_MINIMUM_VALUE) != (baseDistance <= -VOLUME_MINIMUM_VALUE)){
+      return true;
+    }
+  }
   precise float value = distance;
   if(fields.x != VOLUME_SAMPLE_NEVER){
     precise float carve = float(fields.x) * 0.00025;
