@@ -6970,6 +6970,11 @@ type TpvScene3DPlanets=class;
        fWaterCapacityRetry:Boolean;
        fWaterCapacityStopped:Boolean;
        fWaterCapacityFailures:TpvUInt32;
+       // Ticks in a row that ended with the guard fault of a broken link of the device, whether the water
+       // of the caves stopped for it, and the live revision it stopped on (see WS_GUARD_FAULT)
+       fWaterGuardFaults:TpvUInt32;
+       fWaterGuardStopped:Boolean;
+       fWaterGuardTopology:TpvUInt64;
        fWaterReserveTopology:TpvUInt64;
        fWaterReserveBound,fWaterReservePumps:TpvUInt32;
        fWaterReserveFallsTopology:TpvUInt64;
@@ -7182,6 +7187,7 @@ type TpvScene3DPlanets=class;
        procedure HandVolumePhysicsToCPU(const aTile:TpvInt32;const aSerial,aRevision:TpvUInt64);
        procedure DispatchVolumePhysics;
        procedure WaterCapacityFailure(const aMessage:TpvUTF8String;const aQueued:Boolean);
+       function WaterGuardAllows:Boolean;
        procedure WaitVolumeMeshBatch;
        procedure ProcessVolumeMeshing;
        function CreateVolumeReadbackBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
@@ -7512,6 +7518,11 @@ type TpvScene3DPlanets=class;
        // How many reported ticks of the water in the caves rested and how many worked so far, see
        // TpvScene3DPlanetWaterGPU.RecordRestGate
        procedure GetWaterRestReports(out aRest,aBusy:TpvInt64);
+       // The guard of the links of the water in the caves (see WS_GUARD_FAULT): the ticks in a row that ended
+       // with its fault, whether the water of the caves stopped for it, and (for the self test) a cycle forced
+       // into the union find of every live step; with the storeys of the live coupled revision
+       procedure GetWaterGuard(out aFaults:TpvUInt32;out aStopped:Boolean;out aStoreys:TpvUInt32);
+       procedure SetWaterGuardTest(const aActive:Boolean);
        function WaterSnapshotReady:Boolean;
        procedure ImportWaterFloors(const aGround:TpvScene3DPlanetWaterWords);
        function DownloadWaterTopology(out aWords:TpvScene3DPlanetWaterWords;out aFailures:TpvUInt32):Boolean; overload;
@@ -16787,6 +16798,8 @@ begin
    fPlanet.fWaterCapacityRetry:=false;
    fPlanet.fWaterCapacityStopped:=false;
    fPlanet.fWaterCapacityFailures:=0;
+   fPlanet.fWaterGuardFaults:=0;
+   fPlanet.fWaterGuardStopped:=false;
    fPlanet.fWaterReserveBound:=0;
    fPlanet.fWaterReservePumps:=0;
    if assigned(fPlanet.fVolumeUpdate) and assigned(fPlanet.fVolumeUpdate.fWaterColumns) then begin
@@ -35781,7 +35794,42 @@ begin
    // The same holds for a tick with more falls than the live revision holds, see
    // TpvScene3DPlanet.PrepareWaterCapacity, which also grows ahead of the demand.
    //if (Status[0]=0) or (Status[0]=TpvUInt32($01000000)) then begin
-   if (Status[0] and not TpvUInt32($01800000))=0 then begin
+   // A loop over links of the device met a broken link and ended the tick with its guard fault (see
+   // WS_GUARD_FAULT) instead of hanging the queue. Nothing of that tick was committed: the tick is
+   // repeated from the committed state once, and a second one in a row stops the water of the caves
+   // until the world is replaced or another revision of the topology becomes live, while the surface
+   // water goes on.
+   if (Status[0] and TpvUInt32($20000000))<>0 then begin
+    if fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration then begin
+     fPlanet.fVolumeLock.Acquire;
+     try
+      inc(fPlanet.fWaterGuardFaults);
+      if (fPlanet.fWaterGuardFaults>=2) or not (assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live)) then begin
+       fPlanet.fWaterGuardStopped:=true;
+       if assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live) then begin
+        fPlanet.fWaterGuardTopology:=fPlanet.fWaterGraph.Live.Number;
+       end;
+       pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
+                         'Water step met a broken link again (fault $'+IntToHex(Status[0],8)+', topology '+IntToStr(Status[2])+
+                         ', stage '+IntToStr(Status[48])+', pass '+IntToStr(Status[50])+', limit '+IntToStr(Status[5])+
+                         ' storeys), the water of the caves stops until the world is replaced or the topology changes');
+      end else begin
+       fPlanet.fWaterGraph.Live.Restart:=true;
+       inc(fStoreysGeneration);
+       pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
+                         'Water step met a broken link (fault $'+IntToHex(Status[0],8)+', topology '+IntToStr(Status[2])+
+                         ', stage '+IntToStr(Status[48])+', pass '+IntToStr(Status[50])+', limit '+IntToStr(Status[5])+
+                         ' storeys), repeating the tick from the committed state');
+      end;
+     finally
+      fPlanet.fVolumeLock.Release;
+     end;
+    end;
+   end else if (Status[0] and not TpvUInt32($01800000))=0 then begin
+    // A completed tick ends a series of broken links
+    if (Status[0]=0) and (Status[48]=4) and (fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration) then begin
+     fPlanet.fWaterGuardFaults:=0;
+    end;
     if fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration then begin
      fPlanet.fVolumeLock.Acquire;
      try
@@ -37088,7 +37136,7 @@ begin
   end;
   if assigned(fPlanet.fPendingWaterData) then begin
    Waiting:=true;
-  end else if assigned(fPlanet.fWaterGraph) and fPlanet.fWaterGraph.Coupled then begin
+  end else if assigned(fPlanet.fWaterGraph) and fPlanet.fWaterGraph.Coupled and fPlanet.WaterGuardAllows then begin
    //Storeys:=fPlanet.fWaterGraph.BeginSimulation(Waiting);
    fPlanet.fWaterProbeLock.Acquire;
    try
@@ -37529,7 +37577,8 @@ begin
  // a tick, so that this tick cannot rest, see TpvScene3DPlanetWaterGPU.RecordRestGate. A metric
  // bake of this frame or another metric compensation changes the areas the mask pass writes.
  RestWake:=RestWake or Adopt or Restarted or SyncWater or Edited or
-           (fRestMetricCompensation<>fPushConstants.MetricCompensationEnabled);
+           (fRestMetricCompensation<>fPushConstants.MetricCompensationEnabled) or
+           (assigned(fPlanet.fWaterGraph) and fPlanet.fWaterGraph.GuardTest);
  //fRestMetricCompensation:=fPushConstants.MetricCompensationEnabled;
  // A frame without a tick must leave its wake for the next gate. RecordRestGate consumes it.
  if assigned(Storeys) and RestWake then begin
@@ -64964,6 +65013,48 @@ begin
   fWaterCapacityRetry:=true;
   pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.WaterCapacityFailure',
                     'Cave water topology revision not queued, retrying from the live state once the queue is idle. '+aMessage);
+ end;
+end;
+
+// Whether the water of the caves may step (under the volume lock). Another live revision of the topology
+// brings new links and ends a stop of the guard.
+function TpvScene3DPlanet.WaterGuardAllows:Boolean;
+begin
+ if fWaterGuardStopped and assigned(fWaterGraph) and assigned(fWaterGraph.Live) and
+    (fWaterGraph.Live.Number<>fWaterGuardTopology) then begin
+  fWaterGuardStopped:=false;
+  fWaterGuardFaults:=0;
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.WaterGuardAllows',
+                    'Water of the caves starts again with topology '+IntToStr(fWaterGraph.Live.Number));
+ end;
+ result:=not fWaterGuardStopped;
+end;
+
+procedure TpvScene3DPlanet.GetWaterGuard(out aFaults:TpvUInt32;out aStopped:Boolean;out aStoreys:TpvUInt32);
+begin
+ fVolumeLock.Acquire;
+ try
+  aFaults:=fWaterGuardFaults;
+  aStopped:=fWaterGuardStopped;
+  if assigned(fWaterGraph) and fWaterGraph.Coupled and assigned(fWaterGraph.Live) then begin
+   aStoreys:=fWaterGraph.Live.Layout.Header[5];
+  end else begin
+   aStoreys:=0;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.SetWaterGuardTest(const aActive:Boolean);
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fWaterGraph) then begin
+   fWaterGraph.GuardTest:=aActive;
+  end;
+ finally
+  fVolumeLock.Release;
  end;
 end;
 

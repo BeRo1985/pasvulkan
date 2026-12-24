@@ -188,7 +188,24 @@ void wtRelease(uint i){
     uint c = (dir.w[head + 1u] >> 2u) & 7u;
     WSBuffer block = WSBuffer(wtAddress(slot));
     if(atomicAdd(block.w[0], wtNone) == 1u){
-      while(slot != 0u){
+      //while(slot != 0u){
+      //  WSBuffer part = WSBuffer(wtAddress(slot));
+      //  uint nextSlot = 0u;
+      //  if(c == 5u){
+      //    nextSlot = part.w[8191];
+      //  }
+      //  uint top = atomicAdd(pool.w[c], wtNone) - 1u;
+      //  pool.w[pool.w[12u + c] + top] = slot;
+      //  slot = nextSlot;
+      //}
+      // A chain holds at most every block of its class. A longer one is a broken link: the
+      // fault is raised and the rest of the chain is left where it is, see WS_GUARD_FAULT.
+      uint blocks = (c < 6u) ? pool.w[6u + c] : 0u;
+      for(uint steps = 0u; slot != 0u; steps++){
+        if(steps >= blocks){
+          atomicOr(s.w[0], WS_GUARD_FAULT);
+          break;
+        }
         WSBuffer part = WSBuffer(wtAddress(slot));
         uint nextSlot = 0u;
         if(c == 5u){

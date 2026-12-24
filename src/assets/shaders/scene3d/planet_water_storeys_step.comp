@@ -161,6 +161,11 @@ void main(){
          ((ws.scratchWords - wsPressureOffset()) < WS_PRESSURE_MINIMUM_WORDS)){
         atomicOr(s.w[0], 1u << 16u);
       }
+      // A debug build walks the cycle of the first two storeys once at the start of the tick, so that the guard
+      // also meets it in a tick that never joins basins (an idle one), see WS_GUARD_TEST_FLAG
+      if(((ws.flags & WS_GUARD_TEST_FLAG) != 0u) && (s.w[5] >= 2u)){
+        wsBasin(s, t, 0u);
+      }
     }
     wsSync();
     uint initialFaults = s.w[0];

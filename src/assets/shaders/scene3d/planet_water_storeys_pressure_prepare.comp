@@ -72,6 +72,7 @@ void wpBuildRow(WSBuffer s, WSBuffer t, uint j){
 
 // Hook only to a smaller index, retrying at the old parent if two links were
 // attached simultaneously. The root is always the smallest solve index.
+/*
 uint wpRoot(WSBuffer t, uint j){
   for(;;){
     uint parent = atomicAdd(t.w[wpTable(j)], 0u);
@@ -98,6 +99,45 @@ void wpConnect(WSBuffer t, uint a, uint b){
     a = old;
     b = lower;
   }
+}
+*/
+
+// Parents only decrease, so a consistent path visits each of the s.w[53] solve indices at most once.
+// A parent out of range or a longer path is a broken link, see WS_GUARD_FAULT.
+uint wpRoot(WSBuffer s, WSBuffer t, uint j){
+  uint count = s.w[53];
+  for(uint steps = 0u; steps <= count; steps++){
+    uint parent = atomicAdd(t.w[wpTable(j)], 0u);
+    if(parent == j){
+      return j;
+    }
+    if(parent >= count){
+      break;
+    }
+    j = parent;
+  }
+  atomicOr(s.w[0], WS_GUARD_FAULT);
+  return j;
+}
+
+// Each retry follows a root that another lane lowered, which happens at most once per solve index.
+void wpConnect(WSBuffer s, WSBuffer t, uint a, uint b){
+  for(uint attempt = 0u; attempt <= s.w[53]; attempt++){
+    a = wpRoot(s, t, a);
+    b = wpRoot(s, t, b);
+    if((a == b) || ((s.w[0] & WS_GUARD_FAULT) != 0u)){
+      return;
+    }
+    uint upper = max(a, b);
+    uint lower = min(a, b);
+    uint old = atomicMin(t.w[wpTable(upper)], lower);
+    if(old == upper){
+      return;
+    }
+    a = old;
+    b = lower;
+  }
+  atomicOr(s.w[0], WS_GUARD_FAULT);
 }
 
 // Number the components by root and fill each component in ascending solve order.
@@ -213,16 +253,25 @@ void main(){
       uint e = s.w[wsAdjacency(s, k)];
       uint edge = wsEdge(s, e);
       if((s.w[edge] == i) && (s.w[edge + 14u] == 1u) && (t.w[wsStepEdge(e) + 2u] == 0u)){
-        wpConnect(t, j, t.w[wsStepRoom(s.w[edge + 1u]) + 4u]);
+        //wpConnect(t, j, t.w[wsStepRoom(s.w[edge + 1u]) + 4u]);
+        wpConnect(s, t, j, t.w[wsStepRoom(s.w[edge + 1u]) + 4u]);
       }
     }
   }
   wpSync();
   for(uint j = WP_LANE; j < n; j += 64u){
-    uint root = wpRoot(t, j);
+    //uint root = wpRoot(t, j);
+    uint root = wpRoot(s, t, j);
     atomicExchange(t.w[wpTable(j)], root);
   }
   wpSync();
+  // A broken link leaves the components unusable
+  if((s.w[0] & WS_GUARD_FAULT) != 0u){
+    if(WP_LANE == 0u){
+      wpStop(s, t);
+    }
+    return;
+  }
   if(WP_LANE == 0u){
     wpPack(s, t);
   }

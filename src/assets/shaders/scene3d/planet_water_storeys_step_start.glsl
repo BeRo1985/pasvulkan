@@ -229,6 +229,17 @@ void wsIdleEdge(WSBuffer s, uint edge, bool wallsOnly){
   wsCloseEdge(s, edge);
 }
 
+// The parent of storey i in the union find of the basins. A debug build can link the first two
+// storeys into a cycle for one step, see WS_GUARD_TEST_FLAG.
+uint wsBasinParent(WSBuffer s, WSBuffer t, uint i){
+  uint parent = atomicOr(t.w[wsStepRoom(i) + 10u], 0u);
+  if(((ws.flags & WS_GUARD_TEST_FLAG) != 0u) && (i < 2u) && (s.w[5] >= 2u)){
+    parent = 1u - i;
+  }
+  return parent;
+}
+
+/*
 uint wsBasin(WSBuffer t, uint i){
   for(;;){
     uint parent = atomicOr(t.w[wsStepRoom(i) + 10u], 0u);
@@ -248,6 +259,39 @@ uint wsBasin(WSBuffer t, uint i){
     i = parent;
 #endif
   }
+}
+*/
+
+// Parents only decrease, so a consistent path visits each storey at most once. A parent out of
+// range or a longer path is a broken link: the fault is raised and the walk stops, see WS_GUARD_FAULT.
+uint wsBasin(WSBuffer s, WSBuffer t, uint i){
+  uint count = s.w[5];
+  for(uint steps = 0u; steps <= count; steps++){
+    uint parent = wsBasinParent(s, t, i);
+    if(parent == i){
+      return i;
+    }
+    if(parent >= count){
+      break;
+    }
+#ifdef WS_WIDE
+    // Both links can change while another group joins the same basin.
+    // A shorter path must never replace a link to a smaller ancestor.
+    uint ancestor = wsBasinParent(s, t, parent);
+    if(ancestor == parent){
+      return parent;
+    }
+    if(ancestor >= count){
+      break;
+    }
+    atomicMin(t.w[wsStepRoom(i) + 10u], ancestor);
+    i = ancestor;
+#else
+    i = parent;
+#endif
+  }
+  atomicOr(s.w[0], WS_GUARD_FAULT);
+  return i;
 }
 
 // The smallest storey of each basin names it. Parents only decrease. A losing merge
@@ -372,15 +416,31 @@ void wsWideSetupEdges(WSBuffer s, WSBuffer t){
       continue;
     }
 #endif
-    for(;;){
-      a = wsBasin(t, a);
-      b = wsBasin(t, b);
-      if(a == b){
+    //for(;;){
+    //  a = wsBasin(t, a);
+    //  b = wsBasin(t, b);
+    //  if(a == b){
+    //    break;
+    //  }
+    //  uint hi = max(a, b);
+    //  if(atomicCompSwap(t.w[wsStepRoom(hi) + 10u], hi, min(a, b)) == hi){
+    //    break;
+    //  }
+    //}
+    // A lost compare and swap means another lane lowered that root, which happens at most once per
+    // storey; more attempts are a broken link, see wsBasin.
+    for(uint attempt = 0u; attempt <= s.w[5]; attempt++){
+      a = wsBasin(s, t, a);
+      b = wsBasin(s, t, b);
+      if((a == b) || ((s.w[0] & WS_GUARD_FAULT) != 0u)){
         break;
       }
       uint hi = max(a, b);
       if(atomicCompSwap(t.w[wsStepRoom(hi) + 10u], hi, min(a, b)) == hi){
         break;
+      }
+      if(attempt == s.w[5]){
+        atomicOr(s.w[0], WS_GUARD_FAULT);
       }
     }
   }
@@ -401,7 +461,7 @@ void wsWideSetupRoots(WSBuffer s, WSBuffer t){
     // The roots of kept basins are already compressed
     if(t.w[WS_BASINS] != WS_BASINS_READY){
 #endif
-    uint root = wsBasin(t, i);
+    uint root = wsBasin(s, t, i);
     atomicExchange(t.w[r + 10u], root);
 #ifdef WS_WIDE
     }

@@ -184,6 +184,7 @@ type // A provisional set of intervals and its own working set. Queue submission
        fExactPressureGrowth:Boolean;
        fPressureRestarts:TpvUInt32;
        fInitialFalls:TpvUInt32;
+       fGuardTest:Boolean;
        fCapacityLimit:TpvUInt64;
        {$ifdef DEBUG}
        fRejectTestSubmit:Boolean;
@@ -271,6 +272,8 @@ type // A provisional set of intervals and its own working set. Queue submission
        property InitialPressureRows:TpvUInt32 read fInitialPressureRows write fInitialPressureRows;
        property ExactPressureGrowth:Boolean read fExactPressureGrowth write fExactPressureGrowth;
        property PressureRestarts:TpvUInt32 read fPressureRestarts;
+       // Every step links the first two storeys into a cycle of the union find, see WS_GUARD_TEST_FLAG
+       property GuardTest:Boolean read fGuardTest write fGuardTest;
        property Parameters:TWater.TParameters read fParameters write fParameters;
        // The surface owns the map. Only a previously submitted bake may
        // supply the area used by a terrain transfer or a snapshot restore.
@@ -304,6 +307,7 @@ type // A provisional set of intervals and its own working set. Queue submission
        procedure CheckStep(const aWater:TWater;const aSteps:TpvInt32;const aSeries:TStepCheck=nil);
        procedure CheckPublication(const aPrevious,aFirst,aSecond:TWater;const aCPU:Boolean);
        function CheckRest(const aWater:TWater;const aTicks:TpvInt32;const aRestBy:TpvInt32):TpvInt32;
+       function CheckGuard(const aWater:TWater;const aWide:Boolean):TpvUInt32;
        procedure CheckTopology(const aPrevious,aCurrent:TWater;const aInjectFailure:Boolean;
 //                               const aPacked:TWords=nil;const aUnitsPerBound:TpvUInt32=0);
                                const aPacked:TWords=nil;const aUnitsPerBound:TpvUInt32=0;const aFirstSeed:TpvUInt32=0);
@@ -327,6 +331,10 @@ const // Words of one solve row of the pressure workspace with its eight arcs on
       MinimumPressureWords=8194;
       // The fault bit of a tick which did not fit into the pressure workspace, WP_SIZE_FAULT
       PressureSizeFault=TpvUInt32($01000000);
+      // The push flag of a step that links the first two storeys into a cycle, WS_GUARD_TEST_FLAG
+      GuardTestFlag=TpvUInt32($04000000);
+      // The fault bit of a loop over links of the device that met a broken link, WS_GUARD_FAULT
+      GuardFault=TpvUInt32($20000000);
 
 const ShaderNames:array[TpvScene3DPlanetWaterGPU.TShader] of TpvUTF8String=(
        'topology','topology_pool','topology_bfs','topology_transfer','step',
@@ -1479,6 +1487,10 @@ begin
  if aRevision.Sorted then begin
   result.Flags:=result.Flags or $20000000;
  end;
+ // A broken link of the union find for the guard comparison, see CheckGuard
+ if fGuardTest then begin
+  result.Flags:=result.Flags or GuardTestFlag;
+ end;
  // The complete step workspace and the solve rows chosen so far, see wsPressureRows. A
  // revision without a choice (the comparisons of single passes) reserves every row.
  if aRevision.PressureRows=0 then begin
@@ -2260,6 +2272,67 @@ begin
  finally
   FreeAndNil(Revisions[1]);
   FreeAndNil(Revisions[0]);
+ end;
+end;
+
+// One tick of the coupled step on aWater with the first two storeys linked into a cycle of the union find
+// of the basins (see WS_GUARD_TEST_FLAG), in the dispatch schedule of a small or (aWide, debug builds only)
+// of a large graph: the guard of the walk has to end the tick with its fault instead of hanging the queue.
+// Returns the fault word of the working state.
+function TpvScene3DPlanetWaterGPU.CheckGuard(const aWater:TWater;const aWide:Boolean):TpvUInt32;
+var Words:TWords;
+    Revision:TRevision;
+    Command:TpvVulkanCommandBuffer;
+    Attempt:TpvInt32;
+begin
+ result:=0;
+ Words:=TState.Pack(aWater);
+ if Words[5]<2 then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('Water guard check needs two storeys');
+ end;
+ Revision:=TRevision.Create;
+ try
+  Move(Words[0],Revision.Layout.Header[0],SizeOf(Revision.Layout.Header));
+  Revision.Layout.Size:=length(Words);
+  Revision.Push.CountTexels:=Words[4];
+  if aWide then begin
+   Revision.Push.Flags:=$40000000;
+  end;
+  Revision.Data:=Upload(Words,'Guard check');
+  //Revision.Working:=Upload(Words,'Guard check working');
+  // Uncoupled, so that the tick joins its basins whether or not its texels are awake
+  Revision.Push.State:=Revision.Data.DeviceAddress;
+  Revision.Status:=Buffer(TState.HeaderWords,'Guard check status',true);
+  fGuardTest:=true;
+  try
+   for Attempt:=1 to 64 do begin
+    Command:=BeginCommands;
+    try
+     RecordStep(Command,Revision,Attempt=1,8);
+     Barrier(Command);
+     Wait(Submit(Command));
+    finally
+     FreeAndNil(Command);
+    end;
+    //Read(Revision.Working,Words);
+    Read(Revision.Status,Words);
+    if (Words[0]<>0) or (Words[48]=4) then begin
+     break;
+    end;
+   end;
+  finally
+   fGuardTest:=false;
+  end;
+  result:=Words[0];
+  if (result and GuardFault)=0 then begin
+   raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water guard missed the broken link (fault %.8x, stage %d, wide %d)',
+                                                [result,Words[48],Ord(aWide)]);
+  end;
+  if Words[48]=4 then begin
+   raise EpvScene3DPlanetWaterStoreys.Create('Water tick with a broken link completed');
+  end;
+ finally
+  FreeAndNil(Revision);
  end;
 end;
 
@@ -3729,6 +3802,10 @@ begin
     fMetrics.Collect(Item.Timestamps);
    end;
    Read(Item.Status,Status);
+   // A broken link of the device drops the queued revisions like a capacity failure, the live state goes on
+   if (Status[0] and GuardFault)<>0 then begin
+    raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water transfer %d met a broken link, fault %.8x',[Item.Number,Status[0]]);
+   end;
    if Status[0]<>0 then begin
     raise EpvScene3DPlanetWaterStoreys.CreateFmt('Water transfer %d fault %.8x',[Item.Number,Status[0]]);
    end;
@@ -3806,6 +3883,10 @@ begin
     fMetrics.Collect(Item.Timestamps);
    end;
    Read(Item.Status,Status);
+   // A broken link of the device drops the queued revisions like a capacity failure, the live state goes on
+   if (Status[0] and GuardFault)<>0 then begin
+    raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water revision %d met a broken link, fault %.8x',[Item.Number,Status[0]]);
+   end;
    if Status[0]<>0 then begin
     inc(fFailures);
     if Status[0]=32 then begin
