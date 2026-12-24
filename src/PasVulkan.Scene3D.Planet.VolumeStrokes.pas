@@ -427,6 +427,7 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        // frame field on a sphere has such places; this one keeps them few, small and the same for the stamp and the
        // cursor that shows it.
        class function StableShapeFrame(const aCenter,aNormal:TpvVector3D;const aRotation:TpvDouble):TFrame; static;
+       class function BoreBandRadius(const aStroke:TpvScene3DPlanetVolumeStroke;const aBand:TpvDouble):TpvDouble; static;
        class procedure FormBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aRadius:TpvDouble); static;
        class function FormLayout(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32):TFormLayout; static;
        class function FormPieces(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32;out aPieces:TFormPieces):TpvInt32; static;
@@ -683,7 +684,9 @@ begin
  case aStroke.Kind of
   TpvScene3DPlanetVolumeStrokeKind.Bore:begin
    fPlan.HullCenter:=aStroke.Position;
-   fPlan.HullReach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   //fPlan.HullReach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   // carveFillSample adds the band to centerReach.w.
+   fPlan.HullReach:=BoreBandRadius(aStroke,fData.Band)-fData.Band;
   end;
   TpvScene3DPlanetVolumeStrokeKind.Form:begin
    FormBounds(aStroke,fPlan.HullCenter,fPlan.HullReach);
@@ -1255,6 +1258,16 @@ begin
  end;
 end;
 
+// A cylindrical bore takes the smaller of the radial and axial clearances. Its band extends beyond both
+// faces at once, as far as the corner of the enlarged cylinder. A spherical bore has only one clearance.
+class function TpvScene3DPlanetVolumeStrokes.BoreBandRadius(const aStroke:TpvScene3DPlanetVolumeStroke;const aBand:TpvDouble):TpvDouble;
+begin
+ result:=aStroke.Radius+aBand;
+ if aStroke.Inner>0.0 then begin
+  result:=sqrt(sqr(result)+sqr(aStroke.Inner+aBand));
+ end;
+end;
+
 // The ball the earth form of a stroke lies in: around the foot raised by half the height of the form, so that it
 // encloses all of it
 class procedure TpvScene3DPlanetVolumeStrokes.FormBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aRadius:TpvDouble);
@@ -1670,7 +1683,9 @@ begin
  case aStroke.Kind of
   TpvScene3DPlanetVolumeStrokeKind.Bore:begin
    Center:=aStroke.Position;
-   Reach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   //Reach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   // The common outer radius below adds the band once.
+   Reach:=BoreBandRadius(aStroke,Band)-Band;
    Build:=(aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagBuild)<>0;
   end;
   TpvScene3DPlanetVolumeStrokeKind.Form:begin
