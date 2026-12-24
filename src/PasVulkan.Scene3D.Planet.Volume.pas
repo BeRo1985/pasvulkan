@@ -1662,16 +1662,41 @@ end;
 
 // For a changed base a distant stored neighbor may read this column even at a
 // level where the column itself has no page. Gather its whole horizontal ring.
+// The pages are noted serially (changed for the GPU, in the transaction), their normals then computed side by side on
+// the workers (each page writes its own normals only, as in ConvertFrom): a restore of many columns has hundreds of
+// pages, whose fitted normals one after another took longer than a frame may stand still.
 procedure TpvScene3DPlanetVolumeData.RefreshColumnNormals(const aKeys:TPageKeys;const aCount:TpvSizeInt;
                                                           const aAround:TPageKeys;const aCountAround:TpvSizeInt);
-var Blocks,Sorted:TPageKeys;
-    Index,Count,Left,Right,Middle:TpvSizeInt;
+var Blocks,Sorted,Pages:TPageKeys;
+    Index,Count,Left,Right,Middle,CountPages:TpvSizeInt;
     Key:TpvUInt32;
     PageX,PageY,PageZ,x,y,ColumnX,ColumnY:TpvInt32;
+    PasMPInstance:TPasMP;
+ procedure NotePageForNormals(const aPageX,aPageY,aPageZ:TpvInt32);
+ begin
+  // As UpdatePageNormals, but the normals themselves are computed afterwards, all pages together
+  if not assigned(FindPage(aPageX,aPageY,aPageZ)) then begin
+   exit;
+  end;
+  if fTransactionActive then begin
+   NotePage(aPageX,aPageY,aPageZ);
+  end;
+  MarkDirty(GetEntryPointer(aPageX,aPageY,aPageZ,false),PageKey(aPageX,aPageY,aPageZ),true);
+  if length(Pages)<=CountPages then begin
+   SetLength(Pages,(CountPages*2)+64);
+  end;
+  Pages[CountPages]:=PageKey(aPageX,aPageY,aPageZ);
+  inc(CountPages);
+ end;
 begin
  if (aCount<=0) and (aCountAround<=0) then begin
   exit;
  end;
+ if fCountPendingBases>0 then begin
+  FinishBases;
+ end;
+ Pages:=nil;
+ CountPages:=0;
  Blocks:=nil;
  SetLength(Blocks,aCount*9);
  Count:=0;
@@ -1689,7 +1714,8 @@ begin
  for Index:=0 to Count-1 do begin
   KeyToPage(Sorted[Index],PageX,PageY,PageZ);
   for PageZ:=0 to fPageLayers-1 do begin
-   UpdatePageNormals(PageX,PageY,PageZ);
+// UpdatePageNormals(PageX,PageY,PageZ);
+   NotePageForNormals(PageX,PageY,PageZ);
   end;
  end;
  // The ordinary sample neighborhood is already unique. Skip its pages
@@ -1708,9 +1734,17 @@ begin
   end;
   if (Left=Count) or (Sorted[Left]<>Key) then begin
    KeyToPage(aAround[Index],PageX,PageY,PageZ);
-   UpdatePageNormals(PageX,PageY,PageZ);
+// UpdatePageNormals(PageX,PageY,PageZ);
+   NotePageForNormals(PageX,PageY,PageZ);
   end;
  end;
+ // The normals of all pages noted, side by side (none of them twice: the column blocks are unique, the neighborhood
+ // is unique and skips the columns of pages renewed whole)
+ if CountPages>0 then begin
+  PasMPInstance:=TPasMP.GetGlobalInstance;
+  PasMPInstance.Invoke(PasMPInstance.ParallelFor(pointer(Pages),0,CountPages-1,ComputePageNormalsParallelForJob,4));
+ end;
+ Pages:=nil;
 end;
 
 procedure TpvScene3DPlanetVolumeData.ResolvePendingBases(out aChanged:TPageKeys;out aCount:TpvSizeInt);
