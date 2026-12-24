@@ -177,6 +177,7 @@ void wtReserve(uint i){
   dir.w[head + 1u] = flags | 1u | (c << 2u);
 }
 
+/*
 void wtRelease(uint i){
   WSBuffer s = WSBuffer(ws.state);
   WSBuffer dir = WSBuffer(ws.auxiliary);
@@ -188,16 +189,6 @@ void wtRelease(uint i){
     uint c = (dir.w[head + 1u] >> 2u) & 7u;
     WSBuffer block = WSBuffer(wtAddress(slot));
     if(atomicAdd(block.w[0], wtNone) == 1u){
-      //while(slot != 0u){
-      //  WSBuffer part = WSBuffer(wtAddress(slot));
-      //  uint nextSlot = 0u;
-      //  if(c == 5u){
-      //    nextSlot = part.w[8191];
-      //  }
-      //  uint top = atomicAdd(pool.w[c], wtNone) - 1u;
-      //  pool.w[pool.w[12u + c] + top] = slot;
-      //  slot = nextSlot;
-      //}
       // A chain holds at most every block of its class. A longer one is a broken link: the
       // fault is raised and the rest of the chain is left where it is, see WS_GUARD_FAULT.
       uint blocks = (c < 6u) ? pool.w[6u + c] : 0u;
@@ -218,6 +209,75 @@ void wtRelease(uint i){
     }
     dir.w[head] = 0u;
   }
+}
+*/
+
+// A slot names an aligned block in an allocated superblock. Check this before
+// looking up the address, including for the first block of a chain.
+bool wtSlotFits(WSBuffer pool, uint slot, uint c){
+  return (slot != 0u) && (c < 6u) && (((slot - 1u) >> 10u) < pool.w[18]) &&
+         (((slot - 1u) & ((1u << c) - 1u)) == 0u);
+}
+
+void wtRelease(uint i){
+  WSBuffer s = WSBuffer(ws.state);
+  WSBuffer dir = WSBuffer(ws.auxiliary);
+  WSBuffer pool = WSBuffer(ws.pool);
+  uint key = dir.w[wtGroupKey(dir, i)];
+  uint head = wtHeader(dir, key, s.w[1]);
+  uint slot = dir.w[head];
+  if(slot == 0u){
+    return;
+  }
+  uint flags = dir.w[head + 1u];
+  uint c = (flags >> 2u) & 7u;
+  if(!wtSlotFits(pool, slot, c)){
+    atomicOr(s.w[0], WS_GUARD_FAULT);
+    return;
+  }
+  WSBuffer block = WSBuffer(wtAddress(slot));
+  if(atomicAdd(block.w[0], wtNone) == 1u){
+    // Validate the entire chain before returning even its first slot. A cycle,
+    // a short chain or a bad link leaves the allocation in quarantine.
+    uint count = 1u;
+    if(c == 5u){
+      uint words = 132u + ((flags >> 8u) * 2u) + (dir.w[head + 2u] * 2u) + (dir.w[head + 3u] * 5u);
+      count = (words + 8190u) / 8191u;
+      if((count == 0u) || (count > pool.w[6u + c])){
+        atomicOr(s.w[0], WS_GUARD_FAULT);
+        return;
+      }
+      uint checkSlot = slot;
+      for(uint k = 0u; k < count; k++){
+        if(!wtSlotFits(pool, checkSlot, c)){
+          atomicOr(s.w[0], WS_GUARD_FAULT);
+          return;
+        }
+        WSBuffer part = WSBuffer(wtAddress(checkSlot));
+        checkSlot = part.w[8191];
+      }
+      if(checkSlot != 0u){
+        atomicOr(s.w[0], WS_GUARD_FAULT);
+        return;
+      }
+    }
+    // Only releases run in this pass. Reserve the range once for the whole
+    // group. No other lane can consume a slot until the next pass.
+    uint top = atomicAdd(pool.w[c], 0u - count);
+    if((top < count) || (top > pool.w[6u + c])){
+      atomicAdd(pool.w[c], count);
+      atomicOr(s.w[0], WS_GUARD_FAULT);
+      return;
+    }
+    for(uint k = 0u; k < count; k++){
+      pool.w[pool.w[12u + c] + top - 1u - k] = slot;
+      if(k + 1u < count){
+        WSBuffer part = WSBuffer(wtAddress(slot));
+        slot = part.w[8191];
+      }
+    }
+  }
+  dir.w[head] = 0u;
 }
 
 void main(){
@@ -243,8 +303,10 @@ void main(){
       wtReserve(i);
     }
   }else if((ws.phase == 17u) || (ws.phase == 33u) || (ws.phase == 35u)){
+    //bool releaseBlocks = (ws.phase == 35u) ? ((s.w[47] == 1u) || (s.w[47] == 2u)) :
+    //                     ((s.w[0] != 0u) && ((ws.phase == 17u) || (s.w[47] == 1u)));
     bool releaseBlocks = (ws.phase == 35u) ? ((s.w[47] == 1u) || (s.w[47] == 2u)) :
-                         ((s.w[0] != 0u) && ((ws.phase == 17u) || (s.w[47] == 1u)));
+                         (!wtReady() && ((ws.phase == 17u) || (s.w[47] == 1u)));
     if(releaseBlocks && (i < dir.w[1])){
       wtRelease(i);
     }

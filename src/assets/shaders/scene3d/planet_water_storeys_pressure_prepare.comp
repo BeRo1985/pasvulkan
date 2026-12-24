@@ -106,18 +106,25 @@ void wpConnect(WSBuffer t, uint a, uint b){
 // A parent out of range or a longer path is a broken link, see WS_GUARD_FAULT.
 uint wpRoot(WSBuffer s, WSBuffer t, uint j){
   uint count = s.w[53];
-  for(uint steps = 0u; steps <= count; steps++){
+  if(j >= count){
+    atomicOr(s.w[0], WS_GUARD_FAULT);
+    return 0xffffffffu;
+  }
+  //for(uint steps = 0u; steps <= count; steps++){
+  for(uint steps = 0u; steps < count; steps++){
     uint parent = atomicAdd(t.w[wpTable(j)], 0u);
     if(parent == j){
       return j;
     }
-    if(parent >= count){
+    //if(parent >= count){
+    if(parent > j){
       break;
     }
     j = parent;
   }
   atomicOr(s.w[0], WS_GUARD_FAULT);
-  return j;
+  //return j;
+  return 0xffffffffu;
 }
 
 // Each retry follows a root that another lane lowered, which happens at most once per solve index.
@@ -125,7 +132,8 @@ void wpConnect(WSBuffer s, WSBuffer t, uint a, uint b){
   for(uint attempt = 0u; attempt <= s.w[53]; attempt++){
     a = wpRoot(s, t, a);
     b = wpRoot(s, t, b);
-    if((a == b) || ((s.w[0] & WS_GUARD_FAULT) != 0u)){
+    //if((a == b) || ((s.w[0] & WS_GUARD_FAULT) != 0u)){
+    if((a == b) || (a == 0xffffffffu) || (b == 0xffffffffu)){
       return;
     }
     uint upper = max(a, b);
@@ -262,7 +270,8 @@ void main(){
   for(uint j = WP_LANE; j < n; j += 64u){
     //uint root = wpRoot(t, j);
     uint root = wpRoot(s, t, j);
-    atomicExchange(t.w[wpTable(j)], root);
+    //atomicExchange(t.w[wpTable(j)], root);
+    atomicExchange(t.w[wpTable(j)], min(root, j));
   }
   wpSync();
   // A broken link leaves the components unusable

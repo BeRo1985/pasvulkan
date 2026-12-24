@@ -36409,36 +36409,60 @@ begin
     if fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration then begin
      fPlanet.fVolumeLock.Acquire;
      try
-      inc(fPlanet.fWaterGuardFaults);
-      if (fPlanet.fWaterGuardFaults>=2) or not (assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live)) then begin
-       fPlanet.fWaterGuardStopped:=true;
-       if assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live) then begin
-        fPlanet.fWaterGuardTopology:=fPlanet.fWaterGraph.Live.Number;
+      //inc(fPlanet.fWaterGuardFaults);
+      //if (fPlanet.fWaterGuardFaults>=2) or not (assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live)) then begin
+      // fPlanet.fWaterGuardStopped:=true;
+      // if assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live) then begin
+      //  fPlanet.fWaterGuardTopology:=fPlanet.fWaterGraph.Live.Number;
+      // end;
+      // ...
+      //end else begin
+      // fPlanet.fWaterGraph.Live.Restart:=true;
+      // inc(fStoreysGeneration);
+      // ...
+      //end;
+      // Advance may already have published a successor before this slot
+      // reports its predecessor. Never stop the successor before adoption.
+      if assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live) and
+         (fPlanet.fWaterGraph.Live.Number=(TpvUInt64(Status[2]) or (TpvUInt64(Status[3]) shl 32))) and
+         not fPlanet.fWaterGuardStopped then begin
+       if fPlanet.fWaterGuardTopology<>fPlanet.fWaterGraph.Live.Number then begin
+        fPlanet.fWaterGuardFaults:=0;
        end;
-       pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
-                         'Water step met a broken link again (fault $'+IntToHex(Status[0],8)+', topology '+IntToStr(Status[2])+
-                         ', stage '+IntToStr(Status[48])+', pass '+IntToStr(Status[50])+', limit '+IntToStr(Status[5])+
-                         ' storeys), the water of the caves stops until the world is replaced or the topology changes');
-      end else begin
-       fPlanet.fWaterGraph.Live.Restart:=true;
+       fPlanet.fWaterGuardTopology:=fPlanet.fWaterGraph.Live.Number;
+       inc(fPlanet.fWaterGuardFaults);
        inc(fStoreysGeneration);
-       pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
-                         'Water step met a broken link (fault $'+IntToHex(Status[0],8)+', topology '+IntToStr(Status[2])+
-                         ', stage '+IntToStr(Status[48])+', pass '+IntToStr(Status[50])+', limit '+IntToStr(Status[5])+
-                         ' storeys), repeating the tick from the committed state');
+       if fPlanet.fWaterGuardFaults>=2 then begin
+        fPlanet.fWaterGuardStopped:=true;
+        pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
+                          'Water step met a broken link again (fault $'+IntToHex(Status[0],8)+', topology '+IntToStr(Status[2])+
+                          ', stage '+IntToStr(Status[48])+', pass '+IntToStr(Status[50])+', limit '+IntToStr(Status[5])+
+                          ' storeys), the water of the caves stops until the world is replaced or the topology changes');
+       end else begin
+        fPlanet.fWaterGraph.Live.Restart:=true;
+        pvApplication.Log(LOG_ERROR,'TpvScene3DPlanet.TWaterSimulation.PrepareSimulation',
+                          'Water step met a broken link (fault $'+IntToHex(Status[0],8)+', topology '+IntToStr(Status[2])+
+                          ', stage '+IntToStr(Status[48])+', pass '+IntToStr(Status[50])+', limit '+IntToStr(Status[5])+
+                          ' storeys), repeating the tick from the committed state');
+       end;
       end;
      finally
       fPlanet.fVolumeLock.Release;
      end;
     end;
    end else if (Status[0] and not TpvUInt32($01800000))=0 then begin
-    // A completed tick ends a series of broken links
-    if (Status[0]=0) and (Status[48]=4) and (fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration) then begin
-     fPlanet.fWaterGuardFaults:=0;
-    end;
+    //// A completed tick ends a series of broken links
+    //if (Status[0]=0) and (Status[48]=4) and (fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration) then begin
+    // fPlanet.fWaterGuardFaults:=0;
+    //end;
     if fStoreysStatusGeneration[aInFlightFrameIndex]=fStoreysGeneration then begin
      fPlanet.fVolumeLock.Acquire;
      try
+      // A completed tick of this topology ends its series of broken links.
+      if (Status[0]=0) and (Status[48]=4) and
+         (fPlanet.fWaterGuardTopology=(TpvUInt64(Status[2]) or (TpvUInt64(Status[3]) shl 32))) then begin
+       fPlanet.fWaterGuardFaults:=0;
+      end;
       if assigned(fPlanet.fWaterGraph) and assigned(fPlanet.fWaterGraph.Live) and
          assigned(fPlanet.fWaterGraph.Live.PressureReport) and
          (fPlanet.fWaterGraph.Live.Number=(TpvUInt64(Status[2]) or (TpvUInt64(Status[3]) shl 32))) then begin
@@ -65750,12 +65774,15 @@ end;
 // brings new links and ends a stop of the guard.
 function TpvScene3DPlanet.WaterGuardAllows:Boolean;
 begin
- if fWaterGuardStopped and assigned(fWaterGraph) and assigned(fWaterGraph.Live) and
+ //if fWaterGuardStopped and assigned(fWaterGraph) and assigned(fWaterGraph.Live) and
+ if (fWaterGuardStopped or (fWaterGuardFaults>0)) and assigned(fWaterGraph) and assigned(fWaterGraph.Live) and
     (fWaterGraph.Live.Number<>fWaterGuardTopology) then begin
+  if fWaterGuardStopped then begin
+   pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.WaterGuardAllows',
+                     'Water of the caves starts again with topology '+IntToStr(fWaterGraph.Live.Number));
+  end;
   fWaterGuardStopped:=false;
   fWaterGuardFaults:=0;
-  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.WaterGuardAllows',
-                    'Water of the caves starts again with topology '+IntToStr(fWaterGraph.Live.Number));
  end;
  result:=not fWaterGuardStopped;
 end;

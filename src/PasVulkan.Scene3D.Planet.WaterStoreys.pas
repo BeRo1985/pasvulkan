@@ -2490,18 +2490,32 @@ var SolveIndex,EdgeIndex,RootA,RootB,Component:TpvInt32;
     Identities:TInt32Array;
 
  function Find(const aIndex:TpvInt32):TpvInt32;
- var Steps:TpvInt32;
+ //var Steps:TpvInt32;
+ var Index,Next:TpvInt32;
+     Fault:Boolean;
  begin
-  result:=aIndex;
-  // As many links as solve indices at most, see wpRoot
-  Steps:=0;
-  while fComponentParents[result]<>result do begin
-   if Steps>aCountSolve then begin
-    raise EpvScene3DPlanetWaterStoreys.CreateFmt('Broken link of the pressure component of solve index %d',[aIndex]);
-   end;
-   fComponentParents[result]:=fComponentParents[fComponentParents[result]];
-   result:=fComponentParents[result];
-   inc(Steps);
+  //result:=aIndex;
+  //// As many links as solve indices at most, see wpRoot
+  //Steps:=0;
+  //while fComponentParents[result]<>result do begin
+  // if Steps>aCountSolve then begin
+  //  raise EpvScene3DPlanetWaterStoreys.CreateFmt('Broken link of the pressure component of solve index %d',[aIndex]);
+  // end;
+  // fComponentParents[result]:=fComponentParents[fComponentParents[result]];
+  // result:=fComponentParents[result];
+  // inc(Steps);
+  //end;
+  // Check before compression. Halving a cycle of length two would turn
+  // it into a root and would hide the broken link.
+  result:=GuardedRoot(fComponentParents,aIndex,aCountSolve,Fault);
+  if Fault then begin
+   raise EpvScene3DPlanetWaterStoreys.CreateFmt('Broken link of the pressure component of solve index %d',[aIndex]);
+  end;
+  Index:=aIndex;
+  while fComponentParents[Index]<>result do begin
+   Next:=fComponentParents[Index];
+   fComponentParents[Index]:=result;
+   Index:=Next;
   end;
  end;
 
@@ -4614,8 +4628,12 @@ var Steps,Parent:TpvInt32;
 begin
  result:=aIndex;
  aFault:=true;
+ if (aIndex<0) or (aIndex>=aCount) or (aCount>length(aParents)) then begin
+  exit;
+ end;
  Steps:=0;
- while Steps<=aCount do begin
+ //while Steps<=aCount do begin
+ while Steps<aCount do begin
   Parent:=aParents[result];
   if Parent=result then begin
    aFault:=false;

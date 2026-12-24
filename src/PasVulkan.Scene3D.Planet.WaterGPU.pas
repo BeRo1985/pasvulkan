@@ -196,7 +196,8 @@ type // A provisional set of intervals and its own working set. Queue submission
        procedure CheckStateCapacity(const aPrevious,aRevision:TRevision);
        procedure CountBlocks(const aRevision:TRevision);
        function TryStartGeometry(const aPrevious,aRevision:TRevision;const aMirror:TWords):Boolean;
-       procedure ReleaseRetired;
+       //procedure ReleaseRetired;
+       procedure ReleaseRetired(const aCheckGuard:Boolean=false);
        procedure SubmitGeometry(const aPrevious,aRevision:TRevision);
        function SubmitRecorded(const aCommand:TpvVulkanCommandBuffer):TpvUInt64;
        function Buffer(const aWords:TpvUInt64;const aName:TpvUTF8String;const aHost:Boolean=false;
@@ -3770,20 +3771,32 @@ begin
  end;
 end;
 
-procedure TpvScene3DPlanetWaterGPU.ReleaseRetired;
+//procedure TpvScene3DPlanetWaterGPU.ReleaseRetired;
+procedure TpvScene3DPlanetWaterGPU.ReleaseRetired(const aCheckGuard:Boolean);
 var Item:TRevision;
     Finished:TpvUInt64;
+    Status:TWords;
+    Fault:Boolean;
 begin
+ Fault:=false;
  if assigned(fRetired) then begin
   Finished:=Completed;
   while assigned(fRetired) and (Finished>=fRetired.LastReader) do begin
    Item:=fRetired;
+   // Only the retirement of a topology with a directory ran the pool release.
+   if aCheckGuard and assigned(Item.Directory) then begin
+    Read(Item.Status,Status);
+    Fault:=Fault or ((Status[0] and GuardFault)<>0);
+   end;
    fRetired:=Item.Next;
    if assigned(fMetrics) then begin
     fMetrics.Collect(Item.Timestamps);
    end;
    FreeAndNil(Item);
   end;
+ end;
+ if Fault then begin
+  raise EpvScene3DPlanetWaterCapacity.Create('Water block release met a broken link');
  end;
 end;
 
@@ -3833,7 +3846,8 @@ var Item,Prior:TRevision;
     Index:TpvInt32;
     NewSize,Finished:TpvUInt64;
 begin
- ReleaseRetired;
+ //ReleaseRetired;
+ ReleaseRetired(true);
  if fRecording or not assigned(fFirst) or (assigned(fLive) and fLive.Adopt) then begin
   exit;
  end;
@@ -3865,6 +3879,9 @@ begin
    Read(Item.Status,Status);
    // A broken link of the device drops the queued revisions like a capacity failure, the live state goes on
    if (Status[0] and GuardFault)<>0 then begin
+    // Its timeline has passed and the transfer failed. DropPending must
+    // discard this revision and its dependents, even in uncoupled mode.
+    Item.Applying:=false;
     raise EpvScene3DPlanetWaterCapacity.CreateFmt('Water transfer %d met a broken link, fault %.8x',[Item.Number,Status[0]]);
    end;
    if Status[0]<>0 then begin
@@ -3888,6 +3905,7 @@ begin
       end;
       WaterMark(fLive.Timestamps,fLive.Command,TpvWaterPass.Release);
       RecordRelease(fLive.Command,fLive);
+      RecordStatus(fLive.Command,fLive);
       WaterMark(fLive.Timestamps,fLive.Command);
      end else begin
       Barrier(fLive.Command);

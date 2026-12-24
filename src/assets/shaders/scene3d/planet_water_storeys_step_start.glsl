@@ -266,12 +266,18 @@ uint wsBasin(WSBuffer t, uint i){
 // range or a longer path is a broken link: the fault is raised and the walk stops, see WS_GUARD_FAULT.
 uint wsBasin(WSBuffer s, WSBuffer t, uint i){
   uint count = s.w[5];
-  for(uint steps = 0u; steps <= count; steps++){
+  if(i >= count){
+    atomicOr(s.w[0], WS_GUARD_FAULT);
+    return 0xffffffffu;
+  }
+  //for(uint steps = 0u; steps <= count; steps++){
+  for(uint steps = 0u; steps < count; steps++){
     uint parent = wsBasinParent(s, t, i);
     if(parent == i){
       return i;
     }
-    if(parent >= count){
+    //if(parent >= count){
+    if(parent > i){
       break;
     }
 #ifdef WS_WIDE
@@ -281,7 +287,8 @@ uint wsBasin(WSBuffer s, WSBuffer t, uint i){
     if(ancestor == parent){
       return parent;
     }
-    if(ancestor >= count){
+    //if(ancestor >= count){
+    if(ancestor > parent){
       break;
     }
     atomicMin(t.w[wsStepRoom(i) + 10u], ancestor);
@@ -291,7 +298,8 @@ uint wsBasin(WSBuffer s, WSBuffer t, uint i){
 #endif
   }
   atomicOr(s.w[0], WS_GUARD_FAULT);
-  return i;
+  //return i;
+  return 0xffffffffu;
 }
 
 // The smallest storey of each basin names it. Parents only decrease. A losing merge
@@ -432,7 +440,8 @@ void wsWideSetupEdges(WSBuffer s, WSBuffer t){
     for(uint attempt = 0u; attempt <= s.w[5]; attempt++){
       a = wsBasin(s, t, a);
       b = wsBasin(s, t, b);
-      if((a == b) || ((s.w[0] & WS_GUARD_FAULT) != 0u)){
+      //if((a == b) || ((s.w[0] & WS_GUARD_FAULT) != 0u)){
+      if((a == b) || (a == 0xffffffffu) || (b == 0xffffffffu)){
         break;
       }
       uint hi = max(a, b);
@@ -462,7 +471,8 @@ void wsWideSetupRoots(WSBuffer s, WSBuffer t){
     if(t.w[WS_BASINS] != WS_BASINS_READY){
 #endif
     uint root = wsBasin(s, t, i);
-    atomicExchange(t.w[r + 10u], root);
+    //atomicExchange(t.w[r + 10u], root);
+    atomicExchange(t.w[r + 10u], min(root, i));
 #ifdef WS_WIDE
     }
 #endif
