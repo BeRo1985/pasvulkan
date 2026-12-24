@@ -2600,6 +2600,7 @@ type TpvScene3DPlanets=class;
                     CutMaskCleared:Boolean;
                     CountClearedBlockTableBuffers:TpvSizeInt;
                     MeshletControlCleared:Boolean;
+                    CellOverflowCleared:Boolean;
                     CountSnapshots:TpvSizeInt;
                     ClearSnapshotMap:Boolean;
                     RestoreFlattenTable:Boolean;
@@ -28651,6 +28652,7 @@ begin
  fBatchStart.CutMaskCleared:=fCutMaskCleared;
  fBatchStart.CountClearedBlockTableBuffers:=fCountClearedBlockTableBuffers;
  fBatchStart.MeshletControlCleared:=fMeshletControlCleared;
+ fBatchStart.CellOverflowCleared:=fCellOverflowCleared;
  fBatchStart.CountSnapshots:=fCountSnapshots;
  fNextPress.Keys:=nil;
  fNextPress.Pages:=nil;
@@ -29810,6 +29812,7 @@ begin
    fCutMaskCleared:=fCutMaskCleared and fBatchStart.CutMaskCleared;
    fCountClearedBlockTableBuffers:=Min(fCountClearedBlockTableBuffers,fBatchStart.CountClearedBlockTableBuffers);
    fMeshletControlCleared:=fMeshletControlCleared and fBatchStart.MeshletControlCleared;
+   fCellOverflowCleared:=fCellOverflowCleared and fBatchStart.CellOverflowCleared;
    fRestoreFlattenTable:=fRestoreFlattenTable or fBatchStart.RestoreFlattenTable;
    fRestoreFlattenTableRecorded:=false;
    fSnapshotCopyRecorded:=false;
@@ -29818,6 +29821,7 @@ begin
    // The counts of the pool it was to copy back not taken over; the blocks it was to mesh (those it recorded and
    // those it took and did not record yet) pending again, for a later batch of the meshing (which publishes them)
    fMeshletStatusCopied:=false;
+   fCellOverflowCopied:=false;
    PutBackMeshBlocks;
 
    // The snapshots of the press it forgot, forgotten by the next batch
