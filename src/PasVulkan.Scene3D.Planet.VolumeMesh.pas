@@ -647,6 +647,8 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        function CellSplit(const aX,aY,aZ:TpvInt32):TpvUInt32;
        // The mesher of the grid of a level of the split (0 the mesher itself, then half and a quarter of its step)
        function LevelMesher(const aLevel:TpvInt32):TpvScene3DPlanetVolumeMesher;
+       procedure GroundBlocks(const aBlockX,aBlockY,aPhysicsResolution:TpvInt32;
+                              const aRanges:TpvVector4DynamicArray;out aFirst,aLast:TpvInt32);
       public
        property Data:TpvScene3DPlanetVolumeData read fData;
        property Step:TpvInt32 read fStep;
@@ -2117,6 +2119,17 @@ begin
  Radius:=TpvFloat(fData.BottomRadius)+Radius;
  Ground:=fData.GetComposeHeight(aColumnX,aColumnY,aLevel);
  Distance:=Radius-Ground;
+ // A stored fine height can put the sample on the other side of the bare physics surface.
+ // In this case the sheet may not collapse to a ring, even on a page with no local correction.
+ if fPhysicsSurface then begin
+  Plain:=Radius-TpvFloat(fData.ColumnHeight(aColumnX,aColumnY));
+  if (Distance<=-Minimum)<>(Plain<=-Minimum) then begin
+   aByCorrection:=false;
+   aDifference:=Distance-Plain;
+   result:=true;
+   exit;
+  end;
+ end;
  if Distance<-Range then begin
   Distance:=-Range;
  end else if Distance>Range then begin
@@ -2679,6 +2692,48 @@ end;
 function TpvScene3DPlanetVolumeMesher.BlockLayers:TpvInt32;
 begin
  result:=(fCountCells+(BlockCells-1)) div BlockCells;
+end;
+
+// All layers a ground crossing or ring of this block column can occupy. A page may cut an entire
+// square, from its lowest to its highest ground, however far the edit is from either end. The
+// block that owns a crossing has the crossed edge among its own edges. Include its last corners,
+// the interpolation footprint of the physics grid and the padding of ComputeBand and BandCells.
+// At folds and before the first height readback use the full range.
+procedure TpvScene3DPlanetVolumeMesher.GroundBlocks(const aBlockX,aBlockY,aPhysicsResolution:TpvInt32;
+                                                   const aRanges:TpvVector4DynamicArray;out aFirst,aLast:TpvInt32);
+var Pitch,LastX,LastY,X,Y,Index,Span:TpvInt32;
+    Bounds:TpvVector4;
+    Lowest,Highest:TpvDouble;
+begin
+ aFirst:=0;
+ aLast:=BlockLayers-1;
+ Pitch:=(aPhysicsResolution div fData.TileMapResolution) div 2;
+ if (Pitch<1) or (length(aRanges)<>sqr(Pitch*fData.TileMapResolution)) or
+    (aBlockX<=0) or (aBlockY<=0) or (aBlockX>=(BlocksPerAxis-1)) or (aBlockY>=(BlocksPerAxis-1)) then begin
+  exit;
+ end;
+ Span:=BlockCells*aPhysicsResolution;
+ LastX:=((((aBlockX+1)*Span) div fResolution)+1) div 2;
+ LastY:=((((aBlockY+1)*Span) div fResolution)+1) div 2;
+ if (LastX>=(aPhysicsResolution div 2)) or (LastY>=(aPhysicsResolution div 2)) then begin
+  exit;
+ end;
+ Lowest:=fData.TopRadius;
+ Highest:=fData.BottomRadius;
+ for Y:=(aBlockY*Span) div (2*fResolution) to LastY do begin
+  for X:=(aBlockX*Span) div (2*fResolution) to LastX do begin
+   Index:=((((Y div Pitch)*fData.TileMapResolution)+(X div Pitch))*Pitch*Pitch)+((Y mod Pitch)*Pitch)+(X mod Pitch);
+   Bounds:=aRanges[Index];
+   if (Bounds.w<>1.0) or (Bounds.y<Bounds.x) then begin
+    exit;
+   end;
+   Lowest:=Min(Lowest,TpvDouble(Bounds.x));
+   Highest:=Max(Highest,TpvDouble(Bounds.y));
+  end;
+ end;
+ // The ring starts at ceil((ground-1)/step)-1. Allow one further fine level for rounding.
+ aFirst:=Max(0,Min(aLast,(Floor((Lowest-fData.BottomRadius)/fData.LevelHeight)-2-fStep) div (BlockCells*fStep)));
+ aLast:=Max(aFirst,Min(aLast,(Floor((Highest-fData.BottomRadius)/fData.LevelHeight)+3) div (BlockCells*fStep)));
 end;
 
 // The band of a square in cells: the cells that overlap its band of fine levels

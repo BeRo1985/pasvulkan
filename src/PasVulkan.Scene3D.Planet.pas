@@ -1171,6 +1171,9 @@ type TpvScene3DPlanets=class;
               fParallaxMappingActive:Boolean;
               fLODActive:Boolean;
               fPhysicsMeshVertices:TMeshVertices;
+              // The lowest and highest fine height (x, y) per 2x2 physics vertices, w=1 once read back (see
+              // planet_tiled_mesh_vertex_generation.comp)
+              fPhysicsGroundRanges:TpvVector4DynamicArray;
               fPhysicsMeshIndices:TMeshIndices;
               fPhysicsMeshSlopes:TMeshSlopes;
               fTileDirtyQueueItems:TTileDirtyQueueItems;
@@ -2482,6 +2485,14 @@ type TpvScene3DPlanets=class;
                    TUndoItems=array of TUndoItem;
                    // Snapshot indices of page slots, -1 for none
                    TSnapshotIndices=array of TpvInt32;
+                   // The layers of blocks of the ground band of a column of blocks, as last listed, and the batch
+                   // that listed them
+                   TGroundSpan=record
+                    Batch:TpvUInt32;
+                    First:TpvUInt16;
+                    Last:TpvUInt16;
+                   end;
+                   TGroundSpans=array of TGroundSpan;
                    // The coordinates of both squares of the merged pairs, four integers each
                    TMergedPairWords=array[0..(MaximumMergedPairs*4)-1] of TpvInt32;
                    // The grid of the meshing as planet_volume_mesh.glsl reads it (MeshInfo)
@@ -2903,6 +2914,11 @@ type TpvScene3DPlanets=class;
               // The blocks to mesh: those whose mesh the pages changed since can have changed, each once after
               // TakePendingMeshBlocks sorted them; meshed a budget per batch, the rest in the next ones
               fPendingMeshBlockKeys:TReadbackKeys;
+              // The batch counter and the ground bands per column of blocks of the visible and the physics mesh, see
+              // TakeGroundSpan
+              fGroundBatch:TpvUInt32;
+              fGroundSpans:TGroundSpans;
+              fPhysicsGroundSpans:TGroundSpans;
               fCountPendingMeshBlockKeys:TpvSizeInt;
               // The key of the last block TakePendingMeshBlocks took, from which the next take goes on
               fLastTakenMeshBlockKey:TpvUInt32;
@@ -2982,6 +2998,8 @@ type TpvScene3DPlanets=class;
               procedure ReadMeshletStatus;
               procedure UpdateMeshInfoParameters;
               procedure AddPendingMeshBlock(const aBlockKey:TpvUInt32);
+              procedure TakeGroundSpan(const aMesher:TpvScene3DPlanetVolumeMesher;var aSpans:TGroundSpans;
+                                       const aColumn:TpvUInt32;out aFirst,aLast:TpvInt32);
               procedure AddDirtyBlocksOfPage(const aKey:TpvUInt32);
               procedure PrepareCells;
               procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -22760,6 +22778,9 @@ begin
  fLastBatchOverflow:=0;
  fLastBatchBlockKeys:=nil;
  fCountLastBatchBlockKeys:=0;
+ fGroundBatch:=1;
+ fGroundSpans:=nil;
+ fPhysicsGroundSpans:=nil;
  fPendingMeshBlockKeys:=nil;
  fLastTakenMeshBlockKey:=0;
  fMeshTakeStarted:=false;
@@ -23211,6 +23232,8 @@ begin
  fHeldTruncatedBatchSize:=0;
  fCountLostMeshBlockKeys:=0;
  fCountLastBatchBlockKeys:=0;
+ fGroundSpans:=nil;
+ fPhysicsGroundSpans:=nil;
  // A cleared volume has no previous mesh to publish a ring change against.
  fWaterMeshPending:=false;
  fWaterPublication:=0;
@@ -23599,6 +23622,34 @@ begin
  fWaterMeshPending:=true;
 end;
 
+// Schedule the surface independently of the local page interval, once per XY and batch.
+// Revisit the old interval as well, so moving a band cannot leave a fan in an old block.
+procedure TpvScene3DPlanet.TVolumeUpdate.TakeGroundSpan(const aMesher:TpvScene3DPlanetVolumeMesher;var aSpans:TGroundSpans;
+                                                       const aColumn:TpvUInt32;out aFirst,aLast:TpvInt32);
+var Axis,PreviousFirst,PreviousLast:TpvInt32;
+begin
+ Axis:=aMesher.BlocksPerAxis;
+ if length(aSpans)<>(Axis*Axis) then begin
+  SetLength(aSpans,Axis*Axis);
+ end;
+ if aSpans[aColumn].Batch=fGroundBatch then begin
+  aFirst:=1;
+  aLast:=0;
+  exit;
+ end;
+ aMesher.GroundBlocks(TpvInt32(aColumn) mod Axis,TpvInt32(aColumn) div Axis,
+                      fPlanet.fPhysicsResolution,fPlanet.fData.fPhysicsGroundRanges,aFirst,aLast);
+ PreviousFirst:=aSpans[aColumn].First;
+ PreviousLast:=aSpans[aColumn].Last;
+ aSpans[aColumn].First:=aFirst;
+ aSpans[aColumn].Last:=aLast;
+ if aSpans[aColumn].Batch<>0 then begin
+  aFirst:=Min(aFirst,PreviousFirst);
+  aLast:=Max(aLast,PreviousLast);
+ end;
+ aSpans[aColumn].Batch:=fGroundBatch;
+end;
+
 // The blocks whose mesh a changed page can change, pending: those whose cells or the cells around their owned edges
 // have a sample in the page, take a vertex from its fine samples or normals, or lie on a square whose band, cut or
 // special state the columns of the page decide; around the squares of the columns of the page three squares (the
@@ -23615,6 +23666,7 @@ type TBlockColumns=array of TpvUInt32;
 var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,X,Y,Z,
     CountSquares,SquareIndex,SquareX,SquareY,SquareMargin,CellMargin:TpvInt32;
     BlockColumns:TBlockColumns;
+    GroundFirst,GroundLast:TpvInt32;
     CountBlockColumns,Index,Other:TpvSizeInt;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
     Column:TpvUInt32;
@@ -23680,8 +23732,15 @@ begin
   end;
  end;
 
- // Each column of blocks over the levels
+ // Each column of blocks over the levels, and over the layers of its ground band (the block that owns the ring of a
+ // cut square starts its band, however far the ground of a steep square is from the levels of the page)
  for Index:=0 to CountBlockColumns-1 do begin
+  TakeGroundSpan(fMesher,fGroundSpans,BlockColumns[Index],GroundFirst,GroundLast);
+  for Z:=GroundFirst to GroundLast do begin
+   if (Z<FirstZ) or (Z>LastZ) then begin
+    AddPendingMeshBlock(BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis)));
+   end;
+  end;
   for Z:=FirstZ to LastZ do begin
    AddPendingMeshBlock(BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis)));
   end;
@@ -24741,6 +24800,7 @@ const SquareMargin=3;
       CellMargin=2;
 var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,BlocksPerTileAxis,X,Y,Z,
     CountSquares,SquareIndex,SquareX,SquareY,TileIndex,Step:TpvInt32;
+    GroundFirst,GroundLast,Pass,StartZ,EndZ:TpvInt32;
     BlockColumns:TReadbackKeys;
     CountBlockColumns,Index,Other,Low,High,Middle,Count:TpvSizeInt;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
@@ -24812,30 +24872,41 @@ begin
    continue;
   end;
   AddPhysicsDirtyTile(TileIndex);
-  for Z:=FirstZ to LastZ do begin
-   BlockKey:=BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis));
-   Count:=fPhysicsTileBlockCounts[TileIndex];
-   Low:=0;
-   High:=Count;
-   while Low<High do begin
-    Middle:=(Low+High) shr 1;
-    if fPhysicsTileBlocks[TileIndex][Middle]<BlockKey then begin
-     Low:=Middle+1;
-    end else begin
-     High:=Middle;
+  // The levels of the page, then the layers of the ground band of the column (see AddDirtyBlocksOfPage)
+  TakeGroundSpan(fPhysicsMesher,fPhysicsGroundSpans,BlockColumns[Index],GroundFirst,GroundLast);
+  for Pass:=0 to 1 do begin
+   if Pass=0 then begin
+    StartZ:=FirstZ;
+    EndZ:=LastZ;
+   end else begin
+    StartZ:=GroundFirst;
+    EndZ:=GroundLast;
+   end;
+   for Z:=StartZ to EndZ do begin
+    BlockKey:=BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis));
+    Count:=fPhysicsTileBlockCounts[TileIndex];
+    Low:=0;
+    High:=Count;
+    while Low<High do begin
+     Middle:=(Low+High) shr 1;
+     if fPhysicsTileBlocks[TileIndex][Middle]<BlockKey then begin
+      Low:=Middle+1;
+     end else begin
+      High:=Middle;
+     end;
     end;
+    if (Low<Count) and (fPhysicsTileBlocks[TileIndex][Low]=BlockKey) then begin
+     continue;
+    end;
+    if length(fPhysicsTileBlocks[TileIndex])<=Count then begin
+     SetLength(fPhysicsTileBlocks[TileIndex],(Count*2)+16);
+    end;
+    for Other:=Count downto Low+1 do begin
+     fPhysicsTileBlocks[TileIndex][Other]:=fPhysicsTileBlocks[TileIndex][Other-1];
+    end;
+    fPhysicsTileBlocks[TileIndex][Low]:=BlockKey;
+    fPhysicsTileBlockCounts[TileIndex]:=Count+1;
    end;
-   if (Low<Count) and (fPhysicsTileBlocks[TileIndex][Low]=BlockKey) then begin
-    continue;
-   end;
-   if length(fPhysicsTileBlocks[TileIndex])<=Count then begin
-    SetLength(fPhysicsTileBlocks[TileIndex],(Count*2)+16);
-   end;
-   for Other:=Count downto Low+1 do begin
-    fPhysicsTileBlocks[TileIndex][Other]:=fPhysicsTileBlocks[TileIndex][Other-1];
-   end;
-   fPhysicsTileBlocks[TileIndex][Low]:=BlockKey;
-   fPhysicsTileBlockCounts[TileIndex]:=Count+1;
   end;
  end;
 end;
@@ -26946,7 +27017,23 @@ end;
 // A staging larger than MaximumKeptStagingBytes is given back: every batch begins after the GPU finished the one
 // before (its fence waited for), so nothing reads it any more, and the next batch that needs as much makes it anew.
 procedure TpvScene3DPlanet.TVolumeUpdate.BeginBatch;
+var GroundIndex:TpvSizeInt;
 begin
+ if fGroundBatch=High(TpvUInt32) then begin
+  // Keep the old spans to erase any geometry at the previous heights.
+  fGroundBatch:=1;
+  for GroundIndex:=0 to length(fGroundSpans)-1 do begin
+   if fGroundSpans[GroundIndex].Batch<>0 then begin
+    fGroundSpans[GroundIndex].Batch:=1;
+   end;
+  end;
+  for GroundIndex:=0 to length(fPhysicsGroundSpans)-1 do begin
+   if fPhysicsGroundSpans[GroundIndex].Batch<>0 then begin
+    fPhysicsGroundSpans[GroundIndex].Batch:=1;
+   end;
+  end;
+ end;
+ inc(fGroundBatch);
  if assigned(fWaterRevision) then begin
   // An abandoned recording did not reach FinishBatch.
   RejectWaterRevision;
@@ -58555,6 +58642,7 @@ var QueueTileIndex,Steps:TpvSizeInt;
     NowTime:TpvHighResolutionTime;
     BufferMemoryBarrier:TVkBufferMemoryBarrier;
     PhysicsHostBarrier:TVkMemoryBarrier;
+    RangeOffset,RangesPerTile:TpvSizeInt;
 begin
 
  fData.fCountDirtyTiles:=0;
@@ -59347,6 +59435,30 @@ begin
 
      end;
 
+    end;
+
+    // After the same fence as the physics vertices. The second half of this host-visible
+    // buffer holds the fine ground ranges (planet_tiled_mesh_vertex_generation.comp).
+    if (fData.fCountDirtyTiles>0) and (fPhysicsTileResolution>=2) then begin
+     RangesPerTile:=sqr(fPhysicsTileResolution div 2);
+     RangeOffset:=TpvSizeInt(fPhysicsResolution)*fPhysicsResolution*SizeOf(TMeshVertex);
+     if length(fData.fPhysicsGroundRanges)<>(fTileMapResolution*fTileMapResolution*RangesPerTile) then begin
+      SetLength(fData.fPhysicsGroundRanges,fTileMapResolution*fTileMapResolution*RangesPerTile);
+     end;
+     Source:=fData.fPhysicsMeshVertexBuffer.Memory.MapMemory;
+     if not assigned(Source) then begin
+      raise EpvVulkanException.Create('Vulkan physics ground ranges map failed');
+     end;
+     try
+      fData.fPhysicsMeshVertexBuffer.Invalidate(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
+      for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
+       TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
+       Move(Pointer(TpvPtrUInt(Source)+TpvPtrUInt(RangeOffset+(TileIndex*RangesPerTile*SizeOf(TpvVector4))))^,
+            fData.fPhysicsGroundRanges[TileIndex*RangesPerTile],RangesPerTile*SizeOf(TpvVector4));
+      end;
+     finally
+      fData.fPhysicsMeshVertexBuffer.Memory.UnmapMemory;
+     end;
     end;
 
     // The physics vertices of the height map changed on the CPU side: the queries of the volume answer from a new
