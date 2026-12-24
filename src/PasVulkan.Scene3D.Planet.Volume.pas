@@ -3167,6 +3167,18 @@ begin
   for Index:=0 to fCountGPUInitializations-1 do begin
    fGPUInitializations[Index].Slot:=PageMap[fGPUInitializations[Index].Slot];
   end;
+  // The lowest page of each column of pages, which the column blocks point at, found again where it moved to
+  for TileIndex:=0 to length(fTileTables)-1 do begin
+   Table:=fTileTables[TileIndex];
+   if assigned(Table) then begin
+    for EntryIndex:=0 to length(Table^.Columns)-1 do begin
+     if assigned(Table^.Columns[EntryIndex].First) then begin
+      ReindexColumn(((TileIndex mod fTileMapResolution)*fPagesPerTileAxis)+(EntryIndex mod fPagesPerTileAxis),
+                    ((TileIndex div fTileMapResolution)*fPagesPerTileAxis)+(EntryIndex div fPagesPerTileAxis));
+     end;
+    end;
+   end;
+  end;
  end;
 
  // The color pages, and the pages that name them
