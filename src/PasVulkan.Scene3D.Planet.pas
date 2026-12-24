@@ -3147,8 +3147,10 @@ type TpvScene3DPlanets=class;
               procedure UpdateMeshInfoParameters;
               procedure AddPendingMeshBlock(const aBlockKey:TpvUInt32);
               function PutBackMeshBlocks:TpvSizeInt;
+{             procedure TakeGroundSpan(const aMesher:TpvScene3DPlanetVolumeMesher;var aSpans:TGroundSpans;
+                                       const aColumn:TpvUInt32;out aFirst,aLast:TpvInt32);}
               procedure TakeGroundSpan(const aMesher:TpvScene3DPlanetVolumeMesher;var aSpans:TGroundSpans;
-                                       const aColumn:TpvUInt32;out aFirst,aLast:TpvInt32);
+                                       const aColumn:TpvUInt32;out aFirst,aLast:TpvInt32;out aNext:TGroundSpan);
               procedure AddDirtyBlocksOfPage(const aKey:TpvUInt32);
               procedure PrepareCells;
               procedure RecordCells(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -24476,22 +24478,26 @@ end;
 
 // Schedule the surface independently of the local page interval, once per XY and batch.
 // Revisit the old interval as well, so moving a band cannot leave a fan in an old block.
+// Commit the stamp only once the column is queued. A list growth may fail and the retry
+// still needs the old interval, even if it runs in another batch.
 procedure TpvScene3DPlanet.TVolumeUpdate.TakeGroundSpan(const aMesher:TpvScene3DPlanetVolumeMesher;var aSpans:TGroundSpans;
-                                                       const aColumn:TpvUInt32;out aFirst,aLast:TpvInt32);
+                                                       const aColumn:TpvUInt32;out aFirst,aLast:TpvInt32;out aNext:TGroundSpan);
 var Axis,PreviousFirst,PreviousLast:TpvInt32;
 begin
  Axis:=aMesher.BlocksPerAxis;
  if length(aSpans)<>(Axis*Axis) then begin
   SetLength(aSpans,Axis*Axis);
  end;
- if aSpans[aColumn].Batch=fGroundBatch then begin
+//if aSpans[aColumn].Batch=fGroundBatch then begin
+ aNext:=aSpans[aColumn];
+ if aNext.Batch=fGroundBatch then begin
   aFirst:=1;
   aLast:=0;
   exit;
  end;
  aMesher.GroundBlocks(TpvInt32(aColumn) mod Axis,TpvInt32(aColumn) div Axis,
                       fPlanet.fPhysicsResolution,fPlanet.fData.fPhysicsGroundRanges,aFirst,aLast);
- PreviousFirst:=aSpans[aColumn].First;
+{PreviousFirst:=aSpans[aColumn].First;
  PreviousLast:=aSpans[aColumn].Last;
  aSpans[aColumn].First:=aFirst;
  aSpans[aColumn].Last:=aLast;
@@ -24499,7 +24505,16 @@ begin
   aFirst:=Min(aFirst,PreviousFirst);
   aLast:=Max(aLast,PreviousLast);
  end;
- aSpans[aColumn].Batch:=fGroundBatch;
+ aSpans[aColumn].Batch:=fGroundBatch;}
+ PreviousFirst:=aNext.First;
+ PreviousLast:=aNext.Last;
+ aNext.First:=aFirst;
+ aNext.Last:=aLast;
+ if aNext.Batch<>0 then begin
+  aFirst:=Min(aFirst,PreviousFirst);
+  aLast:=Max(aLast,PreviousLast);
+ end;
+ aNext.Batch:=fGroundBatch;
 end;
 
 // The blocks whose mesh a changed page can change, pending: those whose cells or the cells around their owned edges
@@ -24516,6 +24531,7 @@ type TBlockColumns=array of TpvUInt32;
 var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,X,Y,Z,
     CountSquares,SquareIndex,SquareX,SquareY:TpvInt32;
     BlockColumns:TBlockColumns;
+    NextSpan:TGroundSpan;
     GroundFirst,GroundLast:TpvInt32;
     CountBlockColumns,Index,Other:TpvSizeInt;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
@@ -24578,7 +24594,8 @@ begin
  // Each column of blocks over the levels, and over the layers of its ground band (the block that owns the ring of a
  // cut square starts its band, however far the ground of a steep square is from the levels of the page)
  for Index:=0 to CountBlockColumns-1 do begin
-  TakeGroundSpan(fMesher,fGroundSpans,BlockColumns[Index],GroundFirst,GroundLast);
+//TakeGroundSpan(fMesher,fGroundSpans,BlockColumns[Index],GroundFirst,GroundLast);
+  TakeGroundSpan(fMesher,fGroundSpans,BlockColumns[Index],GroundFirst,GroundLast,NextSpan);
   for Z:=GroundFirst to GroundLast do begin
    if (Z<FirstZ) or (Z>LastZ) then begin
     AddPendingMeshBlock(BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis)));
@@ -24587,6 +24604,7 @@ begin
   for Z:=FirstZ to LastZ do begin
    AddPendingMeshBlock(BlockColumns[Index]+(TpvUInt32(Z)*TpvUInt32(BlocksPerAxis*BlocksPerAxis)));
   end;
+  fGroundSpans[BlockColumns[Index]]:=NextSpan;
  end;
 
  // The same for the physics mesh, on its own grid (where the physics pass makes it)
@@ -24710,7 +24728,11 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.ResizeMeshletPool(const aCapacity:TpvUInt32);
 var NewPoolBuffer,NewControlBuffer,NewLiveBuffer,NewRetiredBuffer,NewStatusBuffer:TpvVulkanBuffer;
 begin
- if assigned(fMeshletPoolBuffer) and (aCapacity=fMeshletCapacity) then begin
+//if assigned(fMeshletPoolBuffer) and (aCapacity=fMeshletCapacity) then begin
+ // On a world reset even a pool of the same size must be replaced if a batch used it. Old frames
+ // and ready snapshots can still reference its slots while the new allocator starts at zero.
+ if assigned(fMeshletPoolBuffer) and (aCapacity=fMeshletCapacity) and
+    (fMeshletControlCleared or not fMeshletPoolRan) then begin
   exit;
  end;
  NewPoolBuffer:=nil;
@@ -25057,6 +25079,9 @@ begin
  // their indices)
  if not assigned(fMeshletPoolBuffer) then begin
   ResizeMeshletPool(Max(InitialMeshletCapacity,fRequestedMeshletCapacity));
+ end else if (not fMeshletControlCleared) and fMeshletPoolRan then begin
+  // ResizeMeshletPool keeps the old pool until the first safe publication of the new one.
+  ResizeMeshletPool(Max(fMeshletCapacity,fRequestedMeshletCapacity));
  end else if fRequestedMeshletCapacity>0 then begin
   Capacity:=fRequestedMeshletCapacity;
   if fMeshletStatus.Valid then begin
@@ -25198,8 +25223,10 @@ begin
   aCommandBuffer.CmdFillBuffer(fMeshletLiveBuffer.Handle,0,VK_WHOLE_SIZE,0);
   aCommandBuffer.CmdFillBuffer(fMeshletRetiredBuffer.Handle,0,MeshletRetiredHeaderWords*SizeOf(TpvUInt32),0);
   fMeshletControlCleared:=true;
-  // An old pool here never held anything a batch ran with (the first pool, given up before a batch with it ran, then
-  // replaced): given up once this batch ran, so that no later batch copies from it
+//// An old pool here never held anything a batch ran with (the first pool, given up before a batch with it ran, then
+//// replaced): given up once this batch ran, so that no later batch copies from it
+  // After a reset an old pool may still be read by frames of the previous world. As for an unused
+  // first pool, retire it after this batch without copying anything from the old allocator.
   if assigned(fOldMeshletPoolBuffer) then begin
    fMeshletPoolCopyRecorded:=true;
   end;
@@ -25572,6 +25599,7 @@ const SquareMargin=3;
       CellMargin=2;
 var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,BlocksPerTileAxis,X,Y,Z,
     CountSquares,SquareIndex,SquareX,SquareY,TileIndex,Step:TpvInt32;
+    NextSpan:TGroundSpan;
     GroundFirst,GroundLast,Pass,StartZ,EndZ:TpvInt32;
     BlockColumns:TReadbackKeys;
     CountBlockColumns,Index,Other,Low,High,Middle,Count:TpvSizeInt;
@@ -25645,7 +25673,8 @@ begin
   end;
   AddPhysicsDirtyTile(TileIndex);
   // The levels of the page, then the layers of the ground band of the column (see AddDirtyBlocksOfPage)
-  TakeGroundSpan(fPhysicsMesher,fPhysicsGroundSpans,BlockColumns[Index],GroundFirst,GroundLast);
+//TakeGroundSpan(fPhysicsMesher,fPhysicsGroundSpans,BlockColumns[Index],GroundFirst,GroundLast);
+  TakeGroundSpan(fPhysicsMesher,fPhysicsGroundSpans,BlockColumns[Index],GroundFirst,GroundLast,NextSpan);
   for Pass:=0 to 1 do begin
    if Pass=0 then begin
     StartZ:=FirstZ;
@@ -25680,6 +25709,7 @@ begin
     fPhysicsTileBlockCounts[TileIndex]:=Count+1;
    end;
   end;
+  fPhysicsGroundSpans[BlockColumns[Index]]:=NextSpan;
  end;
 end;
 
@@ -27476,7 +27506,8 @@ procedure TpvScene3DPlanet.TVolumeUpdate.Prepare;
 var Tiles:TpvScene3DPlanetVolumeData.TTileIndices;
     UploadedTiles:array of Boolean;
     Pages:TpvScene3DPlanetVolumeData.TDirtyPages;
-    Initializations:TpvScene3DPlanetVolumeData.TGPUInitializations;
+//  Initializations:TpvScene3DPlanetVolumeData.TGPUInitializations;
+    Initializations,KeptInitializations:TpvScene3DPlanetVolumeData.TGPUInitializations;
     Index,TileIndex:TpvSizeInt;
     PageX,PageY,PageZ:TpvInt32;
     Slot:TpvSizeInt;
@@ -27549,14 +27580,23 @@ begin
  end;}
 
  // The changed entries, and the data of pages the CPU changed (noted for the batch as well)
+ // TakeDirtyPages clears all flags at once. Keep every key for AbortBatch before
+ // staging the first tile or scheduling any of its mesh blocks can fail.
+ if length(fBatchDirtyKeys)<(fCountBatchDirtyKeys+fData.CountDirtyKeys) then begin
+  SetLength(fBatchDirtyKeys,((fCountBatchDirtyKeys+fData.CountDirtyKeys)*2)+16);
+ end;
  fData.TakeDirtyPages(Pages);
  for Index:=0 to length(Pages)-1 do begin
-  DirtyPage:=@Pages[Index];
+{ DirtyPage:=@Pages[Index];
   if length(fBatchDirtyKeys)<=fCountBatchDirtyKeys then begin
    SetLength(fBatchDirtyKeys,(fCountBatchDirtyKeys*2)+16);
   end;
-  fBatchDirtyKeys[fCountBatchDirtyKeys]:=DirtyPage^.Key;
+  fBatchDirtyKeys[fCountBatchDirtyKeys]:=DirtyPage^.Key;}
+  fBatchDirtyKeys[fCountBatchDirtyKeys]:=Pages[Index].Key;
   inc(fCountBatchDirtyKeys);
+ end;
+ for Index:=0 to length(Pages)-1 do begin
+  DirtyPage:=@Pages[Index];
   fData.KeyToPage(DirtyPage^.Key,PageX,PageY,PageZ);
   TileIndex:=((PageY div fData.PagesPerTileAxis)*fData.TileMapResolution)+(PageX div fData.PagesPerTileAxis);
   if not UploadedTiles[TileIndex] then begin
@@ -27592,13 +27632,22 @@ begin
  end;
 
  // The pages the GPU initializes itself, read by the pass straight from the staging buffer, and read back afterwards
+ // Reserve the rollback list before removing any initialization from the volume.
+ // Keep the previous length visible to AbortBatch if taking the list itself fails.
+ Other:=length(fBatchInitializations);
+ KeptInitializations:=fBatchInitializations;
+ SetLength(KeptInitializations,Other+fData.CountGPUInitializations);
  fData.TakeGPUInitializations(Initializations);
  fCountInitializations:=length(Initializations);
- Other:=length(fBatchInitializations);
+{Other:=length(fBatchInitializations);
  SetLength(fBatchInitializations,Other+fCountInitializations);
  for Index:=0 to fCountInitializations-1 do begin
   fBatchInitializations[Other+Index]:=Initializations[Index];
+ end;}
+ for Index:=0 to fCountInitializations-1 do begin
+  KeptInitializations[Other+Index]:=Initializations[Index];
  end;
+ fBatchInitializations:=KeptInitializations;
  if fCountInitializations>0 then begin
   for Index:=0 to fCountInitializations-1 do begin
    GPUInitialization:=@Initializations[Index];
