@@ -1575,9 +1575,13 @@ addPlanetWaterFragmentVariants(){
 
 addPlanetWaterFragmentVariants "planet_water" "-DTESSELLATION"
 
-# DUGI (RT-based global illumination) variants of the main water surface — only the raytracing path gets GI (DUGI is RT only),
-# and only the main surface (UNDERWATER / WATER_CAUSTICS deliberately excluded). The 'dugi' segment sits last, matching the
-# Planet.pas name assembly (planet_water[_raytracing][_msaa|_msaa_fast]_dugi_frag.spv). Built per DUGI storage mode.
+# DUGI (probe-field global illumination) variants of the main water surface — both the non-raytracing path (DUGI with the
+# reflective shadow map trace backend) and the raytracing path, and only the main surface (UNDERWATER / WATER_CAUSTICS
+# deliberately excluded). The 'dugi' segment sits last, matching the Planet.pas name assembly
+# (planet_water[_raytracing][_msaa|_msaa_fast]_dugi_frag.spv). Built per DUGI storage mode.
+addShader "-V planet_water.frag -DTESSELLATION -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_dugi_frag.spv"
+addShader "-V planet_water.frag -DTESSELLATION -DMSAA -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_msaa_dugi_frag.spv"
+addShader "-V planet_water.frag -DTESSELLATION -DMSAA -DMSAA_FAST -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_msaa_fast_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DMSAA -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_msaa_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DMSAA -DMSAA_FAST -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_msaa_fast_dugi_frag.spv"

@@ -55056,7 +55056,7 @@ begin
  end;
 
  // Volume-based GI variant of the main water surface — the suffix segment ('_dugi' / '_crh') sits last, matching
- // compileshaders.sh (planet_water[_raytracing][_msaa|_msaa_fast]<suffix>_frag.spv). DUGI implies RaytracingActive; CRH does not.
+ // compileshaders.sh (planet_water[_raytracing][_msaa|_msaa_fast]<suffix>_frag.spv). Both GI modes have variants with and without raytracing.
  if (PlanetGIActive(fRendererInstance)) and
     assigned(PlanetGIDescriptorSetLayout(fRendererInstance)) then begin
   ShaderFileName:=ShaderFileName+PlanetGISuffix(fRendererInstance);
