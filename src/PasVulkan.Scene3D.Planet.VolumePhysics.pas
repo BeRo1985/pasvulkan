@@ -393,7 +393,8 @@ begin
         inc(fCountCopiedPages);
        end;
       end else begin
-       fVolume.SetUniform(PageX,PageY,Z,Entry);
+       //fVolume.SetUniform(PageX,PageY,Z,Entry);
+       fVolume.CopyUniformEntry(aSource,PageX,PageY,Z);
       end;
      end;
     end;

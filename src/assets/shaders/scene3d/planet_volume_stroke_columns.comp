@@ -19,7 +19,9 @@
 #include "bufferreference_definitions.glsl"
 #include "octahedral.glsl"
 #include "planet_maskmap.glsl"
+#define VOLUME_COLUMN_HEIGHT_HOOK
 #include "planet_volume.glsl"
+#include "planet_volume_vc1.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,16 +30,17 @@ layout(set = 0, binding = 1) uniform usampler2D uMaskMap;
 layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 
 #include "planet_volume_strokes.glsl"
+#include "planet_volume_column_math.glsl"
 
 // The listed columns (x, y)
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer VolumeColumnList {
   ivec2 columns[];
 };
 
-// The columns a flattening keeps: key (column number plus one, zero for a free slot), stroke id, floor level of its
-// own fill (-1 for a plate)
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer VolumeFlattenTable {
-  uvec4 slots[];
+// One entry per dispatched column of the selected player. An empty entry has stroke id zero.
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer VolumeFlattenTable {
+  //uvec4 slots[];
+  uvec2 slots[];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -69,13 +72,15 @@ void writeField(const in ivec3 s, const in int field, const in int value){
   atomicOr(page.words[wordIndex], (uint(value) & 0xffffu) << shift);
 }
 
+#if 0
 // The slot of a column in the flattening table, found or made; -1 where the table is full
 int flattenSlot(const in uint key, const in bool create){
   VolumeFlattenTable table = VolumeFlattenTable(pushConstants.flattenTable);
   uint mask = pushConstants.flattenTableMask;
   uint index = ((key * 2654435761u) >> 8u) & mask;
   for(uint probe = 0u; probe <= mask; probe++){
-    uint current = table.slots[index].x;
+    //uint current = table.slots[index].x;
+    uint current = atomicOr(table.slots[index].x, 0u);
     if(current == key){
       return int(index);
     }
@@ -93,11 +98,13 @@ int flattenSlot(const in uint key, const in bool create){
   return -1;
 }
 
+#endif
 // Whether a level is one the flattening works on, two levels off both ends
 bool flattenInside(const in int level){
   return (level >= 2) && (level <= (volume.countLevels - 3));
 }
 
+#if 0
 // Flatten one column, see ApplyFlatten
 void flattenColumn(const in ivec2 column){
   bool ceiling = (stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_CEILING) != 0u;
@@ -444,14 +451,281 @@ void meltColumn(const in ivec2 column){
   }
 }
 
+#endif
+
+// Each pair of adjacent columns shares a word. Read that word atomically
+// as well, even though the other invocation only writes the opposite half.
+ivec3 vcColumnFields(const in ivec3 s){
+  uint entry = volumeEntry(s >> ivec3(VOLUME_PAGE_SHIFT));
+  if(entry < VOLUME_ENTRY_FIRST_PAGE){
+    return volumeUniformSample(entry);
+  }
+  VolumePage page = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
+  int index = volumeSampleIndex(s & ivec3(VOLUME_PAGE_MASK));
+  int word = index >> 1;
+  uvec3 fields = uvec3(atomicOr(page.words[VOLUME_PAGE_CARVE + word], 0u),
+                       atomicOr(page.words[VOLUME_PAGE_FILL + word], 0u),
+                       atomicOr(page.words[VOLUME_PAGE_DELTA + word], 0u));
+  return ((index & 1) == 0) ? (ivec3(fields << uvec3(16)) >> ivec3(16)) : (ivec3(fields) >> ivec3(16));
+}
+
+int vcColumnValue(const in ivec2 column, const in int level){
+  ivec3 s = ivec3(column, level);
+  return vcCompose(vcLevel(stroke, level), vcHeight(stroke, s), vcColumnFields(s));
+}
+
+struct FlattenState {
+  int way;
+  int target;
+  int targetLevel;
+  int top;
+  int side;
+  int weight;
+  int freeShare;
+  bool roundBody;
+  bool earth;
+  bool fill;
+  bool plate;
+  bool again;
+};
+
+// Both walks use exactly the same per-level decision. A rounded body can
+// keep the true distance to its side at the full unmasked strength.
+bool vcFlattenWanted(const in FlattenState f, const in int level, const in int p, const in int u, out int wanted){
+  int old = clamp(u, -1000000, 1000000);
+  wanted = u;
+  if(f.roundBody && (f.fill || f.plate) && (!f.earth || f.again) && ((p <= 0) || (level == (f.targetLevel + 1))) &&
+     !((f.side < -100000) && ((level == f.targetLevel) || (level == (f.targetLevel + 1))))){
+    wanted = max(p, f.side);
+    if(f.plate){
+      wanted = max(wanted, -(p + stroke.vc.plate));
+    }
+    wanted = old + vcMul(clamp(min(u, wanted), -1000000, 1000000) - old, f.freeShare);
+    return abs(wanted - old) > 3000;
+  }
+  bool changed = false;
+  if(((level == f.targetLevel) || (level == (f.targetLevel + f.way))) && (f.earth || f.fill || f.plate)){
+    wanted = p;
+    changed = true;
+  }else if(p <= 0){
+    if(f.fill){
+      wanted = min(u, p);
+    }else if(f.plate){
+      wanted = min(u, max(p, -(p + stroke.vc.plate)));
+    }
+    changed = wanted != u;
+  }else if(f.top > 0){
+    wanted = max(u, min(p, f.top - p));
+    changed = wanted != u;
+  }
+  if(changed){
+    wanted = old + vcMul(clamp(wanted, -1000000, 1000000) - old, f.weight);
+  }
+  return changed;
+}
+
+void flattenColumn(const in ivec2 column){
+  FlattenState f;
+  bool ceiling = (stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_CEILING) != 0u;
+  bool deep = (stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_DEEP) != 0u;
+  f.way = ceiling ? -1 : 1;
+  int radius = stroke.vc.radius;
+  int thickness = stroke.vc.plate;
+  int amount = stroke.vc.amount;
+  uint strokeID = stroke.strokeFormSteps.x;
+  f.roundBody = ((thickness > 0) || deep) && (stroke.kindFlagsMaskShape.w == 0u) && (amount > 990000) && (f.way > 0);
+  int rim = max(vcMulDiv(radius + stroke.vc.inner, 1, 2), radius - 300000);
+  int outer = stroke.vc.shapeReach + (f.roundBody ? 250000 : 0);
+  ivec3 direction = vcDirection(stroke, column);
+  ivec3 closest;
+  int low, high;
+  int lateral = vcColumnWay(stroke, direction, closest, low, high);
+  if((lateral >= outer) || (vcDot(closest, direction, vcColumnOne) <= 0)){
+    return;
+  }
+  f.side = lateral - rim;
+  f.target = stroke.vc.value;
+  if(vcDot(stroke.vc.normal, stroke.vc.normal, vcColumnOne) > (vcColumnOne >> 1)){
+    int cosine = vcDot(stroke.vc.normal, direction, vcColumnOne);
+    if(cosine < (vcColumnOne >> 1)){
+      return;
+    }
+    f.target = vcMulDiv(f.target, vcColumnOne, cosine);
+  }
+  f.targetLevel = vcColumnLevel(stroke, f.target, f.way < 0);
+  if(!flattenInside(f.targetLevel) || !flattenInside(f.targetLevel + f.way)){
+    return;
+  }
+  int targetRadius = vcLevel(stroke, f.targetLevel);
+  int spacing = abs(vcLevel(stroke, f.targetLevel + f.way) - targetRadius);
+  f.top = max((stroke.vc.start - f.target) * f.way, 0) + vcColumnCap(radius, lateral);
+  if(stroke.vc.opposite > 0){
+    f.top = min(f.top, ((stroke.vc.opposite - f.target) * f.way) - 100000);
+  }
+  int plateFloor = f.targetLevel;
+  int depth;
+  if(thickness > 0){
+    depth = thickness;
+    plateFloor = max(vcColumnLevel(stroke, targetRadius - thickness, false) - 2, 2);
+  }else if(deep){
+    depth = 1000000000;
+  }else{
+    depth = 1200000 + max(abs(stroke.vc.start - f.target), (f.target - vcLength(closest)) * f.way * 2);
+    int pieces = vcWayPieces(stroke);
+    for(int piece = 0; piece < pieces; piece++){
+      ivec3 a, b, point;
+      vcWayPiece(stroke, piece, a, b);
+      if((vcColumnRay(direction, a, b, point) < outer) && (vcDot(point, direction, vcColumnOne) > 0)){
+        depth = max(depth, 1200000 + max(abs(stroke.vc.start - f.target), (f.target - vcLength(point)) * f.way * 2));
+      }
+    }
+  }
+  int maskDistance, coverage;
+  vcMask(stroke, column, maskDistance, coverage);
+  f.freeShare = 1000000 - coverage;
+  if(f.freeShare <= 0){
+    return;
+  }
+  if(stroke.kindFlagsMaskShape.w > 0u){
+    f.weight = vcMul(vcMul(vcShapeWeight(stroke, vcScale(direction, vcLength(closest), vcColumnOne)), amount), f.freeShare);
+    if(f.weight < 1000){
+      return;
+    }
+  }else{
+    f.weight = vcMul(vcMul(vcFalloffWeight(stroke, lateral), amount), f.freeShare);
+  }
+
+  f.earth = vcColumnValue(column, f.targetLevel) < 0;
+  int floorLevel = f.targetLevel;
+  f.fill = false;
+  if(!f.earth){
+    while(flattenInside(floorLevel) && (vcColumnValue(column, floorLevel) >= 0) &&
+          (abs(vcLevel(stroke, floorLevel) - targetRadius) <= depth)){
+      floorLevel -= f.way;
+    }
+    f.fill = flattenInside(floorLevel) && (vcColumnValue(column, floorLevel) < 0);
+  }
+  //uint key = uint((column.y * volume.columnResolution) + column.x) + 1u;
+  //int keep = flattenSlot(key, false);
+  uint keep = gl_GlobalInvocationID.x;
+  VolumeFlattenTable table = VolumeFlattenTable(pushConstants.flattenTable);
+  f.again = f.earth && (strokeID != 0u) && (table.slots[keep].x == strokeID);
+  if((strokeID == 0u) && f.earth && (thickness > 0) && (f.way > 0) && !f.again){
+    int level = f.targetLevel;
+    while(flattenInside(level) && (vcColumnValue(column, level) < 0) && ((targetRadius - vcLevel(stroke, level)) <= thickness)){
+      level--;
+    }
+    f.again = flattenInside(level) && (vcColumnValue(column, level) >= 0) &&
+              ((targetRadius - vcLevel(stroke, level)) < (thickness - vcMulDiv(spacing, 1, 2)));
+  }
+  f.plate = (thickness > 0) && (f.again || !(f.earth || f.fill));
+  if(f.again && deep && !f.plate){
+    if((table.slots[keep].x == strokeID) && (int(table.slots[keep].y) >= 0)){
+      floorLevel = int(table.slots[keep].y);
+      f.fill = true;
+    }else{
+      floorLevel = f.targetLevel;
+    }
+  }
+  if(f.plate){
+    floorLevel = plateFloor;
+  }
+
+  bool noticeable = false;
+  int first = volume.countLevels;
+  int last = -1;
+  for(int level = floorLevel; flattenInside(level); level += f.way){
+    int p = (vcLevel(stroke, level) - f.target) * f.way;
+    if(p > max(f.top + 300000, spacing)){
+      break;
+    }
+    int u = vcColumnValue(column, level);
+    int wanted;
+    if(vcFlattenWanted(f, level, p, u, wanted)){
+      first = min(first, level);
+      last = max(last, level);
+      noticeable = noticeable || (abs(wanted - clamp(u, -1000000, 1000000)) > 3000);
+    }
+  }
+  if(!noticeable){
+    return;
+  }
+  if((strokeID != 0u) && (f.plate || f.fill)){
+    //int slot = flattenSlot(key, true);
+    if(table.slots[keep].x != strokeID){
+      table.slots[keep] = uvec2(strokeID, uint((f.fill && !f.plate) ? floorLevel : -1));
+    }
+  }
+  // The second walk reads only the level it is about to write.
+  for(int level = first; level <= last; level++){
+    ivec3 s = ivec3(column, level);
+    int p = (vcLevel(stroke, level) - f.target) * f.way;
+    int wanted;
+    if(vcFlattenWanted(f, level, p, vcColumnValue(column, level), wanted)){
+      writeField(s, VOLUME_PAGE_DELTA, vcColumnDelta(stroke, s, wanted, vcColumnFields(s)));
+    }
+  }
+}
+
+void meltColumn(const in ivec2 column){
+  ivec3 direction = vcDirection(stroke, column);
+  int height = vcColumnHeight(stroke, column);
+  int maskDistance, coverage;
+  vcMask(stroke, column, maskDistance, coverage);
+  int pieces = vcWayPieces(stroke);
+  int first = volume.countLevels;
+  int pieceFirst[VOLUME_STROKE_MAXIMUM_WAY + 2];
+  int pieceWeights[VOLUME_STROKE_MAXIMUM_WAY + 2];
+  for(int piece = 0; piece < pieces; piece++){
+    ivec3 a, b, closest;
+    vcWayPiece(stroke, piece, a, b);
+    int lateral = vcColumnRay(direction, a, b, closest);
+    int along = vcDot(closest, direction, vcColumnOne);
+    pieceFirst[piece] = volume.countLevels;
+    pieceWeights[piece] = 0;
+    if((lateral < stroke.vc.radius) && (along > 0)){
+      int weight = vcMul(vcMul(max(vcFalloffWeight(stroke, lateral), 150000), stroke.vc.amount), 1000000 - coverage);
+      if(weight > 0){
+        pieceFirst[piece] = max(0, vcColumnLevel(stroke, min(height, along) - stroke.vc.radius, false));
+        pieceWeights[piece] = weight;
+        first = min(first, pieceFirst[piece]);
+      }
+    }
+  }
+  for(int level = first; level < volume.countLevels; level++){
+    ivec3 s = ivec3(column, level);
+    ivec3 fields = vcColumnFields(s);
+    if(all(equal(fields, ivec3(VOLUME_SAMPLE_NEVER, VOLUME_SAMPLE_NEVER, 0)))){
+      continue;
+    }
+    int weight = 0;
+    for(int piece = 0; piece < pieces; piece++){
+      if(pieceFirst[piece] <= level){
+        weight = max(weight, pieceWeights[piece]);
+      }
+    }
+    int plain = clamp(vcLevel(stroke, level) - height, -1000000, 1000000);
+    int old = clamp(vcColumnValue(column, level), -1000000, 1000000);
+    if((abs(plain - old) > 10000) && (level > 0) && (level < (volume.countLevels - 1))){
+      int wanted = old + clamp(plain - old, -weight, weight);
+      writeField(s, VOLUME_PAGE_DELTA, vcColumnDelta(stroke, s, wanted, fields));
+    }else{
+      writeField(s, VOLUME_PAGE_CARVE, VOLUME_SAMPLE_NEVER);
+      writeField(s, VOLUME_PAGE_FILL, VOLUME_SAMPLE_NEVER);
+      writeField(s, VOLUME_PAGE_DELTA, 0);
+    }
+  }
+}
+
 void main(){
   volume = VolumeInfo(pushConstants.info);
   stroke = VolumeStrokes(pushConstants.strokes).strokes[pushConstants.strokeIndex];
+  volumeEventInputs = stroke.eventInputs;
   uint columnIndex = gl_GlobalInvocationID.x;
   if(columnIndex >= pushConstants.countColumns){
     return;
   }
-  ivec2 column = VolumeColumnList(pushConstants.columnList).columns[columnIndex];
+  ivec2 column = volumeWrapColumn(VolumeColumnList(pushConstants.columnList).columns[columnIndex]);
   if(stroke.kindFlagsMaskShape.x == VOLUME_STROKE_FLATTEN){
     flattenColumn(column);
   }else if(stroke.kindFlagsMaskShape.x == VOLUME_STROKE_MELT){

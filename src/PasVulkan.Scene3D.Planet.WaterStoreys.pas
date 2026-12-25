@@ -6823,17 +6823,23 @@ end;
 
 // The ground a sample is composed with: the height its page holds, else the ground of the height map
 function TpvScene3DPlanetWaterStoreysExtraction.GroundHeight(const aColumnX,aColumnY,aLevel:TpvInt32):TpvFloat;
-var ColumnX,ColumnY,Level:TpvInt32;
-    Page:TpvScene3DPlanetVolumeData.PPage;
+var ColumnX,ColumnY{,Level}:TpvInt32;
+//  Page:TpvScene3DPlanetVolumeData.PPage;
+    Height:TpvDouble;
 begin
  TpvScene3DPlanetVolumeData.WrapColumn(aColumnX,aColumnY,fData.ColumnResolution,ColumnX,ColumnY);
- Level:=Min(Max(aLevel,0),fData.CountLevels-1);
+{Level:=Min(Max(aLevel,0),fData.CountLevels-1);
  Page:=fData.FindPage(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,
                       ColumnY shr TpvScene3DPlanetVolumeData.PageShift,
                       Level shr TpvScene3DPlanetVolumeData.PageShift);
  if assigned(Page) then begin
   result:=Page^.Heights[((ColumnY and TpvScene3DPlanetVolumeData.PageMask) shl TpvScene3DPlanetVolumeData.PageShift)+
                         (ColumnX and TpvScene3DPlanetVolumeData.PageMask)];
+ end else if assigned(fOnGroundHeight) then begin}
+ // The ground the volume composes the sample with: its own stored height, else the basis of the column for a layer
+ // without page; the exact ground of the water only where the column is not edited
+ if fData.GetStoredComposeHeight(ColumnX,ColumnY,aLevel,Height) then begin
+  result:=Height;
  end else if assigned(fOnGroundHeight) then begin
   result:=fOnGroundHeight(ColumnX,ColumnY);
  end else begin

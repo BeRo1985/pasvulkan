@@ -53,6 +53,23 @@
 #define VOLUME_TWO_PI 6.283185307179586
 #define VOLUME_PI 3.141592653589793
 
+// The prepared frame and brush parameters shared with the host.
+struct VolumeBrush {
+  ivec3 position; int radius;
+  ivec3 previous; int inner;
+  ivec3 normal; int value;
+  ivec3 center; int amount;
+  ivec3 axisX; int start;
+  ivec3 axisY; int opposite;
+  ivec3 axisZ; int plate;
+  ivec3 formSize; int shapeReach;
+  ivec3 shapeX; int shapeSoft;
+  ivec3 shapeY; int reachXY;
+  ivec3 shapeZ; int reachZ;
+  int weights[76];
+  ivec4 formLayout;
+};
+
 // One stroke as the CPU hands it over (TpvScene3DPlanet.TVolumeUpdate.TStroke)
 struct VolumeStroke {
   vec4 positionRadius;          // xyz the current position (the foot of a form), w the radius
@@ -71,7 +88,40 @@ struct VolumeStroke {
   uvec4 strokeFormSteps;        // the stroke id, the form, its resolved count, the count of places of the way
   vec4 smoothBlur;              // the smoothing: reach in columns, reach in levels, sigma in columns, sigma in levels
   vec4 way[VOLUME_STROKE_MAXIMUM_WAY]; // xyz the places of the way between the previous and the current position
+  ivec4 micrometers;            // for the integer arithmetic: the radius, the band, the bottom radius of the grid, its span to the top radius
+  ivec4 micrometerLevels;       // x the intervals between the levels
+  ivec4 placesMicrometers[VOLUME_STROKE_MAXIMUM_WAY + 2]; // xyz every place of the way from the previous to the current position
+  uvec4 eventInputs;           // address and count of the sorted map inputs during replay
+  VolumeBrush vc;
 };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VolumeEventInputs {
+  uint words[];
+};
+
+uvec4 volumeEventInputs;
+
+// For replay, map reads (including the mask radius and the depth of a melt) use the event's input,
+// independently of the stored basis used to compose a sample.
+bool volumeColumnHeightHook(const in ivec2 column, out float height){
+  uint key = (uint(column.x) >> 3u) | ((uint(column.y) >> 3u) << 12u);
+  uint low = 0u, high = volumeEventInputs.z;
+  while(low < high){
+    uint middle = (low + high) >> 1u;
+    uint offset = middle * 195u;
+    uint candidate = VolumeEventInputs(volumeEventInputs.xy).words[offset] & 0xffffffu;
+    if(candidate == key){
+      uint i = uint(((column.y & 7) << 3) + (column.x & 7));
+      height = uintBitsToFloat(VolumeEventInputs(volumeEventInputs.xy).words[offset + 3u + i]);
+      return true;
+    }else if(candidate < key){
+      low = middle + 1u;
+    }else{
+      high = middle;
+    }
+  }
+  return false;
+}
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VolumeStrokes {
   VolumeStroke strokes[];
@@ -452,6 +502,8 @@ vec2 volumeMaskAt(const in VolumeStroke stroke, const in ivec2 column){
   vec4 meters = mix(vec4(-1e6), (distances / float(PLANET_MASKMAP_DISTANCE_UNITS)) * texelMeters, selected);
   return vec2(max(max(meters.x, meters.y), max(meters.z, meters.w)), planetMaskMapLayerCoverage(distances, maskBits));
 }
+
+#include "planet_volume_brush.glsl"
 
 // The composed field at any planet-local position: bilinear over the four columns around it, linear between the two
 // levels around it

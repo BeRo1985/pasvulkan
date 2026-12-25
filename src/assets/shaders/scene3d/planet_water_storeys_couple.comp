@@ -183,7 +183,17 @@ bool wcFalling(WSBuffer s, uint edge){
   return false;
 }
 
+// Phase 7 adopts into an intermediate graph. The next adoption reads its rounded
+// depths, but both public maps keep the last published water until phase 8.
+uint wcStaged(uint key){
+  return WSBuffer(uvec2(pushConstants.tileMode, pushConstants.tileResolution)).w[key];
+}
+
 void wcPublish(uint key, float depth){
+  if(pushConstants.levelStage == 7u){
+    WSBuffer(uvec2(pushConstants.tileMode, pushConstants.tileResolution)).w[key] = floatBitsToUint(float(_float(depth)));
+    return;
+  }
   inWaterHeightMap.values[key] = _float(depth);
   outWaterHeightMap.values[key] = _float(depth);
 }
@@ -304,6 +314,12 @@ void wcAdopt(WSBuffer s, uint t, uint top, uint key, ivec2 p){
   float depth = 0.0;
   if(fromMap){
     depth = (pushConstants.frameIndex == 0u) ? pushConstants.initialWaterLevel : inWaterHeightMap.values[key];
+    if((pushConstants.levelStage == 7u) && (pushConstants.frameIndex != 0u)){
+      uint value = wcStaged(key);
+      if(value != 0xffffffffu){
+        depth = uintBitsToFloat(value);
+      }
+    }
   }
   if(waterStoreysVolume(flags)){
     if(fromMap && (depth > 0.0)){
@@ -355,6 +371,16 @@ void main(){
     return;
   }
   WSBuffer s = WSBuffer(pushConstants.storeysInfo);
+  if(pushConstants.levelStage == 8u){
+    uint key = gl_GlobalInvocationID.x + (gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u);
+    if(key < (pushConstants.waterHeightMapResolution * pushConstants.waterHeightMapResolution)){
+      uint value = s.w[key];
+      if(value != 0xffffffffu){
+        wcPublish(key, uintBitsToFloat(value));
+      }
+    }
+    return;
+  }
   if(pushConstants.levelStage == 6u){
     // Whether any column of the graph lies in a surface tile computed by this tick, the input
     // of the gate of the tick, see WS_REST_AWAKE. The same test as the awake bit of wcMask.
@@ -420,6 +446,7 @@ void main(){
     case 0u: wcMask(s, t, p); break;
     case 1u: wcBeforeStep(s, t, top, key, p); break;
     case 2u: wcAfterStep(s, t, top, key); break;
+    case 7u:
     case 3u: wcAdopt(s, t, top, key, p); break;
     case 5u: wcEdit(s, t, top, key); break;
   }

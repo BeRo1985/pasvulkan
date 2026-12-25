@@ -30,7 +30,8 @@ mat2x4 planetVolumeSampleWeights(const in ivec2 columnIn, const in int levelIn, 
     cachedPage = page;
     cachedEntry = volumeEntry(page);
   }
-  uint entry = cachedEntry;
+  //uint entry = cachedEntry;
+  uint entry = volumeBaseEntry(column, cachedEntry);
   if(entry >= VOLUME_ENTRY_FIRST_PAGE){
     VolumePage pageData = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
     ivec2 local = column & ivec2(VOLUME_PAGE_MASK);

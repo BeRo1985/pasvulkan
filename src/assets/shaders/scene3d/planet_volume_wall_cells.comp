@@ -16,7 +16,9 @@
 #include "bufferreference_definitions.glsl"
 #include "octahedral.glsl"
 #include "planet_maskmap.glsl"
+#define VOLUME_COLUMN_HEIGHT_HOOK
 #include "planet_volume.glsl"
+#include "planet_volume_vc1.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,6 +27,7 @@ layout(set = 0, binding = 1) uniform usampler2D uMaskMap;
 layout(set = 0, binding = 2) uniform texture2DArray uBrushes[4];
 
 #include "planet_volume_strokes.glsl"
+#include "planet_volume_column_math.glsl"
 
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer VolumeWallCellsOutput {
   uint cells[];
@@ -36,19 +39,101 @@ layout(push_constant) uniform PushConstants {
   uvec2 wallCells;
   uint strokeIndex;
   int cellCount;
+  uint cellBase;
+  uint unused0;
 } pushConstants;
+
+// Invert the same fixed first-quarter sine and cosine as the forward map.
+int vcWallTurn(const in int x, const in int y){
+  if(y == 0){
+    return 0;
+  }
+  if(x == 0){
+    return vcColumnOne;
+  }
+  int low = 0;
+  int high = vcColumnOne;
+  VC1U64 lowError = vcProduct(y, vcColumnOne);
+  VC1U64 highError = vcProduct(x, vcColumnOne);
+  while((high - low) > 1){
+    int middle = low + ((high - low) >> 1);
+    VC1U64 sine, cosine;
+    vc1SinCosQ30(vc1FromInt(middle), sine, cosine);
+    VC1U64 error = vc1Sub(vc1MulLow(vc1FromInt(y), cosine), vc1MulLow(vc1FromInt(x), sine));
+    if(vc1LessSigned(vc1Zero(), error)){
+      low = middle;
+      lowError = error;
+    }else{
+      high = middle;
+      highError = vc1Negate(error);
+    }
+  }
+  return vc1Less(lowError, highError) ? low : high;
+}
+
+void vcWallCoordinate(const in int signedValue, out int base, out int fraction){
+  VC1U64 product = vc1MulU32(uint(vcColumnOne) + uint(signedValue), uint(volume.columnResolution));
+  base = int(vc1Lo(vc1ShiftRight(product, 31)));
+  fraction = int(((vc1Lo(product) & 0x7fffffffu) + 1u) >> 1u);
+}
+
+int vcWallInterpolate(const in int first, const in int last, const in int fraction){
+  return vcDivide(vc1Add(vcProduct(first, vcColumnOne - fraction), vcProduct(last, fraction)), vcColumnOne);
+}
+
+int vcWallProbe(const in VolumeStroke brush, const in ivec3 place){
+  int radius = vcLength(place);
+  VC1U64 root = vc1ISqrt64(vc1MulU32(uint(radius), uint(radius) + uint(abs(place.z))));
+  int radial = min(vcColumnOne, vc1Saturate32(vc1DivRound(vcProduct(vcLength(ivec3(place.xy, 0)), vcColumnOne), root)));
+  int turn = vcWallTurn(abs(place.x), abs(place.y));
+  int v = vcMulDiv(radial, turn, vcColumnOne);
+  int u = radial - v;
+  if(place.z < 0){
+    int t = u;
+    u = vcColumnOne - v;
+    v = vcColumnOne - t;
+  }
+  ivec3 base, fraction;
+  vcWallCoordinate((place.x < 0) ? -u : u, base.x, fraction.x);
+  vcWallCoordinate((place.y < 0) ? -v : v, base.y, fraction.y);
+  radius = clamp(radius, vcLevel(brush, 1), vcLevel(brush, volume.countLevels - 2));
+  base.z = vcColumnLevel(brush, radius, false);
+  int lower = vcLevel(brush, base.z);
+  fraction.z = vcMulDiv(radius - lower, vcColumnOne, vcLevel(brush, base.z + 1) - lower);
+  // Round the weighted sum once on each axis, in the order x, y, z.
+  int layers[2];
+  for(int z = 0; z < 2; z++){
+    int rows[2];
+    for(int y = 0; y < 2; y++){
+      int first = vcValue(brush, ivec3(volumeWrapColumn(base.xy + ivec2(0, y)), base.z + z));
+      int last = vcValue(brush, ivec3(volumeWrapColumn(base.xy + ivec2(1, y)), base.z + z));
+      rows[y] = vcWallInterpolate(first, last, fraction.x);
+    }
+    layers[z] = vcWallInterpolate(rows[0], rows[1], fraction.y);
+  }
+  return vc1Saturate32(vc1ZeroRule(vc1FromInt(vcWallInterpolate(layers[0], layers[1], fraction.z))));
+}
 
 void main(){
   volume = VolumeInfo(pushConstants.info);
   VolumeStroke stroke = VolumeStrokes(pushConstants.strokes).strokes[pushConstants.strokeIndex];
+  volumeEventInputs = stroke.eventInputs;
   int cells = pushConstants.cellCount;
   int width = (cells * 2) + 1;
-  uint cellIndex = gl_GlobalInvocationID.x;
+  // The cells come in pieces of at most the work groups a dispatch may have, each from its own first cell
+  uint cellIndex = gl_GlobalInvocationID.x + pushConstants.cellBase;
   if(cellIndex >= uint(width * width)){
     return;
   }
   int cellX = int(cellIndex % uint(width)) - cells;
   int cellY = int(cellIndex / uint(width)) - cells;
+  int reach = clamp(vcMul(stroke.vc.radius, 600000), 500000, 1200000);
+  ivec3 center, side, up;
+  vcWallFrame(stroke, center, side, up);
+  ivec3 offset = vcScale(stroke.vc.normal, reach, vcColumnOne);
+  ivec3 place = center + vcScale(side, cellX * vcWallCellSize, vcColumnOne) + vcScale(up, cellY * vcWallCellSize, vcColumnOne);
+  bool near = (vcWallProbe(stroke, place - offset) < 0) && (vcWallProbe(stroke, place + offset) > 0);
+#if 0
   float reach = min(max(stroke.positionRadius.w * 0.6, 0.5), 1.2);
   vec3 normal = stroke.normalValue.xyz;
   // The center of the stroke: of the one capsule as ever, of a way the center of the box of its places the CPU worked out
@@ -60,5 +145,6 @@ void main(){
   up = normalize(cross(normal, side));
   vec3 place = planeCenter + (side * (float(cellX) * 0.15)) + (up * (float(cellY) * 0.15));
   bool near = (volumeSampleAt(place - (normal * reach)) < 0.0) && (volumeSampleAt(place + (normal * reach)) > 0.0);
+#endif
   VolumeWallCellsOutput(pushConstants.wallCells).cells[cellIndex] = near ? 1u : 0u;
 }

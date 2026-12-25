@@ -2237,6 +2237,9 @@ type EpvApplication=class(Exception)
        // it always was; turning it off leaves the warnings and errors, which are always logged.
        fVulkanVerboseDebugMessages:boolean;
 
+       // The errors the validation layers reported so far (counted atomically, read by checks that are to fail on them)
+       fCountVulkanValidationErrors:TpvInt32;
+
        // Whether the device address binding messages are logged as well. Off by default, unlike the
        // above: they are one line per bound and unbound memory range, thousands per session, and
        // none of them says anything is wrong. They are collected for the crash dumps either way.
@@ -3498,6 +3501,8 @@ type EpvApplication=class(Exception)
        property VulkanValidation:boolean read fVulkanValidation write fVulkanValidation;
 
        property VulkanVerboseDebugMessages:boolean read fVulkanVerboseDebugMessages write fVulkanVerboseDebugMessages;
+
+       property CountVulkanValidationErrors:TpvInt32 read fCountVulkanValidationErrors;
 
        property VulkanLogDeviceAddressBindingMessages:boolean read fVulkanLogDeviceAddressBindingMessages write fVulkanLogDeviceAddressBindingMessages;
 
@@ -15504,6 +15509,7 @@ begin
       MessageSeverityTypes:=MessageSeverityTypes+'ERROR';
       LogLevel:=LOG_ERROR;
       DoBreak:=true;
+      TPasMPInterlocked.Increment(fCountVulkanValidationErrors);
      end;
 
      MessageTypes:='';

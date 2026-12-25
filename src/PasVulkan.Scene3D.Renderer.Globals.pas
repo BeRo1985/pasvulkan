@@ -431,6 +431,17 @@ var pvScene3DShaderVirtualFileSystem:TpvVirtualFileSystem=nil;
 // package is used then)
 procedure LogScene3DShaderPackage;
 
+// Where pvScene3DShaderVirtualFileSystem read the shader package from: the file (marked where
+// PASVULKAN_SCENE3D_SHADER_PACKAGE named it) or "built-in", with the file asked for and not read named
+function pvScene3DShaderPackageSource:string;
+
+// Whether PASVULKAN_SCENE3D_SHADER_PACKAGE names a file that was not read (the built-in package is used then)
+function pvScene3DShaderPackageRequestFailed:boolean;
+
+// A shader file system of only the shader package built into the binary (pvScene3DShaderVirtualFileSystem reads the
+// package from its file in the source tree instead where that exists), to compare against; the caller frees it
+function pvCreateBuiltInScene3DShaderVirtualFileSystem:TpvVirtualFileSystem;
+
 implementation
 
 uses PasVulkan.Scene3D.Assets;
@@ -850,6 +861,38 @@ begin
          TpvUInt32(ord(TpvScene3DRendererRenderPass.TopDownSkyOcclusionMap in aPasses) and 1) shl TpvUInt32(ord(TpvScene3DRendererRenderPass.TopDownSkyOcclusionMap)) or
          TpvUInt32(ord(TpvScene3DRendererRenderPass.ReflectiveShadowMap in aPasses) and 1) shl TpvUInt32(ord(TpvScene3DRendererRenderPass.ReflectiveShadowMap)) or
          TpvUInt32(ord(TpvScene3DRendererRenderPass.Voxelization in aPasses) and 1) shl TpvUInt32(ord(TpvScene3DRendererRenderPass.Voxelization));
+end;
+
+function pvScene3DShaderPackageRequestFailed:boolean;
+begin
+ result:=(length(pvScene3DShaderPackageRequested)>0) and
+         ((not assigned(pvScene3DShaderVirtualFileSystem)) or (length(pvScene3DShaderVirtualFileSystem.SourceFileName)=0));
+end;
+
+function pvScene3DShaderPackageSource:string;
+begin
+ if assigned(pvScene3DShaderVirtualFileSystem) and (length(pvScene3DShaderVirtualFileSystem.SourceFileName)>0) then begin
+  result:=pvScene3DShaderVirtualFileSystem.SourceFileName;
+  if length(pvScene3DShaderPackageRequested)>0 then begin
+   result:=result+' (PASVULKAN_SCENE3D_SHADER_PACKAGE)';
+  end;
+ end else begin
+  result:='built-in';
+  if length(pvScene3DShaderPackageRequested)>0 then begin
+   result:=result+' (PASVULKAN_SCENE3D_SHADER_PACKAGE "'+pvScene3DShaderPackageRequested+'" not read)';
+  end;
+ end;
+end;
+
+function pvCreateBuiltInScene3DShaderVirtualFileSystem:TpvVirtualFileSystem;
+begin
+{$if declared(get_pasvulkan_scene3dshaders_spk_data) and declared(get_pasvulkan_scene3dshaders_spk_size)}
+ result:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_spk_data,get_pasvulkan_scene3dshaders_spk_size,'',true);
+{$elseif declared(get_pasvulkan_scene3dshaders_zip_data) and declared(get_pasvulkan_scene3dshaders_zip_size)}
+ result:=TpvVirtualFileSystem.Create(get_pasvulkan_scene3dshaders_zip_data,get_pasvulkan_scene3dshaders_zip_size,'',true);
+{$else}
+ result:=TpvVirtualFileSystem.Create(@PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersData[0],PasVulkan.Scene3D.Assets.Scene3DSPIRVShadersDataSize,'');
+{$ifend}
 end;
 
 // The shader package file that takes the place of the embedded one where it exists: the one the environment variable

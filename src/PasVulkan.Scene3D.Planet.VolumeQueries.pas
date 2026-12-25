@@ -711,8 +711,8 @@ begin
  end;
 end;
 
-// The composed value of a sample exactly as TpvScene3DPlanetVolumeData.GetValue gives it, with the current ground
-// height of its column asked for at most once (aHeight, aHeightKnown) where it has no page
+// The composed value of a sample exactly as TpvScene3DPlanetVolumeData.GetValue gives it.
+// Every missing layer shares the column's base or, for untouched columns, the current map.
 function TpvScene3DPlanetVolumeQueries.SampleValue(const aColumnX,aColumnY,aLevel:TpvInt32;var aHeight:TpvDouble;
                                                    var aHeightKnown:Boolean):TpvDouble;
 var Page:TpvScene3DPlanetVolumeData.PPage;
@@ -735,12 +735,14 @@ begin
    Sample.Carve:=Page^.Carve[Index];
    Sample.Fill:=Page^.Fill[Index];
    Sample.Delta:=Page^.Delta[Index];
-   Height:=Page^.Heights[((aColumnY and TpvScene3DPlanetVolumeData.PageMask) shl TpvScene3DPlanetVolumeData.PageShift)+
-                         (aColumnX and TpvScene3DPlanetVolumeData.PageMask)];
+   {Height:=Page^.Heights[((aColumnY and TpvScene3DPlanetVolumeData.PageMask) shl TpvScene3DPlanetVolumeData.PageShift)+
+                         (aColumnX and TpvScene3DPlanetVolumeData.PageMask)];}
+   Height:=fVolume.GetComposeHeight(aColumnX,aColumnY,aLevel);
   end else begin
    fVolume.GetSample(aColumnX,aColumnY,aLevel,Sample);
    if not aHeightKnown then begin
-    aHeight:=fVolume.ColumnHeight(aColumnX,aColumnY);
+    //aHeight:=fVolume.ColumnHeight(aColumnX,aColumnY);
+    aHeight:=fVolume.GetComposeHeight(aColumnX,aColumnY,aLevel);
     aHeightKnown:=true;
    end;
    Height:=aHeight;
@@ -764,7 +766,7 @@ end;
 // The columns of a page that are really edited (bit y*8+x): a sample of the column whose composed value lies on the
 // other side of the surface than the plain ground it is composed with, or differs from it by more than EditedTolerance;
 // samples a stroke wrote without effect (as low as the band, below the ground) do not count, and a page an undo took
-// back to the plain ground has none. Untouched entries have none; uniform ones are composed with the current ground.
+// back to the plain ground has none. Uniform entries retain their column bases.
 function TpvScene3DPlanetVolumeQueries.PageEditedColumns(const aPageX,aPageY,aPageZ:TpvInt32):TpvUInt64;
 var Entry:TpvUInt32;
     Page:TpvScene3DPlanetVolumeData.PPage;
@@ -781,11 +783,12 @@ begin
  for Column:=0 to TpvScene3DPlanetVolumeData.PageColumns-1 do begin
   ColumnX:=(aPageX shl TpvScene3DPlanetVolumeData.PageShift)+(Column and TpvScene3DPlanetVolumeData.PageMask);
   ColumnY:=(aPageY shl TpvScene3DPlanetVolumeData.PageShift)+(Column shr TpvScene3DPlanetVolumeData.PageShift);
-  if assigned(Page) then begin
+  {if assigned(Page) then begin
    Height:=Page^.Heights[Column];
   end else begin
    Height:=fVolume.ColumnHeight(ColumnX,ColumnY);
-  end;
+  end;}
+  Height:=fVolume.GetComposeHeight(ColumnX,ColumnY,aPageZ shl TpvScene3DPlanetVolumeData.PageShift);
   for LocalLevel:=0 to TpvScene3DPlanetVolumeData.PageSize-1 do begin
    Level:=(aPageZ shl TpvScene3DPlanetVolumeData.PageShift)+LocalLevel;
    if (Level<=0) or (Level>=(fVolume.CountLevels-1)) then begin
@@ -845,14 +848,14 @@ end;
 function TpvScene3DPlanetVolumeQueries.IsSurfaceSample(const aColumnX,aColumnY,aLevel:TpvInt32;var aHeight:TpvDouble;
                                                        var aHeightKnown:Boolean):Boolean;
 var Value,Plain:TpvDouble;
-    Page:TpvScene3DPlanetVolumeData.PPage;
+//  Page:TpvScene3DPlanetVolumeData.PPage;
 begin
  result:=false;
  Value:=SampleValue(aColumnX,aColumnY,aLevel,aHeight,aHeightKnown);
  if abs(Value)>=VolumeAroundSurfaceReach then begin
   exit;
  end;
- Page:=fVolume.FindPage(aColumnX shr TpvScene3DPlanetVolumeData.PageShift,
+{Page:=fVolume.FindPage(aColumnX shr TpvScene3DPlanetVolumeData.PageShift,
                         aColumnY shr TpvScene3DPlanetVolumeData.PageShift,
                         aLevel shr TpvScene3DPlanetVolumeData.PageShift);
  if assigned(Page) then begin
@@ -865,7 +868,9 @@ begin
    aHeightKnown:=true;
   end;
   Plain:=PlainValue(fVolume.LevelRadius(aLevel),aHeight);
- end;
+ end;}
+ // The plain ground the sample is composed with (its own stored height, else the basis of the column), as the value
+ Plain:=PlainValue(fVolume.LevelRadius(aLevel),fVolume.GetComposeHeight(aColumnX,aColumnY,aLevel));
  result:=abs(Value-Plain)>VolumeAroundDifference;
 end;
 
@@ -1079,6 +1084,14 @@ begin
     ColumnX:=TpvInt32(fColumnCorners[Corner] mod TpvUInt32(fVolume.ColumnResolution));
     ColumnY:=TpvInt32(fColumnCorners[Corner] div TpvUInt32(fVolume.ColumnResolution));
     fColumnHeights[Corner]:=fVolume.ColumnHeight(ColumnX,ColumnY);
+    // The layers without a stored page share the ground of the column (its basis where one is kept, see
+    // TpvScene3DPlanetVolumeData.GetComposeHeight), not the height map as it is now; stored layers keep their own
+    for Layer:=0 to fVolume.PageLayers-1 do begin
+     if not assigned(fVolume.FindPage(ColumnX shr TpvScene3DPlanetVolumeData.PageShift,ColumnY shr TpvScene3DPlanetVolumeData.PageShift,Layer)) then begin
+      fColumnHeights[Corner]:=fVolume.GetComposeHeight(ColumnX,ColumnY,Layer shl TpvScene3DPlanetVolumeData.PageShift);
+      break;
+     end;
+    end;
     fColumnHeightKnown[Corner]:=true;
     fColumnPlainMinimum:=Min(fColumnPlainMinimum,fColumnHeights[Corner]);
     fColumnPlainMaximum:=Max(fColumnPlainMaximum,fColumnHeights[Corner]);
@@ -1516,6 +1529,7 @@ var Distance,RadiusSquared,Along,SideSquared,Chord,Height:TpvDouble;
     PageX,PageY,PageZ,FromPageZ,ToPageZ:TpvInt32;
     Mask,Surface:TpvUInt64;
     HeightKnown:Boolean;
+    //Page:TpvScene3DPlanetVolumeData.PPage;
 begin
  result:=false;
  if not HasVolume then begin
@@ -1590,12 +1604,12 @@ begin
        exit;
       end;
      end;
-     { for Level:=FromLevel to ToLevel do begin
+     (* for Level:=FromLevel to ToLevel do begin
       Value:=SampleValue(WrappedX,WrappedY,Level,Height,HeightKnown);
       if abs(Value)>=SurfaceReach then begin
        continue;
       end;
-      Page:=fVolume.FindPage(WrappedX shr TpvScene3DPlanetVolumeData.PageShift,
+      {Page:=fVolume.FindPage(WrappedX shr TpvScene3DPlanetVolumeData.PageShift,
                              WrappedY shr TpvScene3DPlanetVolumeData.PageShift,
                              Level shr TpvScene3DPlanetVolumeData.PageShift);
       if assigned(Page) then begin
@@ -1608,12 +1622,13 @@ begin
         HeightKnown:=true;
        end;
        Plain:=PlainValue(fVolume.LevelRadius(Level),Height);
-      end;
+      end;}
+      Plain:=PlainValue(fVolume.LevelRadius(Level),fVolume.GetComposeHeight(WrappedX,WrappedY,Level));
       if abs(Value-Plain)>Difference then begin
        result:=true;
        exit;
       end;
-     end; }
+     end; *)
     end;
    end;
   end;

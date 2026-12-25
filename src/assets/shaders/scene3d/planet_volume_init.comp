@@ -28,14 +28,126 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vo
   uvec4 items[];
 };
 
+// One packed TColumnBasis per work group. The first three words hold the block key and two mask words.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer VolumeColumnInputs {
+  uint words[];
+};
+
 layout(push_constant) uniform PushConstants {
   uvec2 info;
   uvec2 initializations;
   uint count;
-  uint unused0;
+  uint phase;
   uint unused1;
   uint unused2;
 } pushConstants;
+
+shared uint columnMask[2];
+
+uvec3 readBasis(VolumePage page, int i){
+  return uvec3(page.words[VOLUME_PAGE_HEIGHTS + i], page.words[VOLUME_PAGE_MATERIALS + (2 * i)],
+               page.words[VOLUME_PAGE_MATERIALS + (2 * i) + 1]);
+}
+
+void writeBasis(VolumePage page, int i, uvec3 data){
+  page.words[VOLUME_PAGE_HEIGHTS + i] = data.x;
+  page.words[VOLUME_PAGE_MATERIALS + (2 * i)] = data.y;
+  page.words[VOLUME_PAGE_MATERIALS + (2 * i) + 1] = data.z;
+}
+
+bool pageHasValues(VolumePage page, int i, int z){
+  int end = min(VOLUME_PAGE_SAMPLES, (volume.countLevels - (z << VOLUME_PAGE_SHIFT)) * 64);
+  for(int s = i; s < end; s += 64){
+    if((volumePageField(page, VOLUME_PAGE_CARVE, s) != VOLUME_SAMPLE_NEVER) ||
+       (volumePageField(page, VOLUME_PAGE_FILL, s) != VOLUME_SAMPLE_NEVER) ||
+       (volumePageField(page, VOLUME_PAGE_DELTA, s) != 0)){
+      return true;
+    }
+  }
+  return false;
+}
+
+// Before a stroke, supply the map input even for the invalid columns of already allocated pages. A replay
+// reads the original event's inputs. Afterwards reduce all levels before the first normal is evaluated.
+void updateColumns(uint group){
+  VolumeColumnInputs inputs = VolumeColumnInputs(pushConstants.initializations);
+  uint offset = group * 195u;
+  uint key = inputs.words[offset];
+  bool readOnlyBlock = (key & 0x80000000u) != 0u;
+  ivec2 block = ivec2(int(key & 0xfffu), int((key >> 12u) & 0xfffu));
+  int i = int(gl_LocalInvocationID.x);
+  bool finish = pushConstants.phase == 3u;
+  uint base = volumeBlockBase(block);
+  if(i < 2){
+    columnMask[i] = finish ? 0u : 0xffffffffu;
+  }
+  barrier();
+  if(i < 64){
+    ivec2 column = (block << ivec2(VOLUME_PAGE_SHIFT)) + ivec2(i & 7, i >> 3);
+    uint bit = 1u << (i & 31);
+    uint h = offset + 3u + uint(i);
+    uint m = offset + 67u + uint(i * 2);
+    if(!finish){
+      uvec3 data;
+      if((pushConstants.phase == 2u) && ((inputs.words[offset + 1u + uint(i >> 5)] & bit) != 0u)){
+        data = uvec3(inputs.words[h], inputs.words[m], inputs.words[m + 1u]);
+      }else{
+        ivec2 texel = (column * volume.blendMapResolution) / volume.columnResolution;
+        data = uvec3(floatBitsToUint(volumeHeightMapColumnHeight(uTextureHeightMap, column)),
+                     packUnorm4x8(texelFetch(uTextureBlendMap, ivec3(texel, 0), 0)),
+                     packUnorm4x8(texelFetch(uTextureBlendMap, ivec3(texel, 1), 0)));
+        inputs.words[h] = data.x;
+        inputs.words[m] = data.y;
+        inputs.words[m + 1u] = data.z;
+      }
+      if(!readOnlyBlock && (volumeBaseEntry(column, base) == VOLUME_ENTRY_UNTOUCHED)){
+        for(int z = 0; z < volume.pageLayers; ++z){
+          uint entry = volumeEntry(ivec3(block, z));
+          if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+            writeBasis(VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE)), i, data);
+          }
+        }
+      }
+    }else if(!readOnlyBlock && (base >= VOLUME_ENTRY_FIRST_PAGE)){
+      uvec3 data = readBasis(VolumePage(volumePageAddress(base - VOLUME_ENTRY_FIRST_PAGE)), i);
+      bool valid = false;
+      for(int z = 0; z < volume.pageLayers; ++z){
+        uint entry = volumeEntry(ivec3(block, z));
+        if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+          VolumePage page = VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE));
+          if(pageHasValues(page, i, z)){
+            valid = true;
+          }else if((entry != base) && (pushConstants.unused1 != 0u) &&
+                   ((inputs.words[pushConstants.unused1 + (((group * uint(volume.pageLayers)) + uint(z)) * 2u) + uint(i >> 5)] & bit) != 0u)){
+            // An imported exception expires when its own page becomes empty in this column.
+            writeBasis(page, i, data);
+          }
+        }else if(entry != VOLUME_ENTRY_UNTOUCHED){
+          valid = true;
+        }
+      }
+      if(valid){
+        atomicOr(columnMask[i >> 5], bit);
+      }
+    }
+  }
+  memoryBarrierBuffer();
+  barrier();
+  if(i < 2){
+    if(!finish){
+      inputs.words[offset + 1u + uint(i)] = 0xffffffffu;
+    }
+    if(readOnlyBlock){
+      return;
+    }
+    for(int z = 0; z < volume.pageLayers; ++z){
+      uint entry = volumeEntry(ivec3(block, z));
+      if(entry >= VOLUME_ENTRY_FIRST_PAGE){
+        VolumePage(volumePageAddress(entry - VOLUME_ENTRY_FIRST_PAGE)).words[VOLUME_PAGE_VALID + i] = columnMask[i];
+      }
+    }
+  }
+}
 
 void main(){
 
@@ -43,6 +155,10 @@ void main(){
 
   uint itemIndex = gl_WorkGroupID.x;
   if(itemIndex >= pushConstants.count){
+    return;
+  }
+  if(pushConstants.phase != 0u){
+    updateColumns(itemIndex);
     return;
   }
   uvec4 item = VolumeInitializations(pushConstants.initializations).items[itemIndex];
@@ -63,8 +179,15 @@ void main(){
   page.words[VOLUME_PAGE_NORMALS + invocation] = volumeEncodeNormal(volumeColumnDirection(columnA)) |
                                                  (volumeEncodeNormal(volumeColumnDirection(columnB)) << 16u);
 
-  // The ground height and the material of one column each for the first 64 invocations
-  if(invocation < 64u){
+  // The ground height and the material of one column each for the first 64 invocations: from the stored page of the
+  // same column of pages the CPU names (item.w is its slot plus one), so that a column keeps one height and one
+  // material as long as it has anything stored, else from the height map and the blend map
+  if((invocation < 64u) && (item.w != 0u)){
+    VolumePage sourcePage = VolumePage(volumePageAddress(item.w - 1u));
+    page.words[VOLUME_PAGE_HEIGHTS + invocation] = sourcePage.words[VOLUME_PAGE_HEIGHTS + invocation];
+    page.words[VOLUME_PAGE_MATERIALS + (invocation << 1u)] = sourcePage.words[VOLUME_PAGE_MATERIALS + (invocation << 1u)];
+    page.words[VOLUME_PAGE_MATERIALS + (invocation << 1u) + 1u] = sourcePage.words[VOLUME_PAGE_MATERIALS + (invocation << 1u) + 1u];
+  }else if(invocation < 64u){
     ivec2 column = volumeWrapColumn((pageCoordinate.xy << ivec2(VOLUME_PAGE_SHIFT)) + ivec2(int(invocation) & VOLUME_PAGE_MASK, int(invocation) >> VOLUME_PAGE_SHIFT));
     page.words[VOLUME_PAGE_HEIGHTS + invocation] = floatBitsToUint(volumeHeightMapColumnHeight(uTextureHeightMap, column));
     ivec2 blendTexel = (column * volume.blendMapResolution) / volume.columnResolution;
@@ -74,9 +197,14 @@ void main(){
     page.words[VOLUME_PAGE_MATERIALS + (invocation << 1u) + 1u] = weightsB.x | (weightsB.y << 8u) | (weightsB.z << 16u) | (weightsB.w << 24u);
   }
 
-  // No color page and nothing reserved
+  // Keep the validity mask with the stored basis. Newly sampled map values alone do not set it.
   if(invocation < 4u){
-    page.words[VOLUME_PAGE_COLORPAGE + invocation] = 0u;
+    //page.words[VOLUME_PAGE_COLORPAGE + invocation] = 0u;
+    uint mask = 0u;
+    if((item.w != 0u) && ((invocation == 1u) || (invocation == 2u))){
+      mask = VolumePage(volumePageAddress(item.w - 1u)).words[VOLUME_PAGE_COLORPAGE + invocation];
+    }
+    page.words[VOLUME_PAGE_COLORPAGE + invocation] = mask;
   }
 
 }

@@ -1216,6 +1216,13 @@ bool cellIsFolded(const in vec3 positionA, const in vec3 positionB, const in vec
   return (length(face) > 1e-20) && (dot(face, normalA + normalB + normalC) < 0.0);
 }
 
+// For a sub-sample side use the center fan, since rounding can reverse the sliver's face (ShortSide of AddPolygon).
+bool cellShortSide(const in vec3 a, const in vec3 b){
+  const float unitLength = 1.0 / VOLUME_SAMPLE_SCALE;
+  vec3 edge = b - a;
+  return dot(edge, edge) < (unitLength * unitLength);
+}
+
 // The cosine between the faces of two triangles (Kink of AddPolygon)
 float cellKink(const in vec3 a, const in vec3 b, const in vec3 c, const in vec3 d, const in vec3 e, const in vec3 f){
   vec3 faceA = cross(b - a, c - a);
@@ -1257,6 +1264,10 @@ void polygonCorner(const in MeshCellBlock cellBlock, const in uint reference, ou
 bool polygonSameCorner(const in MeshCellBlock cellBlock, const in uint a, const in uint b){
   if(a == b){
     return true;
+  }
+  if((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u){
+    // Leave coincident positions to RemoveFacingPairs after triangulation (SameCorner on the CPU).
+    return false;
   }
   vec3 positionA, normalA, positionB, normalB;
   polygonCorner(cellBlock, a, positionA, normalA);
@@ -1982,7 +1993,16 @@ void main(){
         atomicOr(cellBlock.overflow, CELL_OVERFLOW_VERTICES);
       }else{
         uvec2 edgeVertices = uvec2(0u);
+        // The last four edge indices occupy bits 0..15 of cells.z. Keep the two directions of
+        // crossings per axis in bits 16..21, as in ComputeCellVertices on the CPU.
+        uint physicsCrossings = 0u;
         for(int edge = 0; edge < CELL_EDGES; edge++){
+          if((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u){
+            bool fromEarth = cell.values[cellEdgeCorners[edge].x] < 0.0;
+            if(fromEarth != (cell.values[cellEdgeCorners[edge].y] < 0.0)){
+              physicsCrossings |= 1u << (uint(edge >> 2) + (fromEarth ? 3u : 0u));
+            }
+          }
           uint value = uint(vertices.edgeVertices[edge]) & 15u;
           if(edge < 8){
             edgeVertices.x |= value << uint(edge * 4);
@@ -1995,7 +2015,8 @@ void main(){
           cellBlock.vertices[(first + uint(vertexIndex)) * 2u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
           cellBlock.vertices[((first + uint(vertexIndex)) * 2u) + 1u] = vec4(vertices.solutions[vertexIndex], uintBitsToFloat(bits));
         }
-        cellBlock.cells[slot] = uvec4(first | (uint(vertices.count) << 16u), edgeVertices.x, edgeVertices.y, item);
+        //cellBlock.cells[slot] = uvec4(first | (uint(vertices.count) << 16u), edgeVertices.x, edgeVertices.y, item);
+        cellBlock.cells[slot] = uvec4(first | (uint(vertices.count) << 16u), edgeVertices.x, edgeVertices.y | (physicsCrossings << 16u), item);
       }
     }
 
@@ -2066,6 +2087,7 @@ void main(){
         }
       }
       int count = 0;
+      uint physicsCrossings = 0u;
       // A vertex left out as the same corner at the same place is kept by a bridge without area between the corners
       // before and after it, so that the edges of the mesh stay paired (as AddPolygon on the CPU)
       int countBridges = 0;
@@ -2085,6 +2107,7 @@ void main(){
           uint vertex = uint(CELL_NO_VERTEX);
           if((slot != CELL_EMPTY) && (localEdge < uint(CELL_EDGES))){
             uvec4 data = cellBlock.cells[slot];
+            physicsCrossings |= data.z >> 16u;
             vertex = ((localEdge < 8u) ? (data.y >> (localEdge * 4u)) : (data.z >> ((localEdge - 8u) * 4u))) & 15u;
             reference = (data.x & 0xffffu) + vertex;
           }else{
@@ -2170,7 +2193,19 @@ void main(){
           bool folded123 = cellIsFolded(positions[1], positions[2], positions[3], normals[1], normals[2], normals[3]);
           int foldsFirst = (folded012 ? 1 : 0) + (folded023 ? 1 : 0);
           int foldsSecond = (folded013 ? 1 : 0) + (folded123 ? 1 : 0);
-          if((foldsFirst == 0) || (foldsSecond == 0)){
+          //if((foldsFirst == 0) || (foldsSecond == 0)){
+          //if(((foldsFirst == 0) || (foldsSecond == 0)) &&
+          //   !(cellShortSide(positions[0], positions[1]) || cellShortSide(positions[1], positions[2]) ||
+          //     cellShortSide(positions[2], positions[3]) || cellShortSide(positions[3], positions[0]))){
+          if((mesh.flags & MESH_FLAG_PHYSICS_SURFACE) != 0u){
+            // A turn back along any axis, independent of rounded positions and normals (AddPolygon).
+            fan = (physicsCrossings & (physicsCrossings >> 3u) & 7u) != 0u;
+          }else{
+            fan = ((foldsFirst != 0) && (foldsSecond != 0)) ||
+                  cellShortSide(positions[0], positions[1]) || cellShortSide(positions[1], positions[2]) ||
+                  cellShortSide(positions[2], positions[3]) || cellShortSide(positions[3], positions[0]);
+          }
+          if(!fan){
             float kinkFirst = cellKink(positions[0], positions[1], positions[2], positions[0], positions[2], positions[3]);
             float kinkSecond = cellKink(positions[0], positions[1], positions[3], positions[1], positions[2], positions[3]);
             // Kinks within CELL_KINK_TOLERANCE of each other count as the same (a flat quad), the first diagonal then, as
@@ -2184,7 +2219,7 @@ void main(){
             }
           }else{
             atomicAdd(cellBlock.countQuartered, 1u);
-            fan = true;
+            //fan = true;
           }
         }
 

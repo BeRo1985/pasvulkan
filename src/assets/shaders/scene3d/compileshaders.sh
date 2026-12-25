@@ -843,9 +843,22 @@ compileshaderarguments=(
   "-V planet_maskmap_modification.comp -o ${tempPath}/planet_maskmap_modification_comp.spv"
 
   "-V planet_volume_init.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_init_comp.spv"
-  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_pages_comp.spv"
-  "-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_columns_comp.spv"
-  "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_comp.spv"
+  #"-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_pages_comp.spv"
+  # The pages pass of the strokes in both translations of the integer arithmetic of the volume (VC1)
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_pages_int64_emulated_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_WALL -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_wall_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_WALL -o ${tempPath}/planet_volume_stroke_pages_wall_int64_emulated_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_SMOOTH -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_smooth_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_SMOOTH -o ${tempPath}/planet_volume_stroke_pages_smooth_int64_emulated_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_PUSH -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_pages_push_int64_native_comp.spv"
+  "-V planet_volume_stroke_pages.comp --target-env vulkan1.2 -DVOLUME_PAGES_PUSH -o ${tempPath}/planet_volume_stroke_pages_push_int64_emulated_comp.spv"
+  #"-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_columns_comp.spv"
+  #"-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_comp.spv"
+  "-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_stroke_columns_int64_native_comp.spv"
+  "-V planet_volume_stroke_columns.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_stroke_columns_int64_emulated_comp.spv"
+  "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_wall_cells_int64_native_comp.spv"
+  "-V planet_volume_wall_cells.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_wall_cells_int64_emulated_comp.spv"
   "-V planet_volume_normals.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_normals_comp.spv"
   "-V planet_volume_undo.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_undo_comp.spv"
   "-V planet_volume_squares.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_squares_comp.spv"
@@ -883,6 +896,10 @@ compileshaderarguments=(
   "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_HEIGHTMAP_BUFFER -DUSE_FP16 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_couple_buffer_fp16_int64_native_comp.spv"
   "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_HEIGHTMAP_BUFFER -DUSE_FP16 -o ${tempPath}/planet_water_storeys_couple_buffer_fp16_int64_emulated_comp.spv"
   "-V planet_volume_release.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_release_comp.spv"
+  # The integer arithmetic of the volume (VC1) in its two translations from one source: native 64 bit integers, and two
+  # words of 32 bits (the emulated one, whose module must not hold any 64 bit type, checked after the compilation)
+  "-V planet_volume_vc1_check.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_volume_vc1_check_int64_native_comp.spv"
+  "-V planet_volume_vc1_check.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_vc1_check_int64_emulated_comp.spv"
   "-V planet_volume_border.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_border_comp.spv"
   "-V planet_volume_cut_lists.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_cut_lists_comp.spv"
   "-V planet_volume_raytracing.comp --target-env vulkan1.2 -DVOLUME_COUNT -o ${tempPath}/planet_volume_raytracing_volume_count_comp.spv"
@@ -1578,9 +1595,13 @@ addPlanetWaterFragmentVariants(){
 
 addPlanetWaterFragmentVariants "planet_water" "-DTESSELLATION"
 
-# DUGI (RT-based global illumination) variants of the main water surface — only the raytracing path gets GI (DUGI is RT only),
-# and only the main surface (UNDERWATER / WATER_CAUSTICS deliberately excluded). The 'dugi' segment sits last, matching the
-# Planet.pas name assembly (planet_water[_raytracing][_msaa|_msaa_fast]_dugi_frag.spv). Built per DUGI storage mode.
+# DUGI (probe-field global illumination) variants of the main water surface — both the non-raytracing path (DUGI with the
+# reflective shadow map trace backend) and the raytracing path, and only the main surface (UNDERWATER / WATER_CAUSTICS
+# deliberately excluded). The 'dugi' segment sits last, matching the Planet.pas name assembly
+# (planet_water[_raytracing][_msaa|_msaa_fast]_dugi_frag.spv). Built per DUGI storage mode.
+addShader "-V planet_water.frag -DTESSELLATION -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_dugi_frag.spv"
+addShader "-V planet_water.frag -DTESSELLATION -DMSAA -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_msaa_dugi_frag.spv"
+addShader "-V planet_water.frag -DTESSELLATION -DMSAA -DMSAA_FAST -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_msaa_fast_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DMSAA -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_msaa_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DMSAA -DMSAA_FAST -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_msaa_fast_dugi_frag.spv"
@@ -1972,6 +1993,22 @@ for index in ${!compileshaderarguments[@]}; do
 done
 
 wait
+
+# The emulated translations of the integer arithmetic of the volume must not hold any 64 bit integer type or capability
+# (no native instruction slipped in through a shared include or a literal)
+spirvDisPath=$(which spirv-dis)
+if [ -n "${spirvDisPath}" ]; then
+  for emulatedModule in ${tempPath}/*_int64_emulated_*.spv; do
+    if [ -f "${emulatedModule}" ]; then
+      if ${spirvDisPath} "${emulatedModule}" | grep -E -q 'OpCapability Int64|OpCapability Int64Atomics|OpTypeInt 64'; then
+        echo "Error: ${emulatedModule} holds a 64 bit integer type or capability. Stopping compilation."
+        exit 1
+      fi
+    fi
+  done
+else
+  echo "Warning: spirv-dis not found, the emulated 64 bit integer modules are not checked"
+fi
 
 #############################################
 #        Slang shaders (experimental)       #
