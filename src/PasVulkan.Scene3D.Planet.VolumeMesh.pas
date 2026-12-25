@@ -109,7 +109,8 @@ unit PasVulkan.Scene3D.Planet.VolumeMesh;
 //
 // Triangles. Per crossed edge one polygon of the vertices of the cells around it, ordered around the edge and facing
 // the air; a quad is split along the diagonal that folds less, and into four around its middle where both diagonals
-// fold or an edge is shorter than one unit of the stored field.
+// fold or an edge is shorter than one unit of the stored field. For collision quads only the signs of the incident
+// cells decide whether to add a center. The diagonal within a quad without a center still follows the normals.
 //
 // Meshlets. The triangles of a block go into sub-blocks of 4 x 4 x 4 cells, each split greedily into meshlets of at
 // most 128 vertices and 256 triangles; a block has as many meshlets as that needs.
@@ -418,6 +419,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
              DoubleFace:TpvInt32;
              Physical:Boolean;
              Computed:Boolean;
+             PhysicsCrossings:TpvUInt32;
              EdgeVertices:TCellEdgeVertices;
             end;
             PCell=^TCell;
@@ -610,7 +612,7 @@ type // The cut of the surface by the volume as the shaders read it from the cut
        function IsFolded(const aA,aB,aC:TpvInt32):Boolean;
        procedure AddTriangle(const aA,aB,aC,aSubBlock:TpvInt32);
        procedure AddPolygon(const aPolygon:TPolygon;const aCount:TpvInt32;const aCenterKey:TpvUInt64;
-                            const aSubBlock:TpvInt32);
+                            const aSubBlock:TpvInt32;const aPhysicsCrossings:TpvUInt32);
        function SubBlockOf(const aX,aY,aZ:TpvInt32):TpvInt32;
        procedure MeshEdges(const aCell:PCell);
        procedure MeshRing(const aSquare:TSquare);
@@ -2821,6 +2823,7 @@ begin
   result^.Square:=aSquare;
   result^.Z:=aZ;
   result^.Computed:=false;
+  result^.PhysicsCrossings:=0;
   result^.Physical:=aSquare.Physical and (fFoldSampling=TFoldSampling.Physical);
   for CornerIndex:=0 to CellCorners-1 do begin
    CornerKey:=aSquare.Corners[CornerIndex and 3];
@@ -3603,6 +3606,15 @@ begin
  for EdgeIndex:=0 to CellEdges-1 do begin
   if (aCell^.Values[EdgeCorners[EdgeIndex][0]]<0.0)<>(aCell^.Values[EdgeCorners[EdgeIndex][1]]<0.0) then begin
    inc(CountCrossed);
+   // Four consecutive edges per axis, ordered from low to high. Bits 0..2 for air to earth,
+   // 3..5 for earth to air, from the very signs used to make this cell (pass 7 on the GPU).
+   if fPhysicsSurface then begin
+    Axis:=EdgeIndex shr 2;
+    if aCell^.Values[EdgeCorners[EdgeIndex][0]]<0.0 then begin
+     inc(Axis,3);
+    end;
+    aCell^.PhysicsCrossings:=aCell^.PhysicsCrossings or (TpvUInt32(1) shl Axis);
+   end;
   end;
  end;
  if CountCrossed=0 then begin
@@ -4279,14 +4291,19 @@ end;
 // Adds a polygon of corners ordered around its edge and facing the air: a triangle as it is, a quad along the diagonal
 // that folds less (of two that fold the same, the one with the smaller kink), and into four around its middle where
 // both diagonals fold or a side is too short to choose a diagonal; more corners around a middle as well. The middle
-// gets the key aCenterKey.
+// gets the key aCenterKey. For physics, use a fan where the cells around the edge have crossings in both
+// directions along an axis. The mesh can turn back there, as at a thin wall. The test is independent of the
+// order of the cells and of the rounding of their vertices and normals (pass 9 in planet_volume_cells.comp).
+//procedure TpvScene3DPlanetVolumeMesher.AddPolygon(const aPolygon:TPolygon;const aCount:TpvInt32;
+//                                                  const aCenterKey:TpvUInt64;const aSubBlock:TpvInt32);
 procedure TpvScene3DPlanetVolumeMesher.AddPolygon(const aPolygon:TPolygon;const aCount:TpvInt32;
-                                                  const aCenterKey:TpvUInt64;const aSubBlock:TpvInt32);
+                                                  const aCenterKey:TpvUInt64;const aSubBlock:TpvInt32;const aPhysicsCrossings:TpvUInt32);
 const MaximumBridges=4;
 var Corners:TPolygon;
     Count,Index,Other,Center,FoldsFirst,FoldsSecond,CountBridges,CountSequence:TpvInt32;
     Position,Normal,CornerPositionValue,CornerNormal,P0,P1,P2,P3,N0,N1,N2,N3:TpvVector3D;
     KinkFirst,KinkSecond:TpvDouble;
+    UseFan:Boolean;
     BridgeBefore,BridgeDropped:array[0..MaximumBridges-1] of TpvInt32;
     Sequence:array[0..MaximumBridges+1] of TpvInt32;
 
@@ -4319,6 +4336,10 @@ var Corners:TPolygon;
  begin
   if aA=aB then begin
    result:=true;
+  end else if fPhysicsSurface then begin
+   // Distinct references stay distinct until RemoveFacingPairs, so a rounded distance
+   // cannot change the number of corners before the center decision.
+   result:=false;
   end else begin
    CornerPosition(aA,PositionA,NormalA);
    CornerPosition(aB,PositionB,NormalB);
@@ -4405,8 +4426,15 @@ begin
   FoldsSecond:=(Ord(IsFolded(Corners[0],Corners[1],Corners[3])) and 1)+
                (Ord(IsFolded(Corners[1],Corners[2],Corners[3])) and 1);
   //if (FoldsFirst=0) or (FoldsSecond=0) then begin
-  if ((FoldsFirst=0) or (FoldsSecond=0)) and
-     not (ShortSide(P0,P1) or ShortSide(P1,P2) or ShortSide(P2,P3) or ShortSide(P3,P0)) then begin
+{ if ((FoldsFirst=0) or (FoldsSecond=0)) and
+     not (ShortSide(P0,P1) or ShortSide(P1,P2) or ShortSide(P2,P3) or ShortSide(P3,P0)) then begin}
+  if fPhysicsSurface then begin
+   UseFan:=(aPhysicsCrossings and (aPhysicsCrossings shr 3) and 7)<>0;
+  end else begin
+   UseFan:=((FoldsFirst<>0) and (FoldsSecond<>0)) or
+           ShortSide(P0,P1) or ShortSide(P1,P2) or ShortSide(P2,P3) or ShortSide(P3,P0);
+  end;
+  if not UseFan then begin
    KinkFirst:=Kink(P0,P1,P2,P0,P2,P3);
    KinkSecond:=Kink(P0,P1,P3,P1,P2,P3);
    // Kinks within KinkTolerance of each other count as the same (a flat quad, whose kinks single and double precision
@@ -4613,6 +4641,7 @@ var EdgeIndex,CountCells,CellIndex,Other,CountCorners,Status,AncestorLevel,Shift
     SwapKey:TpvUInt64;
     SwapAngle:TpvDouble;
     SwapStatus:TpvInt32;
+    PhysicsCrossings:TpvUInt32;
     Split,Minimal:Boolean;
     Ancestor:TpvScene3DPlanetVolumeMesher;
 begin
@@ -4719,6 +4748,7 @@ begin
   // order around the edge (the GPU works them out for the same cells). A cell within a coarser cell of the mesh gives
   // the vertex of that one (AncestorVertex), where the edge lies on its side or within it.
   CountCorners:=0;
+  PhysicsCrossings:=0;
   for CellIndex:=0 to CountCells-1 do begin
    Status:=AroundStatuses[CellIndex];
    if Status>0 then begin
@@ -4737,6 +4767,9 @@ begin
     Corners[CellIndex]:=CellVertexForEdge(Cell,SampleA,SampleB);
    end;
    if (CountCorners>=0) and (Corners[CellIndex]>=0) then begin
+    if fPhysicsSurface and ((fRoot.fBlock.Vertices[Corners[CellIndex]].Key shr 62)=VertexKindCell) then begin
+     PhysicsCrossings:=PhysicsCrossings or Cell^.PhysicsCrossings;
+    end;
     inc(CountCorners);
    end else begin
     CountCorners:=-1;
@@ -4749,7 +4782,8 @@ begin
    //           SubBlockOf(aCell^.Square.X,aCell^.Square.Y,aCell^.Z));
    fRoot.AddPolygon(Corners,CountCorners,
                     (TpvUInt64(VertexKindCenter) shl 62) or (TpvUInt64(fLevel) shl 58) or (aCell^.Key shl 4) or TpvUInt64(EdgeIndex),
-                    fRoot.SubBlockOf(aCell^.Square.X shr fLevel,aCell^.Square.Y shr fLevel,aCell^.Z shr fLevel));
+                    fRoot.SubBlockOf(aCell^.Square.X shr fLevel,aCell^.Square.Y shr fLevel,aCell^.Z shr fLevel),
+                    PhysicsCrossings);
   end;
  end;
 end;

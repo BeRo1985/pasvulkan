@@ -95,7 +95,8 @@ void getWaterDriverMapAxes(const in ivec2 p, out vec3 axisX, out vec3 axisY){
 // column per cell width in the units of the flow map (where a flow f lowers the column by f dt / pipeLengthSquared),
 // fully at the centre and less towards the rim. Added to the flow kept from the step before, it builds up until the
 // K factor of the outflow pass limits it.
-vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow){
+//vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow){
+vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow, const in uint texel, const in uint room){
   const uint countPushes = min(waterDrivers.header.y, uint(WATER_PUSHES_MAX));
   if((countPushes == 0u) || (column <= 0.0)){
     return outFlow;
@@ -109,6 +110,16 @@ vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow
     const vec4 centerRadius = waterDrivers.pushPositionRadius[index];
     const float profile = getWaterDriverProfile(centerRadius, direction);
     if(profile > 0.0){
+      if((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u){
+        float radius = length(centerRadius.xyz);
+        if(room != 0u){
+          if(waterStoreysRoom(texel, radius) != room){
+            continue;
+          }
+        }else if(radius < readWaterSimulationTerrainRadius(wrapped, (uint(wrapped.y) * uint(size.x)) + uint(wrapped.x))){
+          continue;
+        }
+      }
       if(!axesKnown){
         // From the cell's own neighbours, before wrapping: a border cell of the flow map is a virtual copy of the
         // cell across the seam, mirrored, and its four flows run along its own neighbours, not along those of the
@@ -140,6 +151,10 @@ vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow
   return outFlow;
 }
 
+vec4 applyWaterDriversPush(const in ivec2 p, const in float column, const in vec4 outFlow){
+  return applyWaterDriversPush(p, column, outFlow, 0u, 0u);
+}
+
 // How the flow at the cell at p answers to a slope of the water (x, times the usual) and the share of the flow of the
 // step before that is kept (y). Within the reach of the stream of a running wheel a small slope is enough to carry the
 // water on over a long way: it answers stronger, twice as much being well within what the step size keeps stable, and
@@ -153,6 +168,12 @@ vec2 getWaterDriversStream(const in ivec2 p){
     const vec4 centerRadius = waterDrivers.pushPositionRadius[index];
     const float reach = waterDrivers.pushParameters[index].y;
     if((centerRadius.w > 0.0) && (reach > 0.0)){
+      if((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u){
+        const ivec2 wrapped = wrapOctahedralTexelCoordinates(p, ivec2(pushConstants.waterHeightMapResolution));
+        if(length(centerRadius.xyz) < readWaterSimulationTerrainRadius(wrapped, (uint(wrapped.y) * pushConstants.waterHeightMapResolution) + uint(wrapped.x))){
+          continue;
+        }
+      }
       if(!directionKnown){
         const ivec2 size = ivec2(int(pushConstants.waterHeightMapResolution));
         direction = normalize(octPlanetUnsignedDecode((vec2(wrapOctahedralTexelCoordinates(p, size)) + vec2(0.5)) / vec2(size)));
@@ -167,6 +188,10 @@ vec2 getWaterDriversStream(const in ivec2 p){
 // The pumps' share of the new column of the cell at p (inside the map), from the column after the flows. The step's
 // half of the sums is frameIndex & 1, the previous step's the other one.
 float applyWaterDriversPumps(const in uvec2 p, float column){
+  if((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u){
+    // Both endpoints already ran against one common tank after the graph solve.
+    return column;
+  }
   const uint countPumps = min(waterDrivers.header.x, uint(WATER_PUMPS_MAX));
   if(countPumps == 0u){
     return column;
@@ -209,10 +234,32 @@ float applyWaterDriversPumps(const in uvec2 p, float column){
   return column;
 }
 
+// Convert the outgoing amounts actually booked by the storey limiter back to the
+// four flow units used by the wheel probes. The reverse transfer belongs to the neighbor.
+vec4 getWaterStoreysProbeFlow(const in uint room){
+  WaterStoreysState state = WaterStoreysState(pushConstants.storeysInfo);
+  uint roomIndex = (room - state.w[17]) / 10u;
+  uint first = state.w[22] + state.w[room + 8u];
+  uint end = first + state.w[room + 9u];
+  vec4 flow = vec4(0.0);
+  for(uint j = first; j < end; j++){
+    uint edge = state.w[18] + (state.w[j] * 18u);
+    uint side = waterStoreysSide(state, edge, roomIndex);
+    flow[side] += waterStoreysAmount(state, edge + ((state.w[edge] == roomIndex) ? 10u : 12u));
+  }
+  return (pushConstants.deltaTime > 0.0) ? (flow * (pushConstants.pipeLengthSquared / pushConstants.deltaTime)) : vec4(0.0);
+}
+
 // Adds the cell at p (inside the map), with its column and its four outflows, to the probes over it
 void addWaterDriversProbes(const in uvec2 p, const in float column, const in vec4 outFlow){
   const uint countProbes = min(waterDrivers.header.z, uint(WATER_PROBES_MAX));
-  if((countProbes == 0u) || (column <= 1e-4)){
+  //if((countProbes == 0u) || (column <= 1e-4)){
+  if(countProbes == 0u){
+    return;
+  }
+  const uint texel = waterStoreysTexel(p);
+  const bool volume = waterStoreysVolume(waterStoreysFlags(texel));
+  if(!volume && (column <= 1e-4)){
     return;
   }
   const vec3 direction = normalize(octPlanetUnsignedDecode((vec2(p) + vec2(0.5)) / vec2(pushConstants.waterHeightMapResolution)));
@@ -222,13 +269,42 @@ void addWaterDriversProbes(const in uvec2 p, const in float column, const in vec
     const vec4 centerRadius = waterDrivers.probePositionRadius[index];
     const float profile = getWaterDriverProfile(centerRadius, direction);
     if(profile > 0.0){
+      float depth = column;
+      vec4 localFlow = outFlow;
+      if((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u){
+        float radius = length(centerRadius.xyz);
+        if(volume){
+          uint room = waterStoreysRoom(texel, radius);
+          if(room == 0u){
+            continue;
+          }
+          depth = waterStoreysColumn(texel, room);
+          if(depth <= 1e-4){
+            continue;
+          }
+          localFlow = getWaterStoreysProbeFlow(room);
+        }else{
+          uint key = (p.y * pushConstants.waterHeightMapResolution) + p.x;
+          if(radius < readWaterSimulationTerrainRadius(ivec2(p), key)){
+            continue;
+          }
+          if(texel != 0u){
+            uint room = waterStoreysRoom(texel, radius);
+            if(room != 0u){
+              localFlow += getWaterStoreysProbeFlow(room);
+            }
+          }
+        }
+      }
       if(!axesKnown){
         getWaterDriverMapAxes(ivec2(p), axisX, axisY);
         axesKnown = true;
       }
       // v = f L / (column pipeLengthSquared), so v times the column is f L / pipeLengthSquared
-      const vec3 flux = ((axisX * (outFlow.x - outFlow.z)) + (axisY * (outFlow.y - outFlow.w))) * (getWaterDriverCellSize(centerRadius.xyz) / pushConstants.pipeLengthSquared);
-      const ivec4 value = ivec4(round(vec4(flux, column) * (profile * WATER_DRIVERS_PROBE_SCALE)));
+      //const vec3 flux = ((axisX * (outFlow.x - outFlow.z)) + (axisY * (outFlow.y - outFlow.w))) * (getWaterDriverCellSize(centerRadius.xyz) / pushConstants.pipeLengthSquared);
+      //const ivec4 value = ivec4(round(vec4(flux, column) * (profile * WATER_DRIVERS_PROBE_SCALE)));
+      const vec3 flux = ((axisX * (localFlow.x - localFlow.z)) + (axisY * (localFlow.y - localFlow.w))) * (getWaterDriverCellSize(centerRadius.xyz) / pushConstants.pipeLengthSquared);
+      const ivec4 value = ivec4(round(vec4(flux, depth) * (profile * WATER_DRIVERS_PROBE_SCALE)));
       atomicAdd(waterDrivers.probeSums[index].x, value.x);
       atomicAdd(waterDrivers.probeSums[index].y, value.y);
       atomicAdd(waterDrivers.probeSums[index].z, value.z);
@@ -241,6 +317,9 @@ void addWaterDriversProbes(const in uvec2 p, const in float column, const in vec
 // outflow pass of the step: the water height pass of the previous step, which read this half, is done by then, and
 // the barrier between the outflow and the water height pass orders it before the writes.
 void clearWaterDriversStepHalf(const in uint invocationIndex){
+  if((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u){
+    return;
+  }
   const uint countPumps = min(waterDrivers.header.x, uint(WATER_PUMPS_MAX));
   if(invocationIndex < countPumps){
     const uint writeHalf = (uint(pushConstants.frameIndex) & 1u) * uint(WATER_PUMPS_MAX);

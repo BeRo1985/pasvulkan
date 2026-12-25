@@ -28,18 +28,31 @@ uint wpTable(uint index){
 //   (each a pair of words). 15 and 16 hold best neighbour and root during aggregation.
 // The first node also carries 17 node count, 18 shift, 19 spectrum center and 21 squared
 // relative half width (pairs), and 23 smoothing or cycle length.
+// The tables and nodes are sized by the solve rows of the workspace, see wsPressureRows.
+//uint wpNode(uint index){
+//  return wpTable(WSBuffer(ws.state).w[5] + index);
+//}
 uint wpNode(uint index){
-  return wpTable(WSBuffer(ws.state).w[5] + index);
+  return wpTable(wsPressureRows() + index);
 }
 
 // There are at most 2E arcs per level. Each has a target and a weight. The high word of
 // a sum of weights is needed only until the entire level has been scaled.
+// A component reserves the sum of its row degrees on each of 24 levels. The arcs of
+// all components together are bounded by wsPressureArcs (a size fault otherwise).
+//uint wpArc(uint index){
+//  return wpNode(10u * WSBuffer(ws.state).w[5]) + 2u * index;
+//}
+//
+//uint wpHigh(uint index){
+//  return wpArc(48u * WSBuffer(ws.state).w[6]) + index;
+//}
 uint wpArc(uint index){
-  return wpNode(10u * WSBuffer(ws.state).w[5]) + 2u * index;
+  return wpNode(10u * wsPressureRows()) + 2u * index;
 }
 
 uint wpHigh(uint index){
-  return wpArc(48u * WSBuffer(ws.state).w[6]) + index;
+  return wpArc(24u * wsPressureArcs()) + index;
 }
 
 void wpSync(){

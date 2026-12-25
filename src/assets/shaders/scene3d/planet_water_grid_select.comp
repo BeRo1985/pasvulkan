@@ -125,6 +125,19 @@ bool examineNode(const in uint depth, const in uvec2 xy, out bool split){
 
   split = false;
 
+  // The indirect interior draws own every triangle of a reserved leaf,
+  // including its open water. The regular mesh and index paths agree here.
+  if(wiHasGeometry()){
+    uint mask = wiNode(depth, xy);
+    if((mask & wiReserved) != 0u){
+      return false;
+    }
+    if((depth < maximumDepth) && ((mask & wiSplit) != 0u)){
+      split = true;
+      return true;
+    }
+  }
+
   float nodeSize = 1.0 / float(WATER_GRID_ROOT_NODES << depth);
   vec2 uvMin = vec2(xy) * nodeSize;
   vec2 uvMax = uvMin + vec2(nodeSize);
@@ -202,9 +215,11 @@ bool examineNode(const in uint depth, const in uvec2 xy, out bool split){
 void emitNode(const in uint node){
   uint index = atomicAdd(sharedCountOut, 1u);
   if(index < WATER_GRID_MAX_NODES){
-    waterGridNodes.nodes[index] = node;
+    //waterGridNodes.nodes[index] = node;
+    waterGridWrite(index, node);
   }else{
-    sharedOverflow = 1u;
+    //sharedOverflow = 1u;
+    atomicOr(sharedOverflow, 1u);
   }
 }
 
@@ -223,12 +238,15 @@ void main(){
   lodRange0 = max(pushConstants.gridLODFactor, 1.0) * finestNodeSize;
 
   if(threadIndex == 0u){
-    bool underWater = map(cameraPlanetPosition) <= 0.0;
+    //bool underWater = map(cameraPlanetPosition) <= 0.0;
+    bool underWater = wiHasGeometry() ? ((wiCameraFlags(pushConstants.viewBaseIndex) & wiSubmerged) != 0u) :
+                                       (map(cameraPlanetPosition) <= 0.0);
     waterGridState.cameraPositionReferenceRadius = vec4(cameraPlanetPosition, referenceRadius);
     waterGridState.lodParameters = vec4(lodRange0, WATER_GRID_MORPH_START, WATER_GRID_MORPH_END, 0.0);
     waterGridState.maximumDepth = maximumDepth;
     waterGridState.underWater = underWater ? 1u : 0u;
-    sharedCountIn = underWater ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
+    //sharedCountIn = underWater ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
+    sharedCountIn = (underWater && !wiHasGeometry()) ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
     sharedCountNext = 0u;
     sharedCountOut = 0u;
     sharedOverflow = 0u;
@@ -246,9 +264,11 @@ void main(){
       if(split){
         uint nextIndex = atomicAdd(sharedCountNext, 1u);
         if(nextIndex < WATER_GRID_MAX_NODES){
-          waterGridNodes.nodes[WORK_LIST_A + nextIndex] = node;
+          //waterGridNodes.nodes[WORK_LIST_A + nextIndex] = node;
+          waterGridWrite(WORK_LIST_A + nextIndex, node);
         }else{
-          sharedOverflow = 1u;
+          //sharedOverflow = 1u;
+          atomicOr(sharedOverflow, 1u);
           emitNode(node);
         }
       }else{
@@ -275,7 +295,8 @@ void main(){
       break;
     }
     for(uint index = threadIndex; index < (countIn * 4u); index += WORKGROUP_SIZE){
-      uint parent = waterGridNodes.nodes[inList + (index >> 2u)];
+      //uint parent = waterGridNodes.nodes[inList + (index >> 2u)];
+      uint parent = waterGridRead(inList + (index >> 2u));
       uvec2 xy = (waterGridNodeXY(parent) << uvec2(1u)) + uvec2(index & 1u, (index >> 1u) & 1u);
       bool split;
       if(examineNode(depth, xy, split)){
@@ -283,9 +304,11 @@ void main(){
         if(split){
           uint nextIndex = atomicAdd(sharedCountNext, 1u);
           if(nextIndex < WATER_GRID_MAX_NODES){
-            waterGridNodes.nodes[outList + nextIndex] = node;
+            //waterGridNodes.nodes[outList + nextIndex] = node;
+            waterGridWrite(outList + nextIndex, node);
           }else{
-            sharedOverflow = 1u;
+            //sharedOverflow = 1u;
+            atomicOr(sharedOverflow, 1u);
             emitNode(node);
           }
         }else{
@@ -308,8 +331,12 @@ void main(){
     waterGridState.firstIndex = 0u;
     waterGridState.vertexOffset = 0;
     waterGridState.firstInstance = 0u;
-    waterGridState.taskCountX = countNodes; // One task workgroup per node, which emits its meshlets
-    waterGridState.taskCountY = 1u;
+    //waterGridState.taskCountX = countNodes;
+    //waterGridState.taskCountY = 1u;
+    //uint rows = (countNodes > 65535u) ? 2u : 1u;
+    uint rows = max(1u, (countNodes + 65534u) / 65535u);
+    waterGridState.taskCountX = (countNodes + rows - 1u) / rows;
+    waterGridState.taskCountY = rows;
     waterGridState.taskCountZ = 1u;
     waterGridState.countNodes = countNodes;
     waterGridState.overflow = sharedOverflow;

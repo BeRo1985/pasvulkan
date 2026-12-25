@@ -2488,6 +2488,34 @@ var Columns:TColumns;
     PieceFrom,PieceTo:TpvVector3D;
     PieceFirstLevels:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TpvInt32;
     PieceWeights:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TpvDouble;
+
+ // At either clamp, a single field outside the blend and its correction
+ // give the exact distance in sample units. Keep the 1 cm tie on the
+ // reset side even when decoding the two terms separately rounds it up.
+ function NeedsDelta:Boolean;
+ var Field:TpvInt16;
+     Change:TpvInt32;
+     Ground:TpvDouble;
+ begin
+  result:=abs(Plain-Old)>Double(0.01);
+  if (Plain=-1.0) and (Before.Fill=TpvScene3DPlanetVolumeData.SampleNever) then begin
+   Field:=Before.Carve;
+   Change:=Before.Delta;
+  end else if (Plain=1.0) and (Before.Carve=TpvScene3DPlanetVolumeData.SampleNever) then begin
+   Field:=Before.Fill;
+   Change:=-TpvInt32(Before.Delta);
+  end else begin
+   exit;
+  end;
+  if Field<>TpvScene3DPlanetVolumeData.SampleNever then begin
+   Ground:=Min(Max(fData.LevelRadius(Level)-fData.GetComposeHeight(ColumnX,ColumnY,Level),
+                   -TpvScene3DPlanetVolumeData.GroundRange),TpvScene3DPlanetVolumeData.GroundRange);
+   if ((-Plain)*Ground)<=(TpvScene3DPlanetVolumeData.DecodeSample(Field)-TpvScene3DPlanetVolumeData.Blend) then begin
+    result:=((Field+Change)*100)>(-99*Round(TpvScene3DPlanetVolumeData.SampleScale));
+   end;
+  end;
+ end;
+
 begin
  //Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
  WayBounds(aStroke,Center,HalfLength);
@@ -2581,7 +2609,8 @@ begin
    fData.GetSample(ColumnX,ColumnY,Level,Before);
    Plain:=Min(Max(fData.LevelRadius(Level)-Height,-1.0),1.0);
    Old:=Min(Max(fData.GetValue(ColumnX,ColumnY,Level),-1.0),1.0);
-   if (abs(Plain-Old)>Double(0.01)) and (Level>0) and (Level<(fData.CountLevels-1)) then begin
+   //if (abs(Plain-Old)>Double(0.01)) and (Level>0) and (Level<(fData.CountLevels-1)) then begin
+   if (Level>0) and (Level<(fData.CountLevels-1)) and NeedsDelta then begin
     Wanted:=Old+Min(Max(Plain-Old,-Weight),Weight);
     After:=Before;
     After.Delta:=0;

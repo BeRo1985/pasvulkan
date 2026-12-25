@@ -45,6 +45,11 @@ float getWaterBodyObstacle(const in uint bodyIndex, const in vec3 direction, con
   if((radius <= 0.0) || (state.x <= 0.0) || (state.y <= 0.0)){
     return 0.0;
   }
+  // A body in a lower room cannot raise the terrain of a higher surface.
+  if(((pushConstants.storeysInfo.x | pushConstants.storeysInfo.y) != 0u) &&
+     (length(positionRadius.xyz) < groundRadius)){
+    return 0.0;
+  }
   const float along = dot(positionRadius.xyz, direction);
   const float distanceToAxis = length(positionRadius.xyz - (direction * along));
   if((along <= 0.0) || (distanceToAxis >= radius)){

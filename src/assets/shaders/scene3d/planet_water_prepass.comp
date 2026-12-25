@@ -7,6 +7,11 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_GOOGLE_include_directive : enable
 
+#ifndef USE_BUFFER_REFERENCE
+#define USE_BUFFER_REFERENCE
+#endif
+#include "bufferreference_definitions.glsl"
+
 /* clang-format off */
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -18,6 +23,9 @@ layout(push_constant) uniform PushConstants {
   float time;
   float bottomRadius;
   float topRadius;
+  uint padding;
+  uvec2 storeysInfo;
+  uvec2 interiorInfo;
 } pushConstants;
 
 struct View {
@@ -128,7 +136,8 @@ void main(){
                         rayDirection,     
                         hitRayTime)){
 
-    bool underWater = map(rayOrigin) <= 0.0;
+    //bool underWater = map(rayOrigin) <= 0.0;
+    bool underWater = wiHasGeometry() ? ((wiCameraFlags(viewIndex) & wiSubmerged) != 0u) : (map(rayOrigin) <= 0.0);
 
     vec2 textureDepthSize = vec2(textureSize(uTextureDepth, 0).xy);
 
@@ -161,7 +170,8 @@ void main(){
 
     const int maxSteps = 512;
 
-    float raySign = (map(rayOrigin) < 0.0) ? -1.0 : 1.0;
+    //float raySign = (map(rayOrigin) < 0.0) ? -1.0 : 1.0;
+    float raySign = ((wiHasState() && inside) ? underWater : (map(rayOrigin) < 0.0)) ? -1.0 : 1.0;
 
     float t = 0.0;
 

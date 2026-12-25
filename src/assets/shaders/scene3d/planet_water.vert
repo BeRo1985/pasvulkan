@@ -79,7 +79,9 @@ float planetTopRadius = planetData.bottomRadiusTopRadiusHeightMapScale.y;
 mat4 planetModelMatrix = planetData.modelMatrix;
 mat4 planetInverseModelMatrix = inverse(planetModelMatrix);
 
+#define WATER_GRID_SURFACE
 #include "planet_water.glsl"
+#undef WATER_GRID_SURFACE
 //#endif
 
 void main(){ 
@@ -87,6 +89,11 @@ void main(){
   vec3 planetSpaceCameraPosition = (planetInverseModelMatrix * vec4(inverseViewMatrix[3].xyz, 1.0)).xyz;
   
   bool underWater = map(planetSpaceCameraPosition) <= 0.0;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+  if(wiHasGeometry()){
+    underWater = (wiCameraFlags(viewIndex) & wiSubmerged) != 0u;
+  }
+#endif
 
 #ifdef UNDERWATER
 

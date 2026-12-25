@@ -65,6 +65,9 @@ float getWaterBodiesObstacle(const in ivec2 p, const in float groundRadius, cons
   if((bodyMode == WATER_BODIES_SHARED) && (sharedCountBodies == 0u)){
     return obstacle;
   }
+  if(waterStoreysVolume(waterStoreysFlags(waterStoreysTexel(uvec2(p))))){
+    return obstacle;
+  }
   const vec3 direction = normalize(octPlanetUnsignedDecode(vec2(p) * texelSize));
   if(bodyMode == WATER_BODIES_SHARED){
     for(uint index = 0u; index < sharedCountBodies; index++){
@@ -101,6 +104,25 @@ vec2 readHeight(ivec2 p, const in uint bodyMode){
 shared vec2 sharedHeights[WORKGROUP_SIZE + 2][WORKGROUP_SIZE + 2]; // WORKGROUP_SIZE x WORKGROUP_SIZE + 1x1 for the border on each side for the 3x3 kernel
 
 #ifndef USE_COMPACT_FLOW
+// The border cell represents the column on the other side of a fold. Crossing one edge reverses both axes,
+// so its east flow, for example, is the west flow of that column. Crossing two edges restores both axes.
+vec4 applyWaterSurfaceDrivers(const in ivec2 realPosition, const in ivec2 wrappedPosition, const in float column, vec4 outFlow){
+  uint sides = waterStoreysSides(waterStoreysFlags(waterStoreysTexel(uvec2(wrappedPosition))));
+  if(sides == 0u){
+    return applyWaterDriversPush(realPosition, column, outFlow);
+  }
+  if(sides == 15u){
+    return vec4(0.0);
+  }
+  const bvec2 outside = greaterThanEqual(uvec2(realPosition), uvec2(pushConstants.waterHeightMapResolution));
+  if(outside.x != outside.y){
+    sides = ((sides & 3u) << 2u) | (sides >> 2u);
+  }
+  // A wheel reads the current before adding its push. Exclude the graph sides both there and before limiting.
+  outFlow = applyWaterDriversPush(realPosition, column, waterStoreysMaskFlow(outFlow, sides));
+  return waterStoreysMaskFlow(outFlow, sides);
+}
+
 // Tiled mode: closes the directions of a cell's outflow which lead into a tile that is not computed, so that no
 // water leaves the computed region. Only a cell at the edge of its tile or of the map can have such a neighbour, the
 // others skip the lookups; a cell outside the map (a border cell) checks every direction. The far edge of the map
@@ -174,7 +196,8 @@ void computeWaterTileBorderCell(){
   const vec4 newFlow = max(vec4(0.0), heightDifferences * conductance * pushConstants.crossSectionalPipeArea * pushConstants.gravity * pushConstants.compensationFactor * pushConstants.deltaTime);
   // Driven wheels push like in main below
   const vec2 stream = getWaterDriversStream(realPosition);
-  vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterDriversPush(realPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y))));
+  //vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterDriversPush(realPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y))));
+  vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y))));
   // K factor, the same as in main below
   const float absMinTotalFlow = abs(pushConstants.minTotalFlow);
   if(absMinTotalFlow > 1e-7){
@@ -194,6 +217,11 @@ void computeWaterTileBorderCell(){
 }
 
 void main(){
+
+  // This guard is uniform for all workgroups, including the border pass and driver counters.
+  if(waterStoreysPaused(false)){
+    return;
+  }
 
   // The tiled mode needs the four component flow layout; the border pass is uniform for the whole dispatch, so it
   // can return before the barrier below.
@@ -326,7 +354,8 @@ void main(){
       outFlow = max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y));
       // Driven wheels push the water along, before the walls and the K factor, which keep them from pushing more water
       // than there is or into a tile that is not computed
-      outFlow = applyWaterDriversPush(realPosition, centerHeight.y, outFlow);
+      //outFlow = applyWaterDriversPush(realPosition, centerHeight.y, outFlow);
+      outFlow = applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, outFlow);
       // Tiled mode: no flow into a tile that is not computed, before the K factor, so that it only spreads the
       // available water over the open directions
       if(pushConstants.tileMode != 0u){

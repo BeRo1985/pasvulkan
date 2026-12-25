@@ -1,0 +1,713 @@
+#version 460 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "bufferreference_definitions.glsl"
+#ifdef WATER_INTERIOR_GI
+layout(push_constant) uniform WIGIPush {
+  uvec2 storeysInfo;
+  uvec2 interiorInfo;
+  uvec2 indices;
+  uvec2 heightSource;
+  uint capacity;
+  float bottomRadius;
+  float topRadius;
+} pushConstants;
+layout(set = 0, binding = 0) uniform sampler2D uTerrainMap;
+layout(set = 0, binding = 1) uniform sampler2D uWaterMap;
+#else
+#define USE_PLANET_BUFFER_REFERENCE
+#include "planet_data.glsl"
+#define PLANET_WATER
+#include "planet_renderpass.glsl"
+#include "planet_textures.glsl"
+layout(set = 1, binding = 0) uniform sampler2D uPlanetTextures[];
+#endif
+#include "octahedral.glsl"
+#include "planet_water_interior.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer WISurface {
+  uint w[];
+};
+
+// The published tree and the working tree each occupy twice the leaf count.
+// The third pair of arrays holds counts and then exclusive offsets per node.
+// Each 32-byte record is a quad instance for the same six fixed indices.
+WaterInteriorData state = WaterInteriorData(pushConstants.storeysInfo);
+uint width;
+#ifndef WATER_INTERIOR_GI
+WISurface surface = WISurface(pushConstants.interiorInfo);
+uint axis;
+uint leaves;
+uint tree;
+uint counts;
+uint records;
+bool filling;
+// The 17 by 17 corners of a node and a two-point border. The inner
+// ring shares geometry with the cave. The outer ring fades its shading.
+//shared uint wiSlots[19 * 19];
+//shared uint wiFreeLayers[19 * 19];
+shared uint wiSlots[21 * 21];
+shared uint wiFreeLayers[21 * 21];
+bool wiMouth(uint t, uint k, uint room);
+
+uint wiLocal(ivec2 position){
+  //ivec2 local = position - ivec2(gl_WorkGroupID.xy * 16u) + ivec2(1);
+  //return uint(local.y * 19 + local.x);
+  ivec2 local = position - ivec2(gl_WorkGroupID.xy * 16u) + ivec2(2);
+  return uint(local.y * 21 + local.x);
+}
+
+void wiLoadSlots(){
+  //for(uint j = gl_LocalInvocationIndex; j < 19u * 19u; j += 256u){
+  //  ivec2 p = ivec2(gl_WorkGroupID.xy * 16u + uvec2(j % 19u, j / 19u)) - ivec2(1);
+  for(uint j = gl_LocalInvocationIndex; j < 21u * 21u; j += 256u){
+    ivec2 p = ivec2(gl_WorkGroupID.xy * 16u + uvec2(j % 21u, j / 21u)) - ivec2(2);
+    uint t = wiFind(state, uvec2(wrapOctahedralTexelCoordinates(p, ivec2(width))));
+    wiSlots[j] = t;
+    uint activeLayer = 0u;
+    if(filling && wiManaged(state, t)){
+      uint end = wiTop(state, t);
+      for(uint k = state.w[t + 1u]; k < end; k++){
+        uint room = wiRoom(state, k);
+        if(((state.w[room + 3u] | state.w[room + 4u]) != 0u) && !wiRoomFull(state, t, room) && wiMouth(t, k, room)){
+          activeLayer = 1u;
+          break;
+        }
+      }
+    }
+    wiFreeLayers[j] = activeLayer;
+  }
+  barrier();
+}
+
+//bool wiNearMouth(ivec2 position){
+//  uint j = wiLocal(position) - 20u;
+//  uint found = 0u;
+//  for(uint y = 0u; y < 3u; y++){
+//    found |= wiFreeLayers[j] | wiFreeLayers[j + 1u] | wiFreeLayers[j + 2u];
+//    j += 19u;
+//  }
+//  return found != 0u;
+//}
+uint wiShelter(ivec2 position){
+  uint j = wiLocal(position) - 44u;
+  uint inner = 0u;
+  uint outer = 0u;
+  for(uint y = 0u; y < 5u; y++){
+    uint row = wiFreeLayers[j + 1u] | wiFreeLayers[j + 2u] | wiFreeLayers[j + 3u];
+    if((y > 0u) && (y < 4u)){
+      inner |= row;
+    }
+    outer |= wiFreeLayers[j] | row | wiFreeLayers[j + 4u];
+    j += 21u;
+  }
+  return inner + outer;
+}
+
+uint wiWrappedNode(uint depth, ivec2 xy){
+  return wiTreeIndex(depth, uvec2(wrapOctahedralTexelCoordinates(xy, ivec2(8u << depth))));
+}
+
+// Own complete finest nodes, including a ring to put the boundary in the
+// ordinary grid. At each coarser scale, refine an extra ring for the glide.
+void wiMark(uint slot){
+  if(slot >= state.w[4]){
+    return;
+  }
+  uint t = wiTexel(state, slot);
+  if(!wiManaged(state, t)){
+    return;
+  }
+  uint key = state.w[t];
+  if(((key & 15u) != 0u) && (slot != 0u) && (state.w[t - 12u] + 1u == key) && wiManaged(state, t - 12u)){
+    return;
+  }
+  ivec2 origin = ivec2(key % width, key / width) >> 4;
+  uint depth = pushConstants.gridMaximumDepth;
+  for(int y = -1; y <= 1; y++){
+    for(int x = -1; x <= 1; x++){
+      ivec2 xy = wrapOctahedralTexelCoordinates(origin + ivec2(x, y), ivec2(axis));
+      uint node = wiTreeIndex(depth, uvec2(xy));
+      if((atomicOr(surface.w[tree + node], wiReserved) & wiReserved) != 0u){
+        continue;
+      }
+      for(uint level = depth; level > 0u; level--){
+        xy >>= 1;
+        for(int j = -1; j <= 1; j++){
+          for(int i = -1; i <= 1; i++){
+            atomicOr(surface.w[tree + wiWrappedNode(level - 1u, xy + ivec2(i, j))], wiSplit);
+          }
+        }
+      }
+    }
+  }
+}
+
+#endif
+
+struct WIColumn {
+  uint texel;
+  uint first;
+  uint count;
+  bool managed;
+  float openDepth;
+};
+
+struct WIPoint {
+  uint index;
+  float level;
+  float depth;
+  bool enclosed;
+};
+
+WIPoint wiDry(){
+  return WIPoint(wiNone, 0.0, 0.0, false);
+}
+
+WIColumn wiColumn(ivec2 position){
+  ivec2 p = wrapOctahedralTexelCoordinates(position, ivec2(width));
+#ifdef WATER_INTERIOR_GI
+  uint t = wiFind(state, uvec2(p));
+#else
+  uint t = wiSlots[wiLocal(position)];
+#endif
+  bool managed = wiManaged(state, t);
+  uint first = (t == 0u) ? wiNone : state.w[t + 1u];
+  uint count = managed ? state.w[t + 2u] : 1u;
+#ifdef WATER_INTERIOR_GI
+  float depth = texelFetch(uWaterMap, p, 0).x;
+#else
+  float depth = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], p, 0).x;
+#endif
+  return WIColumn(t, first, count, managed, depth);
+}
+
+WIPoint wiSurfacePoint(WIColumn column, uint index){
+  if(index == wiNone){
+    return WIPoint(index, 0.0, max(0.0, column.openDepth), false);
+  }
+  uint room = wiRoom(state, index);
+  bool enclosed = state.w[room + 2u] != wiOpen;
+  float depth = enclosed ? wiDepth(state, column.texel, room) : column.openDepth;
+  if((depth <= 0.0) || (enclosed && wiRoomFull(state, column.texel, room))){
+    return wiDry();
+  }
+  return WIPoint(index, float(int(state.w[room + 1u])) + (depth * wiUnits), depth, enclosed);
+}
+
+// Use the very same radius in both meshes. A smooth diagonal of a
+// mouth can lie outside the sparse list and needs the map's own floor.
+float wiSurfaceRadius(ivec2 p, WIPoint point){
+#ifdef WATER_INTERIOR_GI
+  float bottom = pushConstants.bottomRadius;
+  float top = pushConstants.topRadius;
+#else
+  float bottom = planetData.bottomRadiusTopRadiusHeightMapScale.x;
+  float top = planetData.bottomRadiusTopRadiusHeightMapScale.y;
+#endif
+  if(point.index != wiNone){
+    return bottom + point.level / wiUnits;
+  }
+  ivec2 texel = wrapOctahedralTexelCoordinates(p, ivec2(width));
+  float height;
+#ifdef WATER_INTERIOR_GI
+  if((pushConstants.heightSource.x | pushConstants.heightSource.y) != 0u){
+    uint index = uint(texel.y) * width + uint(texel.x);
+    height = uintBitsToFloat(wiRead(pushConstants.heightSource).w[index]);
+  }else{
+    height = texelFetch(uTerrainMap, texel, 0).x;
+  }
+#else
+  height = texelFetch(uPlanetTextures[PLANET_TEXTURE_HEIGHTMAP], texel, 0).x;
+#endif
+  return mix(bottom, top, height) + point.depth;
+}
+
+bool wiIsFall(uint index){
+  uint first = 0u;
+  uint end = state.w[9];
+  while(first < end){
+    uint mid = first + ((end - first) >> 1u);
+    uint key = state.w[state.w[21] + (mid * 7u)];
+    if(index == key){
+      return true;
+    }
+    if(key < index){
+      first = mid + 1u;
+    }else{
+      end = mid;
+    }
+  }
+  return false;
+}
+
+// A sample can reach at most one interval of the next column at its
+// surface height. Require both surfaces to be inside that same opening.
+WIPoint wiAcross(WIPoint point, WIColumn from, WIColumn to){
+  if(point.depth <= 0.0){
+    return wiDry();
+  }
+  if(!from.managed && !to.managed){
+    return wiSurfacePoint(to, to.first);
+  }
+  if((point.index == wiNone) || (to.texel == 0u)){
+    return wiDry();
+  }
+  uint room = wiRoom(state, point.index);
+  uint start = state.w[22] + state.w[room + 8u];
+  uint end = start + state.w[room + 9u];
+  for(uint i = start; i < end; i++){
+    uint edgeIndex = state.w[i];
+    uint edge = state.w[18] + (edgeIndex * 18u);
+    uint other = (state.w[edge] == point.index) ? state.w[edge + 1u] : state.w[edge];
+    if((other < to.first) || ((other - to.first) >= to.count)){
+      continue;
+    }
+    float low = float(int(state.w[edge + 3u]));
+    float high = float(int(state.w[edge + 4u]));
+    if((low < point.level) && (point.level < high)){
+      WIPoint result = wiSurfacePoint(to, other);
+      if((result.depth > 0.0) && (low < result.level) && (result.level < high) && !wiIsFall(edgeIndex)){
+        return result;
+      }
+      break;
+    }
+  }
+  return wiDry();
+}
+
+#ifndef WATER_INTERIOR_GI
+// Only an actual connection to an open surface needs shared supports.
+// In particular, a lake above a sealed pool keeps all its waves.
+bool wiMouth(uint t, uint k, uint room){
+  float level = float(int(state.w[room + 1u])) + wiDepth(state, t, room) * wiUnits;
+  uint start = state.w[22] + state.w[room + 8u];
+  uint end = start + state.w[room + 9u];
+  for(uint i = start; i < end; i++){
+    uint edgeIndex = state.w[i];
+    uint edge = state.w[18] + edgeIndex * 18u;
+    uint other = (state.w[edge] == k) ? state.w[edge + 1u] : state.w[edge];
+    uint next = wiRoom(state, other);
+    if(state.w[next + 2u] == wiOpen){
+      float low = float(int(state.w[edge + 3u]));
+      float high = float(int(state.w[edge + 4u]));
+      if((low < level) && (level < high)){
+        uint key = state.w[wiTexel(state, state.w[next])];
+        float depth = texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], ivec2(key % width, key / width), 0).x;
+        float otherLevel = float(int(state.w[next + 1u])) + depth * wiUnits;
+        if((depth > 0.0) && (low < otherLevel) && (otherLevel < high) && !wiIsFall(edgeIndex)){
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+#endif
+
+// Classify a neighbouring column at the current free surface. A wall,
+// a full layer and an unknown column are not a dry continuation.
+int wiBankSample(ivec2 position, float level, out uint index){
+  index = wiNone;
+  WIColumn column = wiColumn(position);
+  if(column.managed){
+    uint end = column.first + column.count;
+    for(uint k = column.first; k < end; k++){
+      uint room = wiRoom(state, k);
+      if(level <= float(int(state.w[room + 1u]))){
+        break;
+      }
+      if(level < float(int(state.w[room + 2u]))){
+        index = k;
+        if(state.w[room + 2u] == wiOpen){
+          return (column.openDepth > 0.0) ? 1 : 0;
+        }
+        if(!wiRoomFull(state, column.texel, room)){
+          return ((state.w[room + 3u] | state.w[room + 4u]) != 0u) ? 1 : 0;
+        }
+        break;
+      }
+    }
+  }
+  return -1;
+}
+
+// Move the crossing only at a connected wet/dry edge. The two samples
+// to either side along its tangent resolve alternating stair steps.
+// An isolated wet or dry point keeps its original half-edge support.
+uint wiBankBias(ivec2 p, ivec2 q, WIPoint point){
+  if(point.index == wiNone){
+    return 0u;
+  }
+  uint target;
+  if(wiBankSample(q, point.level, target) != 0){
+    return 0u;
+  }
+  uint room = wiRoom(state, point.index);
+  uint first = state.w[22] + state.w[room + 8u];
+  uint end = first + state.w[room + 9u];
+  bool connected = false;
+  for(uint j = first; j < end; j++){
+    uint edgeIndex = state.w[j];
+    uint edge = state.w[18] + edgeIndex * 18u;
+    if((state.w[edge] == target) || (state.w[edge + 1u] == target)){
+      connected = (float(int(state.w[edge + 3u])) < point.level) &&
+                  (point.level < float(int(state.w[edge + 4u]))) && !wiIsFall(edgeIndex);
+      break;
+    }
+  }
+  if(!connected){
+    return 0u;
+  }
+  ivec2 tangent = (p.x == q.x) ? ivec2(1, 0) : ivec2(0, 1);
+  int sum = 0;
+  [[dont_unroll]] for(int i = 0; i < 4; i++){
+    ivec2 neighbour = ((i < 2) ? p : q) + (((i & 1) == 0) ? tangent : -tangent);
+    uint unused;
+    int wet = wiBankSample(neighbour, point.level, unused);
+    if(wet < 0){
+      return 0u;
+    }
+    sum += wet;
+  }
+  return (sum == 1) ? 1u : ((sum == 3) ? 2u : 0u);
+}
+
+uint wiBankMode(uint key, uint mode, uint present, WIPoint points[4]){
+  if(((mode & 4u) == 0u) || (present == 15u) || (present == 6u) || (present == 9u)){
+    return mode;
+  }
+  ivec2 origin = ivec2(key % width, key / width);
+  [[dont_unroll]] for(uint edge = 0u; edge < 4u; edge++){
+    uint a = (edge < 2u) ? (edge * 2u) : (edge - 2u);
+    uint b = a ^ ((edge < 2u) ? 1u : 2u);
+    if((((present >> a) ^ (present >> b)) & 1u) != 0u){
+      uint source = ((present & (1u << a)) != 0u) ? a : b;
+      uint target = (source == a) ? b : a;
+      ivec2 p = origin + ivec2(source & 1u, source >> 1u);
+      ivec2 q = origin + ivec2(target & 1u, target >> 1u);
+      mode |= wiBankBias(p, q, points[source]) << (22u + edge * 2u);
+    }
+  }
+  return mode;
+}
+
+// A complete circuit emits a single quad at the four texel centres.
+// At a boundary each wet corner owns its quarter instead. Missing sides
+// terminate halfway into the bank, with no diagonal over a dry shaft.
+#ifdef WATER_INTERIOR_GI
+#include "planet_water_interior_gi.glsl"
+#endif
+
+void wiEmit(uint key, uint mode, WIPoint points[4], inout uvec2 cursor){
+  uint present = 0u;
+  uint closed = 0u;
+  for(uint i = 0u; i < 4u; i++){
+    if(points[i].depth > 0.0){
+      present |= 1u << i;
+      if(points[i].enclosed){
+        closed |= 1u << i;
+      }
+    }
+  }
+#ifdef WATER_INTERIOR_GI
+  if(closed != 0u){
+    //wiEmitGI(key, mode, present, points);
+    wiEmitGI(key, wiBankMode(key, mode, present, points), present, points);
+  }
+#else
+  uint kind = (closed == 0u) ? 0u : 1u;
+  uint ordinal = cursor[kind]++;
+  if(filling){
+    uint outputIndex = ordinal + ((kind == 0u) ? 0u : surface.w[26]);
+    uint record = records + outputIndex * 8u;
+    surface.w[record] = key;
+    //surface.w[record + 1u] = mode | (present << 4u) | (closed << 8u);
+    uint anchored = 0u;
+    uint fringe = 0u;
+    ivec2 origin = ivec2(key % width, key / width);
+    vec4 depths;
+    for(uint i = 0u; i < 4u; i++){
+      depths[i] = points[i].depth;
+      //surface.w[record + 2u + i] = floatBitsToUint(points[i].level / wiUnits);
+      ivec2 p = origin + ivec2(i & 1u, i >> 1u);
+      // Every wet corner of a connected cave quad shares its radius
+      // with the ray mesh. Adjacent open quads share the mouth too.
+      //if(points[i].enclosed || ((depths[i] > 0.0) && wiNearMouth(p))){
+      //if((depths[i] > 0.0) && ((closed != 0u) || wiNearMouth(p))){
+      uint shelter = (depths[i] <= 0.0) ? 0u : ((closed != 0u) ? 2u : wiShelter(p));
+      if(shelter == 1u){
+        fringe |= 1u << i;
+      }
+      if(shelter == 2u){
+        anchored |= 1u << i;
+        surface.w[record + 2u + i] = floatBitsToUint(wiSurfaceRadius(p, points[i]));
+      }else{
+        surface.w[record + 2u + i] = 0u;
+      }
+    }
+    //surface.w[record + 1u] = mode | (present << 4u) | (closed << 8u) | (anchored << 14u);
+    //surface.w[record + 1u] = mode | (present << 4u) | (closed << 8u) | (anchored << 14u) | (fringe << 18u);
+    surface.w[record + 1u] = wiBankMode(key, mode, present, points) | (present << 4u) | (closed << 8u) |
+                             (anchored << 14u) | (fringe << 18u);
+    surface.w[record + 6u] = packHalf2x16(depths.xy);
+    surface.w[record + 7u] = packHalf2x16(depths.zw);
+  }
+#endif
+}
+
+void wiCell(ivec2 origin, inout uvec2 cursor){
+  uint key = uint(origin.y) * width + uint(origin.x);
+  WIColumn columns[4];
+  WIPoint points[4];
+  bool ordinary = true;
+  bool wet = false;
+  for(uint i = 0u; i < 4u; i++){
+    columns[i] = wiColumn(origin + ivec2(i & 1u, i >> 1u));
+    ordinary = ordinary && !columns[i].managed;
+    wet = wet || (columns[i].openDepth > 0.0);
+    points[i] = WIPoint(wiNone, 0.0, columns[i].openDepth, false);
+  }
+  if(ordinary){
+    if(wet){
+#ifndef WATER_INTERIOR_GI
+      // Even an entirely open cell may share a point with a mouth.
+      if(filling){
+        for(uint i = 0u; i < 4u; i++){
+          points[i] = wiSurfacePoint(columns[i], columns[i].first);
+        }
+      }
+#endif
+      wiEmit(key, 0u, points, cursor);
+    }
+    return;
+  }
+  [[dont_unroll]] for(uint corner = 0u; corner < 4u; corner++){
+    WIColumn source = columns[corner];
+    for(uint i = 0u; i < source.count; i++){
+      WIPoint a = wiSurfacePoint(source, source.first + i);
+      if(a.depth <= 0.0){
+        continue;
+      }
+      uint x = corner ^ 1u;
+      uint y = corner ^ 2u;
+      uint diagonal = corner ^ 3u;
+      points[corner] = a;
+      points[x] = wiAcross(a, source, columns[x]);
+      points[y] = wiAcross(a, source, columns[y]);
+      WIPoint viaX = wiAcross(points[x], columns[x], columns[diagonal]);
+      WIPoint viaY = wiAcross(points[y], columns[y], columns[diagonal]);
+      if((viaX.depth > 0.0) && (viaY.depth > 0.0) && (viaX.index == viaY.index)){
+        if(corner == 0u){
+          points[diagonal] = viaX;
+          wiEmit(key, 0u, points, cursor);
+        }
+      }else{
+        uint mode = 4u | corner;
+        if(points[x].depth > 0.0){
+          mode |= 4096u;
+        }
+        if(points[y].depth > 0.0){
+          mode |= 8192u;
+        }
+        points[diagonal] = (viaX.depth > 0.0) ? viaX : viaY;
+        // A corner reached by the longer path contributes to the common
+        // centre, but never opens the blocked side on the direct path.
+        if((viaX.depth > 0.0) && (points[y].depth <= 0.0)){
+          points[y] = wiAcross(viaX, columns[diagonal], columns[y]);
+        }
+        if((viaY.depth > 0.0) && (points[x].depth <= 0.0)){
+          points[x] = wiAcross(viaY, columns[diagonal], columns[x]);
+        }
+        wiEmit(key, mode, points, cursor);
+      }
+    }
+  }
+}
+
+#ifdef WATER_INTERIOR_GI
+void main(){
+  uint slot = gl_GlobalInvocationID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x * 256u;
+  if(slot >= state.w[4]){
+    return;
+  }
+  uint t = wiTexel(state, slot);
+  if(!wiManaged(state, t) || (state.w[t + 2u] < 2u)){
+    return;
+  }
+  width = state.w[1];
+  uint key = state.w[t];
+  ivec2 p = ivec2(key % width, key / width);
+  // Locate the cells that touch this column. At the positive folds some
+  // corners have a second preimage. Only the first layered corner emits.
+  int last = int(width - 1u);
+  [[dont_unroll]] for(uint i = 0u; i < 9u; i++){
+    uint corner;
+    ivec2 origin;
+    if(i < 4u){
+      corner = i;
+      origin = p - ivec2(i & 1u, i >> 1u);
+    }else if((i < 6u) && (p.x == last)){
+      corner = 1u + 2u * (i - 4u);
+      origin = ivec2(last, last - p.y - int(i - 4u));
+    }else if((i >= 6u) && (i < 8u) && (p.y == last)){
+      corner = 2u + (i - 6u);
+      origin = ivec2(last - p.x - int(i - 6u), last);
+    }else if((i == 8u) && all(equal(p, ivec2(0)))){
+      corner = 3u;
+      origin = ivec2(last);
+    }else{
+      continue;
+    }
+    if(any(lessThan(origin, ivec2(0)))){
+      continue;
+    }
+    bool owner = true;
+    for(uint j = 0u; j < corner; j++){
+      WIColumn column = wiColumn(origin + ivec2(j & 1u, j >> 1u));
+      if(column.managed && (column.count > 1u)){
+        owner = false;
+        break;
+      }
+    }
+    if(owner){
+      uvec2 ignored = uvec2(0u);
+      wiCell(origin, ignored);
+    }
+  }
+}
+#else
+shared uvec2 partial[256];
+
+// Exclusive offsets within a chunk, in node or cell order. No dependency
+// on the size of the subgroup or the order in which workgroups finish.
+uvec2 wiScan(uvec2 value, out uvec2 total){
+  uint lane = gl_LocalInvocationIndex;
+  partial[lane] = value;
+  barrier();
+  for(uint stepSize = 1u; stepSize < 256u; stepSize <<= 1u){
+    uvec2 extra = (lane >= stepSize) ? partial[lane - stepSize] : uvec2(0u);
+    barrier();
+    partial[lane] += extra;
+    barrier();
+  }
+  uvec2 offset = partial[lane] - value;
+  total = partial[255];
+  barrier();
+  return offset;
+}
+
+void wiPrefix(){
+  uint lane = gl_LocalInvocationIndex;
+  uvec2 carried = uvec2(0u);
+  for(uint first = 0u; first < leaves; first += 256u){
+    uint node = first + lane;
+    uint address = counts + (node * 2u);
+    uvec2 value = uvec2(0u);
+    if(node < leaves){
+      value = uvec2(surface.w[address], surface.w[address + 1u]);
+    }
+    uvec2 total;
+    uvec2 offset = carried + wiScan(value, total);
+    if(node < leaves){
+      surface.w[address] = offset.x;
+      surface.w[address + 1u] = offset.y;
+    }
+    carried += total;
+  }
+  if(lane == 0u){
+    uint required = carried.x + carried.y;
+    surface.w[25] = required;
+    if((required < carried.x) || (required > pushConstants.interiorCapacity)){
+      // The old tree and both old indirect draws remain a matched set.
+      surface.w[24] = 1u;
+      return;
+    }
+    surface.w[24] = 0u;
+    surface.w[26] = carried.x;
+    surface.w[27] = carried.y;
+    surface.w[28] = state.w[2];
+    surface.w[29] = state.w[3];
+    surface.w[30] = width;
+    for(uint kind = 0u; kind < 2u; kind++){
+      uint command = kind * 8u;
+      surface.w[command] = 6u;
+      surface.w[command + 1u] = carried[kind];
+      surface.w[command + 2u] = 0u;
+      surface.w[command + 3u] = 0u;
+      surface.w[command + 4u] = 0u;
+    }
+    surface.w[16] = 0u;
+    surface.w[17] = 1u;
+    surface.w[18] = 2u;
+    surface.w[19] = 1u;
+    surface.w[20] = 3u;
+    surface.w[21] = 2u;
+  }
+}
+
+void wiNodePass(){
+  uint lane = gl_LocalInvocationIndex;
+  uvec2 xy = gl_WorkGroupID.xy;
+  uint node = xy.y * axis + xy.x;
+  if(filling){
+    if(surface.w[24] != 0u){
+      return;
+    }
+    if(lane < 2u){
+      uint word = node * 2u + lane;
+      surface.w[wiHeader + word] = surface.w[tree + word];
+    }
+  }
+  if((surface.w[tree + wiTreeIndex(pushConstants.gridMaximumDepth, xy)] & wiReserved) == 0u){
+    return;
+  }
+  wiLoadSlots();
+  uint address = counts + (node * 2u);
+  ivec2 origin = ivec2(xy * 16u + uvec2(lane & 15u, lane >> 4u));
+  uvec2 value = uvec2(0u);
+  bool writeRecords = filling;
+  filling = false;
+  wiCell(origin, value);
+  uvec2 total;
+  uvec2 offset = wiScan(value, total);
+  if(writeRecords){
+    filling = true;
+    uvec2 cursor = offset + uvec2(surface.w[address], surface.w[address + 1u]);
+    wiCell(origin, cursor);
+  }else if(lane == 0u){
+    surface.w[address] = total.x;
+    surface.w[address + 1u] = total.y;
+  }
+}
+
+void main(){
+  if(!wiHasState() || !wiHasGeometry()){
+    return;
+  }
+  width = state.w[1];
+  axis = width >> 4u;
+  leaves = axis * axis;
+  tree = wiHeader + 2u * leaves;
+  counts = tree + 2u * leaves;
+  records = counts + 2u * leaves;
+  uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x * 256u;
+  filling = pushConstants.interiorStage == 4u;
+  switch(pushConstants.interiorStage){
+    case 0u:
+      if(i < 4u * leaves){
+        surface.w[tree + i] = 0u;
+      }
+      break;
+    case 1u: wiMark(i); break;
+    case 2u:
+    case 4u: wiNodePass(); break;
+    case 3u: wiPrefix(); break;
+  }
+}
+#endif

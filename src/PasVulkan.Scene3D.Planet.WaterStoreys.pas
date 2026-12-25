@@ -116,6 +116,10 @@ uses SysUtils,
 
 type // Raised for storeys or water that do not fit
      EpvScene3DPlanetWaterStoreys=class(Exception);
+     //EpvScene3DPlanetWaterCapacity=class(EpvScene3DPlanetWaterStoreys);
+
+     // Raised for a fixed address, allocation or pool limit of the device that a water state or
+     // its blocks would exceed, before anything of it is recorded or allocated
      EpvScene3DPlanetWaterCapacity=class(EpvScene3DPlanetWaterStoreys);
 
      { TpvScene3DPlanetWaterStoreys }
@@ -533,6 +537,10 @@ type // Raised for storeys or water that do not fit
        function TransitTotal:TpvInt64;
        // The basins: storeys connected by edges, as one number per storey, and their count
        function Basins(out aBasinOfStorey:TInt32Array):TpvInt32;
+       // The root of aIndex in a union find whose parents only decrease, walked as the step shaders walk it
+       // (wsBasin, wpRoot): at most aCount links, a parent out of range or a longer path sets aFault and ends
+       // the walk at the storey it reached, see WS_GUARD_FAULT
+       class function GuardedRoot(const aParents:TInt32Array;const aIndex,aCount:TpvInt32;out aFault:Boolean):TpvInt32; static;
        // Pumps
        function AddPump(const aIntakeX,aIntakeY,aIntakeBottom,aOutletX,aOutletY,aOutletBottom:TpvInt32;const aRate:TpvInt64):TpvInt32;
        procedure SetPumpActive(const aPump:TpvInt32;const aActive:Boolean);
@@ -2482,11 +2490,32 @@ var SolveIndex,EdgeIndex,RootA,RootB,Component:TpvInt32;
     Identities:TInt32Array;
 
  function Find(const aIndex:TpvInt32):TpvInt32;
+ //var Steps:TpvInt32;
+ var Index,Next:TpvInt32;
+     Fault:Boolean;
  begin
-  result:=aIndex;
-  while fComponentParents[result]<>result do begin
-   fComponentParents[result]:=fComponentParents[fComponentParents[result]];
-   result:=fComponentParents[result];
+  //result:=aIndex;
+  //// As many links as solve indices at most, see wpRoot
+  //Steps:=0;
+  //while fComponentParents[result]<>result do begin
+  // if Steps>aCountSolve then begin
+  //  raise EpvScene3DPlanetWaterStoreys.CreateFmt('Broken link of the pressure component of solve index %d',[aIndex]);
+  // end;
+  // fComponentParents[result]:=fComponentParents[fComponentParents[result]];
+  // result:=fComponentParents[result];
+  // inc(Steps);
+  //end;
+  // Check before compression. Halving a cycle of length two would turn
+  // it into a root and would hide the broken link.
+  result:=GuardedRoot(fComponentParents,aIndex,aCountSolve,Fault);
+  if Fault then begin
+   raise EpvScene3DPlanetWaterStoreys.CreateFmt('Broken link of the pressure component of solve index %d',[aIndex]);
+  end;
+  Index:=aIndex;
+  while fComponentParents[Index]<>result do begin
+   Next:=fComponentParents[Index];
+   fComponentParents[Index]:=result;
+   Index:=Next;
   end;
  end;
 
@@ -4594,6 +4623,30 @@ begin
  end;
 end;
 
+class function TpvScene3DPlanetWaterStoreys.GuardedRoot(const aParents:TInt32Array;const aIndex,aCount:TpvInt32;out aFault:Boolean):TpvInt32;
+var Steps,Parent:TpvInt32;
+begin
+ result:=aIndex;
+ aFault:=true;
+ if (aIndex<0) or (aIndex>=aCount) or (aCount>length(aParents)) then begin
+  exit;
+ end;
+ Steps:=0;
+ //while Steps<=aCount do begin
+ while Steps<aCount do begin
+  Parent:=aParents[result];
+  if Parent=result then begin
+   aFault:=false;
+   exit;
+  end;
+  if (Parent<0) or (Parent>=aCount) then begin
+   exit;
+  end;
+  result:=Parent;
+  inc(Steps);
+ end;
+end;
+
 // The basins by union of the storeys over every edge, numbered from zero in the order of their first storey
 function TpvScene3DPlanetWaterStoreys.Basins(out aBasinOfStorey:TInt32Array):TpvInt32;
 var Parents:TInt32Array;
@@ -4602,10 +4655,15 @@ var Parents:TInt32Array;
 
  function Root(aIndex:TpvInt32):TpvInt32;
  var Next:TpvInt32;
+     Fault:Boolean;
  begin
-  result:=aIndex;
-  while Parents[result]<>result do begin
-   result:=Parents[result];
+  //result:=aIndex;
+  //while Parents[result]<>result do begin
+  // result:=Parents[result];
+  //end;
+  result:=GuardedRoot(Parents,aIndex,fCountStoreys,Fault);
+  if Fault then begin
+   raise EpvScene3DPlanetWaterStoreys.CreateFmt('Broken link of the basin of storey %d',[aIndex]);
   end;
   while Parents[aIndex]<>result do begin
    Next:=Parents[aIndex];

@@ -98,7 +98,9 @@ float planetTopRadius = planetData.bottomRadiusTopRadiusHeightMapScale.y;
 mat4 planetModelMatrix = planetData.modelMatrix;
 mat4 planetInverseModelMatrix = inverse(planetModelMatrix);
 
+#define WATER_GRID_SURFACE
 #include "planet_water.glsl"
+#undef WATER_GRID_SURFACE
 
 void main(){	  
 

@@ -163,7 +163,10 @@ void main(){
     debugPrintfEXT("caustics: px=%d,%d ext=%d,%d rawDepth=%f\n", px.x, px.y, imageExtent.x, imageExtent.y, rawDepth);
   }
 #endif
-  if(rawDepth >= 1.0){
+  // With reversed Z the clear depth projects to infinity at zero.
+  //if(rawDepth >= 1.0){
+  bool reversedZ = projectionMatrix[2][3] < -1e-7;
+  if(reversedZ ? (rawDepth <= 0.0) : (rawDepth >= 1.0)){
     return; // sky / far plane
   }
 
@@ -193,7 +196,9 @@ void main(){
   vec3 sphereNormal = planetPosition / groundHeight;
 
   // Query the water surface radius at this point on the sphere.
-  float waterHeight = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+  //float waterHeight = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+  bool volume;
+  float waterHeight = waterReceiverSurface(planetPosition, sphereNormal, volume);
 #ifdef DEBUG
   if((viewLocalIndex == 0) && all(equal(px, imageExtent / 2))){
     debugPrintfEXT("caustics: groundHeight=%f waterHeight=%f\n", groundHeight, waterHeight);

@@ -74,6 +74,20 @@ void main(){
     maximumSlot = (gl_WorkGroupID.y * gl_NumWorkGroups.x) + gl_WorkGroupID.x;
   }
 
+  // The host can still swap the height maps while a pressure solve resumes on the GPU.
+  // Retain every computed block and leave the input and the pump sums untouched.
+  if(waterStoreysPaused(true)){
+    const uvec2 cell = uvec2(blockOrigin + ivec2(gl_LocalInvocationID.xy));
+    if(all(lessThan(cell, uvec2(pushConstants.waterHeightMapResolution)))){
+      const uint index = (cell.y * pushConstants.waterHeightMapResolution) + cell.x;
+      outWaterHeightMap.values[index] = inWaterHeightMap.values[index];
+      if(gl_LocalInvocationIndex == 0u){
+        waterMaxHeightDifference.values[maximumSlot] = floatBitsToUint(1.0);
+      }
+    }
+    return;
+  }
+
   if(pushConstants.frameIndex != 0){
 
     const ivec2 localPos = ivec2(gl_LocalInvocationID.xy);
@@ -109,7 +123,17 @@ void main(){
 
   if(inBounds){
 
-    if(pushConstants.frameIndex == 0){
+    const uint storeysTexel = waterStoreysTexel(position);
+    const uint storeysFlags = waterStoreysFlags(storeysTexel);
+    //if(pushConstants.frameIndex == 0){
+    if(waterStoreysVolume(storeysFlags)){
+      // The storey step owns the entire column, including rain, evaporation, bodies and pumps.
+      waterOutHeight = waterStoreysDepth(storeysTexel);
+      if(pushConstants.frameIndex != 0u){
+        addWaterDriversProbes(position, waterOutHeight, vec4(0.0));
+      }
+      sharedHeightDifferences[gl_LocalInvocationIndex] = (pushConstants.frameIndex == 0u) ? 0.0 : abs(inWaterHeightMap.values[heightMapIndex] - waterOutHeight);
+    }else if(pushConstants.frameIndex == 0){
 
       // The first frame is a special case and the easy one, we just need to initialize the water height map.     
       waterOutHeight = pushConstants.initialWaterLevel;
@@ -176,6 +200,10 @@ void main(){
           neighbourInFlows.w = 0.0;
         }
       }
+      // At a fold some of these are border copies. Exclude managed sides in the receiving cell's own frame.
+      if(waterStoreysSides(storeysFlags) != 0u){
+        neighbourInFlows = waterStoreysMaskFlow(neighbourInFlows, waterStoreysSides(storeysFlags));
+      }
       const float totalOutFlow = neighbourInFlows.x + neighbourInFlows.y + neighbourInFlows.z + neighbourInFlows.w;
       // Metric aware compensation: divide the volume change by the baked relative cell area, so a
       // larger distorted cell needs proportionally more volume for the same height change. With the equal area
@@ -200,9 +228,14 @@ void main(){
       }
 
       // Calculate the new water height, considering the flow divergence, evaporation, and rain fall
+      float afterFlow = inWaterHeight + flowDivergence;
+      if(storeysTexel != 0u){
+        afterFlow += waterStoreysDepth(storeysTexel);
+      }
       waterOutHeight = max(
         0.0, 
-        ((inWaterHeight + flowDivergence) * 
+        //((inWaterHeight + flowDivergence) *
+        (afterFlow *
         (1.0 - clamp(pushConstants.evaporation * exp(-(inWaterHeight * pushConstants.evaporationHeightCoefficient)) * pushConstants.deltaTime, 0.0, 1.0))) +
         rainFallValue
       );
@@ -241,7 +274,15 @@ void main(){
 
     }
 
-    outWaterHeightMap.values[heightMapIndex] = _float(waterOutHeight);
+    // Count internal transfers and pressure changes before reducing the tile and global maxima.
+    if(storeysTexel != 0u){
+      sharedHeightDifferences[gl_LocalInvocationIndex] = max(sharedHeightDifferences[gl_LocalInvocationIndex], waterStoreysActivity(storeysFlags));
+    }
+    // The storey pass has its own update of both maps for volumes.
+    //outWaterHeightMap.values[heightMapIndex] = _float(waterOutHeight);
+    if(!waterStoreysVolume(storeysFlags)){
+      outWaterHeightMap.values[heightMapIndex] = _float(waterOutHeight);
+    }
   
   }else{
 

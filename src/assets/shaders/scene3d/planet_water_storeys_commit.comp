@@ -1,0 +1,206 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+#extension GL_GOOGLE_include_directive : enable
+#include "planet_water_storeys.glsl"
+#include "planet_water_storeys_topology.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Whether a lane of the workgroup copied a word that differed
+//shared bool csChanged;
+shared uint csChanged;
+
+bool csCopy(WSBuffer dst, WSBuffer src, uint index){
+  uint value = src.w[index];
+  if(dst.w[index] != value){
+    dst.w[index] = value;
+    return true;
+  }
+  return false;
+}
+
+void main(){
+  WSBuffer src = WSBuffer(ws.state);
+  WSBuffer dst = WSBuffer(ws.previous);
+  uint i = wtIndex();
+  if(ws.phase == 3u){
+    // The gate of a copy of the committed state or of what is built from such a copy: the
+    // ws.countTexels indirect commands at ws.scratch become those of the template behind them
+    // (ws.unitsPerBound words on) when the serial of the changes (word WS_REST_SERIAL of the
+    // state) differs from the one stored (word ws.iteration at ws.previous) or the host forces
+    // it (bit 0 of the flags), otherwise none
+    if(i == 0u){
+      WSBuffer args = WSBuffer(ws.scratch);
+      uint serial = src.w[WS_REST_SERIAL];
+      bool run = ((ws.flags & 1u) != 0u) || (dst.w[ws.iteration] != serial);
+      if(run){
+        dst.w[ws.iteration] = serial;
+      }
+      for(uint k = 0u; k < (ws.countTexels * 3u); k++){
+        args.w[k] = run ? args.w[ws.unitsPerBound + k] : 0u;
+      }
+    }
+  }else if(ws.phase == 4u){
+    // The copy of ws.countTexels words of the committed state behind such a gate. The address of
+    // the directory in the copy and its serial (see phase 3) stay.
+    uint threads = (gl_NumWorkGroups.x * gl_NumWorkGroups.y) << 6u;
+    for(uint w = i; w < ws.countTexels; w += threads){
+      if((w != 36u) && (w != 37u) && (w != WS_REST_SERIAL)){
+        dst.w[w] = src.w[w];
+      }
+    }
+  }else if(ws.phase == 2u){
+    // Capacities and pressure decisions are made before surface adoption.
+    // Use the very same baked sample and fixed-point conversion as wcMetric.
+    if(i < src.w[4]){
+      uint t = wsTexel(src, i);
+      float area = uintBitsToFloat(WSBuffer(ws.extraction).w[src.w[t] * 5u]);
+      src.w[t + 3u] = uint(max(1.0, roundEven(area * 65536.0)));
+    }
+  }else if(ws.phase == 0u){
+    if(i == 0u){
+      src.w[40] = dst.w[40];
+      src.w[41] = dst.w[41];
+    }
+    // Retain which of the new columns need their surface input. This also
+    // works for geometry supplied by a host mirror without a tile directory.
+    if(i < src.w[4]){
+      uint t = wsTexel(src, i);
+      uint old = wtFindTexel(dst, src.w[t]);
+      bool surface = (old == wtNone) || ((dst.w[wsTexel(dst, old) + 8u] & 2u) != 0u);
+      src.w[t + 8u] = (src.w[t + 8u] & 3u) | (surface ? 128u : 0u);
+      if(surface && ((ws.extraction.x | ws.extraction.y) != 0u)){
+        uint radius = WSBuffer(ws.extraction).w[i];
+        if(radius != 0u){
+          src.w[t + 8u] |= 64u;
+          src.w[t + 11u] = radius;
+        }
+      }
+    }
+  }else if((ws.phase == 1u) && ((src.w[WS_REST_STATE] & WS_REST_ACTIVE) != 0u) && (src.w[48] == 4u)){
+    // A resting tick only advances the clock of the committed state, see WS_REST_STATE
+    if(i == 0u){
+      uint next = dst.w[40] + 1u;
+      dst.w[40] = next;
+      dst.w[41] += uint(next == 0u);
+    }
+  }else if((src.w[0] == 0u) && (src.w[48] == 4u)){
+    // A pressure solve may continue in another submission. Publish only
+    // complete ticks. Keep the directory, layout and geometry immutable.
+    if(gl_LocalInvocationIndex == 0u){
+      //csChanged = false;
+      csChanged = 0u;
+    }
+    barrier();
+    if(i == 0u){
+      uint next = dst.w[40] + 1u;
+      dst.w[40] = next;
+      dst.w[41] += uint(next == 0u);
+    }
+    // Every copied word that differs counts as a change, see WS_REST_CHANGED
+    bool changed = false;
+    if(i < 64u){
+      if(((i >= 7u) && (i <= 9u)) || (i >= 48u)){
+        //dst.w[i] = src.w[i];
+        changed = csCopy(dst, src, i) || changed;
+      }
+    }
+    // Copy the same words word by word, so that neighboring lanes touch neighboring
+    // words of each array: the dynamic words of the texels, storeys and edges, and
+    // all words of the bound amounts, pumps and falls.
+    uint threads = (gl_NumWorkGroups.x * gl_NumWorkGroups.y) << 6u;
+    uint words = src.w[4] * 12u;
+    for(uint w = i; w < words; w += threads){
+      uint k = w % 12u;
+      if(((k >= 3u) && (k <= 8u)) || (k == 11u)){
+        //dst.w[src.w[16] + w] = src.w[src.w[16] + w];
+        changed = csCopy(dst, src, src.w[16] + w) || changed;
+      }
+    }
+    words = src.w[5] * 10u;
+    for(uint w = i; w < words; w += threads){
+      uint k = w % 10u;
+      if((k >= 3u) && (k < 8u)){
+        //dst.w[src.w[17] + w] = src.w[src.w[17] + w];
+        changed = csCopy(dst, src, src.w[17] + w) || changed;
+      }
+    }
+    words = src.w[6] * 18u;
+    for(uint w = i; w < words; w += threads){
+      if((w % 18u) >= 5u){
+        //dst.w[src.w[18] + w] = src.w[src.w[18] + w];
+        changed = csCopy(dst, src, src.w[18] + w) || changed;
+      }
+    }
+    words = src.w[7] * 5u;
+    for(uint w = i; w < words; w += threads){
+      //dst.w[src.w[19] + w] = src.w[src.w[19] + w];
+      changed = csCopy(dst, src, src.w[19] + w) || changed;
+    }
+    words = src.w[8] * 9u;
+    for(uint w = i; w < words; w += threads){
+      //dst.w[src.w[20] + w] = src.w[src.w[20] + w];
+      changed = csCopy(dst, src, src.w[20] + w) || changed;
+    }
+    words = src.w[9] * 7u;
+    for(uint w = i; w < words; w += threads){
+      //dst.w[src.w[21] + w] = src.w[src.w[21] + w];
+      changed = csCopy(dst, src, src.w[21] + w) || changed;
+    }
+    if(changed){
+      //csChanged = true;
+      atomicOr(csChanged, 1u);
+    }
+    barrier();
+    //if((gl_LocalInvocationIndex == 0u) && csChanged){
+    if((gl_LocalInvocationIndex == 0u) && (csChanged != 0u)){
+      atomicOr(src.w[WS_REST_CHANGED], 1u);
+      atomicAdd(src.w[WS_REST_SERIAL], 1u);
+    }
+    /*
+    if(i < src.w[4]){
+      uint base = wsTexel(src, i);
+      // The metric can change between ticks. Publish the exact area used
+      // for these amounts with the conductances and the visible depth.
+      //dst.w[base + 8u] = src.w[base + 8u];
+      for(uint k = 3u; k <= 8u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+      dst.w[base + 11u] = src.w[base + 11u];
+    }
+    if(i < src.w[5]){
+      uint base = wsStorey(src, i);
+      for(uint k = 3u; k < 8u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[6]){
+      uint base = wsEdge(src, i);
+      //for(uint k = 6u; k < 18u; k++){
+      for(uint k = 5u; k < 18u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[7]){
+      uint base = wsBound(src, i);
+      for(uint k = 0u; k < 5u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[8]){
+      uint base = wsPump(src, i);
+      for(uint k = 0u; k < 9u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    if(i < src.w[9]){
+      uint base = wsFall(src, i);
+      for(uint k = 0u; k < 7u; k++){
+        dst.w[base + k] = src.w[base + k];
+      }
+    }
+    */
+  }
+}

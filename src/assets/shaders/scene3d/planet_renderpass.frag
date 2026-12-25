@@ -502,6 +502,10 @@ float planetBrushShare(const in vec4 aSelected, const in float aHeight, const in
 #endif
 }
 
+#if defined(VOXELIZATION) || defined(REFLECTIVESHADOWMAPOUTPUT)
+#include "planet_water_interior_material.glsl"
+#endif
+
 void main(){
 
 #ifdef VOLUME
@@ -831,6 +835,11 @@ void main(){
     vec4 emissionColor = vec4(0.0);
     vec3 normal = normalize(workNormal);
     bool voxelDoubleSided = false;
+    if(pushConstants.unused0 == 1.0){
+      baseColor.xyz = waterGIAlbedo(planetData.waterBaseColorIORs, planetData.waterAbsorptionDeepColor);
+      normal = normalize(inBlock.normal);
+      voxelDoubleSided = true;
+    }
 #include "voxelization_fragment.glsl"
   }
 #else
@@ -890,6 +899,15 @@ void main(){
     normal = blendNormals(normal, decalNormal, decalNormalBlend);
   }
   normal = normalize(mat3(workTangent, workBitangent, workNormal) * blendNormals(normal, wetnessNormal.xyz, wetnessNormal.w));
+
+#if defined(REFLECTIVESHADOWMAPOUTPUT)
+  if(pushConstants.unused0 == 1.0){
+    albedo = vec4(waterGIAlbedo(planetData.waterBaseColorIORs, planetData.waterAbsorptionDeepColor), 1.0);
+    workNormal = normalize(inBlock.normal);
+    normal = workNormal;
+    occlusionRoughnessMetallic = vec4(1.0, unpackHalf2x16(planetData.waterBaseColorIORs.w).x, 0.0, 0.0);
+  }
+#endif
 
   float NdotV;
   normal = getViewClampedNormal(normal, viewDirection, NdotV);
@@ -967,6 +985,20 @@ void main(){
   vec3 giDebugProbeInfluence = vec3(0.0);
   vec3 giDebugDirectLight = colorOutput;
 
+#if defined(REFLECTIVESHADOWMAPOUTPUT)
+  if(pushConstants.unused0 == 1.0){
+    // The map stores reflected flux from direct light, without any
+    // environment lookup or terrain overlays from the regular pass.
+    outFragColor = vec4(clamp(colorOutput, vec3(0.0), vec3(65504.0)), 1.0);
+#if defined(VELOCITY)
+    outVelocity = vec2(0.0);
+#else
+    outFragNormalUsed = vec4(fma(workNormal, vec3(0.5), vec3(0.5)), 1.0);
+#endif
+    return;
+  }
+#endif
+
   // ---- GI / IBL indirect lighting: bind canonical inputs, then include the shared shading (global_illumination_surface_shading.glsl) ----
   vec3 giWorldPosition = inWorldSpacePosition;
   vec3 giNormal = normal;
@@ -1025,6 +1057,13 @@ void main(){
   // RSM albedo output: write the raw diffuse albedo (already metallic-demoted) instead of the shaded flux; the GI producer
   // applies the lighting itself, so the probe field is not double-lit.
   vec4 c = vec4(diffuseColorAlpha.xyz, 1.0);
+#if defined(REFLECTIVESHADOWMAPOUTPUT) && !defined(VELOCITY)
+  if(pushConstants.unused0 == 1.0){
+    outFragColor = c;
+    outFragNormalUsed = vec4(fma(workNormal, vec3(0.5), vec3(0.5)), 1.0);
+    return;
+  }
+#endif
 #else
   vec4 c = vec4(colorOutput, 1.0);
 #endif
