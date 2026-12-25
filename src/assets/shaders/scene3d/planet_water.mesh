@@ -69,7 +69,9 @@ float planetTopRadius = planetData.bottomRadiusTopRadiusHeightMapScale.y;
 mat4 planetModelMatrix = planetData.modelMatrix;
 mat4 planetInverseModelMatrix = inverse(planetModelMatrix);
 
+#define WATER_GRID_SURFACE
 #include "planet_water.glsl"
+#undef WATER_GRID_SURFACE
 
 #define WATER_GRID_SET 3
 #define WATER_GRID_NODES_BINDING 3
@@ -162,6 +164,11 @@ void main() {
     outBlock[threadIdx].runSpeed = drawData.y;
     outBlock[threadIdx].pointNormal = getWaterPointNormal(gridVertex.uv, int(gridVertex.cellStep));
     outBlock[threadIdx].underWater = (waterGridState.underWater != 0u) ? 1.0 : 0.0;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+    if(wiHasGeometry()){
+      outBlock[threadIdx].underWater = float((wiCameraFlags(viewIndex) & wiSubmerged) != 0u);
+    }
+#endif
     outBlock[threadIdx].meshletID = meshletIDOut;
 
     gl_MeshVerticesEXT[threadIdx].gl_Position = viewProjectionMatrix * vec4(position, 1.0);

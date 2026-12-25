@@ -38,6 +38,13 @@ layout(push_constant) uniform PushConstants {
   float rainIntensity;
   float gridLODFactor; // Water grid: range of a level in node sizes, see planet_water_grid.glsl
   uint gridMaximumDepth; // Water grid: depth of the finest level
+  uvec2 storeysInfo; // Published state of the water intervals
+  uvec2 interiorInfo; // Per-view geometry and camera results
+  uint interiorStage;
+  uint interiorCapacity; // Quad records
+  uvec2 waterFalls; // Per-view draw arguments, audio summary and sheets
+  float waterFallStep;
+  float waterFallGravity;
   
 } pushConstants;
 

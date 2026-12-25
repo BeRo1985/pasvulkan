@@ -1,0 +1,310 @@
+#version 450 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#include "bufferreference_definitions.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer SyncBuffer {
+  uint w[];
+};
+layout(push_constant) uniform SyncPush {
+  uvec2 state;
+  uvec2 working;
+  uvec2 rows;
+  uvec2 topology;
+  uint resolution;
+  uint count;
+  uint phase;
+  uint words;
+  uint bounds;
+  uint pumps;
+  uint replaceExtras;
+} syncPush;
+
+// The surface heights are float32 even with half-precision flow vectors.
+layout(set = 0, binding = 1, std430) writeonly buffer FirstHeightMap {
+  float heights[];
+} firstMap;
+layout(set = 0, binding = 2, std430) writeonly buffer SecondHeightMap {
+  float heights[];
+} secondMap;
+
+const uint syncOpen = 0x7fffffffu;
+const uint syncNone = 0xffffffffu;
+//const uint syncHeader = 7u;
+const uint syncHeader = 10u;
+const uint syncStride = 7u;
+
+bool syncValid(SyncBuffer s){
+  return (s.w[0] == 0u) && (s.w[1] == syncPush.resolution) &&
+         all(equal(uvec2(s.w[2], s.w[3]), syncPush.topology));
+}
+
+uint syncRow(uint index){
+  return syncHeader + index * syncStride;
+}
+
+uint syncRoom(SyncBuffer s, uint slot){
+  return s.w[17] + slot * 10u;
+}
+
+uint syncTexel(SyncBuffer s, uint room){
+  return s.w[16] + s.w[room] * 12u;
+}
+
+// Reserve one output row per slot. The CPU removes the smooth placeholders
+// on receipt, preserving the original interval order without an atomic list.
+void syncCapture(SyncBuffer s, SyncBuffer rows, uint i){
+  bool valid = syncValid(s) && (s.w[5] == syncPush.count) &&
+               (s.w[7] <= syncPush.bounds) && (s.w[8] <= syncPush.pumps) &&
+               (s.w[7] <= s.w[13]) && (s.w[8] <= s.w[14]);
+  if(i == 0u){
+    rows.w[0] = valid ? 0u : 1u;
+    rows.w[1] = s.w[2];
+    rows.w[2] = s.w[3];
+    rows.w[3] = s.w[40];
+    rows.w[4] = s.w[41];
+    rows.w[5] = s.w[1];
+    rows.w[6] = s.w[5];
+    rows.w[7] = s.w[7];
+    rows.w[8] = s.w[8];
+    rows.w[9] = 1u;
+  }
+  if(valid && (i < s.w[7])){
+    uint source = s.w[19] + 5u * i;
+    uint target = syncRow(syncPush.count) + 5u * i;
+    for(uint j = 0u; j < 5u; j++){
+      rows.w[target + j] = s.w[source + j];
+    }
+  }
+  if(valid && (i < s.w[8])){
+    uint source = s.w[20] + 9u * i;
+    uint target = syncRow(syncPush.count) + 5u * s.w[7] + 9u * i;
+    for(uint j = 0u; j < 9u; j++){
+      rows.w[target + j] = s.w[source + j];
+    }
+  }
+  if(valid && (i < syncPush.count)){
+    uint room = syncRoom(s, i);
+    uint t = syncTexel(s, room);
+    uint row = syncRow(i);
+    if((s.w[t + 8u] & 2u) != 0u){
+      rows.w[row] = syncNone;
+    }else{
+      rows.w[row] = i;
+      rows.w[row + 1u] = s.w[t];
+      rows.w[row + 2u] = s.w[room + 1u];
+      rows.w[row + 3u] = s.w[room + 2u];
+      rows.w[row + 4u] = s.w[room + 3u];
+      rows.w[row + 5u] = s.w[room + 4u];
+      rows.w[row + 6u] = s.w[room + 5u] & 1u;
+    }
+  }
+}
+
+bool syncWithinCapacity(uint area, uint bottom, uint ceiling, uint lo, uint hi){
+  // Compare to floor(column * area / 65536), retaining the carry of the
+  // pressure slot over a large clearance. No floating point decision.
+  uint clearance = ceiling - bottom;
+  uint column = (ceiling == syncOpen) ? 536870912u : (clearance + 4194304u);
+  uint high, low;
+  umulExtended(column, area, high, low);
+  if((ceiling != syncOpen) && (column < clearance)){
+    high += area;
+  }
+  uint capacityLo = (low >> 16u) | (high << 16u);
+  uint capacityHi = high >> 16u;
+  return (hi < capacityHi) || ((hi == capacityHi) && (lo <= capacityLo));
+}
+
+bool syncCheck(SyncBuffer s, SyncBuffer rows, uint i){
+  uint row = syncRow(i);
+  uint slot = rows.w[row];
+  if(!syncValid(s) || (slot >= s.w[5]) || ((i > 0u) && (rows.w[row - syncStride] >= slot))){
+    return false;
+  }
+  uint room = syncRoom(s, slot);
+  uint t = syncTexel(s, room);
+  uint pressure = rows.w[row + 6u];
+  uint ceiling = s.w[room + 2u];
+  return ((s.w[t + 8u] & 2u) == 0u) && (rows.w[row + 1u] == s.w[t]) &&
+         (rows.w[row + 2u] == s.w[room + 1u]) && (rows.w[row + 3u] == ceiling) &&
+         (pressure <= 1u) && ((pressure == 0u) || ((ceiling != syncOpen) && ((rows.w[row + 4u] | rows.w[row + 5u]) != 0u))) &&
+         syncWithinCapacity(s.w[t + 3u], s.w[room + 1u], ceiling, rows.w[row + 4u], rows.w[row + 5u]);
+}
+
+// One status word gates all writes, including the empty replacement that
+// retires a guest's last trapped amount or an inactive pump's last tank.
+bool syncCheckExtras(SyncBuffer s, SyncBuffer rows, uint i){
+  if(!syncValid(s) || (syncPush.bounds > s.w[13]) || (syncPush.pumps > s.w[14]) ||
+     ((syncPush.replaceExtras == 0u) && ((syncPush.bounds | syncPush.pumps) != 0u))){
+    return false;
+  }
+  uint cells = s.w[1] * s.w[1];
+  if(i < syncPush.bounds){
+    uint base = syncRow(syncPush.count) + 5u * i;
+    if((rows.w[base] >= cells) || (int(rows.w[base + 1u]) >= int(rows.w[base + 2u])) ||
+       ((rows.w[base + 3u] | rows.w[base + 4u]) == 0u) || (rows.w[base + 4u] > syncOpen)){
+      return false;
+    }
+  }
+  if(i < syncPush.pumps){
+    uint base = syncRow(syncPush.count) + 5u * syncPush.bounds + 9u * i;
+    if((rows.w[base] != 0u) || (rows.w[base + 1u] >= cells) ||
+       (rows.w[base + 3u] >= cells) || (rows.w[base + 6u] > syncOpen) ||
+       (rows.w[base + 8u] > syncOpen)){
+      return false;
+    }
+  }
+  return true;
+}
+
+bool syncChanged(SyncBuffer rows, uint slot){
+  uint low = 0u;
+  uint high = syncPush.count;
+  while(low < high){
+    uint mid = low + ((high - low) >> 1u);
+    uint current = rows.w[syncRow(mid)];
+    if(current < slot){
+      low = mid + 1u;
+    }else if(current > slot){
+      high = mid;
+    }else{
+      return true;
+    }
+  }
+  return false;
+}
+
+bool syncIncident(SyncBuffer s, SyncBuffer rows, uint edge){
+  return syncChanged(rows, s.w[edge]) || syncChanged(rows, s.w[edge + 1u]);
+}
+
+void syncApply(SyncBuffer s, SyncBuffer rows, uint i){
+  if(i < syncPush.bounds){
+    uint source = syncRow(syncPush.count) + 5u * i;
+    uint target = s.w[19] + 5u * i;
+    for(uint j = 0u; j < 5u; j++){
+      s.w[target + j] = rows.w[source + j];
+    }
+  }
+  if(i < syncPush.pumps){
+    uint source = syncRow(syncPush.count) + 5u * syncPush.bounds + 9u * i;
+    uint target = s.w[20] + 9u * i;
+    for(uint j = 0u; j < 9u; j++){
+      s.w[target + j] = rows.w[source + j];
+    }
+  }
+  if(i < syncPush.count){
+    uint row = syncRow(i);
+    uint room = syncRoom(s, rows.w[row]);
+    uint t = syncTexel(s, room);
+    uint lo = rows.w[row + 4u];
+    uint hi = rows.w[row + 5u];
+    s.w[room + 3u] = lo;
+    s.w[room + 4u] = hi;
+    s.w[room + 5u] = rows.w[row + 6u];
+    s.w[room + 6u] = 0u;
+    s.w[room + 7u] = 0u;
+    atomicOr(s.w[t + 8u], 64u);
+    if(s.w[room + 2u] == syncOpen){
+      float area = float(s.w[t + 3u]) / 65536.0;
+      float depth = (float(hi) * 4294967296.0 + float(lo)) / (1048576.0 * area);
+      uint key = s.w[t];
+      firstMap.heights[key] = depth;
+      secondMap.heights[key] = depth;
+      s.w[t + 11u] = floatBitsToUint(depth);
+    }
+  }
+  // An edge with two corrected endpoints still has exactly one writer.
+  if(i < s.w[6]){
+    uint edge = s.w[18] + 18u * i;
+    if(syncIncident(s, rows, edge)){
+      for(uint k = 6u; k < 18u; k++){
+        s.w[edge + k] = 0u;
+      }
+    }
+  }
+}
+
+// A single group compacts the surviving falls in their canonical order.
+// Every batch is loaded in full before any lane writes a lower index.
+shared uint syncOffsets[64];
+shared uint syncKept;
+void syncFalls(SyncBuffer s, SyncBuffer rows){
+  uint lane = gl_LocalInvocationIndex;
+  uint count = s.w[9];
+  if(lane == 0u){
+    syncKept = 0u;
+  }
+  barrier();
+  for(uint base = 0u; base < count; base += 64u){
+    uint source = base + lane;
+    uint values[7];
+    bool keep = false;
+    if(source < count){
+      uint fall = s.w[21] + source * 7u;
+      for(uint j = 0u; j < 7u; j++){
+        values[j] = s.w[fall + j];
+      }
+      keep = !syncIncident(s, rows, s.w[18] + values[0] * 18u);
+    }
+    syncOffsets[lane] = uint(keep);
+    memoryBarrierBuffer();
+    barrier();
+    if(lane == 0u){
+      uint n = syncKept;
+      for(uint j = 0u; j < 64u; j++){
+        uint amount = syncOffsets[j];
+        syncOffsets[j] = n;
+        n += amount;
+      }
+      syncKept = n;
+    }
+    barrier();
+    if(keep && (source != syncOffsets[lane])){
+      uint fall = s.w[21] + syncOffsets[lane] * 7u;
+      for(uint j = 0u; j < 7u; j++){
+        s.w[fall + j] = values[j];
+      }
+    }
+    memoryBarrierBuffer();
+    barrier();
+  }
+  if(lane == 0u){
+    s.w[9] = syncKept;
+    if(syncPush.replaceExtras != 0u){
+      s.w[7] = syncPush.bounds;
+      s.w[8] = syncPush.pumps;
+    }
+    uint next = s.w[40] + 1u;
+    s.w[40] = next;
+    s.w[41] += uint(next == 0u);
+    s.w[48] = 4u;
+  }
+}
+
+void main(){
+  uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u;
+  SyncBuffer s = SyncBuffer(syncPush.state);
+  SyncBuffer rows = SyncBuffer(syncPush.rows);
+  if(syncPush.phase == 0u){
+    syncCapture(s, rows, i);
+  }else if(syncPush.phase == 1u){
+    if(!syncCheckExtras(s, rows, i) || ((i < syncPush.count) && !syncCheck(s, rows, i))){
+      atomicOr(rows.w[0], 1u);
+    }
+  }else if(rows.w[0] == 0u){
+    if(syncPush.phase == 2u){
+      syncApply(s, rows, i);
+    }else if(syncPush.phase == 3u){
+      syncFalls(s, rows);
+    }else if((syncPush.phase == 4u) && (i < syncPush.words)){
+      // Any in-progress solve used the previous amounts. Drop its private
+      // state and seed the next step from this committed snapshot.
+      SyncBuffer working = SyncBuffer(syncPush.working);
+      working.w[i] = s.w[i];
+    }
+  }
+}

@@ -24,6 +24,7 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 #include "planet_renderpass.glsl"
 
 #include "octahedral.glsl"
+#include "planet_water_interior.glsl"
 
 #define WATER_GRID_SET 3
 #define WATER_GRID_NODES_BINDING 3
@@ -39,6 +40,11 @@ struct TaskData {
 taskPayloadSharedEXT TaskData taskData;
 
 void main() {
-  taskData.node = waterGridNodes.nodes[gl_WorkGroupID.x];
-  EmitMeshTasksEXT(MESHLETS_PER_NODE_SIDE * MESHLETS_PER_NODE_SIDE, 1u, 1u);
+  //taskData.node = waterGridNodes.nodes[gl_WorkGroupID.x];
+  uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  //taskData.node = waterGridRead(index);
+  //EmitMeshTasksEXT(MESHLETS_PER_NODE_SIDE * MESHLETS_PER_NODE_SIDE, 1u, 1u);
+  bool activeNode = index < waterGridState.countNodes;
+  taskData.node = activeNode ? waterGridRead(index) : 0u;
+  EmitMeshTasksEXT(activeNode ? (MESHLETS_PER_NODE_SIDE * MESHLETS_PER_NODE_SIDE) : 0u, 1u, 1u);
 }

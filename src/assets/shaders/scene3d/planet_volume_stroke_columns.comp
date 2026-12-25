@@ -353,6 +353,28 @@ void flattenColumn(const in ivec2 column){
   }
 }
 
+// Use the stored units at either clamp when a single field wins the
+// composition without blending. A distance of exactly 1 cm resets.
+bool meltNeedsDelta(const in ivec3 s, const in ivec3 fields, const in float plain, const in float old){
+  int field, change;
+  if((plain == -1.0) && (fields.y == VOLUME_SAMPLE_NEVER)){
+    field = fields.x;
+    change = fields.z;
+  }else if((plain == 1.0) && (fields.x == VOLUME_SAMPLE_NEVER)){
+    field = fields.y;
+    change = -fields.z;
+  }else{
+    return abs(plain - old) > 0.01;
+  }
+  if(field != VOLUME_SAMPLE_NEVER){
+    float ground = clamp(volumeLevelRadius(s.z) - volumeComposeHeight(uTextureHeightMap, s), -VOLUME_GROUND_RANGE, VOLUME_GROUND_RANGE);
+    if(((-plain) * ground) <= (volumeDecodeSample(field) - VOLUME_BLEND)){
+      return ((field + change) * 100) > (-99 * int(VOLUME_SAMPLE_SCALE));
+    }
+  }
+  return abs(plain - old) > 0.01;
+}
+
 // Melt one column, see ApplyMelt
 void meltColumn(const in ivec2 column){
   float radius = stroke.positionRadius.w;
@@ -416,7 +438,8 @@ void meltColumn(const in ivec2 column){
     ivec3 fields = volumeGetSample(s);
     float plain = clamp(volumeLevelRadius(level) - height, -1.0, 1.0);
     float old = clamp(volumeGetValue(uTextureHeightMap, s), -1.0, 1.0);
-    if((abs(plain - old) > 0.01) && (level > 0) && (level < (volume.countLevels - 1))){
+    //if((abs(plain - old) > 0.01) && (level > 0) && (level < (volume.countLevels - 1))){
+    if((level > 0) && (level < (volume.countLevels - 1)) && meltNeedsDelta(s, fields, plain, old)){
       float wanted = old + clamp(plain - old, -weight, weight);
       fields.z = 0;
       writeField(s, VOLUME_PAGE_DELTA, volumeEncodeSample(wanted - volumeComposeValue(volumeLevelRadius(level), volumeComposeHeight(uTextureHeightMap, s), fields)));

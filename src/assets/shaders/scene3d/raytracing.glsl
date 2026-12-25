@@ -20,6 +20,22 @@
 
 #include "instancedataeffect.glsl"
 
+// The water BLAS supplies a per-frame vertex address in the two words
+// normally used for material and index offsets. Vertex zero is inactive.
+vec3 raytracingWaterNormal(RaytracingGeometryItem item, uint primitiveID, mat4x3 transform, vec3 direction){
+  RaytracingPlanetVertices vertices = RaytracingPlanetVertices(uvec2(item.materialIndex, item.indexOffset));
+  uint base = 1u + 4u * (primitiveID >> 1u);
+  uvec3 ids = uvec3(base) + (((primitiveID & 1u) == 0u) ? uvec3(0u, 1u, 2u) : uvec3(1u, 3u, 2u));
+  vec3 a = uintBitsToFloat(vertices.planetVertices[ids.x].xyz);
+  vec3 b = uintBitsToFloat(vertices.planetVertices[ids.y].xyz);
+  vec3 c = uintBitsToFloat(vertices.planetVertices[ids.z].xyz);
+  vec3 n = cross(transform * vec4(b - a, 0.0), transform * vec4(c - a, 0.0));
+  if(dot(n, n) < 1e-24){
+    return -direction;
+  }
+  return normalize((dot(n, direction) > 0.0) ? -n : n);
+}
+
 void raytracingCorrectSmoothNormal(inout vec3 smoothNormal, const in vec3 geometricNormal, const in vec3 worldSpacePosition, const in vec3 objectRayOrigin){
   vec3 direction = worldSpacePosition - objectRayOrigin;
   vec3 reflected = reflect(direction, smoothNormal);
@@ -304,7 +320,8 @@ void rayProceedEXTAlphaHandlingBasedLoop(in rayQueryEXT rayQuery, const in bool 
 
             case 2u:
             case 3u:
-            case 4u:{
+            case 4u:
+            case 5u:{
 
               // Planet object type (its surface, its surface cut by its volume, its volume), consider as opaque for all cases for now, since the ground should be always opaque on the planets
  
@@ -377,11 +394,13 @@ bool tracePrimaryBasicGeometryRay(vec3 position,
 
   if(result){
 
-    uint intersectionType = rayQueryGetIntersectionTypeEXT(rayQuery, false);
+    //uint intersectionType = rayQueryGetIntersectionTypeEXT(rayQuery, false);
+    uint intersectionType = rayQueryGetIntersectionTypeEXT(rayQuery, true);
     
     switch(intersectionType){
     
-      case gl_RayQueryCandidateIntersectionTriangleEXT:{
+      //case gl_RayQueryCandidateIntersectionTriangleEXT:{
+      case gl_RayQueryCommittedIntersectionTriangleEXT:{
 
         int geometryID = rayQueryGetIntersectionGeometryIndexEXT(rayQuery, true);
         
@@ -468,6 +487,14 @@ bool tracePrimaryBasicGeometryRay(vec3 position,
 
           }
 
+          case 5u:{
+            hitPosition = position + (direction * rayQueryGetIntersectionTEXT(rayQuery, true));
+            hitFlatNormal = raytracingWaterNormal(geometryItem, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rayQuery, true)),
+                                                  rayQueryGetIntersectionObjectToWorldEXT(rayQuery, true), direction);
+            hitNormal = hitFlatNormal;
+            break;
+          }
+
           case 2u:
           case 3u:
           case 4u:{
@@ -546,7 +573,8 @@ bool tracePrimaryBasicGeometryRay(vec3 position,
 
       }
 
-      case gl_RayQueryCandidateIntersectionAABBEXT:{
+      //case gl_RayQueryCandidateIntersectionAABBEXT:{
+      case gl_RayQueryCommittedIntersectionGeneratedEXT:{
         // Ignore for now
         hitPosition = position + (direction * rayQueryGetIntersectionTEXT(rayQuery, true));
         hitNormal = -direction;

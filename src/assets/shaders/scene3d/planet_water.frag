@@ -30,6 +30,8 @@ layout(early_fragment_tests) in;
 
 #include "bufferreference_definitions.glsl"
 
+layout(constant_id = 47) const bool CAVE_WATER = false;
+
 #if defined(TESSELLATION)
 layout(location = 0) in InBlock {
   vec3 localPosition;
@@ -222,6 +224,13 @@ vec3 imageLightBasedLightDirection = vec3(0.0, 1.0, 0.0);// imageBasedSphericalH
 vec3 viewDirection;
 
 vec3 workNormal;
+// Shared vertices on either side of a cave mouth have the same weight.
+// It is zero on the ordinary grid, including all non-surface passes.
+float waterCover = 0.0;
+// Sky visibility is distinct from wave and depth interpolation.
+float waterSkyCover = 0.0;
+// Projected aperture for diffuse lighting, independent of the mirror ray.
+float waterDiffuseSky = 1.0;
 
 // The geometric normal of the water surface, which is the radial sphere normal of the planet, without any of
 // the simulated, procedural or wave perturbations that workNormal carries. It is what tells the difference
@@ -337,7 +346,11 @@ vec3 waterDiffuseAmbient(const in vec3 worldPosition, const in vec3 n, out float
 #else
 vec3 waterDiffuseAmbient(const in vec3 worldPosition, const in vec3 n, out float skyVisibility){
   skyVisibility = 1.0;
-  return getIBLDiffuse(n);
+  //return getIBLDiffuse(n);
+  //return CAVE_WATER ? vec3(0.0) : getIBLDiffuse(n);
+  //return CAVE_WATER ? vec3(0.0) : (getIBLDiffuse(n) * (1.0 - waterCover));
+  //return CAVE_WATER ? vec3(0.0) : (getIBLDiffuse(n) * (1.0 - waterSkyCover));
+  return CAVE_WATER ? vec3(0.0) : (getIBLDiffuse(n) * waterDiffuseSky);
 }
 #endif
 vec3 waterDiffuseAmbient(const in vec3 worldPosition, const in vec3 n){
@@ -387,6 +400,10 @@ float computeGerstnerDisplacement(vec3 spherePos, float time){
   return computeGerstnerDisplacement(spherePos, waveWindDir, waveFrequency, waveSpeed, waveSteepness, time);
 }
 
+// Rain, detail and whitecaps all query the same unshifted centre.
+// The drawn surface normal uses a separate half-texel shift.
+vec2 waterDetailCentre = vec2(0.0);
+
 // Adds rain splash normal perturbation on top of a precomputed water normal.
 // Uses analytic finite-difference slope at fine UV step (cellSize/16) and applies as
 // tangent-space perturbation. Masked by local water depth so dry areas stay flat.
@@ -397,7 +414,8 @@ vec3 applyWaterRainSplashNormal(vec3 n, vec3 baseNormal){
     return baseNormal;
   }
   vec2 euv = octPlanetUnsignedEncode(n);
-  float waterDepth = getSphereHeightData(euv).y;
+  //float waterDepth = getSphereHeightData(euv).y;
+  float waterDepth = waterDetailCentre.y;
   vec2 splashDepthThresh = unpackHalf2x16(planetData.waterRainSplashParams2.y); // depthThresholdLow, depthThresholdHigh
   float fade = smoothstep(splashDepthThresh.x, max(splashDepthThresh.y, splashDepthThresh.x + 1e-6), waterDepth);
   if(fade <= 0.0){
@@ -522,7 +540,8 @@ vec3 applyWaterDetailNormal(vec3 n, vec3 baseNormal, vec3 position){
     flowAmount = clamp(length(flow) / max(detail2.z, 1e-6), 0.0, 1.0);
     flowVelocity = ((tangent * flow.x) + (bitangent * flow.y)) * flowAdvection;
   }
-  float waterDepth = getSphereHeightData(euv).y;
+  //float waterDepth = getSphereHeightData(euv).y;
+  float waterDepth = waterDetailCentre.y;
   float depthFade = max(smoothstep(detail1.y, max(detail1.z, detail1.y + 1e-6), waterDepth), flowAmount);
   if(depthFade <= 0.0){
     return baseNormal;
@@ -555,6 +574,15 @@ vec3 applyWaterDetailNormal(vec3 n, vec3 baseNormal, vec3 position){
 vec3 getWaterNormal(vec3 position){
 
   vec3 n = normalize(position);
+#ifdef PLANET_DATA_GLSL
+  if((unpackHalf2x16(planetData.waterRainSplashParams2.x).x > 0.0) ||
+     (unpackHalf2x16(planetData.waterDetailParams.x).x > 0.0) ||
+     (waveWhitecapFactor > 0.0)){
+    waterDetailCentre = getSphereHeightData(octPlanetUnsignedEncode(n));
+  }
+#else
+  waterDetailCentre = getSphereHeightData(octPlanetUnsignedEncode(n));
+#endif
 
 #if 1
   // One texel of the water map, and the half texel by which the geometry samples it (getSphereHeightData(vec3)), so
@@ -604,6 +632,7 @@ vec3 getWaterNormal(vec3 position){
     vec2 huv = wrapOctahedralCoordinates(euv + (vec2(0.0, 1.0) * texScale)); //  0,  1
     vec2 iuv = wrapOctahedralCoordinates(euv + (vec2(1.0, 1.0) * texScale)); //  1,  1
 
+#if 0
     float eh = getSphereHeight(euv);
 
     float ah = getSphereHeightEx(auv);
@@ -614,12 +643,32 @@ vec3 getWaterNormal(vec3 position){
     float gh = getSphereHeightEx(guv);
     float hh = getSphereHeightEx(huv);
     float ih = getSphereHeightEx(iuv);
+#else
+    vec2 centre = getSphereHeightData(euv);
+    float eh = centre.x + centre.y;
+    // Keep the perimeter in row order, including both samples of the
+    // middle row. getSphereHeightEx still tests each raw column.
+    vec2 perimeterUV[8] = vec2[8](auv, buv, cuv, duv, fuv, guv, huv, iuv);
+    float perimeter[8];
+    [[dont_unroll]] for(int i = 0; i < 8; i++){
+      perimeter[i] = getSphereHeightEx(perimeterUV[i]);
+    }
+    float ah = perimeter[0];
+    float bh = perimeter[1];
+    float ch = perimeter[2];
+    float dh = perimeter[3];
+    float fh = perimeter[4];
+    float gh = perimeter[5];
+    float hh = perimeter[6];
+    float ih = perimeter[7];
+#endif
 
     // Correct height samples for wave displacement so normals match displaced geometry.
     // Combines UV chop (computeWaveDisplacement) and Gerstner swell (computeGerstnerDisplacement).
     // Uses center water depth for smoothstep (approximation; avoids 8 extra texture reads).
     if((waveDisplaceAmplitude > 0.0) || (waveAmplitude > 0.0)){
-      float centerWaterDepth = getSphereHeightData(euv).y;
+      //float centerWaterDepth = getSphereHeightData(euv).y;
+      float centerWaterDepth = centre.y;
       float displacementFactor = smoothstep(displaceHeightLowThreshold, displaceHeightHighThreshold, centerWaterDepth) * displaceHeightFactor;
       if(displacementFactor > 0.0){
         float disT = pushConstants.time;
@@ -877,6 +926,19 @@ vec3 applyShoreFoam(vec3 aBaseColor, vec3 aPlanetSpacePos, float aShoreDepth){
       vec2 miniMapUV = octPlanetUnsignedEncode(normalize(aPlanetSpacePos));
       float regionalWaterHeight = texture(uPlanetTextures[PLANET_TEXTURE_WATERMAP_MINIMAP], miniMapUV).r;
       float puddleFactor = smoothstep(shoreFoamPuddleMinHeight, shoreFoamPuddleMaxHeight, regionalWaterHeight);
+#if defined(TESSELLATION)
+      // The surface minimap cannot see a pool under a roof.
+      //if(CAVE_WATER){
+        //puddleFactor = smoothstep(shoreFoamPuddleMinHeight, shoreFoamPuddleMaxHeight, max(inBlock.drawnColumn, 0.0));
+      //}
+      if(waterCover > 0.0){
+        float localFactor = smoothstep(shoreFoamPuddleMinHeight, shoreFoamPuddleMaxHeight, max(inBlock.drawnColumn, 0.0));
+        puddleFactor = mix(puddleFactor, localFactor, waterCover);
+      }
+      if(inBlock.meshletID == 0x20000000u){
+        puddleFactor = 1.0;
+      }
+#endif
       shoreMask *= puddleFactor;
     }
     if(shoreMask > 0.0){
@@ -926,6 +988,7 @@ float computeWhitecapMask(vec3 position){
   vec2 uv01 = wrapOctahedralCoordinates(octUV + uvOfs.xy);
   vec2 uv10 = wrapOctahedralCoordinates(octUV - uvOfs.yx);
   vec2 uv11 = wrapOctahedralCoordinates(octUV + uvOfs.yx);
+#if 0
   // Water simulation heights at neighbours (pure water height, no terrain offset needed for gradient).
   float wh00 = getWaterHeightData(uv00);
   float wh01 = getWaterHeightData(uv01);
@@ -937,6 +1000,26 @@ float computeWhitecapMask(vec3 position){
   float h01 = getSphereHeightEx(uv01);
   float h10 = getSphereHeightEx(uv10);
   float h11 = getSphereHeightEx(uv11);
+#else
+  // Preserve the separate raw gradient and levelled radii. The
+  // neighbour rule for a dry sample is not the raw gradient rule.
+  vec2 slopeUV[4] = vec2[4](uv00, uv01, uv10, uv11);
+  vec4 rawHeights;
+  vec4 radii;
+  [[dont_unroll]] for(int i = 0; i < 4; i++){
+    rawHeights[i] = getWaterHeightData(slopeUV[i]);
+    radii[i] = getSphereHeightEx(slopeUV[i]);
+  }
+  float wh00 = rawHeights.x;
+  float wh01 = rawHeights.y;
+  float wh10 = rawHeights.z;
+  float wh11 = rawHeights.w;
+  float h = waterDetailCentre.x + waterDetailCentre.y;
+  float h00 = radii.x;
+  float h01 = radii.y;
+  float h10 = radii.z;
+  float h11 = radii.w;
+#endif
   vec3 p    = n * h;
   vec3 p00  = octPlanetUnsignedDecode(uv00) * ((h00 > 0.0) ? h00 : h);
   vec3 p01  = octPlanetUnsignedDecode(uv01) * ((h01 > 0.0) ? h01 : h);
@@ -1024,9 +1107,82 @@ vec3 applyFlowFoam(vec3 aBaseColor, vec3 aPlanetSpacePos){
 #endif
 }
 
+#if defined(TESSELLATION)
+#include "planet_waterfall.glsl"
+#endif
+
+#if defined(TESSELLATION) && !defined(WATER_DUGI) && !defined(WATER_CRH) && !defined(WATER_CVCT)
+// An environment map has no radiance for a wall that masks the sky.
+// Search only the nearby opaque scene in the reflected direction.
+// The first estimate is the distance to the opaque depth behind the
+// water. Refine in view space and discard disocclusions and clear sky.
+vec3 waterWallReflection(vec3 normal, float opaqueDepth, float surfaceDepth){
+  vec3 direction = mat3(viewMatrix) * reflect(-viewDirection, normal);
+  if(noOpaqueBehindWater || (opaqueDepth <= surfaceDepth) || (direction.z >= -0.02)){
+    return vec3(0.0);
+  }
+  float nearT = 0.0;
+  float farT = planetTopRadius;
+  float t = (opaqueDepth - surfaceDepth) / -direction.z;
+  vec2 uv = vec2(0.0);
+  float error = farT;
+  ivec2 size = textureSize(uPassTextures[2], 0).xy;
+  [[dont_unroll]] for(int i = 0; i < 8; i++){
+    if(!((t > 0.0) && (t < planetTopRadius))){
+      return vec3(0.0);
+    }
+    vec3 point = inViewSpacePosition + direction * t;
+    vec4 clip = projectionMatrix * vec4(point, 1.0);
+    if(!(clip.w > 0.0)){
+      return vec3(0.0);
+    }
+    uv = (clip.xy / clip.w) * 0.5 + 0.5;
+    if(any(lessThanEqual(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))){
+      return vec3(0.0);
+    }
+    float depth = texelFetch(uPassTextures[2], ivec3(ivec2(uv * vec2(size)), gl_ViewIndex), 0).x;
+    if((projectionMatrix[2][3] < -1e-7) ? (depth <= 0.0) : (depth >= 1.0)){
+      return vec3(0.0);
+    }
+    vec2 z = fma(inverseProjectionMatrix[2].zw, vec2(depth), inverseProjectionMatrix[3].zw);
+    if(!(abs(z.y) > 0.0)){
+      return vec3(0.0);
+    }
+    error = z.x / z.y - point.z;
+    if(abs(error) < 0.005){
+      break;
+    }
+    if(error > 0.0){
+      farT = t;
+    }else{
+      nearT = t;
+    }
+    float estimate = t - error / -direction.z;
+    t = ((estimate > nearT) && (estimate < farT)) ? estimate : 0.5 * (nearT + farT);
+  }
+  vec2 margin = min(uv, 1.0 - uv);
+  float confidence = smoothstep(0.0, 0.05, min(margin.x, margin.y)) *
+                     (1.0 - smoothstep(0.01, 0.05, abs(error)));
+  return textureLod(uPassTextures[1], vec3(uv, gl_ViewIndex), 0.0).xyz * confidence;
+}
+#endif
+
 vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 
   waterDepth = opaqueDepth - surfaceDepth;
+#if defined(TESSELLATION)
+  // In the absence of an opaque hit, the column of this layer is still
+  // finite. Do not absorb light through the rock below the pool.
+  //if(CAVE_WATER){
+    //float incidence = max(0.01, abs(dot(viewDirection, workGeometricNormal)));
+    //waterDepth = clamp(waterDepth, 0.0, max(0.0, inBlock.drawnColumn) / incidence);
+  //}
+  if(waterCover > 0.0){
+    float incidence = max(0.01, abs(dot(viewDirection, workGeometricNormal)));
+    float layerDepth = clamp(waterDepth, 0.0, max(0.0, inBlock.drawnColumn) / incidence);
+    waterDepth = (noOpaqueBehindWater || (waterCover == 1.0)) ? layerDepth : mix(waterDepth, layerDepth, waterCover);
+  }
+#endif
 
   vec4 albedo = vec4(1.0);  
   vec3 baseColor = vec3(1.0);
@@ -1181,7 +1337,13 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
     // The water column map is indexed by the planet space sphere direction, so the planet space position has
     // to be used here and not the world space one, which only agrees with it as long as the planet's model
     // matrix is the identity.
+#if defined(TESSELLATION)
+    //float waterHeight = CAVE_WATER ? max(0.0, inBlock.drawnColumn) : getWaterHeightData(octPlanetUnsignedEncode(normalize(inLocalPosition)));
+    float layerHeight = max(0.0, inBlock.drawnColumn);
+    float waterHeight = CAVE_WATER ? layerHeight : mix(getWaterHeightData(octPlanetUnsignedEncode(normalize(inLocalPosition))), layerHeight, waterCover);
+#else
     float waterHeight = getWaterHeightData(octPlanetUnsignedEncode(normalize(inLocalPosition)));
+#endif
 
 // waterColor = pow(vec3(0.6862, 0.8823, 0.9411), vec3(2.2));//pow(waterBaseColor, vec3(mix(1.0, 2.0, clamp(waterDepth * 0.1, 0.0, 1.0))));
     waterColor = waterBaseColor;//pow(waterBaseColor, vec3(mix(1.0, 2.0, clamp(waterDepth * 0.1, 0.0, 1.0))));
@@ -1207,11 +1369,37 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
     vec3 giDebugDirectLight = colorOutput;
 
     vec3 iblDiffuse = waterDiffuseAmbient(inWorldSpacePosition, normal) * baseColor.xyz;
-    vec3 iblSpecularMetal = getIBLRadianceGGX(normal, viewDirection, perceptualRoughness);
+    //vec3 iblSpecularMetal = getIBLRadianceGGX(normal, viewDirection, perceptualRoughness);
+    vec3 iblSpecularMetal = CAVE_WATER ? vec3(0.0) : getIBLRadianceGGX(normal, viewDirection, perceptualRoughness);
+#if !defined(WATER_DUGI) && !defined(WATER_CRH) && !defined(WATER_CVCT)
+    //iblSpecularMetal *= 1.0 - waterCover;
+    iblSpecularMetal *= 1.0 - waterSkyCover;
+#if defined(TESSELLATION)
+    if((waterSkyCover > 0.0) && (inBlock.meshletID == 0x10000000u)){
+      iblSpecularMetal += waterWallReflection(normal, opaqueDepth, surfaceDepth) * waterSkyCover;
+    }
+#endif
+#endif
+#if defined(WATER_DUGI) && !defined(GI_DUGI_GLOSSY_RESIDUAL)
+    //if(CAVE_WATER){
+      //iblSpecularMetal = waterDiffuseAmbient(inWorldSpacePosition, normalize(reflect(-viewDirection, normal)));
+    //}
+    //if(waterCover > 0.0){
+    if(waterSkyCover > 0.0){
+      vec3 localReflection = waterDiffuseAmbient(inWorldSpacePosition, normalize(reflect(-viewDirection, normal)));
+      //iblSpecularMetal = mix(iblSpecularMetal, localReflection, waterCover);
+      iblSpecularMetal = mix(iblSpecularMetal, localReflection, waterSkyCover);
+    }
+#endif
 #if defined(WATER_CRH)
     // Cascaded radiance hints: roughness crossfade (matches mesh.frag / planet_renderpass) — sharp water keeps the environment
     // reflection (getIBLRadianceGGX above; water is near-mirror), rough / foamy water takes the low-frequency SH reflection.
     float giResidualIBLSpecularWeight = smoothstep(GI_GLOSSY_ROUGHNESS_HI, GI_GLOSSY_ROUGHNESS_LO, perceptualRoughness); // 1 = sharp (env), 0 = rough (SH)
+    //if(CAVE_WATER){
+      //giResidualIBLSpecularWeight = 0.0;
+    //}
+    //giResidualIBLSpecularWeight *= 1.0 - waterCover;
+    giResidualIBLSpecularWeight *= 1.0 - waterSkyCover;
     iblSpecularMetal = mix(max(vec3(0.0), globalIlluminationGetSpecularColor(inWorldSpacePosition, viewDirection, normal, perceptualRoughness)), iblSpecularMetal, giResidualIBLSpecularWeight);
 #endif
 #if defined(WATER_CVCT)
@@ -1232,7 +1420,10 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
       vec3 dugiSharpGlossy = dugiSampleGlossyRadiance(inWorldSpacePosition, normal, dugiReflectionVector, viewDirection);
       dugiGlossyRadiance = mix(dugiSharpGlossy, dugiGlossyRadiance, smoothstep(GI_GLOSSY_ROUGHNESS_LO, GI_GLOSSY_ROUGHNESS_HI, perceptualRoughness));
 #endif
-      iblSpecularMetal = mix(dugiGlossyRadiance, iblSpecularMetal, dugiSkyVisibilitySpecular);
+      //iblSpecularMetal = mix(dugiGlossyRadiance, iblSpecularMetal, dugiSkyVisibilitySpecular);
+      //iblSpecularMetal = CAVE_WATER ? dugiGlossyRadiance : mix(dugiGlossyRadiance, iblSpecularMetal, dugiSkyVisibilitySpecular);
+      //iblSpecularMetal = mix(dugiGlossyRadiance, iblSpecularMetal, dugiSkyVisibilitySpecular * (1.0 - waterCover));
+      iblSpecularMetal = mix(dugiGlossyRadiance, iblSpecularMetal, dugiSkyVisibilitySpecular * (1.0 - waterSkyCover));
     }
 #endif
     vec3 iblSpecularDielectric = iblSpecularMetal;
@@ -1317,6 +1508,11 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
                                    clamp(waterAbsorption.w, 0.0, 1.0));
 
     vec3 waterShade = mix(refraction * waterColor, reflection * waterColor, fresnel) + waterSubscattering;
+#if defined(TESSELLATION)
+    if(inBlock.meshletID == 0x20000000u){
+      return shadeWaterFall(waterShade, waterColor, waterDeepIrradiance);
+    }
+#endif
 
     // The same sum, but carrying only the own part: the reflection branch is own light throughout, of the
     // refraction branch only the share computed above is, and the subscattering is own by definition.
@@ -1328,10 +1524,14 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
     // All three in planet space, inBlock.localPosition, which is what the water maps are indexed by: the world space
     // position only agrees with it while the planet's model matrix is the identity, and the floating origin moves it.
     waterShade = applyShoreFoam(waterShade, inBlock.localPosition, waterDepth);
-    // Whitecap foam on wave crests, driven by waveAmplitude*waveSteepness threshold.
-    waterShade = applyWhitecaps(waterShade, inBlock.localPosition);
-    // Foam on fast water, travelling with the current
-    waterShade = applyFlowFoam(waterShade, inBlock.localPosition);
+    if(!CAVE_WATER){
+      // Whitecap foam on wave crests, driven by waveAmplitude*waveSteepness threshold.
+      vec3 sheltered = waterShade;
+      waterShade = applyWhitecaps(waterShade, inBlock.localPosition);
+      // Foam on fast water, travelling with the current
+      waterShade = applyFlowFoam(waterShade, inBlock.localPosition);
+      waterShade = mix(waterShade, sheltered, waterCover);
+    }
     // Foam is lit by sky and sun and is therefore own light as well. Rather than running both of the foam
     // patterns a second time on the own sum, which would mean evaluating their noise twice, whatever the
     // foam added is credited to the own side. That is exact where the foam only brightens, and slightly
@@ -1364,7 +1564,10 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
     // a millimetre thick, and hidden or drawn at a hundredth of its cover the water vanished at the rim of a crater
     // and came back at its foot. Taken from the drawn points and not from the column sampled here, whose filter
     // mixes the -1 of dry texels into the shore and tore holes into it.
-    if((inBlock.drawnColumn <= 1e-5) || ((inBlock.drawnColumn < 0.002) && (inBlock.runSpeed < 0.4))){
+    // Only the open terrain mesh includes dry shore vertices. The cave
+    // mesh already excludes dry and filled intervals before emitting.
+    //if((inBlock.drawnColumn <= 1e-5) || ((inBlock.drawnColumn < 0.002) && (inBlock.runSpeed < 0.4))){
+    if(!CAVE_WATER && ((inBlock.drawnColumn <= 1e-5) || ((inBlock.drawnColumn < 0.002) && (inBlock.runSpeed < 0.4)))){
       discard;
     }
     waterGate = max(waterGate, 0.55 * smoothstep(0.4, 1.5, inBlock.runSpeed));
@@ -1509,7 +1712,39 @@ void main(){
 #if defined(TESSELLATION)
 
   // From the planet space position, which the water maps are indexed by, see the foam above
-  workNormal = normalize((planetModelMatrix * vec4(getWaterNormal(inBlock.localPosition), 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
+  //workNormal = normalize((planetModelMatrix * vec4(getWaterNormal(inBlock.localPosition), 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
+  //vec3 surfaceNormal;
+  //if(CAVE_WATER){
+    //vec3 face = cross(dFdx(inBlock.localPosition), dFdy(inBlock.localPosition));
+    //if(dot(face, inBlock.sphereNormal) < 0.0){
+      //face = -face;
+    //}
+    //surfaceNormal = (dot(face, face) > 1e-20) ? normalize(face) : inBlock.sphereNormal;
+  //}else{
+    //surfaceNormal = getWaterNormal(inBlock.localPosition);
+  //}
+  waterCover = CAVE_WATER ? 1.0 : ((inBlock.meshletID == 0x10000000u) ? smoothstep(0.0, 1.0, inBlock.mapValue) : 0.0);
+  waterSkyCover = CAVE_WATER ? 1.0 : ((inBlock.meshletID == 0x10000000u) ? smoothstep(0.0, 1.0, inBlock.normal.x) : 0.0);
+  waterDiffuseSky = (inBlock.meshletID == 0x10000000u) ? clamp(inBlock.normal.y, 0.0, 1.0) : 1.0;
+  vec3 face = cross(dFdx(inBlock.localPosition), dFdy(inBlock.localPosition));
+  if(dot(face, inBlock.sphereNormal) < 0.0){
+    face = -face;
+  }
+  face = (dot(face, face) > 1e-20) ? normalize(face) : inBlock.sphereNormal;
+  vec3 surfaceNormal = face;
+  if(!CAVE_WATER){
+    vec3 openNormal = getWaterNormal(inBlock.localPosition);
+    //if(waterCover < 1.0){
+    //  surfaceNormal = (waterCover > 0.0) ? safeNormalize(mix(openNormal, face, waterCover)) : openNormal;
+    //}
+    // A wide exterior normal stencil can reach the lake above the
+    // roof. Follow the actual triangles in narrow recessed openings.
+    float exterior = (inBlock.meshletID == 0x10000000u) ? smoothstep(0.0, 1.0, inBlock.normal.z) : 1.0;
+    if(exterior > 0.0){
+      surfaceNormal = (exterior < 1.0) ? safeNormalize(mix(face, openNormal, exterior)) : openNormal;
+    }
+  }
+  workNormal = normalize((planetModelMatrix * vec4(surfaceNormal, 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
 
   workGeometricNormal = normalize((planetModelMatrix * vec4(inBlock.sphereNormal, 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
 //workNormal = normalize((planetModelMatrix * vec4(mapNormal(inBlock.localPosition), 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
@@ -1537,6 +1772,9 @@ void main(){
   }
 
   float surfaceDepth = -inBlock.viewSpacePosition.z;
+  if(inBlock.meshletID == 0x20000000u){
+    prepareWaterFall(opaqueDepth, surfaceDepth);
+  }
 
   vec4 finalColor = vec4(0.0, 0.0, 0.0, 1.0);//doShade(abs(inBlock.viewSpacePosition.z), inBlock.underWater > 0.0);
   
@@ -1546,6 +1784,11 @@ void main(){
     finalColor = doShade(opaqueDepth, surfaceDepth, inBlock.underWater > 0.0);
   }
 
+  //if(CAVE_WATER){
+    //waterOwnRadianceWeight = 0.0;
+  //}
+  //waterOwnRadianceWeight *= 1.0 - waterCover;
+  waterOwnRadianceWeight *= 1.0 - waterSkyCover;
   outFragColor = vec4(clamp(finalColor.xyz * finalColor.w, vec3(-65504.0), vec3(65504.0)), finalColor.w);
 
 #ifdef MSAA
@@ -1581,9 +1824,28 @@ void main(){
     vec3 worldPos = (inverseViewMatrix * viewPos).xyz;
     vec3 planetPos = (planetInverseModelMatrix * vec4(worldPos, 1.0)).xyz;
     float groundRadius = length(planetPos);
+    vec3 receiverNormal = safeNormalize(cross(dFdx(planetPos), dFdy(planetPos)));
     if(groundRadius > 1e-3){
       vec3 sphereNormal = planetPos / groundRadius;
-      float waterRadius = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+      //float waterRadius = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+      //bool volume;
+      //float waterRadius = waterReceiverSurface(planetPos, sphereNormal, volume);
+      float waterRadius;
+      float foamCoverage = 1.0;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+      WaterInteriorSample receiver = wiSample(planetPos, planetBottomRadius);
+      if((receiver.flags & wiVolume) != 0u){
+        // A full interval has no free surface. The projected area of
+        // shore foam on a vertical wall vanishes at grazing incidence.
+        waterRadius = ((receiver.flags & (wiSubmerged | wiFull)) == wiSubmerged) ? receiver.surface : -1.0;
+        waterSkyCover = ((receiver.flags & wiEnclosed) != 0u) ? 1.0 : 0.0;
+        waterDiffuseSky = 1.0 - waterSkyCover;
+        foamCoverage = abs(dot(receiverNormal, sphereNormal));
+      }else
+#endif
+      {
+        waterRadius = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+      }
       if(waterRadius > 0.0){
         float shoreDepth = max(0.0, waterRadius - groundRadius);
         // The global workNormal/viewDirection are only set on the tessellated surface, not in this fullscreen pass, but
@@ -1591,7 +1853,9 @@ void main(){
         // up-normal at the shore point and the direction toward the camera so the DUGI/IBL diffuse stays well-defined.
         workNormal = normalize((planetModelMatrix * vec4(sphereNormal, 0.0)).xyz);
         viewDirection = normalize(inverseViewMatrix[3].xyz - worldPos);
-        finalColor.xyz = applyShoreFoam(finalColor.xyz, planetPos, shoreDepth);
+        //finalColor.xyz = applyShoreFoam(finalColor.xyz, planetPos, shoreDepth);
+        vec3 foam = applyShoreFoam(finalColor.xyz, planetPos, shoreDepth);
+        finalColor.xyz = mix(finalColor.xyz, foam, min(foamCoverage, 1.0));
       }
     }
   }
@@ -1611,7 +1875,9 @@ void main(){
 
   if(groundRadius > 1e-3){
     vec3 sphereNormal = planetPos / groundRadius;
-    float waterRadius = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+    //float waterRadius = getSphereHeightEx(octPlanetUnsignedEncode(sphereNormal));
+    bool volume;
+    float waterRadius = waterReceiverSurface(planetPos, sphereNormal, volume);
     if(waterRadius > groundRadius){
       float waterDepth = waterRadius - groundRadius;
       vec2 cp0 = unpackHalf2x16(planetData.waterCausticParams.x);
@@ -1701,7 +1967,11 @@ void main(){
       hitRayTime = max(hitRayTime, prepassTime);
     }
 
+#ifdef PLANET_WATER_INTERIOR_GLSL
+    bool underWater = wiHasGeometry() ? ((wiCameraFlags(viewIndex) & wiSubmerged) != 0u) : (map(rayOrigin) <= 0.0);
+#else
     bool underWater = map(rayOrigin) <= 0.0;
+#endif
 
 #ifdef MSAA 
 #if defined(MSAA_FAST)

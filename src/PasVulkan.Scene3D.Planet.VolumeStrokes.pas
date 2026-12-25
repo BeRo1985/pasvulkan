@@ -553,6 +553,7 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        // frame field on a sphere has such places; this one keeps them few, small and the same for the stamp and the
        // cursor that shows it.
        class function StableShapeFrame(const aCenter,aNormal:TpvVector3D;const aRotation:TpvDouble):TFrame; static;
+       class function BoreBandRadius(const aStroke:TpvScene3DPlanetVolumeStroke;const aBand:TpvDouble):TpvDouble; static;
        class procedure FormBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aRadius:TpvDouble); static;
        class function FormLayout(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32):TFormLayout; static;
        class function FormPieces(const aForm:TpvScene3DPlanetVolumeForm;const aSize:TpvVector3D;const aSteps:TpvInt32;out aPieces:TFormPieces):TpvInt32; static;
@@ -1136,7 +1137,9 @@ begin
  case aStroke.Kind of
   TpvScene3DPlanetVolumeStrokeKind.Bore:begin
    fPlan.HullCenter:=aStroke.Position;
-   fPlan.HullReach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   //fPlan.HullReach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   // carveFillSample adds the band to centerReach.w.
+   fPlan.HullReach:=BoreBandRadius(aStroke,fData.Band)-fData.Band;
   end;
   TpvScene3DPlanetVolumeStrokeKind.Form:begin
    FormBounds(aStroke,fPlan.HullCenter,fPlan.HullReach);
@@ -1778,6 +1781,16 @@ begin
  end;
 end;
 
+// A cylindrical bore takes the smaller of the radial and axial clearances. Its band extends beyond both
+// faces at once, as far as the corner of the enlarged cylinder. A spherical bore has only one clearance.
+class function TpvScene3DPlanetVolumeStrokes.BoreBandRadius(const aStroke:TpvScene3DPlanetVolumeStroke;const aBand:TpvDouble):TpvDouble;
+begin
+ result:=aStroke.Radius+aBand;
+ if aStroke.Inner>0.0 then begin
+  result:=sqrt(sqr(result)+sqr(aStroke.Inner+aBand));
+ end;
+end;
+
 // The ball the earth form of a stroke lies in: around the foot raised by half the height of the form, so that it
 // encloses all of it
 class procedure TpvScene3DPlanetVolumeStrokes.FormBounds(const aStroke:TpvScene3DPlanetVolumeStroke;out aCenter:TpvVector3D;out aRadius:TpvDouble);
@@ -2249,7 +2262,9 @@ begin
  case aStroke.Kind of
   TpvScene3DPlanetVolumeStrokeKind.Bore:begin
    Center:=aStroke.Position;
-   Reach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   //Reach:=sqrt(sqr(aStroke.Radius)+sqr(Max(aStroke.Inner,0.0)));
+   // The common outer radius below adds the band once.
+   Reach:=BoreBandRadius(aStroke,Band)-Band;
    Build:=(aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagBuild)<>0;
   end;
   TpvScene3DPlanetVolumeStrokeKind.Form:begin
@@ -2473,6 +2488,34 @@ var Columns:TColumns;
     PieceFrom,PieceTo:TpvVector3D;
     PieceFirstLevels:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TpvInt32;
     PieceWeights:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TpvDouble;
+
+ // At either clamp, a single field outside the blend and its correction
+ // give the exact distance in sample units. Keep the 1 cm tie on the
+ // reset side even when decoding the two terms separately rounds it up.
+ function NeedsDelta:Boolean;
+ var Field:TpvInt16;
+     Change:TpvInt32;
+     Ground:TpvDouble;
+ begin
+  result:=abs(Plain-Old)>Double(0.01);
+  if (Plain=-1.0) and (Before.Fill=TpvScene3DPlanetVolumeData.SampleNever) then begin
+   Field:=Before.Carve;
+   Change:=Before.Delta;
+  end else if (Plain=1.0) and (Before.Carve=TpvScene3DPlanetVolumeData.SampleNever) then begin
+   Field:=Before.Fill;
+   Change:=-TpvInt32(Before.Delta);
+  end else begin
+   exit;
+  end;
+  if Field<>TpvScene3DPlanetVolumeData.SampleNever then begin
+   Ground:=Min(Max(fData.LevelRadius(Level)-fData.GetComposeHeight(ColumnX,ColumnY,Level),
+                   -TpvScene3DPlanetVolumeData.GroundRange),TpvScene3DPlanetVolumeData.GroundRange);
+   if ((-Plain)*Ground)<=(TpvScene3DPlanetVolumeData.DecodeSample(Field)-TpvScene3DPlanetVolumeData.Blend) then begin
+    result:=((Field+Change)*100)>(-99*Round(TpvScene3DPlanetVolumeData.SampleScale));
+   end;
+  end;
+ end;
+
 begin
  //Center:=(aStroke.Position+aStroke.PreviousPosition)*0.5;
  WayBounds(aStroke,Center,HalfLength);
@@ -2566,7 +2609,8 @@ begin
    fData.GetSample(ColumnX,ColumnY,Level,Before);
    Plain:=Min(Max(fData.LevelRadius(Level)-Height,-1.0),1.0);
    Old:=Min(Max(fData.GetValue(ColumnX,ColumnY,Level),-1.0),1.0);
-   if (abs(Plain-Old)>Double(0.01)) and (Level>0) and (Level<(fData.CountLevels-1)) then begin
+   //if (abs(Plain-Old)>Double(0.01)) and (Level>0) and (Level<(fData.CountLevels-1)) then begin
+   if (Level>0) and (Level<(fData.CountLevels-1)) and NeedsDelta then begin
     Wanted:=Old+Min(Max(Plain-Old,-Weight),Weight);
     After:=Before;
     After.Delta:=0;

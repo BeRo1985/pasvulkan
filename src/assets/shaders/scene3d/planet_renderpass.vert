@@ -152,7 +152,10 @@ void main(){
 
   vec3 normal = octSignedDecode(inOctahedralEncodedNormal);
 
-  if((planetData.flagsResolutions.x & (1u << 1u)) != 0){
+  // The indirect lighting draw of the pools already supplies the exact
+  // surface. Only terrain vertices receive the rock displacement.
+  //if((planetData.flagsResolutions.x & (1u << 1u)) != 0){
+  if((pushConstants.unused0 == 0.0) && ((planetData.flagsResolutions.x & (1u << 1u)) != 0)){
 
     layerMaterialSetup(sphereNormal);
 

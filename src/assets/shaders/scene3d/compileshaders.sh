@@ -860,6 +860,8 @@ compileshaderarguments=(
   "-V planet_volume_undo.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_undo_comp.spv"
   "-V planet_volume_squares.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_squares_comp.spv"
   "-V planet_water_storeys_extract.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_extract_comp.spv"
+  "-V planet_water_storeys_probes.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_probes_comp.spv"
+  "-V planet_water_storeys_sync.comp --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_storeys_sync_comp.spv"
   "-V planet_water_storeys_topology.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_topology_int64_native_comp.spv"
   "-V planet_water_storeys_topology.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_topology_int64_emulated_comp.spv"
   "-V planet_water_storeys_topology_pool.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_topology_pool_int64_native_comp.spv"
@@ -870,6 +872,8 @@ compileshaderarguments=(
   "-V planet_water_storeys_topology_transfer.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_topology_transfer_int64_emulated_comp.spv"
   "-V planet_water_storeys_step.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_step_int64_native_comp.spv"
   "-V planet_water_storeys_step.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_step_int64_emulated_comp.spv"
+  "-V planet_water_storeys_wide.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_wide_int64_native_comp.spv"
+  "-V planet_water_storeys_wide.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_wide_int64_emulated_comp.spv"
   "-V planet_water_storeys_pressure_prepare.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_pressure_prepare_int64_native_comp.spv"
   "-V planet_water_storeys_pressure_prepare.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_pressure_prepare_int64_emulated_comp.spv"
   "-V planet_water_storeys_pressure_build.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_pressure_build_int64_native_comp.spv"
@@ -878,6 +882,16 @@ compileshaderarguments=(
   "-V planet_water_storeys_pressure.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_pressure_int64_emulated_comp.spv"
   "-V planet_water_storeys_pressure_finish.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_pressure_finish_int64_native_comp.spv"
   "-V planet_water_storeys_pressure_finish.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_pressure_finish_int64_emulated_comp.spv"
+  "-V planet_water_storeys_commit.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_commit_int64_native_comp.spv"
+  "-V planet_water_storeys_commit.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_commit_int64_emulated_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_couple_int64_native_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_storeys_couple_int64_emulated_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_FP16 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_couple_fp16_int64_native_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_FP16 -o ${tempPath}/planet_water_storeys_couple_fp16_int64_emulated_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_HEIGHTMAP_BUFFER -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_couple_buffer_int64_native_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_HEIGHTMAP_BUFFER -o ${tempPath}/planet_water_storeys_couple_buffer_int64_emulated_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_HEIGHTMAP_BUFFER -DUSE_FP16 -DVOLUME_INT64_NATIVE -o ${tempPath}/planet_water_storeys_couple_buffer_fp16_int64_native_comp.spv"
+  "-V planet_water_storeys_couple.comp --target-env vulkan1.2 -DUSE_HEIGHTMAP_BUFFER -DUSE_FP16 -o ${tempPath}/planet_water_storeys_couple_buffer_fp16_int64_emulated_comp.spv"
   "-V planet_volume_release.comp --target-env vulkan1.2 -o ${tempPath}/planet_volume_release_comp.spv"
   # The integer arithmetic of the volume (VC1) in its two translations from one source: native 64 bit integers, and two
   # words of 32 bits (the emulated one, whose module must not hold any 64 bit type, checked after the compilation)
@@ -906,6 +920,9 @@ compileshaderarguments=(
   "-V planet_volume_cells.comp -DCELL_PASS=13 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_blocks_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=14 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_gradient_normals_comp.spv"
   "-V planet_volume_cells.comp -DCELL_PASS=15 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_physics_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=16 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_kept_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=17 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_splittable_comp.spv"
+  "-V planet_volume_cells.comp -DCELL_PASS=18 --target-env vulkan1.2 -o ${tempPath}/planet_volume_cells_split_comp.spv"
 
   "-V planet_precipitationmap_initialization.comp -o ${tempPath}/planet_precipitationmap_initialization_comp.spv"
 
@@ -1015,6 +1032,7 @@ compileshaderarguments=(
   "-V planet_water_simulation_level.comp --target-env vulkan1.2 -DUSE_FP16 -o ${tempPath}/planet_water_simulation_level_fp16_comp.spv"
   "-V planet_water_simulation_level.comp --target-env vulkan1.2 -DUSE_HEIGHTMAP_BUFFER -DUSE_FP16 -o ${tempPath}/planet_water_simulation_level_buffer_fp16_comp.spv"
   "-V planet_water_metric_bake.comp -o ${tempPath}/planet_water_metric_bake_comp.spv"
+  "-V -DWATER_AREA_ONLY planet_water_metric_bake.comp -o ${tempPath}/planet_water_resize_metric_comp.spv"
   "-V planet_water_maxabsdiff_reduce.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_maxabsdiff_reduce_comp.spv"
   "-V planet_water_activity.comp -o ${tempPath}/planet_water_activity_comp.spv"
   "-V planet_water_level_bake.comp --target-env vulkan1.2 -o ${tempPath}/planet_water_level_bake_comp.spv"
@@ -1049,6 +1067,12 @@ compileshaderarguments=(
 
   # Water grid: node selection and the vertex path (planet_water_grid.glsl)
   "-V planet_water_grid_select.comp --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_grid_select_comp.spv"
+  "-V planet_water_camera.comp --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_camera_comp.spv"
+  "-V planet_water_interior.comp --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_interior_comp.spv"
+  "-V planet_water_interior.vert --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_interior_vert.spv"
+  "-V planet_water_interior.comp --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -DWATER_INTERIOR_GI -o ${tempPath}/planet_water_interior_gi_comp.spv"
+  "-V planet_water_falls_collect.comp --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_falls_collect_comp.spv"
+  "-V planet_waterfall.vert --target-env vulkan1.2 -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_waterfall_vert.spv"
   "-V planet_water_grid.vert -DUSE_BUFFER_REFERENCE -o ${tempPath}/planet_water_grid_bufref_vert.spv"
   "-V planet_water_grid.vert -DRAYTRACING -o ${tempPath}/planet_water_grid_raytracing_vert.spv"
 
@@ -1568,9 +1592,13 @@ addPlanetWaterFragmentVariants(){
 
 addPlanetWaterFragmentVariants "planet_water" "-DTESSELLATION"
 
-# DUGI (RT-based global illumination) variants of the main water surface — only the raytracing path gets GI (DUGI is RT only),
-# and only the main surface (UNDERWATER / WATER_CAUSTICS deliberately excluded). The 'dugi' segment sits last, matching the
-# Planet.pas name assembly (planet_water[_raytracing][_msaa|_msaa_fast]_dugi_frag.spv). Built per DUGI storage mode.
+# DUGI (probe-field global illumination) variants of the main water surface — both the non-raytracing path (DUGI with the
+# reflective shadow map trace backend) and the raytracing path, and only the main surface (UNDERWATER / WATER_CAUSTICS
+# deliberately excluded). The 'dugi' segment sits last, matching the Planet.pas name assembly
+# (planet_water[_raytracing][_msaa|_msaa_fast]_dugi_frag.spv). Built per DUGI storage mode.
+addShader "-V planet_water.frag -DTESSELLATION -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_dugi_frag.spv"
+addShader "-V planet_water.frag -DTESSELLATION -DMSAA -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_msaa_dugi_frag.spv"
+addShader "-V planet_water.frag -DTESSELLATION -DMSAA -DMSAA_FAST -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_msaa_fast_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DMSAA -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_msaa_dugi_frag.spv"
 addShader "-V planet_water.frag -DTESSELLATION -DRAYTRACING -DMSAA -DMSAA_FAST -DGLOBAL_ILLUMINATION_DUGI ${DUGI_STORAGE_DEFINE} ${DUGI_PROBE_RELOCATION_DEFINE} ${DUGI_SKY_FRACTION_DEFINE} ${GLOSSY_DEFINE} -o ${tempPath}/planet_water_raytracing_msaa_fast_dugi_frag.spv"

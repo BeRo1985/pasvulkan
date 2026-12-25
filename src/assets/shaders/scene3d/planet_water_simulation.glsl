@@ -3,6 +3,9 @@
 
 #extension GL_GOOGLE_include_directive : enable
 
+#define USE_BUFFER_REFERENCE
+#include "bufferreference_definitions.glsl"
+
 #undef USE_COMPACT_FLOW // don't work correctly yet, so disabled for now
 
 layout(push_constant) uniform PushConstants {
@@ -43,8 +46,11 @@ layout(push_constant) uniform PushConstants {
   uint levelStage; // Stage of the levelling of standing water, see planet_water_simulation_level.comp
   float flowActivity; // Activity given to visibly running water, so that it keeps its tile awake, 0 = off (water height pass)
   float cellSize; // Mean edge length of a cell in metres
+  uvec2 storeysInfo; // Address of the current water state, zero on a map without storeys
 
 } pushConstants;
+
+#include "planet_water_simulation_storeys.glsl"
 
 uint waterHeightMapResolutionWithBorder = pushConstants.waterHeightMapResolution + (pushConstants.waterHeightMapBorder * 2);
 
@@ -74,7 +80,12 @@ layout(set = 0, binding = 0) uniform sampler2D uPlanetHeightmap;
 #endif
 #endif
 
+#ifdef WATER_STOREYS_COUPLE
+// The storey pass mirrors its open columns into both maps, including the input of the next surface step.
+layout(set = 0, binding = 1, std430) coherent buffer InWaterHeightMap {
+#else
 layout(set = 0, binding = 1, std430) readonly buffer InWaterHeightMap {
+#endif
   _float values[];
 } inWaterHeightMap;
 

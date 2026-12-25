@@ -1,0 +1,14 @@
+              fWaterSyncLayout:TpvVulkanPipelineLayout;
+              fWaterSyncPipeline:TpvVulkanComputePipeline;
+              fWaterSyncSlots:array[0..MaxInFlightFrames-1] of TWaterSyncSlot;
+              procedure ReleaseWaterSync;
+              procedure PrepareWaterSync(const aInFlightFrameIndex:TpvSizeInt);
+              function StartWaterSync(const aInFlightFrameIndex:TpvSizeInt;const aState:TpvScene3DPlanetWaterGPU.TRevision):Boolean;
+              procedure EnsureWaterSync(var aBuffer:TpvVulkanBuffer;const aCount,aBounds,aPumps:TpvUInt32);
+              procedure DispatchWaterSync(const aCommand:TpvVulkanCommandBuffer;const aState:TpvScene3DPlanetWaterGPU.TRevision;
+                                          const aBuffer:TpvVulkanBuffer;const aPhase,aCount,aItems,aBounds,aPumps:TpvUInt32;
+                                          const aReplace:Boolean);
+              procedure ApplyWaterSync(const aCommand:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
+                                       const aState:TpvScene3DPlanetWaterGPU.TRevision);
+              procedure CaptureWaterSync(const aCommand:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt;
+                                         const aState:TpvScene3DPlanetWaterGPU.TRevision);

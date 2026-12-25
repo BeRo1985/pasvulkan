@@ -1,0 +1,302 @@
+#version 460 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "bufferreference_definitions.glsl"
+#define USE_PLANET_BUFFER_REFERENCE
+#include "planet_data.glsl"
+#define PLANET_WATER
+#include "planet_renderpass.glsl"
+#include "planet_textures.glsl"
+#include "octahedral.glsl"
+#include "planet_water_interior.glsl"
+
+struct View {
+  mat4 viewMatrix;
+  mat4 projectionMatrix;
+  mat4 inverseViewMatrix;
+  mat4 inverseProjectionMatrix;
+};
+
+layout(set = 0, binding = 0, std140) uniform uboViews {
+  View views[256];
+} uView;
+layout(set = 1, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WaterFallOutput {
+  uint w[];
+};
+
+// The first 520 words are the indirect draw and the small host summary.
+// No output of this pass is ever used to advance the water simulation.
+const uint wfCapacity = 16384u;
+const uint wfSounds = 64u;
+const uint wfSheets = 8u + 8u * wfSounds;
+shared uint histogram[64];
+shared uint cutoff;
+shared uint ties;
+shared uvec2 offsets[256];
+shared uint groups[wfSounds];
+shared uint sumLow[wfSounds];
+shared uint sumHigh[wfSounds];
+shared uint representative[wfSounds];
+
+uvec2 wfPoint(WaterInteriorData s, uint texel){
+  return uvec2(s.w[texel] % s.w[1], s.w[texel] / s.w[1]);
+}
+
+uint wfOwner(WaterInteriorData s, uint edge){
+  return wiTexel(s, s.w[wiRoom(s, s.w[edge])]);
+}
+
+uint wfGroup(uvec2 p, uint n){
+  return (p.y >> 3u) * ((n + 7u) >> 3u) + (p.x >> 3u);
+}
+
+float wfFlow(uint lo, uint hi, float conversion){
+  return (float(lo) + float(hi) * 4294967296.0) * conversion;
+}
+
+// The destination may have received more water after the edge was visited.
+// The ordinary single-layer neighbours have already returned their amount to
+// the water map. Read both kinds from the same completed renderer snapshot.
+//float wfDrop(WaterInteriorData s, uint f){
+//  uint room = wiRoom(s, s.w[f + 2u]);
+float wfDepth(WaterInteriorData s, uint room){
+  uint t = wiTexel(s, s.w[room]);
+  float depth;
+  if(!wiManaged(s, t)){
+    depth = max(0.0, texelFetch(uPlanetTextures[PLANET_TEXTURE_WATERMAP], ivec2(wfPoint(s, t)), 0).x);
+  }else if((s.w[room + 2u] != wiOpen) && wiRoomFull(s, t, room)){
+    depth = float(s.w[room + 2u] - s.w[room + 1u]) / wiUnits;
+  }else{
+    depth = wiDepth(s, t, room);
+  }
+  return depth;
+}
+
+float wfDrop(WaterInteriorData s, uint f){
+  uint room = wiRoom(s, s.w[f + 2u]);
+  //return (float(int(s.w[f + 3u])) - float(int(s.w[room + 1u]))) / wiUnits - depth;
+  return (float(int(s.w[f + 3u])) - float(int(s.w[room + 1u]))) / wiUnits - wfDepth(s, room);
+}
+
+int wfClass(WaterInteriorData s, uint f){
+  uint hi = s.w[f + 6u];
+  return (hi != 0u) ? (32 + findMSB(hi)) : findMSB(s.w[f + 5u]);
+}
+
+// Stable distance bins of the 8x8 group centre followed by the group key.
+// Keep the nearest groups independently of the visible sheet cutoff.
+uint wfSoundKey(WaterInteriorData s, uint f, vec3 listener, float base){
+  uint edge = s.w[18] + s.w[f] * 18u;
+  uvec2 p = wfPoint(s, wfOwner(s, edge));
+  vec3 direction = octPlanetUnsignedDecode(vec2(p) / float(s.w[1]));
+  float lip = base + float(int(s.w[f + 3u])) / wiUnits;
+  if(distance(direction * lip, listener) > 100.0){
+    return wiNone;
+  }
+  vec2 centre = (vec2(p & uvec2(~7u)) + 3.5) / float(s.w[1]);
+  float range = distance(octPlanetUnsignedDecode(centre) * length(listener), listener);
+  return (min(uint(range * 2.0), 254u) << 24u) | wfGroup(p, s.w[1]);
+}
+
+void wfSelectSound(uint key){
+  for(uint j = 0u; (j < wfSounds) && (key != wiNone); j++){
+    uint previous = atomicMin(groups[j], key);
+    if(previous == key){
+      break;
+    }
+    key = max(key, previous);
+  }
+}
+
+void wfAccumulate(WaterInteriorData s, uint f, uint key){
+  if(key == wiNone){
+    return;
+  }
+  uint lo = 0u;
+  uint hi = wfSounds;
+  while(lo < hi){
+    uint m = (lo + hi) >> 1u;
+    if(groups[m] < key){
+      lo = m + 1u;
+    }else{
+      hi = m;
+    }
+  }
+  if((lo < wfSounds) && (groups[lo] == key)){
+    uint amount = s.w[f + 5u];
+    uint prior = atomicAdd(sumLow[lo], amount);
+    atomicAdd(sumHigh[lo], s.w[f + 6u] + uint((prior + amount) < prior));
+    atomicMin(representative[lo], f);
+  }
+}
+
+// Work in the chart of the owner, also for a reverse flow at a map fold.
+// The spare half stores the rise of the inlet above the rock lip. Retain
+// the chart reflection in the side byte so the vertex stage can recover
+// the exact edge from the quantized midpoint even at the boundary.
+void wfEmit(WaterInteriorData s, WaterFallOutput data, uint f, uint target, float conversion, float base, float drop){
+  const ivec2 directions[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(-1, 0), ivec2(0, -1));
+  uint edge = s.w[18] + s.w[f] * 18u;
+  uint owner = wfOwner(s, edge);
+  uint to = wiTexel(s, s.w[wiRoom(s, s.w[f + 2u])]);
+  uint side = s.w[edge + 2u];
+  bool reverse = s.w[edge] == s.w[f + 2u];
+  uvec2 p = wfPoint(s, owner);
+  vec2 stepUV = vec2(directions[side]) / float(s.w[1]);
+  vec2 uv = (vec2(p) / float(s.w[1])) + stepUV * 0.5;
+  vec2 halfSpan = stepUV.yx * 0.5;
+  vec3 a = octPlanetUnsignedDecode(wrapOctahedralCoordinates(uv - halfSpan));
+  vec3 b = octPlanetUnsignedDecode(wrapOctahedralCoordinates(uv + halfSpan));
+#if 0
+  vec3 up = octPlanetUnsignedDecode(wrapOctahedralCoordinates(uv));
+  vec3 source = octPlanetUnsignedDecode(vec2(p) / float(s.w[1]));
+  vec3 outward = (up * dot(source, up) - source) * (reverse ? -1.0 : 1.0);
+  uint packedUV = packUnorm2x16(octPlanetUnsignedEncode(up));
+  up = octPlanetUnsignedDecode(unpackUnorm2x16(packedUV));
+  vec3 right = normalize(cross(up, (abs(up.y) < 0.8) ? vec3(0, 1, 0) : vec3(1, 0, 0)));
+  float angle = (dot(outward, outward) > 1e-16) ? atan(dot(outward, cross(up, right)), dot(outward, right)) : 0.0;
+#endif
+  bool reflected = any(lessThan(uv, vec2(0.0)));
+  uint packedUV = packUnorm2x16(wrapOctahedralCoordinates(uv));
+  uint from = wiRoom(s, s.w[f + 1u]);
+  float height = wfDepth(s, from) + (float(int(s.w[from + 1u])) - float(int(s.w[f + 3u]))) / wiUnits;
+  float opening = (float(int(s.w[edge + 4u])) - float(int(s.w[f + 3u]))) / wiUnits;
+  float rise = clamp(height, 0.0, max(0.0, opening));
+  float lip = base + float(int(s.w[f + 3u])) / wiUnits;
+  float width = max(0.0001, distance(a, b) * lip);
+  float flow = wfFlow(s.w[f + 5u], s.w[f + 6u], conversion);
+  float speed = clamp(1.3 * pow(max(0.001, pushConstants.waterFallGravity) * flow / width, 1.0 / 3.0), 0.35, 3.0);
+  uint local = s.w[f] - s.w[owner + 9u];
+  uint ordinal = s.w[f + 2u] - s.w[to + 1u];
+  uint row = wfSheets + target * 8u;
+  data.w[row] = wfGroup(p, s.w[1]);
+  //data.w[row + 1u] = (local & 65535u) | ((side | (reverse ? 4u : 0u)) << 16u) | (ordinal << 24u);
+  data.w[row + 1u] = (local & 65535u) | ((side | (reverse ? 4u : 0u) | (reflected ? 8u : 0u)) << 16u) | (ordinal << 24u);
+  data.w[row + 2u] = floatBitsToUint(lip);
+  data.w[row + 3u] = floatBitsToUint(speed);
+  data.w[row + 4u] = floatBitsToUint(drop);
+  data.w[row + 5u] = floatBitsToUint(flow);
+  data.w[row + 6u] = packedUV;
+  //data.w[row + 7u] = packHalf2x16(vec2(width, angle));
+  data.w[row + 7u] = packHalf2x16(vec2(width, rise));
+}
+
+void main(){
+  uint lane = gl_LocalInvocationIndex;
+  WaterInteriorData s = wiRead(pushConstants.storeysInfo);
+#ifdef USE_INT64
+  WaterFallOutput data = WaterFallOutput(packUint2x32(pushConstants.waterFalls));
+#else
+  WaterFallOutput data = WaterFallOutput(pushConstants.waterFalls);
+#endif
+  uint count = (s.w[0] == 0u) ? s.w[9] : 0u;
+  if(lane == 0u){
+    data.w[0] = 16u * 6u;
+    data.w[1] = 0u;
+    data.w[2] = 0u;
+    data.w[3] = 0u;
+    data.w[4] = 0u;
+    data.w[5] = 0u;
+    data.w[6] = s.w[2];
+    data.w[7] = s.w[3];
+  }
+  if(count == 0u){
+    return;
+  }
+  if(lane < wfSounds){
+    histogram[lane] = 0u;
+    groups[lane] = wiNone;
+    sumLow[lane] = 0u;
+    sumHigh[lane] = 0u;
+    representative[lane] = wiNone;
+  }
+  barrier();
+  vec3 listener = (inverse(planetData.modelMatrix) * uView.views[pushConstants.viewBaseIndex].inverseViewMatrix[3]).xyz;
+  vec2 radii = planetData.bottomRadiusTopRadiusHeightMapScale.xy;
+  float cell = 3.5449077018 * mix(radii.x, radii.y, 0.3725) / float(s.w[1]);
+  float conversion = (cell * cell) / (wiUnits * max(pushConstants.waterFallStep, 1e-6));
+  uint first = (count / 256u) * lane + min(lane, count % 256u);
+  uint last = first + count / 256u + uint(lane < (count % 256u));
+  for(uint i = first; i < last; i++){
+    uint f = s.w[21] + 7u * i;
+    int bucket = wfClass(s, f);
+    if((bucket >= 0) && (wfDrop(s, f) > 0.0)){
+      atomicAdd(histogram[bucket], 1u);
+      wfSelectSound(wfSoundKey(s, f, listener, radii.x));
+    }
+  }
+  barrier();
+  if(lane == 0u){
+    uint total = 0u;
+    cutoff = 0u;
+    ties = wfCapacity;
+    for(int k = 63; k >= 0; k--){
+      if((total < wfCapacity) && (total + histogram[k] >= wfCapacity)){
+        cutoff = uint(k);
+        ties = wfCapacity - total;
+      }
+      total += histogram[k];
+    }
+    data.w[1] = min(total, wfCapacity) * 4u;
+    data.w[4] = total - min(total, wfCapacity);
+    uint n = 0u;
+    while((n < wfSounds) && (groups[n] != wiNone)){
+      n++;
+    }
+    data.w[5] = n;
+  }
+  barrier();
+  uvec2 sizes = uvec2(0);
+  for(uint i = first; i < last; i++){
+    uint f = s.w[21] + 7u * i;
+    int bucket = wfClass(s, f);
+    if((bucket >= 0) && (wfDrop(s, f) > 0.0)){
+      wfAccumulate(s, f, wfSoundKey(s, f, listener, radii.x));
+      sizes += uvec2(uint(uint(bucket) > cutoff), uint(uint(bucket) == cutoff));
+    }
+  }
+  offsets[lane] = sizes;
+  barrier();
+  // Contiguous lane ranges preserve the canonical order of the edge keys.
+  if(lane == 0u){
+    uvec2 prior = uvec2(0);
+    for(uint i = 0u; i < 256u; i++){
+      uvec2 size = offsets[i];
+      offsets[i] = uvec2(prior.x + min(prior.y, ties), prior.y);
+      prior += size;
+    }
+  }
+  barrier();
+  uvec2 offset = offsets[lane];
+  for(uint i = first; i < last; i++){
+    uint f = s.w[21] + 7u * i;
+    int bucket = wfClass(s, f);
+    if(bucket >= int(cutoff)){
+      float drop = wfDrop(s, f);
+      if(drop > 0.0){
+        if((bucket > int(cutoff)) || (offset.y++ < ties)){
+          wfEmit(s, data, f, offset.x++, conversion, radii.x, drop);
+        }
+      }
+    }
+  }
+  if((lane < wfSounds) && (representative[lane] != wiNone)){
+    uint f = representative[lane];
+    uint t = wfOwner(s, s.w[18] + s.w[f] * 18u);
+    vec3 direction = octPlanetUnsignedDecode(vec2(wfPoint(s, t)) / float(s.w[1]));
+    float drop = wfDrop(s, f);
+    vec3 position = direction * (radii.x + float(int(s.w[f + 3u])) / wiUnits - 0.5 * drop);
+    uint row = 8u + lane * 8u;
+    data.w[row] = floatBitsToUint(position.x);
+    data.w[row + 1u] = floatBitsToUint(position.y);
+    data.w[row + 2u] = floatBitsToUint(position.z);
+    data.w[row + 3u] = floatBitsToUint(wfFlow(sumLow[lane], sumHigh[lane], conversion));
+    data.w[row + 4u] = floatBitsToUint(drop);
+  }
+}

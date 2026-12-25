@@ -1,0 +1,64 @@
+#version 460 core
+#pragma shader_stage(compute)
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "bufferreference_definitions.glsl"
+#define USE_PLANET_BUFFER_REFERENCE
+#include "planet_data.glsl"
+#define PLANET_WATER
+#include "planet_renderpass.glsl"
+#include "planet_textures.glsl"
+
+struct View {
+  mat4 viewMatrix;
+  mat4 projectionMatrix;
+  mat4 inverseViewMatrix;
+  mat4 inverseProjectionMatrix;
+};
+
+layout(set = 0, binding = 0, std140) uniform uboViews {
+  View views[256];
+} uView;
+layout(set = 1, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(set = 1, binding = 0) uniform sampler2DArray uPlanetArrayTextures[];
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WaterCameraResults {
+  uint w[];
+};
+
+vec3 planetCenter = vec3(0.0);
+float planetBottomRadius = planetData.bottomRadiusTopRadiusHeightMapScale.x;
+float planetTopRadius = planetData.bottomRadiusTopRadiusHeightMapScale.y;
+mat4 planetModelMatrix = planetData.modelMatrix;
+mat4 planetInverseModelMatrix = inverse(planetModelMatrix);
+
+#include "planet_water.glsl"
+
+void main(){
+  uint local = gl_LocalInvocationIndex;
+  uint viewIndex = pushConstants.viewBaseIndex + local;
+  if((local >= max(pushConstants.countViews, 1u)) || (viewIndex >= 256u) || !wiHasGeometry()){
+    return;
+  }
+  vec3 position = (planetInverseModelMatrix * vec4(uView.views[viewIndex].inverseViewMatrix[3].xyz, 1.0)).xyz;
+  WaterInteriorSample water = wiSample(position, planetBottomRadius);
+  float depth = 0.0;
+  if((water.flags & wiVolume) != 0u){
+    depth = max(0.0, water.surface - length(position));
+  }else{
+    float distanceToSurface = map(position);
+    if(distanceToSurface <= 0.0){
+      water.flags |= wiSubmerged;
+      depth = -distanceToSurface;
+    }
+  }
+  WaterCameraResults result = WaterCameraResults(pushConstants.interiorInfo);
+  uint base = 32u + viewIndex * 4u;
+  result.w[base] = water.flags;
+  result.w[base + 1u] = water.key;
+  result.w[base + 2u] = water.index;
+  result.w[base + 3u] = floatBitsToUint(depth);
+}
