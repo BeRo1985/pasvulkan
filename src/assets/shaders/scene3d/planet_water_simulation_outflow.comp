@@ -106,10 +106,13 @@ shared vec2 sharedHeights[WORKGROUP_SIZE + 2][WORKGROUP_SIZE + 2]; // WORKGROUP_
 #ifndef USE_COMPACT_FLOW
 // The border cell represents the column on the other side of a fold. Crossing one edge reverses both axes,
 // so its east flow, for example, is the west flow of that column. Crossing two edges restores both axes.
-vec4 applyWaterSurfaceDrivers(const in ivec2 realPosition, const in ivec2 wrappedPosition, const in float column, vec4 outFlow){
+// pushOpen: the directions whose ground lies below the water surface of the cell, see applyWaterDriversPush.
+//vec4 applyWaterSurfaceDrivers(const in ivec2 realPosition, const in ivec2 wrappedPosition, const in float column, vec4 outFlow){
+vec4 applyWaterSurfaceDrivers(const in ivec2 realPosition, const in ivec2 wrappedPosition, const in float column, vec4 outFlow, const in vec4 pushOpen){
   uint sides = waterStoreysSides(waterStoreysFlags(waterStoreysTexel(uvec2(wrappedPosition))));
   if(sides == 0u){
-    return applyWaterDriversPush(realPosition, column, outFlow);
+    //return applyWaterDriversPush(realPosition, column, outFlow);
+    return applyWaterDriversPush(realPosition, column, outFlow, pushOpen);
   }
   if(sides == 15u){
     return vec4(0.0);
@@ -119,7 +122,8 @@ vec4 applyWaterSurfaceDrivers(const in ivec2 realPosition, const in ivec2 wrappe
     sides = ((sides & 3u) << 2u) | (sides >> 2u);
   }
   // A wheel reads the current before adding its push. Exclude the graph sides both there and before limiting.
-  outFlow = applyWaterDriversPush(realPosition, column, waterStoreysMaskFlow(outFlow, sides));
+  //outFlow = applyWaterDriversPush(realPosition, column, waterStoreysMaskFlow(outFlow, sides));
+  outFlow = applyWaterDriversPush(realPosition, column, waterStoreysMaskFlow(outFlow, sides), pushOpen);
   return waterStoreysMaskFlow(outFlow, sides);
 }
 
@@ -197,7 +201,15 @@ void computeWaterTileBorderCell(){
   // Driven wheels push like in main below
   const vec2 stream = getWaterDriversStream(realPosition);
   //vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterDriversPush(realPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y))));
-  vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y))));
+  // Pushed only towards neighbours whose ground lies below the water surface here, see applyWaterDriversPush
+  const float surface = centerHeight.x + centerHeight.y;
+  const vec4 pushOpen = vec4(lessThan(vec4(readHeight(realPosition + ivec2(1, 0), bodyMode).x,
+                                           readHeight(realPosition + ivec2(0, 1), bodyMode).x,
+                                           readHeight(realPosition + ivec2(-1, 0), bodyMode).x,
+                                           readHeight(realPosition + ivec2(0, -1), bodyMode).x),
+                                      vec4(surface)));
+  //vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y))));
+  vec4 outFlow = applyWaterTileWalls(realPosition, applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, max(vec4(0.0), (newFlow * (pushConstants.strength * stream.x)) + (oldFlow * stream.y)), pushOpen));
   // K factor, the same as in main below
   const float absMinTotalFlow = abs(pushConstants.minTotalFlow);
   if(absMinTotalFlow > 1e-7){
@@ -355,7 +367,15 @@ void main(){
       // Driven wheels push the water along, before the walls and the K factor, which keep them from pushing more water
       // than there is or into a tile that is not computed
       //outFlow = applyWaterDriversPush(realPosition, centerHeight.y, outFlow);
-      outFlow = applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, outFlow);
+      // Only towards neighbours whose ground lies below the water surface here, see applyWaterDriversPush
+      const float surface = centerHeight.x + centerHeight.y;
+      const vec4 pushOpen = vec4(lessThan(vec4(sharedHeights[gl_LocalInvocationID.y + 1][gl_LocalInvocationID.x + 2].x,
+                                               sharedHeights[gl_LocalInvocationID.y + 2][gl_LocalInvocationID.x + 1].x,
+                                               sharedHeights[gl_LocalInvocationID.y + 1][gl_LocalInvocationID.x + 0].x,
+                                               sharedHeights[gl_LocalInvocationID.y + 0][gl_LocalInvocationID.x + 1].x),
+                                          vec4(surface)));
+      //outFlow = applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, outFlow);
+      outFlow = applyWaterSurfaceDrivers(realPosition, wrappedPosition, centerHeight.y, outFlow, pushOpen);
       // Tiled mode: no flow into a tile that is not computed, before the K factor, so that it only spreads the
       // available water over the open directions
       if(pushConstants.tileMode != 0u){

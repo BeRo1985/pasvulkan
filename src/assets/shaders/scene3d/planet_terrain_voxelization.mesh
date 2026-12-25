@@ -28,6 +28,12 @@ layout(set = 0, binding = 8) uniform sampler2D u2DTextures[];
 
 #include "planet_displacement.glsl"
 
+// The planet descriptor set, set 2 of the terrain mesh pipeline layout, for the snow and sand maps
+layout(set = 2, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(set = 2, binding = 0) uniform sampler2DArray uPlanetArrayTextures[]; // the blend map (the sand by the softness of the ground)
+#include "octahedralmap.glsl"
+#include "planet_snow_render.glsl"
+
 #define PASS_DESCRIPTOR_SET 1
 #define TERRAIN_MESH_DESCRIPTOR_SET 3
 
@@ -78,6 +84,8 @@ layout(location = 0) out PlanetVertexBlock {
 
 layout(location = 10) flat out uint outCascadeIndex[];
 layout(location = 11) out vec3 outVoxelPosition[];
+// The lift by snow and sand (x = snow depth, y = sand displacement, meters), see inSnowSand of planet_renderpass.frag
+layout(location = 12) out vec2 outSnowSand[];
 
 uint viewIndex = pushConstants.viewBaseIndex;
 
@@ -89,6 +97,7 @@ struct PlanetVertex {
   vec3 triplanarPosition;
   vec3 viewSpacePosition;
   vec3 cameraRelativePosition;
+  vec2 snowSand; // the lift by snow and sand
 };
 
 PlanetVertex computePlanetVertex(uint globalX, uint globalY, uint tileX, uint tileY, uint tileRes, uint tileMapRes, uint lodStride, mat4 viewMatrix, vec3 cameraPosition) {
@@ -105,11 +114,19 @@ PlanetVertex computePlanetVertex(uint globalX, uint globalY, uint tileX, uint ti
   vec3 triplanarPosition = (planetData.triplanarMatrix * vec4(inVector, 1.0)).xyz;
   vec3 normal = octSignedDecode(encodedNormal);
 
-  if((planetData.flagsResolutions.x & (1u << 1u)) != 0u){
+//if((planetData.flagsResolutions.x & (1u << 1u)) != 0u){
+  if((planetData.flagsResolutions.x & PLANET_FLAG_DISPLACEMENT_MAPPING) != 0u){
     layerMaterialSetup(sphereNormal);
     multiplanarSetup(position, vec3(1e-6), vec3(1e-6), normal);
     float displacement = 1.0 - clamp(getLayeredMultiplanarHeight(), 0.0, 1.0);
     position -= normal * displacement * 0.25;
+  }
+
+  // Snow and sand lift the ground, the same as planet_terrain.mesh does
+  vec2 snowSand = vec2(0.0);
+  if(planetSnowSandActive()){
+    snowSand = planetSnowSandValues(sphereNormal);
+    position += (planetData.modelMatrix * vec4(sphereNormal * (snowSand.x + snowSand.y), 0.0)).xyz;
   }
 
   vec4 vsp = viewMatrix * vec4(position, 1.0);
@@ -123,6 +140,7 @@ PlanetVertex computePlanetVertex(uint globalX, uint globalY, uint tileX, uint ti
   pv.triplanarPosition = triplanarPosition;
   pv.viewSpacePosition = vsp.xyz;
   pv.cameraRelativePosition = position - cameraPosition;
+  pv.snowSand = snowSand;
   return pv;
 }
 
@@ -317,6 +335,7 @@ void main() {
       outBlock[outIdx].meshletID = 0u;
       outCascadeIndex[outIdx] = cascadeIndex;
       outVoxelPosition[outIdx] = fma(cascadeSpace[ci].xyz, vec3(0.5), vec3(0.5));
+      outSnowSand[outIdx] = pv[ci].snowSand;
       gl_MeshVerticesEXT[outIdx].gl_Position = vec4(proj[ci].xy, fma(proj[ci].z, 0.5, 0.5), 1.0);
     }
 

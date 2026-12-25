@@ -94,9 +94,12 @@ void getWaterDriverMapAxes(const in ivec2 p, out vec3 axisX, out vec3 axisY){
 // over it make them: every step the flux of water of the wheel's speed is added along its direction, v times the
 // column per cell width in the units of the flow map (where a flow f lowers the column by f dt / pipeLengthSquared),
 // fully at the centre and less towards the rim. Added to the flow kept from the step before, it builds up until the
-// K factor of the outflow pass limits it.
+// K factor of the outflow pass limits it. It only pushes towards the neighbours whose ground lies below the water
+// surface of the cell (open, 1 per direction east, south, west, north): a wheel close to a steep bank otherwise
+// pressed the water up into the bank, from where it ran down again as a waterfall, and its stream kept doing so.
 //vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow){
-vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow, const in uint texel, const in uint room){
+//vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow, const in uint texel, const in uint room){
+vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow, const in uint texel, const in uint room, const in vec4 open){
   const uint countPushes = min(waterDrivers.header.y, uint(WATER_PUSHES_MAX));
   if((countPushes == 0u) || (column <= 0.0)){
     return outFlow;
@@ -141,18 +144,29 @@ vec4 applyWaterDriversPush(const in ivec2 p, const in float column, vec4 outFlow
                                   pushConstants.crossSectionalPipeArea * pushConstants.gravity * pushConstants.compensationFactor * pushConstants.deltaTime * pushConstants.strength *
                                   ((waterDrivers.pushParameters[index].y > 0.0) ? 2.0 : 1.0);
           const vec2 push = fluxDirection * (clamp(missing, 0.0, slopeFlux) * profile);
-          outFlow += max(vec4(0.0), vec4(push.x, push.y, -push.x, -push.y));
+          //outFlow += max(vec4(0.0), vec4(push.x, push.y, -push.x, -push.y));
+          outFlow += max(vec4(0.0), vec4(push.x, push.y, -push.x, -push.y)) * open;
         }
       }else{
-        outFlow += max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)) * profile;
+        //outFlow += max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)) * profile;
+        outFlow += max(vec4(0.0), vec4(mapFlux.x, mapFlux.y, -mapFlux.x, -mapFlux.y)) * (profile * open);
       }
     }
   }
   return outFlow;
 }
 
+// Open towards every neighbour, as for the rooms of the storeys
+vec4 applyWaterDriversPush(const in ivec2 p, const in float column, const in vec4 outFlow, const in uint texel, const in uint room){
+  return applyWaterDriversPush(p, column, outFlow, texel, room, vec4(1.0));
+}
+
+vec4 applyWaterDriversPush(const in ivec2 p, const in float column, const in vec4 outFlow, const in vec4 open){
+  return applyWaterDriversPush(p, column, outFlow, 0u, 0u, open);
+}
+
 vec4 applyWaterDriversPush(const in ivec2 p, const in float column, const in vec4 outFlow){
-  return applyWaterDriversPush(p, column, outFlow, 0u, 0u);
+  return applyWaterDriversPush(p, column, outFlow, 0u, 0u, vec4(1.0));
 }
 
 // How the flow at the cell at p answers to a slope of the water (x, times the usual) and the share of the flow of the

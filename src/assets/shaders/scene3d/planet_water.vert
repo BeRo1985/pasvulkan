@@ -105,7 +105,21 @@ void main(){
 #else
   ivec2 uv = ivec2(ivec2(int(gl_VertexIndex)) << ivec2(0, 1)) & ivec2(2); // ivec2 uv = ivec2(gl_VertexIndex & 2, (gl_VertexIndex << 1) & 2);
   outBlock.texCoord = vec2(uv);
-  outBlock.underWater = underWater ? 1.0 : 0.0;
+  //outBlock.underWater = underWater ? 1.0 : 0.0;
+  // Against the rendered surface with its waves, as the water grid decides it. Close to it, the triangle is drawn
+  // and the fragment shader keeps only the pixels whose lens point lies under the water (0.5 = water line). Inside a
+  // water volume of the interior its own camera test decides, without a water line.
+  {
+    float cameraSurfaceDistance = waterSurfaceSignedDistance(planetSpaceCameraPosition);
+    underWater = cameraSurfaceDistance < WATER_LINE_CAMERA_BAND;
+    outBlock.underWater = (cameraSurfaceDistance < -WATER_LINE_CAMERA_BAND) ? 1.0 : 0.5;
+#ifdef PLANET_WATER_INTERIOR_GLSL
+    if(wiHasGeometry() && ((wiCameraFlags(viewIndex) & wiVolume) != 0u)){
+      underWater = (wiCameraFlags(viewIndex) & wiSubmerged) != 0u;
+      outBlock.underWater = 1.0;
+    }
+#endif
+  }
   gl_Position = underWater ? vec4(vec2(ivec2((uv << ivec2(1)) - ivec2(1))), 0.0, 1.0) : vec4(uintBitsToFloat(0x7fffffffu));
 #endif
 

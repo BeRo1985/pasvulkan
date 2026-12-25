@@ -803,7 +803,7 @@ float HenyeyGreenstein(float mu, float inG){
 
 #define PROCESSLIGHT processLight 
 
-vec3 waterBaseColor = pow(vec3(0.555555, 0.777777, 1.0), vec3(2.5));//vec3(0.5, 0.7, 0.9); // default; overridden from planetData.waterBaseColorIORs in main()
+vec3 waterBaseColor = pow(vec3(0.555555, 0.777777, 1.0), vec3(2.5));//vec3(0.5, 0.7, 0.9); // default; overridden from planetData.waterBaseColorIORsReflection in main()
 
 vec3 waterDiffuseColor = vec3(0.0);
 vec3 waterSpecularColor = vec3(0.0);
@@ -844,7 +844,15 @@ float waterOwnRadianceWeight = 0.0;
 // itself and therefore never sees an infinite one.
 bool noOpaqueBehindWater = false;
 
-void processLight(const in vec3 lightColor, 
+// Direct specular reflection of the lights on the surface, the bright sun spot that blooms. The water takes its
+// lights through processLight instead of the shared doSingleLight path, and only for the scattering and the
+// downwelling, so it had no highlight from the sun at all, only the sky reflection. Set in doShade before the
+// lights are processed: the roughness of the surface there, and off under water.
+float waterSpecularAlphaRoughness = 0.0;
+bool waterSpecularActive = false;
+vec3 waterSpecular = vec3(0.0);
+
+void processLight(const in vec3 lightColor,
                   const in vec3 lightLit, 
                   const in vec3 lightDirection){
 
@@ -859,6 +867,20 @@ void processLight(const in vec3 lightColor,
   // per-planet flag asks for it, so that this meets waterDiffuseAmbient in one convention instead
   // of outweighing it by PI. It is 1.0 by default, which is the historical behaviour.
   waterDownwellingIrradiance += lightColor * lightLit * max(0.0, dot(workNormal, lightDirection)) * waterDownwellingNormalization;
+
+  if(waterSpecularActive){
+    float NdotL = clamp(dot(workNormal, lightDirection), 0.0, 1.0);
+    float NdotV = clamp(dot(workNormal, viewDirection), 1e-4, 1.0);
+    if(NdotL > 0.0){
+      vec3 halfVector = normalize(lightDirection + viewDirection);
+      float NdotH = clamp(dot(workNormal, halfVector), 0.0, 1.0);
+      float VdotH = clamp(dot(viewDirection, halfVector), 0.0, 1.0);
+      // The lobe is capped: the sun is a disc and not a point, and an unbounded peak on a near mirror only makes
+      // single pixels flicker
+      float lobe = min(D_GGX(NdotH, waterSpecularAlphaRoughness) * V_GGX(NdotL, NdotV, waterSpecularAlphaRoughness), 256.0);
+      waterSpecular += lightColor * lightLit * (F_Schlick(waterF0, 1.0, VdotH) * lobe * NdotL);
+    }
+  }
 
 //waterSubscattering += HenyeyGreenstein(mu, 0.5) * waterColor * lightColor * max(0.0, waterDepth * 0.01);
 
@@ -1167,6 +1189,74 @@ vec3 waterWallReflection(vec3 normal, float opaqueDepth, float surfaceDepth){
 }
 #endif
 
+// Screen space reflections: what is on screen around the water, the shore, plants, rocks and characters, is
+// mirrored in it, instead of the sky alone. The water is drawn after all opaque geometry, so its color and depth
+// are at hand as pass textures. A short ray march with growing steps and a few refining steps; where the ray
+// leaves the screen, points back at the camera or finds nothing, the sky reflection stays. Strength from the water
+// settings ("screenspacereflections", waterBaseColorIORsReflection.y high half), 0 = off. Returns the
+// color and its confidence.
+float waterScreenSpaceReflectionStrength = 0.0;
+
+float waterSSRViewZ(const in vec2 uv){
+  float rawDepth = textureLod(uPassTextures[2], vec3(uv, float(gl_ViewIndex)), 0.0).x;
+  vec2 v = fma(inverseProjectionMatrix[2].zw, vec2(rawDepth), inverseProjectionMatrix[3].zw);
+  return v.x / v.y; // view space z, negative in front of the camera, -infinity on the cleared background
+}
+
+vec4 waterScreenSpaceReflection(const in vec3 worldSpacePosition, const in vec3 worldSpaceNormal, const in vec3 worldSpaceViewDirection){
+  const int countSteps = 20;
+  const int countRefineSteps = 5;
+  vec3 rayOrigin = (viewMatrix * vec4(worldSpacePosition, 1.0)).xyz;
+  vec3 rayDirection = normalize((viewMatrix * vec4(reflect(-worldSpaceViewDirection, worldSpaceNormal), 0.0)).xyz);
+  // Rays towards the camera would need what is behind it, which the screen does not hold
+  float facing = 1.0 - smoothstep(-0.1, 0.4, rayDirection.z);
+  if(facing <= 0.0){
+    return vec4(0.0);
+  }
+  float stepLength = max(0.03, length(rayOrigin) * 0.015);
+  float t = 0.0, previousT = 0.0;
+  for(int stepIndex = 0; stepIndex < countSteps; stepIndex++){
+    previousT = t;
+    t += stepLength;
+    stepLength *= 1.35;
+    vec3 rayPosition = rayOrigin + (rayDirection * t);
+    vec4 clipPosition = projectionMatrix * vec4(rayPosition, 1.0);
+    if(clipPosition.w <= 1e-6){
+      break;
+    }
+    vec2 uv = fma(clipPosition.xy / clipPosition.w, vec2(0.5), vec2(0.5));
+    if(any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))){
+      break;
+    }
+    float behind = waterSSRViewZ(uv) - rayPosition.z; // > 0: the ray has passed behind what is drawn there
+    if(behind > 0.0){
+      if(behind > max(stepLength * 2.0, 0.25)){
+        continue; // far behind a thin object, the ray goes on past it
+      }
+      // Refine between the last two steps
+      float t0 = previousT, t1 = t;
+      for(int refineIndex = 0; refineIndex < countRefineSteps; refineIndex++){
+        float tm = (t0 + t1) * 0.5;
+        vec3 p = rayOrigin + (rayDirection * tm);
+        vec4 c = projectionMatrix * vec4(p, 1.0);
+        vec2 u = fma(c.xy / c.w, vec2(0.5), vec2(0.5));
+        if((waterSSRViewZ(u) - p.z) > 0.0){
+          t1 = tm;
+        }else{
+          t0 = tm;
+        }
+      }
+      vec3 hitPosition = rayOrigin + (rayDirection * t1);
+      vec4 hitClip = projectionMatrix * vec4(hitPosition, 1.0);
+      vec2 hitUV = clamp(fma(hitClip.xy / hitClip.w, vec2(0.5), vec2(0.5)), vec2(0.0), vec2(1.0));
+      vec2 edge = min(hitUV, vec2(1.0) - hitUV);
+      float confidence = facing * smoothstep(0.0, 0.08, min(edge.x, edge.y)) * (1.0 - (float(stepIndex) / float(countSteps)));
+      return vec4(textureLod(uPassTextures[1], vec3(hitUV, float(gl_ViewIndex)), 0.0).xyz, confidence);
+    }
+  }
+  return vec4(0.0);
+}
+
 vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 
   waterDepth = opaqueDepth - surfaceDepth;
@@ -1352,8 +1442,12 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 #include "lighting.glsl"
 #undef LIGHTING_INITIALIZATION
 
-   const bool receiveShadows = true; 
-   
+   const bool receiveShadows = true;
+
+    waterSpecularAlphaRoughness = max(alphaRoughness, 1e-3);
+    waterSpecularActive = !underWater;
+    waterSpecular = vec3(0.0);
+
 #define LIGHTING_IMPLEMENTATION
 #include "lighting.glsl"
 #undef LIGHTING_IMPLEMENTATION
@@ -1426,6 +1520,12 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
       iblSpecularMetal = mix(dugiGlossyRadiance, iblSpecularMetal, dugiSkyVisibilitySpecular * (1.0 - waterSkyCover));
     }
 #endif
+    // Screen space reflections in place of the sky where they find something, only where the surface reflects
+    // enough to show it: looking steeply down, the water is seen into, not as a mirror
+    if((waterScreenSpaceReflectionStrength > 0.0) && !underWater && (fresnel > 0.03)){
+      vec4 ssr = waterScreenSpaceReflection(inWorldSpacePosition, normal, viewDirection);
+      iblSpecularMetal = mix(iblSpecularMetal, ssr.xyz, clamp(ssr.w * waterScreenSpaceReflectionStrength, 0.0, 1.0) * smoothstep(0.03, 0.06, fresnel));
+    }
     vec3 iblSpecularDielectric = iblSpecularMetal;
     vec3 iblMetalFresnel = getIBLGGXFresnel(normal, viewDirection, perceptualRoughness, baseColor.xyz, 1.0);
     vec3 iblMetalBRDF = iblMetalFresnel * iblSpecularMetal;
@@ -1507,7 +1607,8 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
                                    clamp(1.0 - exp(-waterDepth * 1.0), 0.0, 1.0),
                                    clamp(waterAbsorption.w, 0.0, 1.0));
 
-    vec3 waterShade = mix(refraction * waterColor, reflection * waterColor, fresnel) + waterSubscattering;
+    //vec3 waterShade = mix(refraction * waterColor, reflection * waterColor, fresnel) + waterSubscattering;
+    vec3 waterShade = mix(refraction * waterColor, reflection * waterColor, fresnel) + waterSubscattering + waterSpecular;
 #if defined(TESSELLATION)
     if(inBlock.meshletID == 0x20000000u){
       return shadeWaterFall(waterShade, waterColor, waterDeepIrradiance);
@@ -1516,7 +1617,8 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 
     // The same sum, but carrying only the own part: the reflection branch is own light throughout, of the
     // refraction branch only the share computed above is, and the subscattering is own by definition.
-    vec3 waterOwnShade = mix(refraction * waterColor * refractionOwnShare, reflection * waterColor, fresnel) + waterSubscattering;
+    //vec3 waterOwnShade = mix(refraction * waterColor * refractionOwnShare, reflection * waterColor, fresnel) + waterSubscattering;
+    vec3 waterOwnShade = mix(refraction * waterColor * refractionOwnShare, reflection * waterColor, fresnel) + waterSubscattering + waterSpecular;
 #if defined(TESSELLATION)
     // Shore foam overlay: fades in where the water becomes shallow and saturates near the
     // waterline. Pattern is a cheap 3D FBM sampled in planet-space (see applyShoreFoam).
@@ -1546,7 +1648,12 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
     // planet limb, where the water sphere reaches past the terrain silhouette because it is convex, although
     // the water column map says that there is no water there. The simulated column alone is the right
     // measure in that case.
-    float waterGateThickness = noOpaqueBehindWater ? waterHeight : max(waterHeight, waterDepth);
+    // Except where something stands in the water close behind the surface, well above the ground the column is
+    // measured to: a floating lily pad over the deep pond lies under a film of water only, and covered by the
+    // depth of the pond it vanished under opaque water. There the path to it decides. Along the shore both are
+    // about the same and the maximum stays, which keeps the edge of the water as it was.
+    //float waterGateThickness = noOpaqueBehindWater ? waterHeight : max(waterHeight, waterDepth);
+    float waterGateThickness = noOpaqueBehindWater ? waterHeight : ((waterDepth < (waterHeight - 0.05)) ? waterDepth : max(waterHeight, waterDepth));
 #if defined(TESSELLATION) && PLANET_WATER_OVER_SURFACE_GATE
     // Coarser second gate from the vertex stage, which already knows whether there is any water over the
     // ground at that sphere direction. Only applied where nothing stands behind the fragment, so that shore
@@ -1636,13 +1743,22 @@ vec4 doShade(float opaqueDepth, float surfaceDepth, bool underWater){
 }
 
 
+// The water line through the lens: with the camera right at the surface (inBlock.underWater 0.5), each pixel asks
+// on which side of the rendered surface its point on the near plane lies. Signed distance above the surface in metres.
+float waterLensSurfaceDistance(const in vec2 uv){
+  vec4 lensPoint = (inverseViewMatrix * inverseProjectionMatrix) * vec4(fma(uv, vec2(2.0), vec2(-1.0)), (projectionMatrix[2][3] < -1e-7) ? 1.0 : 0.0, 1.0);
+  lensPoint /= lensPoint.w;
+  return waterSurfaceSignedDistance((planetInverseModelMatrix * vec4(lensPoint.xyz, 1.0)).xyz);
+}
+
 void main(){
   {
     // Unpack configurable water IORs, base color and (re-)derive waterF0 from waterIOR so the
     // whole shader picks up the per-planet values configured via TpvScene3DPlanet.
-    vec4 baseColor4 = vec4(unpackHalf2x16(planetData.waterBaseColorIORs.x), unpackHalf2x16(planetData.waterBaseColorIORs.y));
-    vec4 iors4 = vec4(unpackHalf2x16(planetData.waterBaseColorIORs.z), unpackHalf2x16(planetData.waterBaseColorIORs.w));
+    vec4 baseColor4 = vec4(unpackHalf2x16(planetData.waterBaseColorIORsReflection.x), unpackHalf2x16(planetData.waterBaseColorIORsReflection.y));
+    vec4 iors4 = vec4(unpackHalf2x16(planetData.waterBaseColorIORsReflection.z), unpackHalf2x16(planetData.waterBaseColorIORsReflection.w));
     waterBaseColor = baseColor4.xyz;
+    waterScreenSpaceReflectionStrength = max(baseColor4.w, 0.0);
     waterIOR = (iors4.x > 0.0) ? iors4.x : 1.3325;
     airIOR = (iors4.y > 0.0) ? iors4.y : 1.0;
     waterSurfaceRoughness = clamp(iors4.z, 0.0, 1.0);
@@ -1698,12 +1814,14 @@ void main(){
   }
   {
     // Unpack shore foam breakup thresholds.
+  //vec2 sfb = unpackHalf2x16(planetData.waterShoreFoamExtra.x);
     vec2 sfb = unpackHalf2x16(planetData.waterShoreFoamExtra.x);
     shoreFoamBreakupLow = sfb.x;
     shoreFoamBreakupHigh = sfb.y;
   }
   {
     // Unpack puddle foam suppression thresholds.
+  //vec2 sfp = unpackHalf2x16(planetData.waterShoreFoamExtra.y);
     vec2 sfp = unpackHalf2x16(planetData.waterShoreFoamExtra.y);
     shoreFoamPuddleMinHeight = sfp.x;
     shoreFoamPuddleMaxHeight = sfp.y;
@@ -1744,9 +1862,12 @@ void main(){
       surfaceNormal = (exterior < 1.0) ? safeNormalize(mix(face, openNormal, exterior)) : openNormal;
     }
   }
-  workNormal = normalize((planetModelMatrix * vec4(surfaceNormal, 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
+  // inBlock.underWater: 1 = under, 0.5 = water line through the lens (shaded as from above), 0 = above
+  //workNormal = normalize((planetModelMatrix * vec4(surfaceNormal, 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
+  workNormal = normalize((planetModelMatrix * vec4(surfaceNormal, 0.0)).xyz) * ((inBlock.underWater > 0.75) ? -1.0 : 1.0);
 
-  workGeometricNormal = normalize((planetModelMatrix * vec4(inBlock.sphereNormal, 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
+  //workGeometricNormal = normalize((planetModelMatrix * vec4(inBlock.sphereNormal, 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
+  workGeometricNormal = normalize((planetModelMatrix * vec4(inBlock.sphereNormal, 0.0)).xyz) * ((inBlock.underWater > 0.75) ? -1.0 : 1.0);
 //workNormal = normalize((planetModelMatrix * vec4(mapNormal(inBlock.localPosition), 0.0)).xyz) * ((inBlock.underWater > 0.0) ? -1.0 : 1.0);
 
   viewDirection = normalize(-inCameraRelativePosition);
@@ -1772,16 +1893,26 @@ void main(){
   }
 
   float surfaceDepth = -inBlock.viewSpacePosition.z;
+
+  // Camera at the surface: the pixels whose lens point is under the water belong to the underwater pass
+  if((inBlock.underWater > 0.25) && (inBlock.underWater < 0.75) && (inBlock.meshletID != 0x20000000u)){
+    if(waterLensSurfaceDistance((vec2(gl_FragCoord.xy) + vec2(0.5)) / vec2(float(uint(pushConstants.resolutionXY & 0xffffu)), float(uint(pushConstants.resolutionXY >> 16u)))) < 0.0){
+      discard;
+    }
+  }
+
   if(inBlock.meshletID == 0x20000000u){
     prepareWaterFall(opaqueDepth, surfaceDepth);
   }
 
   vec4 finalColor = vec4(0.0, 0.0, 0.0, 1.0);//doShade(abs(inBlock.viewSpacePosition.z), inBlock.underWater > 0.0);
-  
-  if((inBlock.underWater > 0.0) /*&& (inBlock.mapValue < 0.0)*/){
+
+  //if((inBlock.underWater > 0.0) /*&& (inBlock.mapValue < 0.0)*/){
+  if((inBlock.underWater > 0.75) /*&& (inBlock.mapValue < 0.0)*/){
     finalColor = vec4(textureLod(uPassTextures[1], vec3((vec2(gl_FragCoord.xy) + vec2(0.5)) / vec2(float(uint(pushConstants.resolutionXY & 0xffffu)), float(uint(pushConstants.resolutionXY >> 16u))), gl_ViewIndex), 1.0).xyz * waterBaseColor * waterBaseColor, 1.0);
   }else{
-    finalColor = doShade(opaqueDepth, surfaceDepth, inBlock.underWater > 0.0);
+    //finalColor = doShade(opaqueDepth, surfaceDepth, inBlock.underWater > 0.0);
+    finalColor = doShade(opaqueDepth, surfaceDepth, inBlock.underWater > 0.75);
   }
 
   //if(CAVE_WATER){
@@ -1811,6 +1942,17 @@ void main(){
 #elif defined(UNDERWATER)
 
   vec4 finalColor = vec4(textureLod(uPassTextures[1], vec3(inBlock.texCoord, gl_ViewIndex), 1.0).xyz * waterBaseColor * waterBaseColor, 1.0);
+
+  // Camera at the surface: only the part of the lens under the water, with a dark wet edge of a few pixels along
+  // the line, which moves with the waves
+  if(inBlock.underWater < 0.75){
+    float lensDistance = waterLensSurfaceDistance(inBlock.texCoord);
+    if(lensDistance >= 0.0){
+      discard;
+    }
+    float pixels = -lensDistance / max(fwidth(lensDistance), 1e-7);
+    finalColor.xyz *= mix(0.25, 1.0, smoothstep(1.0, 6.0, pixels));
+  }
 
   // Shore-foam overlay for the underwater fullscreen pass: reconstruct the ground geometry's
   // planet-space position from the opaque depth buffer and compare against the water surface

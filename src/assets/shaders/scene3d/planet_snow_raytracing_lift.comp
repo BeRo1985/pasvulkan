@@ -1,0 +1,64 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The vertices of the planet surface for the ray tracing, lifted by snow and sand: a copy of the visual mesh vertices
+// with the same lift the vertex and mesh stages of the planet render pass give the surface (planetSnowSandValues of
+// planet_snow_render.glsl at the direction of the vertex), so that the acceleration structures of the tiles and the
+// shaders of the hits see the surface that is drawn. The normals stay as they are (the render pass tilts them only in
+// its fragment stage). See TpvScene3DPlanet.TRaytracingSnowSandLift.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_buffer_reference_uvec2 : enable
+
+/* clang-format off */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// TpvScene3DPlanet.TRaytracingSnowSandLift.TPushConstants (24 bytes)
+layout(push_constant) uniform PushConstants {
+  uvec2 sourceVertices; // device address of the visual mesh vertices (TpvScene3DPlanet.TMeshVertex, 16 bytes each)
+  uvec2 destinationVertices; // device address of the lifted vertices, same layout
+  uint firstVertex; // first vertex of this dispatch
+  uint countVertices; // vertices of this dispatch
+} pushConstants;
+
+// The planet descriptor set at set 2, where planet_data.glsl expects it (sets 0 and 1 are empty)
+layout(set = 2, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(set = 2, binding = 0) uniform sampler2DArray uPlanetArrayTextures[]; // the blend map (the sand by the softness of the ground)
+
+#include "planet_data.glsl"
+#include "planet_textures.glsl"
+#include "octahedralmap.glsl"
+#include "planet_snow_render.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer PlanetLiftSourceVertices {
+  uvec4 vertices[]; // xyz = position (float bits), w = octahedral encoded normal
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer PlanetLiftDestinationVertices {
+  uvec4 vertices[];
+};
+
+/* clang-format on */
+
+void main(){
+  const uint localIndex = gl_GlobalInvocationID.x;
+  if(localIndex < pushConstants.countVertices){
+    const uint vertexIndex = pushConstants.firstVertex + localIndex;
+    uvec4 vertex = PlanetLiftSourceVertices(pushConstants.sourceVertices).vertices[vertexIndex];
+    if(planetSnowSandActive()){
+      // The same as planet_renderpass.vert (and planet_terrain.mesh) for the terrain vertices, in planet-local space
+      const vec3 position = uintBitsToFloat(vertex.xyz);
+      const vec3 sphereNormal = normalize(position);
+      const vec2 snowSand = planetSnowSandValues(sphereNormal);
+      vertex.xyz = floatBitsToUint(position + (sphereNormal * (snowSand.x + snowSand.y)));
+    }
+    PlanetLiftDestinationVertices(pushConstants.destinationVertices).vertices[vertexIndex] = vertex;
+  }
+}

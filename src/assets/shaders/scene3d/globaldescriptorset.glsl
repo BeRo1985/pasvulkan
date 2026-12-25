@@ -71,6 +71,11 @@ layout(set = 0, binding = 4, std430) readonly buffer DecalTreeNodeData {
 
 //#ifdef MESHS
 
+// The bits of the second flag word of a material (decalGroupMaskFlags.y), the same values as
+// TpvScene3D.TMaterial.MaterialFlags2* (compared by an automatic test)
+#define MATERIAL_FLAGS2_SNOW_LAYER (1u << 0u) // only the shape (alpha) of the textures counts, the surface is snow
+#define MATERIAL_FLAGS2_RECEIVE_SNOW (1u << 1u) // snow lying on the ground also lies on what faces up of it
+
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Material {
   vec4 baseColorFactor;
   vec4 specularFactor;
@@ -87,7 +92,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ma
   uvec4 hologramBlock1;
   uvec4 hologramBlock2;
   uvec4 alphaCutOffFlagsTex0Tex1;
-  uvec4 decalGroupMaskReserved;  // x=decal group mask (tested against the decal's own), yzw=reserved
+//uvec4 decalGroupMaskReserved;  // x=decal group mask (tested against the decal's own), yzw=reserved
+  uvec4 decalGroupMaskFlags;  // x=decal group mask (tested against the decal's own), y=second flag word (MATERIAL_FLAGS2_*), zw=reserved
   int textures[20];
   mat3x2 textureTransforms[20];
 };

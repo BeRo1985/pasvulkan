@@ -12,7 +12,9 @@ float layerMaterialGrass;
 // painted layer covers the grass instead of the other way round. The default ground already lies beneath the
 // painted layers through its complement weight, so the whole reordering amounts to blending the grass into
 // the default ground material and leaving the on-top step out.
-#define PLANET_FLAG_GRASS_UNDER_LAYERS (1u << 5u)
+// Defined in planet_flags.glsl, the one source of the flag bits
+//#define PLANET_FLAG_GRASS_UNDER_LAYERS (1u << 5u)
+#include "planet_flags.glsl"
 
 bool isGrassUnderLayers(){
   return (planetData.flagsResolutions.x & PLANET_FLAG_GRASS_UNDER_LAYERS) != 0u;

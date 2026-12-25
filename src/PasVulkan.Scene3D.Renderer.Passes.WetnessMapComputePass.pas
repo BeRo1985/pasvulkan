@@ -93,6 +93,7 @@ type { TpvScene3DRendererPassesWetnessMapComputePass }
        fInstance:TpvScene3DRendererInstance;
        fResourceDepth:TpvFrameGraph.TPass.TUsedImageResource;
        fResourceWetnessMap:TpvFrameGraph.TPass.TUsedImageResource;
+       fResourceSnowSandCoverMap:TpvFrameGraph.TPass.TUsedImageResource;
        fVulkanDescriptorSetLayout:TpvVulkanDescriptorSetLayout;
        fVulkanDescriptorPool:TpvVulkanDescriptorPool;
        fVulkanDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
@@ -136,6 +137,14 @@ begin
                                       []
                                      );
 
+  fResourceSnowSandCoverMap:=AddImageOutput('resourcetype_snowsandcovermap',
+                                            'resource_snowsandcovermap',
+                                            VK_IMAGE_LAYOUT_GENERAL,
+                                            TpvFrameGraph.TLoadOp.Create(TpvFrameGraph.TLoadOp.TKind.Clear,
+                                                                         TpvVector4.InlineableCreate(0.0,0.0,0.0,0.0)),
+                                            []
+                                           );
+
  end else begin
 
   fResourceDepth:=AddImageDepthInput('resourcetype_msaa_depth',
@@ -151,6 +160,14 @@ begin
                                                                    TpvVector4.InlineableCreate(0.0,0.0,0.0,0.0)),
                                       []
                                      );
+
+  fResourceSnowSandCoverMap:=AddImageOutput('resourcetype_msaa_snowsandcovermap',
+                                            'resource_msaa_snowsandcovermap',
+                                            VK_IMAGE_LAYOUT_GENERAL,
+                                            TpvFrameGraph.TLoadOp.Create(TpvFrameGraph.TLoadOp.TKind.Clear,
+                                                                         TpvVector4.InlineableCreate(0.0,0.0,0.0,0.0)),
+                                            []
+                                           );
 
  end;
  
@@ -186,7 +203,8 @@ begin
                                                        TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                        fInstance.Renderer.CountInFlightFrames*2);
  fVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,fInstance.Renderer.CountInFlightFrames*1);
- fVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,fInstance.Renderer.CountInFlightFrames*1);
+//fVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,fInstance.Renderer.CountInFlightFrames*1);
+ fVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,fInstance.Renderer.CountInFlightFrames*2); // the wetness map and the snow and sand cover map
  fVulkanDescriptorPool.Initialize;
 
  fVulkanDescriptorSetLayout:=fInstance.Renderer.Scene3D.WetnessMapDescriptorSetLayout;
@@ -212,6 +230,17 @@ begin
                                                                  [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
                                                                                                 fResourceDepth.VulkanImageViews[InFlightFrameIndex].Handle,
                                                                                                 fResourceDepth.ResourceTransition.Layout)],
+                                                                 [],
+                                                                 [],
+                                                                 false
+                                                                );
+  fVulkanDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(2,
+                                                                 0,
+                                                                 1,
+                                                                 TVkDescriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                                                                 [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                                fResourceSnowSandCoverMap.VulkanImageViews[InFlightFrameIndex].Handle,
+                                                                                                fResourceSnowSandCoverMap.ResourceTransition.Layout)],
                                                                  [],
                                                                  [],
                                                                  false
@@ -275,6 +304,16 @@ begin
                                                                               ImageSubresourceRange);
   inc(CountImageMemoryBarriers);
 
+  ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                              TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                                              fResourceSnowSandCoverMap.ResourceTransition.Layout,
+                                                                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, // for the clear operation
+                                                                              VK_QUEUE_FAMILY_IGNORED,
+                                                                              VK_QUEUE_FAMILY_IGNORED,
+                                                                              fResourceSnowSandCoverMap.VulkanImages[InFlightFrameIndex].Handle,
+                                                                              ImageSubresourceRange);
+  inc(CountImageMemoryBarriers);
+
   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                     TVkDependencyFlags(0),
@@ -298,6 +337,12 @@ begin
                                     1,
                                     @ImageSubresourceRange);
 
+  aCommandBuffer.CmdClearColorImage(fResourceSnowSandCoverMap.VulkanImages[InFlightFrameIndex].Handle,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    @ClearValues[0],
+                                    1,
+                                    @ImageSubresourceRange);
+
  end;
 
  // Image layout transition for the wetness map for compute shader usage
@@ -315,6 +360,16 @@ begin
                                                                               ImageSubresourceRange);
   inc(CountImageMemoryBarriers);
 
+  ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                                              TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                                              fResourceSnowSandCoverMap.ResourceTransition.Layout,
+                                                                              VK_QUEUE_FAMILY_IGNORED,
+                                                                              VK_QUEUE_FAMILY_IGNORED,
+                                                                              fResourceSnowSandCoverMap.VulkanImages[InFlightFrameIndex].Handle,
+                                                                              ImageSubresourceRange);
+  inc(CountImageMemoryBarriers);
+
   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
                                     TVkDependencyFlags(0),
@@ -324,7 +379,8 @@ begin
 
  end;
 
- fWetnessMapComputePass.Execute(aCommandBuffer,aInFlightFrameIndex,aFrameIndex,fResourceWetnessMap.VulkanImages[InFlightFrameIndex].Handle,fVulkanDescriptorSets[InFlightFrameIndex].Handle);
+//fWetnessMapComputePass.Execute(aCommandBuffer,aInFlightFrameIndex,aFrameIndex,fResourceWetnessMap.VulkanImages[InFlightFrameIndex].Handle,fVulkanDescriptorSets[InFlightFrameIndex].Handle);
+ fWetnessMapComputePass.Execute(aCommandBuffer,aInFlightFrameIndex,aFrameIndex,fResourceWetnessMap.VulkanImages[InFlightFrameIndex].Handle,fResourceSnowSandCoverMap.VulkanImages[InFlightFrameIndex].Handle,fVulkanDescriptorSets[InFlightFrameIndex].Handle);
 
 end;
 

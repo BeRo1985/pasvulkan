@@ -76,13 +76,16 @@ type { TpvScene3DRendererImage2D }
       private
        fVulkanImage:TpvVulkanImage;
        fVulkanImageView:TpvVulkanImageView;
+       fAlternativeVulkanImageView:TpvVulkanImageView;
        fMemoryBlock:TpvVulkanDeviceMemoryBlock;
        fWidth:TpvInt32;
        fHeight:TpvInt32;
        fFormat:TVkFormat;
       public
 
-       constructor Create(const aDevice:TpvVulkanDevice;const aWidth,aHeight:TpvInt32;const aFormat:TVkFormat;const aStorage:Boolean;const aSampleBits:TVkSampleCountFlagBits=TVkSampleCountFlagBits(VK_SAMPLE_COUNT_1_BIT);const aImageLayout:TVkImageLayout=TVkImageLayout(VK_IMAGE_LAYOUT_GENERAL);const aSharingMode:TVkSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE);const aQueueFamilyIndices:TpvVulkanQueueFamilyIndices=nil;const aAllocationGroupID:TpvUInt64=0;const aName:TpvUTF8String='';const aOptimal:Boolean=true);
+       // aAlternativeViewFormat: when given, the image is created with a mutable format and gets a second view in that
+       // format (of the same compatibility class), e.g. an integer view to write and a normalized view to read filtered
+       constructor Create(const aDevice:TpvVulkanDevice;const aWidth,aHeight:TpvInt32;const aFormat:TVkFormat;const aStorage:Boolean;const aSampleBits:TVkSampleCountFlagBits=TVkSampleCountFlagBits(VK_SAMPLE_COUNT_1_BIT);const aImageLayout:TVkImageLayout=TVkImageLayout(VK_IMAGE_LAYOUT_GENERAL);const aSharingMode:TVkSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE);const aQueueFamilyIndices:TpvVulkanQueueFamilyIndices=nil;const aAllocationGroupID:TpvUInt64=0;const aName:TpvUTF8String='';const aOptimal:Boolean=true;const aAlternativeViewFormat:TVkFormat=VK_FORMAT_UNDEFINED);
 
        destructor Destroy; override;
 
@@ -91,6 +94,8 @@ type { TpvScene3DRendererImage2D }
        property VulkanImage:TpvVulkanImage read fVulkanImage;
 
        property VulkanImageView:TpvVulkanImageView read fVulkanImageView;
+
+       property AlternativeVulkanImageView:TpvVulkanImageView read fAlternativeVulkanImageView;
 
        property Width:TpvInt32 read fWidth;
 
@@ -104,7 +109,7 @@ implementation
 
 { TpvScene3DRendererImage2D }
 
-constructor TpvScene3DRendererImage2D.Create(const aDevice:TpvVulkanDevice;const aWidth,aHeight:TpvInt32;const aFormat:TVkFormat;const aStorage:Boolean;const aSampleBits:TVkSampleCountFlagBits;const aImageLayout:TVkImageLayout;const aSharingMode:TVkSharingMode;const aQueueFamilyIndices:TpvVulkanQueueFamilyIndices;const aAllocationGroupID:TpvUInt64;const aName:TpvUTF8String;const aOptimal:Boolean);
+constructor TpvScene3DRendererImage2D.Create(const aDevice:TpvVulkanDevice;const aWidth,aHeight:TpvInt32;const aFormat:TVkFormat;const aStorage:Boolean;const aSampleBits:TVkSampleCountFlagBits;const aImageLayout:TVkImageLayout;const aSharingMode:TVkSharingMode;const aQueueFamilyIndices:TpvVulkanQueueFamilyIndices;const aAllocationGroupID:TpvUInt64;const aName:TpvUTF8String;const aOptimal:Boolean;const aAlternativeViewFormat:TVkFormat);
 var MemoryRequirements:TVkMemoryRequirements;
     RequiresDedicatedAllocation,
     PrefersDedicatedAllocation:boolean;
@@ -147,8 +152,10 @@ begin
   p:=nil;
  end;
 
+ fAlternativeVulkanImageView:=nil;
+
  fVulkanImage:=TpvVulkanImage.Create(aDevice,
-                                     0, //TVkImageCreateFlags(VK_IMAGE_CREATE_3D_ARRAY_COMPATIBLE_BIT),
+                                     IfThen(aAlternativeViewFormat<>VK_FORMAT_UNDEFINED,TpvUInt32(TVkImageCreateFlags(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)),TpvUInt32(0)), //TVkImageCreateFlags(VK_IMAGE_CREATE_3D_ARRAY_COMPATIBLE_BIT),
                                      VK_IMAGE_TYPE_2D,
                                      aFormat,
                                      aWidth,
@@ -249,6 +256,23 @@ begin
                                                 1);
      aDevice.DebugUtils.SetObjectName(fVulkanImageView.Handle,VK_OBJECT_TYPE_IMAGE_VIEW,'TpvScene3DRendererImage2D["'+aName+'"].fVulkanImageView');
 
+    if aAlternativeViewFormat<>VK_FORMAT_UNDEFINED then begin
+     fAlternativeVulkanImageView:=TpvVulkanImageView.Create(aDevice,
+                                                            fVulkanImage,
+                                                            ImageViewType,
+                                                            aAlternativeViewFormat,
+                                                            TVkComponentSwizzle(VK_COMPONENT_SWIZZLE_IDENTITY),
+                                                            TVkComponentSwizzle(VK_COMPONENT_SWIZZLE_IDENTITY),
+                                                            TVkComponentSwizzle(VK_COMPONENT_SWIZZLE_IDENTITY),
+                                                            TVkComponentSwizzle(VK_COMPONENT_SWIZZLE_IDENTITY),
+                                                            ImageAspectMask,
+                                                            0,
+                                                            1,
+                                                            0,
+                                                            1);
+     aDevice.DebugUtils.SetObjectName(fAlternativeVulkanImageView.Handle,VK_OBJECT_TYPE_IMAGE_VIEW,'TpvScene3DRendererImage2D["'+aName+'"].fAlternativeVulkanImageView');
+    end;
+
    finally
     FreeAndNil(Fence);
    end;
@@ -265,6 +289,7 @@ end;
 
 destructor TpvScene3DRendererImage2D.Destroy;
 begin
+ FreeAndNil(fAlternativeVulkanImageView);
  FreeAndNil(fVulkanImageView);
  FreeAndNil(fVulkanImage);
  FreeAndNil(fMemoryBlock);

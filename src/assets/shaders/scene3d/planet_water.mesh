@@ -163,9 +163,12 @@ void main() {
     outBlock[threadIdx].drawnColumn = drawData.x;
     outBlock[threadIdx].runSpeed = drawData.y;
     outBlock[threadIdx].pointNormal = getWaterPointNormal(gridVertex.uv, int(gridVertex.cellStep));
-    outBlock[threadIdx].underWater = (waterGridState.underWater != 0u) ? 1.0 : 0.0;
+    //outBlock[threadIdx].underWater = (waterGridState.underWater != 0u) ? 1.0 : 0.0;
+    outBlock[threadIdx].underWater = (waterGridState.underWater == 1u) ? 1.0 : ((waterGridState.underWater == 2u) ? 0.5 : 0.0); // 0.5 = water line through the lens
 #ifdef PLANET_WATER_INTERIOR_GLSL
-    if(wiHasGeometry()){
+    // Inside a water volume of the interior its own camera test decides, per view, see planet_water_grid_select.comp
+    //if(wiHasGeometry()){
+    if(wiHasGeometry() && ((wiCameraFlags(viewIndex) & wiVolume) != 0u)){
       outBlock[threadIdx].underWater = float((wiCameraFlags(viewIndex) & wiSubmerged) != 0u);
     }
 #endif

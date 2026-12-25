@@ -195,9 +195,56 @@ vec2 getSample(vec2 uv){
   return vec2(smoothstep(0.25, 1.0, dot(heights * layerFactors, vec3(1.0))), max(trailMask.x * layerFactors.y, trailMask.y * layerFactors.z));
 }
 
+// One wash of water over the lens, e.g. when the head comes up out of the water: no rain behind it, so only a
+// single film runs off from the top, and one row of drops slides down after it, each column at its own pace,
+// some faster, some lagging, some without a drop. progress runs 0..1 once (negative factor in the push constants).
+float getWashSample(const in vec2 uv, const in float progress, const in float halfHeight){
+  float height = 0.0;
+  // The film: a wavy bead from the top down in the first third, a thin sheet behind it
+  float filmTime = clamp(progress / 0.35, 0.0, 1.0);
+  float front = (halfHeight + 0.05) - (filmTime * ((2.0 * halfHeight) + 0.3)) + (sin((uv.x * 9.0) + (sin(uv.x * 23.0) * 0.6)) * 0.025);
+  float behindFront = uv.y - front;
+  height += ((behindFront > 0.0) ? (0.25 * exp(-behindFront * 8.0)) : 0.0) * smoothstep(-0.004, 0.004, behindFront) * (1.0 - filmTime);
+  height += sqrt(clamp(1.0 - ((behindFront / 0.02) * (behindFront / 0.02)), 0.0, 1.0)) * 0.6 * (1.0 - filmTime);
+  // One drop per column, lens shaped (a dome), with the thin trail it leaves above it
+  const float columns = 13.0;
+  float column = floor((uv.x + 1.0) * (columns * 0.5));
+  vec3 r = pcgHash33(vec3(column, 17.0, 3.0) * vec3(13.17, 1.0, 1.0));
+  float r4 = pcgHash11(column * 7.31 + 0.5);
+  if(r4 > 0.25){
+    float columnTime = pow(clamp((progress - (r.y * 0.3)) / (0.45 + (r.z * 0.4)), 0.0, 1.0), 1.6); // slow start, then faster
+    float x = (((column + 0.5) + ((r.x - 0.5) * 0.5)) / (columns * 0.5)) - 1.0;
+    float y = (halfHeight + 0.05) - (columnTime * ((2.0 * halfHeight) + 0.2));
+    float radius = 0.012 + (0.014 * r.z);
+    vec2 d = uv - vec2(x, y);
+    float dropDistance = length(d * vec2(1.0, 0.8)) / radius;
+    float drop = sqrt(clamp(1.0 - (dropDistance * dropDistance), 0.0, 1.0)) * (1.0 - smoothstep(0.85, 1.0, columnTime));
+    float trail = 0.0;
+    if(d.y > 0.0){
+      float trailWidth = radius * 0.35;
+      trail = sqrt(clamp(1.0 - ((d.x / trailWidth) * (d.x / trailWidth)), 0.0, 1.0)) * exp(-d.y * 4.0) * 0.5 * (1.0 - columnTime);
+    }
+    height += max(drop, trail);
+  }
+  return height * (1.0 - smoothstep(0.85, 1.0, progress));
+}
+
 void main(){
 
-  if(pushConstants.factor > 1e-7){
+  //if(pushConstants.factor > 1e-7){
+  if(pushConstants.factor < -1e-7){
+
+    vec2 inputTextureSize = textureSize(uInputTexture, 0).xy;
+    float halfHeight = inputTextureSize.y / inputTextureSize.x;
+    vec2 uv = fma(inTexCoord, vec2(-2.0), vec2(1.0)) * vec2(1.0, halfHeight);
+    float progress = clamp(-pushConstants.factor, 0.0, 1.0);
+    // One pixel in uv is 2 / width in both directions; the refraction follows the slope per pixel
+    float pixel = 2.0 / inputTextureSize.x;
+    float center = getWashSample(uv, progress, halfHeight);
+    vec2 slope = vec2(getWashSample(uv + vec2(pixel, 0.0), progress, halfHeight), getWashSample(uv + vec2(0.0, pixel), progress, halfHeight)) - vec2(center);
+    outFragColor = textureLod(uInputTexture, vec3(inTexCoord + (slope * (0.02 * 0.5) * inputTextureSize), float(gl_ViewIndex)), 0.0);
+
+  }else if(pushConstants.factor > 1e-7){
 
     vec2 inputTextureSize = textureSize(uInputTexture, 0).xy;
 

@@ -54,6 +54,13 @@ uvec4 volumeDrawMeshletVertex(const in uint meshletIndex, const in uint vertexIn
   return VolumeDrawVertices(volumeDrawAddressOffset(volumeDrawMeshletAddress(meshletIndex), MESH_MESHLET_VERTICES_OFFSET)).vertices[vertexIndex];
 }
 
+// Source kind 3 is CELL_REFERENCE_SURFACE. The border pass copied this vertex
+// from the visual surface, which can be higher than the fine height map.
+bool volumeDrawSurfaceVertex(const in uint meshletIndex, const in uint vertexIndex){
+  VolumeDrawWords sources = VolumeDrawWords(volumeDrawAddressOffset(volumeDrawMeshletAddress(meshletIndex), MESH_MESHLET_SOURCES_OFFSET));
+  return (sources.words[vertexIndex] >> 30u) == 3u;
+}
+
 // The local indices of the three corners of a triangle of a meshlet
 uvec3 volumeDrawMeshletTriangle(const in uint meshletIndex, const in uint triangleIndex){
   VolumeDrawWords indices = VolumeDrawWords(volumeDrawAddressOffset(volumeDrawMeshletAddress(meshletIndex), MESH_MESHLET_INDICES_OFFSET));

@@ -34,6 +34,7 @@
 
 #include "bufferreference_definitions.glsl"
 #include "planet_surface_grid.glsl"
+#include "planet_volume_meshlet.glsl"
 #include "planet_volume_cut_core.glsl"
 
 #if defined(VOLUME_COUNT)
@@ -86,7 +87,8 @@ layout(push_constant) uniform PushConstants {
   uvec2 targets;           // per tile the addresses of its indices and of its dense vertices (an uvec4), written by the CPU
                            // for the fill passes, nought for a tile not to be filled
   uvec2 fillTiles;         // the tiles to be filled, one per workgroup of the fill of the surface
-  uvec2 unused0;
+//uvec2 unused0;
+  uvec2 planetData;        // the planet data of the frame (VOLUME_FILL: the lift of the band vertices by snow and sand), nought for none
   uvec2 buildRanges;       // per tile filled (in the order of fillTiles) two VkAccelerationStructureBuildRangeInfoKHR (its
                            // geometries, dense from the first), for the indirect builds and the self test; nought for none
   uint tileResolution;     // vertices of the surface per tile and axis
@@ -98,6 +100,21 @@ layout(push_constant) uniform PushConstants {
   uint blocksPerTileAxis;  // blocks of the meshing grid per tile and axis
   uint testFlags;          // RAYTRACING_TEST_FLAG_* (for the self test), nought otherwise
 } pushConstants;
+
+#if defined(VOLUME_FILL)
+// The snow and sand lift of the vertices of the volume as the render pass of the volume gives it (planet_snow_render.glsl:
+// the full lift within half the band around the height map surface, falling to none at the band), from the planet set
+// (set 0, its textures) and the planet data of the frame, so that the acceleration structures and the shaders of the
+// hits see the surface that is drawn
+#define USE_PLANET_BUFFER_REFERENCE
+#include "planet_data.glsl"
+layout(set = 0, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(set = 0, binding = 0) uniform sampler2DArray uPlanetArrayTextures[]; // the blend map (the sand by the softness of the ground)
+#include "planet_textures.glsl"
+#include "octahedralmap.glsl"
+PlanetData planetData;
+#include "planet_snow_render.glsl"
+#endif
 
 uint totalResolution;
 
@@ -444,8 +461,34 @@ void main(){
   // Its vertices (four words each) at its place among the meshlets of its tile, RAYTRACING_MESHLET_DENSE_VERTICES per
   // meshlet
   uint denseBase = dense * RAYTRACING_MESHLET_DENSE_VERTICES * RAYTRACING_MESHLET_VERTEX_WORDS;
-  for(uint word = 0u; word < (countVertices * RAYTRACING_MESHLET_VERTEX_WORDS); word++){
+/*for(uint word = 0u; word < (countVertices * RAYTRACING_MESHLET_VERTEX_WORDS); word++){
     vertices.words[denseBase + word] = pool.words[base + RAYTRACING_MESHLET_VERTICES_WORD + word];
+  }*/
+  // Each vertex (position in the first three words, its normal in the fourth) lifted by snow and sand as the render
+  // pass of the volume lifts it, where the planet data are given and snow or sand are on
+  const bool lift = any(notEqual(pushConstants.planetData, uvec2(0u)));
+  if(lift){
+    planetData = PlanetData(pushConstants.planetData);
+  }
+  const bool snowSand = lift && planetSnowSandActive();
+  for(uint vertexIndex = 0u; vertexIndex < countVertices; vertexIndex++){
+    uint source = base + RAYTRACING_MESHLET_VERTICES_WORD + (vertexIndex * RAYTRACING_MESHLET_VERTEX_WORDS);
+    uint target = denseBase + (vertexIndex * RAYTRACING_MESHLET_VERTEX_WORDS);
+    uvec4 vertex = uvec4(pool.words[source + 0u], pool.words[source + 1u], pool.words[source + 2u], pool.words[source + 3u]);
+    if(snowSand){
+      vec3 position = uintBitsToFloat(vertex.xyz);
+      vec3 sphereNormal = normalize(position);
+      vec2 values = planetSnowSandValues(sphereNormal);
+      // The vertices copied from the surface (CELL_REFERENCE_SURFACE) receive its full lift.
+      if((pool.words[base + (MESH_MESHLET_SOURCES_OFFSET / 4u) + vertexIndex] >> 30u) != 3u){
+        values *= planetSnowSandVolumeShare(position, sphereNormal);
+      }
+      vertex.xyz = floatBitsToUint(position + (sphereNormal * (values.x + values.y)));
+    }
+    vertices.words[target + 0u] = vertex.x;
+    vertices.words[target + 1u] = vertex.y;
+    vertices.words[target + 2u] = vertex.z;
+    vertices.words[target + 3u] = vertex.w;
   }
   uint vertexBase = dense * RAYTRACING_MESHLET_DENSE_VERTICES;
   // After the dense vertices of the tile, per dense meshlet its meshlet in the pool (for the self test, which compares

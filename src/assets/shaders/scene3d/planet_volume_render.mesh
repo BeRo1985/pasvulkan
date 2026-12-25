@@ -45,6 +45,12 @@ layout(set = 0, binding = 8) uniform sampler2D u2DTextures[];
 
 #include "planet_displacement.glsl"
 
+// The planet descriptor set, set 2 of the terrain mesh pipeline layout, for the snow and sand maps and the height map
+layout(set = 2, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(set = 2, binding = 0) uniform sampler2DArray uPlanetArrayTextures[]; // the blend map (the sand by the softness of the ground)
+#include "octahedralmap.glsl"
+#include "planet_snow_render.glsl"
+
 #define PASS_DESCRIPTOR_SET 1
 
 struct View {
@@ -142,20 +148,37 @@ struct PlanetVertex {
   vec3 normal;
   vec3 triplanarNormal;
   vec3 triplanarPosition;
+  vec2 snowSand; // the lift by snow and sand
 };
 
-PlanetVertex computePlanetVertex(const in uvec4 vertexData){
+// The lift by snow and sand (x = snow depth, y = sand displacement, meters), see inSnowSand of planet_renderpass.frag
+layout(location = 12) out vec2 outSnowSand[];
+
+//PlanetVertex computePlanetVertex(const in uvec4 vertexData){
+PlanetVertex computePlanetVertex(const in uint meshletIndex, const in uint local){
+  uvec4 vertexData = volumeDrawMeshletVertex(meshletIndex, local);
   vec3 inVector = uintBitsToFloat(vertexData.xyz);
   vec3 normal = octSignedDecode(unpackSnorm2x16(vertexData.w));
   PlanetVertex result;
   result.sphereNormal = normalize(inVector);
   result.position = (planetData.modelMatrix * vec4(inVector, 1.0)).xyz;
   result.triplanarPosition = (planetData.triplanarMatrix * vec4(inVector, 1.0)).xyz;
-  if((planetData.flagsResolutions.x & (1u << 1u)) != 0u){
+//if((planetData.flagsResolutions.x & (1u << 1u)) != 0u){
+  if((planetData.flagsResolutions.x & PLANET_FLAG_DISPLACEMENT_MAPPING) != 0u){
     layerMaterialSetup(result.sphereNormal);
     multiplanarSetup(result.position, vec3(1e-6), vec3(1e-6), normal);
     float displacement = 1.0 - clamp(getLayeredMultiplanarHeight(), 0.0, 1.0);
     result.position -= normal * displacement * 0.25;
+  }
+  // Snow and sand lift the volume by the share of the band around the height map surface, the same as
+  // planet_renderpass.vert does for VOLUME_ALL, so that the seam to the surface stays closed
+  result.snowSand = vec2(0.0);
+  if(planetSnowSandActive()){
+    result.snowSand = planetSnowSandValues(result.sphereNormal);
+    if(!volumeDrawSurfaceVertex(meshletIndex, local)){
+      result.snowSand *= planetSnowSandVolumeShare(inVector, result.sphereNormal);
+    }
+    result.position += (planetData.modelMatrix * vec4(result.sphereNormal * (result.snowSand.x + result.snowSand.y), 0.0)).xyz;
   }
   result.normal = normalize((planetData.normalMatrix * vec4(normal, 0.0)).xyz);
   result.triplanarNormal = normalize((planetData.triplanarNormalMatrix * vec4(normal, 0.0)).xyz);
@@ -194,7 +217,8 @@ void main(){
     PlanetVertex vertices[3];
     vec3 cascadeSpace[3];
     [[unroll]] for(int cornerIndex = 0; cornerIndex < 3; cornerIndex++){
-      vertices[cornerIndex] = computePlanetVertex(volumeDrawMeshletVertex(meshletIndex, corners[cornerIndex]));
+      //vertices[cornerIndex] = computePlanetVertex(volumeDrawMeshletVertex(meshletIndex, corners[cornerIndex]));
+      vertices[cornerIndex] = computePlanetVertex(meshletIndex, corners[cornerIndex]);
       cascadeSpace[cornerIndex] = (worldToCascadeClip * vec4(vertices[cornerIndex].position, 1.0)).xyz;
     }
 
@@ -226,6 +250,7 @@ void main(){
       vec4 viewSpacePosition = viewMatrix * vec4(vertices[cornerIndex].position, 1.0);
       outBlock[outputIndex].position = vertices[cornerIndex].position;
       outBlock[outputIndex].sphereNormal = vertices[cornerIndex].sphereNormal;
+      outSnowSand[outputIndex] = vertices[cornerIndex].snowSand;
       outBlock[outputIndex].normal = vertices[cornerIndex].normal;
       outBlock[outputIndex].triplanarNormal = vertices[cornerIndex].triplanarNormal;
       outBlock[outputIndex].triplanarPosition = vertices[cornerIndex].triplanarPosition;
@@ -252,13 +277,15 @@ void main(){
 
   if(threadIndex < counts.x){
 
-    PlanetVertex planetVertex = computePlanetVertex(volumeDrawMeshletVertex(meshletIndex, threadIndex));
+    //PlanetVertex planetVertex = computePlanetVertex(volumeDrawMeshletVertex(meshletIndex, threadIndex));
+    PlanetVertex planetVertex = computePlanetVertex(meshletIndex, threadIndex);
 
     vec4 viewSpacePosition = viewMatrix * vec4(planetVertex.position, 1.0);
     viewSpacePosition.xyz /= viewSpacePosition.w;
 
     outBlock[threadIndex].position = planetVertex.position;
     outBlock[threadIndex].sphereNormal = planetVertex.sphereNormal;
+    outSnowSand[threadIndex] = planetVertex.snowSand;
     outBlock[threadIndex].normal = planetVertex.normal;
     outBlock[threadIndex].triplanarNormal = planetVertex.triplanarNormal;
     outBlock[threadIndex].triplanarPosition = planetVertex.triplanarPosition;

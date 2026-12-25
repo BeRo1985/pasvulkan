@@ -197,12 +197,16 @@ begin
  fPlanetTexturesDescriptorSetLayout.AddBinding(0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
  fPlanetTexturesDescriptorSetLayout.AddBinding(1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
  fPlanetTexturesDescriptorSetLayout.AddBinding(2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
+ // Binding 3 = the snow maps, 4 = the sand maps (their normalized views, GENERAL layout)
+ fPlanetTexturesDescriptorSetLayout.AddBinding(3,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
+ fPlanetTexturesDescriptorSetLayout.AddBinding(4,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),[],TVkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT));
  fPlanetTexturesDescriptorSetLayout.Initialize;
 
  fPlanetTexturesDescriptorPool:=TpvVulkanDescriptorPool.Create(fInstance.Renderer.VulkanDevice,
                                                                TVkDescriptorPoolCreateFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT),
                                                                fInstance.Renderer.CountInFlightFrames);
- fPlanetTexturesDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,fInstance.Renderer.CountInFlightFrames*3*TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures);
+//fPlanetTexturesDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,fInstance.Renderer.CountInFlightFrames*3*TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures);
+ fPlanetTexturesDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,fInstance.Renderer.CountInFlightFrames*5*TpvScene3DRendererPassesGlobalIlluminationDUGITraceComputePassMaxPlanetTextures);
  fPlanetTexturesDescriptorPool.Initialize;
 
  fPipelineLayout:=TpvVulkanPipelineLayout.Create(fInstance.Renderer.VulkanDevice);
@@ -344,6 +348,12 @@ begin
     fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(0,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[fBlendInfos[0]],[],[],false);
     fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(1,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[fGrassInfos[0]],[],[],false);
     fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(2,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[fHeightInfos[0]],[],[],false);
+    if assigned(Planet.SnowSandMaps) and
+       assigned(Planet.SnowSandMaps.Images[TpvScene3DPlanet.TSnowSandMaps.TMapKind.Snow]) and
+       assigned(Planet.SnowSandMaps.Images[TpvScene3DPlanet.TSnowSandMaps.TMapKind.Sand]) then begin
+     fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(3,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[TVkDescriptorImageInfo.Create(Sampler.Handle,Planet.SnowSandMaps.Images[TpvScene3DPlanet.TSnowSandMaps.TMapKind.Snow].AlternativeVulkanImageView.Handle,VK_IMAGE_LAYOUT_GENERAL)],[],[],false);
+     fPlanetTexturesDescriptorSets[aUpdateInFlightFrameIndex].WriteToDescriptorSet(4,PlanetIndex,1,TVkDescriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),[TVkDescriptorImageInfo.Create(Sampler.Handle,Planet.SnowSandMaps.Images[TpvScene3DPlanet.TSnowSandMaps.TMapKind.Sand].AlternativeVulkanImageView.Handle,VK_IMAGE_LAYOUT_GENERAL)],[],[],false);
+    end;
     inc(Count);
    end;
   end;

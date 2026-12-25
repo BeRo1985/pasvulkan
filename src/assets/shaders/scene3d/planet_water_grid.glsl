@@ -108,7 +108,7 @@ layout(set = WATER_GRID_SET, binding = WATER_GRID_STATE_BINDING, std430) WATER_G
   vec4 cameraPositionReferenceRadius; // xyz = camera in planet space, w = radius at which distances are measured
   vec4 lodParameters; // x = range of the finest level, y = morph start share, z = morph end share, w = unused
   uint maximumDepth; // Depth of the finest level, where a cell is a cell of the water map
-  uint underWater; // 1 = the camera is under the water surface, nothing is drawn then
+  uint underWater; // 1 = the camera is under the water surface, nothing is drawn then; 2 = at the surface, the water line cuts the lens
   uint countNodes;
   uint overflow; // 1 = the node list or a work list was full
 } waterGridState;
@@ -218,6 +218,8 @@ WaterGridVertex waterGridGetVertex(const in uint node, const in uvec2 gridPoint)
 
 #ifdef PLANET_WATER_GLSL
 
+// waterGridWaveHeight and waterGridSurfaceRadius live in planet_water.glsl, since the underwater pass needs them as well
+/*
 // The height of the procedural waves (the wind swell and the small chop) at a point with the surface radius
 // sphereHeight, faded in by the water column, which is the own column of a wet point and the mean column of the
 // wet points beside it for a shore point.
@@ -269,6 +271,7 @@ vec2 waterGridSurfaceRadius(const in vec3 sphereNormal){
   return vec2(sphereHeight, sphereHeightData.y);
 
 }
+*/
 
 // The search radius in texels of the water map for the shore rule of waterGridPointSurface. It grows with the glide,
 // so that a finer node, where it has glided fully onto the coarser grid, searches as far as the coarser node beside it

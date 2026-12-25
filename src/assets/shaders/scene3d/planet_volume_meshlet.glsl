@@ -15,6 +15,7 @@
 #define MESH_MESHLET_INDEX_WORDS ((MESH_MESHLET_TRIANGLES * 3) / 2)
 #define MESH_MESHLET_BYTES 4288u
 #define MESH_MESHLET_VERTICES_OFFSET 64u   // bytes from the start of a meshlet
+#define MESH_MESHLET_SOURCES_OFFSET (MESH_MESHLET_VERTICES_OFFSET + (16u * uint(MESH_MESHLET_VERTICES)))
 #define MESH_MESHLET_INDICES_OFFSET 2624u  // bytes from the start of a meshlet (after the vertices and their sources)
 #define MESH_MESHLET_FREE 0xffffffffu
 #define MESH_MESHLET_NONE 0xffffffffu

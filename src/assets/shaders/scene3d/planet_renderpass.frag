@@ -159,12 +159,26 @@ layout(set = 2, binding = 3) uniform usampler2D uPlanetMaskMap;
 #include "planet_textures.glsl"
 #include "planet_footprints.glsl"
 
+#if !defined(EXTERNAL_VERTICES)
+// The lift of the drawn surface by snow and sand, as the vertex or mesh stage applied it, interpolated like the
+// position itself: x = snow depth, y = sand displacement in meters (planet_snow_render.glsl)
+layout(location = 12) in vec2 inSnowSand;
+#define PLANET_SNOW_SAND_VERTEX(aPixelValues) (inSnowSand)
+#else
+#define PLANET_SNOW_SAND_VERTEX(aPixelValues) (aPixelValues)
+#endif
+
+float snowHash3(const in vec3 p){
+  return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+}
+
 #define RainTexture uPlanetTextures[PLANET_TEXTURE_RAINTEXTURE]
 #define RainNormalTexture uPlanetTextures[PLANET_TEXTURE_RAINNORMALTEXTURE]
 #define RainStreaksNormalTexture uPlanetTextures[PLANET_TEXTURE_RAINSTREAKSNORMALTEXTURE]
 
 #include "planet_wetness.glsl"
 #include "planet_renderpass.glsl"
+#include "planet_snow_render.glsl"
 
 #include "global_illumination_globals.glsl"
 
@@ -665,6 +679,80 @@ void main(){
 #endif // !VOLUME
 #endif
 
+  // Snow and sand (planet_snow.glsl): x = snow depth, y = displacement of the sand surface at the shaded point. The
+  // vertices are already lifted by them (on the volume by the share of the band around the height map surface). The
+  // terrain vertices are only about 12 cm apart, the maps hold 6 cm texels: near the camera the view ray is marched
+  // through the maps from just above the drawn surface downwards, so lanes and prints show at the resolution of the
+  // maps (parallax, as with the footprints). The ground textures are moved to where the ray meets the true surface,
+  // and the normal follows its slope.
+  vec2 snowSand = vec2(0.0);
+#ifdef VOLUME
+  const float snowSandShare = volumeAtSurface;
+#else
+  const float snowSandShare = 1.0;
+#endif
+#ifndef VOXELIZATION
+  vec3 snowOffset = vec3(0.0); // planet-local
+#endif
+  if(planetSnowSandActive() && (snowSandShare > 0.0)){
+    snowSand = planetSnowSandValues(sphereNormal) * snowSandShare;
+#ifndef VOXELIZATION
+    const vec2 snowSandVertex = PLANET_SNOW_SAND_VERTEX(snowSand);
+    const float snowSandVertexHeight = snowSandVertex.x + snowSandVertex.y;
+    const bool sandGround = (planetData.flagsResolutions.x & (PLANET_FLAG_SAND | PLANET_FLAG_SAND_BY_SOFTNESS)) != 0u;
+    if((snowSand.x > 0.0) || (snowSandVertex.x > 0.0) || (sandGround && ((snowSand.y != 0.0) || (snowSandVertex.y != 0.0)))){
+      const float snowPlanetRadius = max(planetData.bottomRadiusTopRadiusHeightMapScale.x, 1.0);
+      vec3 snowDirection = sphereNormal;
+      if(length(inCameraRelativePosition) < 30.0){
+        const vec3 snowRay = normalize(transpose(mat3(planetData.modelMatrix)) * normalize(inCameraRelativePosition));
+        const float snowDown = max(-dot(snowRay, sphereNormal), 0.15);
+#define SNOW_DIRECTION_AT(y) normalize(sphereNormal + ((snowRay * (-(y) / snowDown)) / snowPlanetRadius))
+#define SNOW_HEIGHT_AT(y) ((dot(planetSnowSandValues(SNOW_DIRECTION_AT(y)), vec2(1.0)) * snowSandShare) - snowSandVertexHeight)
+        const float topHeight = 0.08;
+        const float bottomHeight = -0.4;
+        const int countSteps = 20;
+        const float stepHeight = (topHeight - bottomHeight) / float(countSteps);
+        float lastHeight = topHeight;
+        float lastDifference = topHeight - SNOW_HEIGHT_AT(topHeight);
+        float hitHeight = 0.0;
+        if(lastDifference > 0.0){
+          hitHeight = bottomHeight;
+          for(int stepIndex = 1; stepIndex <= countSteps; stepIndex++){
+            const float rayHeight = topHeight - (stepHeight * float(stepIndex));
+            const float difference = rayHeight - SNOW_HEIGHT_AT(rayHeight);
+            if(difference <= 0.0){
+              hitHeight = mix(lastHeight, rayHeight, lastDifference / max(lastDifference - difference, 1e-6));
+              break;
+            }
+            lastHeight = rayHeight;
+            lastDifference = difference;
+          }
+        }
+        snowDirection = SNOW_DIRECTION_AT(hitHeight);
+        snowOffset = snowRay * (-hitHeight / snowDown);
+        snowSand = planetSnowSandValues(snowDirection) * snowSandShare;
+#undef SNOW_HEIGHT_AT
+#undef SNOW_DIRECTION_AT
+      }
+      const bool sandOnly = sandGround && (snowSand.x <= 0.0); // bare sand, no snow on it here
+      if((snowSand.x > 0.0) || (sandOnly && (length(inCameraRelativePosition) < 60.0))){
+        const vec3 snowTangentLocal = normalize(cross((abs(snowDirection.y) < 0.999) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0), snowDirection));
+        const vec3 snowBitangentLocal = cross(snowDirection, snowTangentLocal);
+        const float snowStep = 0.06; // meters, about one texel of the maps
+        const float snowAngle = snowStep / snowPlanetRadius;
+        const vec2 snowSlope = vec2(dot(planetSnowSandValues(normalize(snowDirection + (snowTangentLocal * snowAngle))), vec2(1.0)) -
+                                    dot(planetSnowSandValues(normalize(snowDirection - (snowTangentLocal * snowAngle))), vec2(1.0)),
+                                    dot(planetSnowSandValues(normalize(snowDirection + (snowBitangentLocal * snowAngle))), vec2(1.0)) -
+                                    dot(planetSnowSandValues(normalize(snowDirection - (snowBitangentLocal * snowAngle))), vec2(1.0))) * (snowSandShare / (2.0 * snowStep));
+        const vec3 sphereNormalWorld = normalize((planetData.normalMatrix * vec4(snowDirection, 0.0)).xyz);
+        const vec3 snowGroundNormal = sandOnly ? workNormal : normalize(mix(workNormal, sphereNormalWorld, clamp(snowSand.x / 0.3, 0.0, 0.6)));
+        const vec3 snowNormal = normalize(snowGroundNormal - (mat3(planetData.modelMatrix) * ((snowTangentLocal * snowSlope.x) + (snowBitangentLocal * snowSlope.y))));
+        workNormal = normalize(mix(workNormal, snowNormal, sandOnly ? 1.0 : clamp(snowSand.x / 0.02, 0.0, 1.0)));
+      }
+    }
+#endif
+  }
+
   vec3 workTangent = normalize(cross((abs(workNormal.y) < 0.999999) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0), workNormal));
   vec3 workBitangent = normalize(cross(workNormal, workTangent));
 
@@ -693,12 +781,14 @@ void main(){
   float textureLodBiasScale = exp2(pushConstants.textureLodBias);
   multiplanarSetup(inBlock.triplanarPosition, dFdx(inBlock.triplanarPosition) * textureLodBiasScale, dFdy(inBlock.triplanarPosition) * textureLodBiasScale, triplanarNormal);
 
-  if((planetData.flagsResolutions.x & (1u << 2u)) != 0){
+//if((planetData.flagsResolutions.x & (1u << 2u)) != 0){
+  if((planetData.flagsResolutions.x & PLANET_FLAG_PARALLAX_MAPPING) != 0u){
     parallaxMapping();
   }
 
 #ifndef VOXELIZATION
-  multiplanarP += mat3(planetData.triplanarMatrix) * footprintOffset;
+//multiplanarP += mat3(planetData.triplanarMatrix) * footprintOffset;
+  multiplanarP += mat3(planetData.triplanarMatrix) * (footprintOffset + snowOffset);
 #endif
 
   vec4 albedo = vec4(0.0);
@@ -827,6 +917,33 @@ void main(){
   albedo.xyz *= 1.0 - (0.3 * clamp(-footprintHeight / 0.06, 0.0, 1.0));
 #endif
 
+  // Pressed sand is a bit darker (bare sand only)
+  if((snowSand.y < 0.0) && (snowSand.x <= 0.0)){
+    albedo.xyz *= 1.0 - (0.25 * clamp(-snowSand.y / 0.06, 0.0, 1.0));
+  }
+
+  // Snow material over the ground (planet material 13, PBR textures): thin snow at the fringe lets the ground show
+  // through in patches along the snow's own relief, and a few tiny crystals per square centimeter are smooth mirrors
+  // with a random tilt, which makes the sun glitter in it
+  if(snowSand.x > 0.0){
+    const PlanetMaterial snowMaterial = layerMaterials[13];
+    const vec4 snowNormalHeight = multiplanarTexture(u2DTextures[(GetPlanetMaterialNormalHeightTextureIndex(snowMaterial) << 1) | 0], GetPlanetMaterialScale(snowMaterial));
+    const float snowCover = smoothstep(0.004, 0.035, snowSand.x + (0.02 * (snowNormalHeight.w - 0.5)));
+    if(snowCover > 0.0){
+      const vec4 snowAlbedo = multiplanarTexture(u2DTextures[(GetPlanetMaterialAlbedoTextureIndex(snowMaterial) << 1) | 1], GetPlanetMaterialScale(snowMaterial));
+      const vec4 snowOcclusionRoughnessMetallic = multiplanarTexture(u2DTextures[(GetPlanetMaterialOcclusionRoughnessMetallicTextureIndex(snowMaterial) << 1) | 0], GetPlanetMaterialScale(snowMaterial));
+      const vec3 snowCell = floor(inBlock.triplanarPosition * 140.0);
+      const float snowCrystal = step(0.975, snowHash3(snowCell));
+      const vec2 snowCrystalTilt = (vec2(snowHash3(snowCell + vec3(17.0)), snowHash3(snowCell + vec3(31.0))) - vec2(0.5)) * 0.9 * snowCrystal;
+      vec3 snowTangentNormal = normalize(fma(snowNormalHeight.xyz, vec3(2.0), vec3(-1.0)));
+      snowTangentNormal = normalize(vec3(snowTangentNormal.xy + snowCrystalTilt, snowTangentNormal.z));
+      albedo = mix(albedo, vec4(snowAlbedo.xyz, 1.0), snowCover);
+      normalHeight = mix(normalHeight, vec4(fma(snowTangentNormal, vec3(0.5), vec3(0.5)), snowNormalHeight.w), snowCover);
+      occlusionRoughnessMetallic = mix(occlusionRoughnessMetallic, vec4(snowOcclusionRoughnessMetallic.x, mix(snowOcclusionRoughnessMetallic.y, 0.06, snowCrystal), 0.0, snowOcclusionRoughnessMetallic.w), snowCover);
+      wetness.x *= 1.0 - snowCover;
+    }
+  }
+
 #ifdef VOXELIZATION
   // Voxelization injects albedo + macro surface normal (no lighting; the voxel radiance transfer pass lights the voxels
   // later from the cascaded shadow map + light BVH). The planet terrain has no emissive channel, so emission is zero.
@@ -836,7 +953,7 @@ void main(){
     vec3 normal = normalize(workNormal);
     bool voxelDoubleSided = false;
     if(pushConstants.unused0 == 1.0){
-      baseColor.xyz = waterGIAlbedo(planetData.waterBaseColorIORs, planetData.waterAbsorptionDeepColor);
+      baseColor.xyz = waterGIAlbedo(planetData.waterBaseColorIORsReflection, planetData.waterAbsorptionDeepColor);
       normal = normalize(inBlock.normal);
       voxelDoubleSided = true;
     }
@@ -902,10 +1019,10 @@ void main(){
 
 #if defined(REFLECTIVESHADOWMAPOUTPUT)
   if(pushConstants.unused0 == 1.0){
-    albedo = vec4(waterGIAlbedo(planetData.waterBaseColorIORs, planetData.waterAbsorptionDeepColor), 1.0);
+    albedo = vec4(waterGIAlbedo(planetData.waterBaseColorIORsReflection, planetData.waterAbsorptionDeepColor), 1.0);
     workNormal = normalize(inBlock.normal);
     normal = workNormal;
-    occlusionRoughnessMetallic = vec4(1.0, unpackHalf2x16(planetData.waterBaseColorIORs.w).x, 0.0, 0.0);
+    occlusionRoughnessMetallic = vec4(1.0, unpackHalf2x16(planetData.waterBaseColorIORsReflection.w).x, 0.0, 0.0);
   }
 #endif
 
@@ -1082,7 +1199,8 @@ void main(){
     c = mix(c, brushed, planetBrushShare(planetData.selected, uintBitsToFloat(planetData.volumeParameters.w), volumeBand, volumeRadius, surfaceOverlayShare));
   }
   {
-    const uint countAdditionalBrushes = min(planetData.additionalBrushCount.x, uint(PLANET_MAX_ADDITIONAL_BRUSHES));
+//  const uint countAdditionalBrushes = min(planetData.additionalBrushCount.x, uint(PLANET_MAX_ADDITIONAL_BRUSHES));
+    const uint countAdditionalBrushes = min(planetData.additionalBrushCountWetCapsules.x, uint(PLANET_MAX_ADDITIONAL_BRUSHES));
     for(uint additionalBrushIndex = 0u; additionalBrushIndex < countAdditionalBrushes; additionalBrushIndex++){
       const uint additionalBrushBase = additionalBrushIndex * 5u;
       const vec4 additionalBrushSelected = uintBitsToFloat(planetData.additionalBrushes[additionalBrushBase + 0u]);
@@ -1140,7 +1258,8 @@ void main(){
   }
 
 #ifdef WIREFRAME
-  if((planetData.flagsResolutions.x & (1u << 0u)) != 0){
+//if((planetData.flagsResolutions.x & (1u << 0u)) != 0){
+  if((planetData.flagsResolutions.x & PLANET_FLAG_WIREFRAME) != 0u){
     c.xyz = mix(c.xyz, mix(vec3(1.0) - clamp(c.zxy, vec3(1.0), vec3(1.0)), vec3(0.0, 1.0, 1.0), 0.5), edgeFactor());
   }
 #endif

@@ -25,5 +25,7 @@
 #define PLANET_TEXTURE_WATERDRAWMAP 35
 #define PLANET_TEXTURE_FOOTPRINTMAP 36
 #define PLANET_TEXTURE_FOOTPRINTPARAMETERS 37
+#define PLANET_TEXTURE_SNOWMAP 38 // normalized view of the snow map, see planet_snow.glsl
+#define PLANET_TEXTURE_SANDMAP 39 // normalized view of the sand map, see planet_snow.glsl
 
 #endif

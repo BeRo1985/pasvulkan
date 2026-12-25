@@ -1,6 +1,9 @@
 #ifndef PLANET_DATA_GLSL
 #define PLANET_DATA_GLSL
 
+// The bits of flagsResolutions.x
+#include "planet_flags.glsl"
+
 // Kept in step with TpvScene3DPlanet.MaxSurfaceArcs
 #define PLANET_MAX_SURFACE_ARCS 512
 
@@ -64,11 +67,12 @@ layout(set = 2, binding = 1, std430) readonly buffer PlanetData
   
   uvec4 waterAbsorptionDeepColor; // xy = 4x16-bit half float vec4 (xyz = Beer-Lambert absorption 1/m, w = legacy-fade amount 0..1), zw = 4x16-bit half float vec4 (xyz = deep water scattering color linear, w = unused)
 
-  uvec4 waterBaseColorIORs; // xy = 4x16-bit half float vec4 (xyz = water base color linear, w = unused), zw = 4x16-bit half float vec4 (x = waterIOR, y = airIOR, z = water surface perceptual roughness, w = water surface metalness)
+  uvec4 waterBaseColorIORsReflection; // xy = 4x16-bit half float vec4 (xyz = water base color linear, w = screen space reflection strength), zw = 4x16-bit half float vec4 (x = waterIOR, y = airIOR, z = water surface perceptual roughness, w = water surface metalness)
 
   uvec4 waterShoreFoam; // xy = 4x16-bit half float vec4 (xyz = foam color linear, w = foam depth start meters), zw = 4x16-bit half float vec4 (x = foam depth end meters, y = pattern scale, z = scroll speed, w = foam intensity 0..1)
 
-  uvec4 waterShoreFoamExtra; // x = half2(breakupLow, breakupHigh), yzw = unused
+//uvec4 waterShoreFoamExtra; // x = half2(breakupLow, breakupHigh), yzw = unused
+  uvec4 waterShoreFoamExtra; // x = half2(breakupLow, breakupHigh), y = half2(puddleFoamMinHeight, puddleFoamMaxHeight), zw = padding
 
   uvec4 waterWaveParams; // xy = half4(windDirX, windDirY, windDirZ, waveAmplitude), zw = half4(waveFrequency, waveSteepness, waveSpeed, whitecapFactor)
 
@@ -117,7 +121,8 @@ layout(set = 2, binding = 1, std430) readonly buffer PlanetData
   //  [3] x = overlay tint (RGBA8), yzw = overlay angular repeats, radial fade exponent, core boost (float bits)
   //  [4] x = overlay core radius (float bits), y = height of the hit as planet-local radius (float bits, 0 = on the
   //      height map surface, as volumeParameters.w), zw = unused
-  uvec4 additionalBrushCount; // x = count of brushes
+//uvec4 additionalBrushCount; // x = count of brushes
+  uvec4 additionalBrushCountWetCapsules; // x = count of brushes, y = unused, zw = device address of the wet capsules of this frame (PlanetWetCapsules, 0 = none)
   uvec4 additionalBrushes[PLANET_MAX_ADDITIONAL_BRUSHES * 5];
 
   // The cut of the surface by the volume (the render data of TpvScene3DPlanet.TVolumeRender), all zero without volume

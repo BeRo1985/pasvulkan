@@ -146,6 +146,7 @@ layout(set = 2, binding = 2) uniform usampler2D uGrassFlagsMap; // GrassFlagsMap
 
 #include "octahedral.glsl"
 #include "octahedralmap.glsl"
+#include "planet_snow_render.glsl"
 #include "tangentspacebasis.glsl" 
 
 #define DECAL_TEXTURE_LOD_BIAS pushConstants.textureLodBias
@@ -280,7 +281,16 @@ void main(){
     grassAlbedo = mix(grassAlbedo, vec3(frozenTintRG, frozenTintBStrength.x), frozenTintBStrength.y);
   }
 
-  vec4 albedo = vec4(grassAlbedo * fakeSelfShadowing, 1.0);
+  // Snow settles on the blades: the more snow on the ground, the whiter, tips first, then down to the root
+  float grassSnowCover = 0.0;
+  if((planetData.flagsResolutions.x & PLANET_FLAG_SNOW) != 0u){
+    const float snowDepth = planetSnowSandValues(normalize(inBlock.worldSpacePosition - planetData.modelMatrix[3].xyz)).x;
+    grassSnowCover = clamp((smoothstep(0.002, 0.04, snowDepth) * 1.6) - ((1.0 - clamp(inBlock.texCoord.y, 0.0, 1.0)) * 0.6), 0.0, 1.0);
+    grassAlbedo = mix(grassAlbedo, vec3(0.8, 0.83, 0.88), grassSnowCover);
+  }
+
+//vec4 albedo = vec4(grassAlbedo * fakeSelfShadowing, 1.0);
+  vec4 albedo = vec4(grassAlbedo * mix(fakeSelfShadowing, 1.0, grassSnowCover * 0.7), 1.0);
 //vec3 baseColor = albedo.xyz;
   vec4 occlusionRoughnessMetallic = vec4(grassRoughnessOcclusion.y, grassRoughnessOcclusion.x, 0.0, 0.0);
 
