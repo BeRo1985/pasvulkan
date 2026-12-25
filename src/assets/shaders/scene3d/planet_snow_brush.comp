@@ -1,0 +1,72 @@
+#version 450 core
+
+#pragma shader_stage(compute)
+
+// The brush pass of the snow and sand maps (planet_snow.glsl): one dispatch per window of a brush, each window lying in
+// one tile of the mirrored tiling of the octahedral map, so that no texel is written twice. Integers only, see
+// planet_snow_brush.glsl; the CPU twin is TpvScene3DPlanet.TSnowSandMaps.
+
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_GOOGLE_include_directive : enable
+
+/* clang-format off */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#ifdef SIGNED
+layout(set = 0, binding = 0, r16i) uniform iimage2D uMap; // the integer view of the sand map
+#else
+layout(set = 0, binding = 0, r16ui) uniform uimage2D uMap; // the integer view of the snow map
+#endif
+
+// TpvScene3DPlanet.TSnowSandMaps.TBrushPushConstants
+layout(push_constant) uniform PushConstants {
+  uint windowOriginX; // first target texel of the window of this dispatch
+  uint windowOriginY;
+  uint windowSizeX; // texels of the window
+  uint windowSizeY;
+  int mirror; // 0 = target + offset, 1 = offset - target, 2 = stronger of target and offset - target
+  int imageOffsetX;
+  int imageOffsetY;
+  uint operation; // PLANET_SNOW_BRUSH_OPERATION_* and PLANET_SNOW_BRUSH_FLAG_*
+  int centerX; // center, unwrapped, in 1/16 texels
+  int centerY;
+  uint innerRadius; // in 1/16 nominal texels, full effect within
+  uint outerRadius; // in 1/16 nominal texels, no effect beyond
+  int metric00; // isotropic offset = metric * texel offset, 2.14 fixed point
+  int metric01;
+  int metric10;
+  int metric11;
+  int amount; // map units, for the relaxing the rate in Q15
+  int target; // map units: deepest (add), pressed depth (press), cap (global add), value (global set)
+  uint raggedAmplitude; // in 1/16 nominal texels, 0 = no ragged edge
+  uint seed;
+} pushConstants;
+
+#include "planet_snow.glsl"
+#include "planet_snow_brush.glsl"
+
+/* clang-format on */
+
+void main(){
+  const uvec2 local = gl_GlobalInvocationID.xy;
+  if(any(greaterThanEqual(local, uvec2(pushConstants.windowSizeX, pushConstants.windowSizeY)))){
+    return;
+  }
+  const ivec2 texel = ivec2(uvec2(pushConstants.windowOriginX, pushConstants.windowOriginY) + local);
+#ifdef SIGNED
+  const int oldValue = imageLoad(uMap, texel).x;
+  const int newValue = planetSnowBrushApply(texel, oldValue, -32768, 32767);
+  if(newValue != oldValue){
+    imageStore(uMap, texel, ivec4(newValue));
+  }
+#else
+  const int oldValue = int(imageLoad(uMap, texel).x);
+  const int newValue = planetSnowBrushApply(texel, oldValue, 0, 65535);
+  if(newValue != oldValue){
+    imageStore(uMap, texel, uvec4(uint(newValue)));
+  }
+#endif
+}

@@ -98,7 +98,7 @@ layout(set = 1, binding = 0, std140) uniform uboViews {
 #include "planet_grass.glsl"
 
 #include "octahedralmap.glsl"
-#include "tangentspacebasis.glsl" 
+#include "tangentspacebasis.glsl"
 
 #include "quaternion.glsl" 
 
@@ -164,5 +164,11 @@ void main(){
 #endif
 
   gl_Position = viewProjectionMatrix * vec4(position, 1.0);
+
+  // The compute variant of planet_grass.mesh marks the whole blade at its root.
+  // Never send just one corner of a triangle outside the clip volume.
+  if(inTexCoordV < 0.0){
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  }
 
 }

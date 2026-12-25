@@ -830,6 +830,9 @@ compileshaderarguments=(
 
   "-V planet_grass_trample.comp -o ${tempPath}/planet_grass_trample_comp.spv"
   "-V planet_footprints_update.comp -o ${tempPath}/planet_footprints_update_comp.spv"
+  "-V planet_snow_brush.comp -o ${tempPath}/planet_snow_brush_comp.spv"
+  "-V planet_snow_brush.comp -DSIGNED -o ${tempPath}/planet_snow_brush_signed_comp.spv"
+  "-V planet_snow_raytracing_lift.comp -o ${tempPath}/planet_snow_raytracing_lift_comp.spv"
 
   "-V planet_grassflagsmap_initialization.comp -o ${tempPath}/planet_grassflagsmap_initialization_comp.spv"
 

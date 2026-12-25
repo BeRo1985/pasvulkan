@@ -22,42 +22,46 @@
 // there alone. Only the tessellation and mesh shader paths have that value, the ray marching one does not.
 #define PLANET_WATER_OVER_SURFACE_GATE 1
 
+// The water flags of planetData.flagsResolutions.x (PLANET_WATER_FLAG_*) are defined in planet_flags.glsl, the one
+// source of the flag bits; the definitions below are kept for reference only.
+#include "planet_flags.glsl"
+
 // Water surface normal handling toggles, driven by planetData.flagsResolutions.x (per-planet render state). The
 // pipe simulation cannot reach an exact constant-radius equilibrium on the distorted octahedral grid, so still
 // water keeps a static high-frequency wobble in the simulated column that shows up on the specular surface.
-#define PLANET_WATER_FLAG_COARSE_SIM_NORMAL (1u << 3u) // Sample the simulated height with a wider stencil so the high-frequency wobble averages out
-#define PLANET_WATER_FLAG_CALM_SURFACE_NORMAL (1u << 4u) // Blend the surface normal toward the radial normal where the water is calm (uses the activity map)
+//#define PLANET_WATER_FLAG_COARSE_SIM_NORMAL (1u << 3u) // Sample the simulated height with a wider stencil so the high-frequency wobble averages out
+//#define PLANET_WATER_FLAG_CALM_SURFACE_NORMAL (1u << 4u) // Blend the surface normal toward the radial normal where the water is calm (uses the activity map)
 
 // Bit 5 is PLANET_FLAG_GRASS_UNDER_LAYERS, not a water flag.
 // Apply the Lambertian OneOverPI of pbr.glsl to the direct downwelling irradiance accumulated in
 // planet_water.frag's processLight, so it meets waterDiffuseAmbient in the same "ready to multiply by
 // albedo" convention. Off reproduces the historical unnormalized sum, where the direct part outweighed
 // the ambient one by a factor of PI. Affects the deep-water color, the shore foam and the whitecaps.
-#define PLANET_WATER_FLAG_NORMALIZED_DOWNWELLING (1u << 6u)
+//#define PLANET_WATER_FLAG_NORMALIZED_DOWNWELLING (1u << 6u)
 
 // The surface levelling average is available precomputed in PLANET_TEXTURE_WATERLEVELMAP, so one sample can
 // replace the inline stencil. The Pascal side only sets this once the bake has actually run and while its
 // preconditions hold (see planet_water_level_bake.comp); when it is clear the inline path is used instead, so
 // the two always produce a result, never a missing one.
-#define PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL (1u << 7u)
+//#define PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL (1u << 7u)
 
 // Render the water surface as the dielectric it physically is, which overrides the configured metalness with
 // zero, so that the reflection runs through the dielectric branch of the image based lighting and the Fresnel
 // term of the configured index of refraction, instead of through the metal branch whose F0 is the base color.
 // Exists next to the metalness value itself so that the two looks can be compared without editing the value.
-#define PLANET_WATER_FLAG_DIELECTRIC_SURFACE (1u << 8u)
+//#define PLANET_WATER_FLAG_DIELECTRIC_SURFACE (1u << 8u)
 
 // Show the own radiance fraction which the water surface hands to the aerial perspective pass as grey on the
 // water itself, instead of the water color. Near one means that the surface is almost purely its own light,
 // which is what it should be at the limb, where it is a mirror; lower means that background light shines or
 // refracts through it, which is what shallow water should show.
-#define PLANET_WATER_FLAG_DEBUG_OWN_RADIANCE_WEIGHT (1u << 9u)
+//#define PLANET_WATER_FLAG_DEBUG_OWN_RADIANCE_WEIGHT (1u << 9u)
 
 // The rendered surface comes from the level of the wet neighbours (getWaterNeighbourLevelColumn) instead of the
 // levelling over a wide stencil (getWaterLevelledColumn): a wet point shows its own level, a dry point beside water
 // takes the level of its wet neighbours but never more than its own ground, so the surface runs level into a spike of
 // the ground instead of climbing it.
-#define PLANET_WATER_FLAG_NEIGHBOUR_LEVEL (1u << 10u)
+//#define PLANET_WATER_FLAG_NEIGHBOUR_LEVEL (1u << 10u)
 
 // Stencil widening factor for the coarse simulated-normal step (tuning knob, overridable at compile time).
 #ifndef PLANET_WATER_COARSE_SIM_NORMAL_STEP
@@ -1010,5 +1014,82 @@ float computeWaveDisplacement(vec2 uv, float time, float freq, float speed, floa
   h +=       sin(freq * 2.1  * dot(vec2(0.707107, -0.707107), scaledUV) - t * 1.3) * 0.2;
   return h;
 }
+
+#ifdef PLANET_DATA_GLSL
+
+// waterGridWaveHeight and waterGridSurfaceRadius moved here from planet_water_grid.glsl, since the underwater pass
+// and the water line through the lens need them as well.
+
+// The height of the procedural waves (the wind swell and the small chop) at a point with the surface radius
+// sphereHeight, faded in by the water column, which is the own column of a wet point and the mean column of the
+// wet points beside it for a shore point.
+float waterGridWaveHeight(const in vec3 sphereNormal, const in float sphereHeight, const in float column){
+  float waveHeight = 0.0;
+  vec4 dp0 = vec4(unpackHalf2x16(planetData.waterDisplaceParams.x), unpackHalf2x16(planetData.waterDisplaceParams.y));
+  float displaceAmplitude = dp0.x;
+  vec4 wvp0 = vec4(unpackHalf2x16(planetData.waterWaveParams.x), unpackHalf2x16(planetData.waterWaveParams.y));
+  vec4 wvp1 = vec4(unpackHalf2x16(planetData.waterWaveParams.z), unpackHalf2x16(planetData.waterWaveParams.w));
+  float gerstnerAmplitude = wvp0.w;
+  if((displaceAmplitude > 0.0) || (gerstnerAmplitude > 0.0)){
+    float displacementFactor = smoothstep(dp0.y, dp0.z, column) * dp0.w;
+    if(displacementFactor > 0.0){
+      if(displaceAmplitude > 0.0){
+        vec4 uvwp0 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.x), unpackHalf2x16(planetData.waterUVWaveParams.y));
+        vec4 uvwp1 = vec4(unpackHalf2x16(planetData.waterUVWaveParams.z), unpackHalf2x16(planetData.waterUVWaveParams.w));
+        waveHeight += computeWaveDisplacement(octPlanetUnsignedEncode(sphereNormal), pushConstants.time, uvwp0.y, uvwp0.z, uvwp1.z) * displaceAmplitude * displacementFactor;
+      }
+      if(gerstnerAmplitude > 0.0){
+        vec3 windDirection = wvp0.xyz;
+        float windDirectionLength = length(windDirection);
+        if(windDirectionLength > 1e-3){
+          windDirection /= windDirectionLength;
+        }
+        waveHeight += computeGerstnerDisplacement(sphereNormal * sphereHeight, windDirection, wvp1.x, wvp1.z, wvp1.y, pushConstants.time) * gerstnerAmplitude * displacementFactor;
+      }
+    }
+  }
+  return waveHeight;
+}
+
+// The rendered surface radius in a direction: water level from the simulation plus the procedural waves, as the
+// tessellation evaluation shader computes it. x = surface radius, y = water column (0 = dry).
+vec2 waterGridSurfaceRadius(const in vec3 sphereNormal){
+
+  vec2 sphereHeightData = getSphereHeightData(sphereNormal);
+
+  float sphereHeight = dot(sphereHeightData, vec2(1.0));
+
+#if !PLANET_WATER_DISABLE_PROCEDURAL_HEIGHT
+  if(sphereHeightData.y > 1e-6){
+    float waveHeight = waterGridWaveHeight(sphereNormal, sphereHeight, sphereHeightData.y);
+    if(waveHeight != 0.0){
+      sphereHeight = clamp(sphereHeight + waveHeight, planetData.bottomRadiusTopRadiusHeightMapScale.x * 0.5, planetData.bottomRadiusTopRadiusHeightMapScale.y);
+    }
+  }
+#endif
+
+  return vec2(sphereHeight, sphereHeightData.y);
+
+}
+
+// The camera's side of the rendered surface, waves included, so that the decision agrees with the surface which is
+// actually drawn. The simulated level alone lies below a wave crest and above a trough, and with the camera in
+// between, the surface was seen from below while the underwater look was left out, a bright bare bottom. Returns the
+// signed distance of p above the rendered surface in metres, where there is water, and otherwise a value of the old
+// test (map, which also knows the water volumes of the interior): -1 below, +1 above.
+float waterSurfaceSignedDistance(const in vec3 p){
+  vec3 sphereNormal = normalize(p - planetCenter);
+  vec2 surface = waterGridSurfaceRadius(sphereNormal);
+  if(surface.y > 1e-3){
+    return length(p - planetCenter) - surface.x;
+  }
+  return (map(p) <= 0.0) ? -1.0 : 1.0;
+}
+
+// How close to the surface the camera may be for the lens to be partly under water: the near plane is a few
+// centimetres away, so this only has to cover that, and it keeps the per pixel test off everywhere else.
+#define WATER_LINE_CAMERA_BAND 0.5
+
+#endif
 
 #endif // PLANET_WATER_GLSL

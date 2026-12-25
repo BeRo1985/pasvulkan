@@ -215,6 +215,13 @@ layout(set = 1, binding = 9) uniform utexture2DArray uWetnessMap;
 
 layout(set = 1, binding = 10) uniform sampler2D uRainTextures[]; // 0 = rain texture, 1 = rain normal texture, 2 = rain streaks normal texture
 
+// x = snow, y = sand on what stands on the ground there, from the wetness map pass (planet_screenspace_wetness_map.comp)
+#ifdef MSAA
+layout(set = 1, binding = 11) uniform texture2DMSArray uSnowSandCoverMap;
+#else
+layout(set = 1, binding = 11) uniform texture2DArray uSnowSandCoverMap;
+#endif
+
 #define RainTexture uRainTextures[0]
 #define RainNormalTexture uRainTextures[1]
 #define RainStreaksNormalTexture uRainTextures[2]
@@ -443,9 +450,50 @@ vec4 getWetness(){ // x = wetness, yzw = normal to planet ground
   }
 }
 
+// x = snow cover, y = sand cover, from the wetness map pass; z = the direction to the planet ground packed as in the
+// wetness map, which that pass also writes where only snow or sand is
+vec4 getSnowCover(){ // x = how much snow lies here, yzw = normal to planet ground
+#ifdef MSAA
+  const vec2 snowSandCover = texelFetch(uSnowSandCoverMap, ivec3(gl_FragCoord.xy, gl_ViewIndex), gl_SampleID).xy;
+#else
+  const vec2 snowSandCover = texelFetch(uSnowSandCoverMap, ivec3(gl_FragCoord.xy, gl_ViewIndex), 0).xy;
+#endif
+  if(snowSandCover.x > 0.0){
+#ifdef MSAA
+    const uvec4 rawValues = texelFetch(uWetnessMap, ivec3(gl_FragCoord.xy, gl_ViewIndex), gl_SampleID);
+#else
+    const uvec4 rawValues = texelFetch(uWetnessMap, ivec3(gl_FragCoord.xy, gl_ViewIndex), 0);
+#endif
+    const uint value24bit = ((rawValues.y & 0xffu) << 0u) | ((rawValues.z & 0xffu) << 8u) | ((rawValues.w & 0xffu) << 16u);
+    return vec4(snowSandCover.x, octEqualAreaUnsignedDecode(vec2(uvec2(value24bit & 0xfffu, value24bit >> 12u)) / 4095.0));
+  }else{
+    return vec4(0.0); // No snow
+  }
+}
+
 #include "pbr_wetness.glsl"
 
 #endif // WETNESS
+
+// Integer hash of a lattice point, also far away from the origin where sin() based hashes break down
+float snowHash(const in vec3 p){
+  uvec3 v = uvec3(ivec3(p)) * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z;
+  return float(v.x >> 8u) * (1.0 / 16777216.0);
+}
+
+// Smooth value noise in [0, 1], for ragged edges of snow
+float snowNoise(const in vec3 p){
+  const vec3 i = floor(p);
+  const vec3 f = fract(p);
+  const vec3 u = f * f * (3.0 - (2.0 * f));
+  return mix(mix(mix(snowHash(i), snowHash(i + vec3(1.0, 0.0, 0.0)), u.x),
+                 mix(snowHash(i + vec3(0.0, 1.0, 0.0)), snowHash(i + vec3(1.0, 1.0, 0.0)), u.x), u.y),
+             mix(mix(snowHash(i + vec3(0.0, 0.0, 1.0)), snowHash(i + vec3(1.0, 0.0, 1.0)), u.x),
+                 mix(snowHash(i + vec3(0.0, 1.0, 1.0)), snowHash(i + vec3(1.0, 1.0, 1.0)), u.x), u.y), u.z);
+}
 
 void main() {
 #ifdef VOXELIZATION
@@ -640,6 +688,17 @@ void main() {
 
       float occlusion = clamp(mix(1.0, occlusionTexture.x, material.metallicRoughnessNormalScaleOcclusionStrengthFactor.w), 0.0, 1.0);
 
+      // A snow layer (MATERIAL_FLAGS2_SNOW_LAYER, TMaterial.TData.SnowLayer), such as the snow caps an application puts
+      // on top of things: of its texture only the shape (alpha) counts, everything else is snow
+      if((material.decalGroupMaskFlags.y & MATERIAL_FLAGS2_SNOW_LAYER) != 0u){
+        const float snowLayerGrain = (snowNoise(inWorldSpacePosition * 9.0) * 0.6) + (snowNoise(inWorldSpacePosition * 31.0) * 0.4);
+        baseColor.xyz = vec3(0.86, 0.89, 0.93) * mix(0.9, 1.0, snowLayerGrain);
+        metallic = 0.0;
+        perceptualRoughness = 0.7;
+        F0Dielectric = vec3(0.02);
+        occlusionTexture = vec4(1.0);
+      }
+
       // Apply decals BEFORE wetness and normal mapping
       // Decals modify material properties (albedo, metallic, roughness, etc.)
       vec3 decalNormal = vec3(0.0, 0.0, 1.0); // Will be blended with material normal later
@@ -651,7 +710,8 @@ void main() {
       if((flags & (1u << 24u)) != 0u){
         // The decal groups of the material, narrowed by those of the instance when it names any, so that
         // instances of one model can take different decals
-        uint decalReceiverGroupMask = material.decalGroupMaskReserved.x;
+//      uint decalReceiverGroupMask = material.decalGroupMaskReserved.x;
+        uint decalReceiverGroupMask = material.decalGroupMaskFlags.x;
         if(currentInstanceDataIndex > 0u){
           uint instanceDecalGroupMask = instanceDataItems[currentInstanceDataIndex].emissiveScaleDecalGroupMaskUnused.y;
           if(instanceDecalGroupMask != 0u){
@@ -727,6 +787,36 @@ void main() {
       } else {
         normal = normalize(workNormal);
       }
+
+#ifdef WETNESS
+      // Snow on what faces up, where snow lies on the ground under it (see planet_screenspace_wetness_map.comp), only on
+      // materials that allow it (MATERIAL_FLAGS2_RECEIVE_SNOW, TMaterial.TData.ReceiveSnow): not on hair, fur and skin
+      if((material.decalGroupMaskFlags.y & MATERIAL_FLAGS2_RECEIVE_SNOW) != 0u){
+        const vec4 snowCover = getSnowCover();
+        if(snowCover.x > 0.0){
+          const vec3 snowGeometricNormal = normalize(workNormal);
+          const float snowRagged = (snowNoise(inWorldSpacePosition * 7.0) * 0.65) + (snowNoise(inWorldSpacePosition * 23.0) * 0.35);
+          const float snowFactor = snowCover.x * smoothstep(0.3, 0.6, dot(snowGeometricNormal, snowCover.yzw) + ((snowRagged - 0.5) * 0.35));
+          if(snowFactor > 0.0){
+            baseColor.xyz = mix(baseColor.xyz, vec3(0.86, 0.89, 0.93) * mix(0.92, 1.0, snowRagged), snowFactor);
+            metallic = mix(metallic, 0.0, snowFactor);
+            perceptualRoughness = mix(perceptualRoughness, 0.7, snowFactor);
+            F0Dielectric = mix(F0Dielectric, vec3(0.02), snowFactor);
+            occlusion = mix(occlusion, 1.0, snowFactor * 0.5);
+            // It covers the bumps of the surface below, and is itself smooth and rounded towards the sky, plus small
+            // soft lumps of its own, from the slope of the noise
+            const vec3 snowLumpPosition = inWorldSpacePosition * 11.0;
+            const float snowLump = snowNoise(snowLumpPosition);
+            const vec3 snowLumpSlope = vec3(snowNoise(snowLumpPosition + vec3(0.25, 0.0, 0.0)),
+                                            snowNoise(snowLumpPosition + vec3(0.0, 0.25, 0.0)),
+                                            snowNoise(snowLumpPosition + vec3(0.0, 0.0, 0.25))) - vec3(snowLump);
+            const vec3 snowSmoothNormal = normalize(snowGeometricNormal + (snowCover.yzw * 0.5));
+            const vec3 snowLumpNormal = normalize(snowSmoothNormal - ((snowLumpSlope - (snowSmoothNormal * dot(snowLumpSlope, snowSmoothNormal))) * 1.6));
+            normal = normalize(mix(normal, snowLumpNormal, snowFactor));
+          }
+        }
+      }
+#endif
 
       // The normal vector is flipped for back-facing triangles, so that the lighting is correct.
       //normal *= (((flags & (1u << 6u)) != 0u) && !gl_FrontFacing) ? -1.0 : 1.0;

@@ -183,6 +183,9 @@ layout(location = 0) out OutBlock {
 #define PLANET_GRASS
 #include "planet_map.glsl"
 
+#include "octahedralmap.glsl"
+#include "planet_snow_render.glsl"
+
 #include "floatint.glsl"
 
 vec3 bezier(const in vec3 p0, const in vec3 p1, const in vec3 p2, const in float t){
@@ -695,6 +698,18 @@ void main() {
         bladeHeight = min(bladeHeight, grassHeight * grassHeightRandomMinimumMowedFactor.y);
       }
 
+      // Every vertex of the blade samples the same root. Decide once per blade,
+      // including in the compute path, before its corners spread across a snow edge.
+      bool buried = false;
+      if((planetData.flagsResolutions.x & PLANET_FLAG_SNOW) != 0u){
+        const float grassSnowDepth = max(planetSnowSandValues(normalize(patchPosition)).x, 0.0);
+        const float fade = 1.0 - smoothstep(0.0, 0.1, grassSnowDepth * mix(0.8, 1.2, randomFloatData[1].y));
+        buried = (grassSnowDepth >= 0.1) || (fade <= 0.0);
+        if(!buried){
+          bladeHeight *= fade;
+        }
+      }
+
       float bladeLeaning = grassLeaning * mix(0.1, 1.0, randomFloatData[1].x);
 
 #ifdef FineOffseting
@@ -730,6 +745,28 @@ void main() {
       }
       const float trampleWindScale = mix(1.0, grassTrampleWindFactor, trampleFactor);
 
+      // Under water the wind gives way to the current: the deeper a blade stands in the water, the more its quick
+      // flutter turns into a slow, wide swaying to and fro. The phase runs along the ground, so that the swaying goes
+      // through a meadow in waves, and its direction turns slowly from place to place. The water column is the one the
+      // water surface is built from (planet_water.glsl, getWaterHeightData), read at the foot of the blade.
+      float waterSubmersion = 0.0;
+      vec2 waterSwayDirection = vec2(1.0, 0.0);
+      float waterSwayPhase = 0.0;
+      float waterSwayAmplitude = 0.0;
+      {
+        const vec3 waterNormal = normalize(patchPosition);
+        const vec2 waterUV = octPlanetUnsignedEncode(waterNormal) + (vec2(0.5) / vec2(textureSize(uPlanetTextures[PLANET_TEXTURE_WATERMAP], 0).xy));
+        const float waterColumn = textureLod(uPlanetTextures[PLANET_TEXTURE_WATERMAP], waterUV, 0.0).x;
+        waterSubmersion = smoothstep(0.02, 1.0, waterColumn / max(bladeHeight, 0.05));
+        if(waterSubmersion > 0.0){
+          const float waterDirectionAngle = (sin(dot(patchPosition, vec3(0.11, 0.07, 0.05))) * 3.14159265) + (sin(dot(patchPosition, vec3(-0.05, 0.13, 0.09))) * 1.5);
+          waterSwayDirection = (transpose(patchTangentSpaceBasis) * vec3(sin(vec2(waterDirectionAngle) + vec2(1.57079632679, 0.0)), 0.0)).xy;
+          waterSwayDirection = (dot(waterSwayDirection, waterSwayDirection) > 1e-8) ? normalize(waterSwayDirection) : vec2(1.0, 0.0);
+          waterSwayPhase = dot(patchPosition, vec3(1.3, 0.9, 1.1)) + (randomFloatData[1].y * 0.8);
+          waterSwayAmplitude = bladeHeight * 0.45;
+        }
+      }
+
 #ifdef VELOCITY
       vec3 previousP2 = p2;
 #endif
@@ -762,10 +799,25 @@ void main() {
           ) * vec2(0.5, 1.0)
         ) * vec2(2.0, 1.0) * windStrength;
 
-        previousP2 += vec3(previousWindOffset * trampleWindScale, 0.0);
+//      previousP2 += vec3(previousWindOffset * trampleWindScale, 0.0);
+        if(waterSubmersion > 0.0){
+          const float previousWaterSway = sin((pushConstants.previousTime * 0.9) - waterSwayPhase) + (0.3 * sin((pushConstants.previousTime * 0.37) - (waterSwayPhase * 0.6)));
+          previousWindOffset = mix(previousWindOffset * trampleWindScale, waterSwayDirection * (previousWaterSway * waterSwayAmplitude), waterSubmersion);
+        }else{
+          previousWindOffset *= trampleWindScale;
+        }
+        previousP2 += vec3(previousWindOffset, 0.0);
 #endif
 
-        p2 += vec3(windOffset * trampleWindScale, 0.0);
+//      p2 += vec3(windOffset * trampleWindScale, 0.0);
+        if(waterSubmersion > 0.0){
+          // Slow, and a second, slower partial keeps it from swinging like a pendulum
+          const float waterSway = sin((pushConstants.time * 0.9) - waterSwayPhase) + (0.3 * sin((pushConstants.time * 0.37) - (waterSwayPhase * 0.6)));
+          windOffset = mix(windOffset * trampleWindScale, waterSwayDirection * (waterSway * waterSwayAmplitude), waterSubmersion);
+        }else{
+          windOffset *= trampleWindScale;
+        }
+        p2 += vec3(windOffset, 0.0);
 
       }
       
@@ -775,8 +827,9 @@ void main() {
       {
         vec3 p01 = p1 - p0;
         vec3 p12 = previousP2 - p1;
-        float L = fma(2.0, length(previousP2 - p0), length(p01) + length(p12)) / 3.0; 
-        float lDiff = bladeHeight / L;
+        float L = fma(2.0, length(previousP2 - p0), length(p01) + length(p12)) / 3.0;
+        //float lDiff = bladeHeight / L;
+        float lDiff = bladeHeight / max(L, 1e-8);
         previousP1 = fma(p01, vec3(lDiff), p0);
         previousP2 = fma(p12, vec3(lDiff), previousP1);
       }
@@ -784,8 +837,9 @@ void main() {
       {
         vec3 p01 = p1 - p0;
         vec3 p12 = p2 - p1;
-        float L = fma(2.0, length(p2 - p0), length(p01) + length(p12)) / 3.0; 
-        float lDiff = bladeHeight / L;
+        float L = fma(2.0, length(p2 - p0), length(p01) + length(p12)) / 3.0;
+        //float lDiff = bladeHeight / L;
+        float lDiff = bladeHeight / max(L, 1e-8);
         p1 = fma(p01, vec3(lDiff), p0); 
         p2 = fma(p12, vec3(lDiff), p1);
       }
@@ -890,7 +944,9 @@ void main() {
         ),
         uvec4(
           encodedTangentSign.x | encodedTangentSign.y | encodedTangentSign.z | encodedTangentSign.w,
-          floatBitsToUint(t),
+          //floatBitsToUint(t),
+          // V is in [0, 1] on a visible blade. All vertices of a buried one carry -1.
+          floatBitsToUint(buried ? -1.0 : t),
 #ifdef VELOCITY
           // Misuse the remaining two uint components to store the velocity vector as packed signed normalized 16-bit values
           // since blade index and IDs are not yet used by the following shader stages. But this can be changed later if needed.
@@ -924,7 +980,8 @@ void main() {
       outWorldSpacePosition[vertexID] = worldSpacePosition;
     #endif
 
-      gl_MeshVerticesEXT[vertexID].gl_Position = viewProjectionMatrix * vec4(position, 1.0);
+      //gl_MeshVerticesEXT[vertexID].gl_Position = viewProjectionMatrix * vec4(position, 1.0);
+      gl_MeshVerticesEXT[vertexID].gl_Position = buried ? vec4(2.0, 2.0, 2.0, 1.0) : (viewProjectionMatrix * vec4(position, 1.0));
 
   #endif
 

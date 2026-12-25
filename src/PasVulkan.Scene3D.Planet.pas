@@ -112,7 +112,8 @@ uses Classes,
      PasVulkan.Scene3D.Planet.WaterGPU,
      PasVulkan.Scene3D.Planet.WaterSave,
      PasVulkan.Scene3D.Planet.WaterResize,
-     PasVulkan.Scene3D.Planet.SurfaceGrid;
+     PasVulkan.Scene3D.Planet.SurfaceGrid,
+     PasVulkan.Scene3D.Planet.SnowSand;
 
 type TpvScene3DPlanets=class;
 
@@ -139,13 +140,36 @@ type TpvScene3DPlanets=class;
              BrushSmoothLevels=16;
              // Descriptor count of binding 0 of the planet descriptor set layout: 11 planet textures +
              // BrushSmoothLevels smoothed brush textures + 9 water and grass textures + 2 footprint textures (map
-             // and parameters). Must match the array size in the shaders and the number of the actually written
-             // descriptor image infos.
-             CountPlanetTextureDescriptors=(11+BrushSmoothLevels)+11;
+             // and parameters) + 2 snow and sand maps. Must match the array size in the shaders and the number of the
+             // actually written descriptor image infos.
+//           CountPlanetTextureDescriptors=(11+BrushSmoothLevels)+11;
+             CountPlanetTextureDescriptors=(11+BrushSmoothLevels)+13;
+             // Slots of the normalized views of the snow and sand maps (PLANET_TEXTURE_SNOWMAP and
+             // PLANET_TEXTURE_SANDMAP in planet_textures.glsl)
+             PlanetTextureSnowMap=38;
+             PlanetTextureSandMap=39;
              // Slots of the footprint map and its parameters in binding 0 (PLANET_TEXTURE_FOOTPRINTMAP and
              // PLANET_TEXTURE_FOOTPRINTPARAMETERS in planet_textures.glsl)
              PlanetTextureFootprintMap=36;
              PlanetTextureFootprintParameters=37;
+             // The bits of TPlanetData.Flags, the same names and values as the PLANET_FLAG_* and PLANET_WATER_FLAG_*
+             // definitions of planet_flags.glsl (compared there by an automatic test)
+             PlanetFlagWireframe=TpvUInt32(1) shl 0;
+             PlanetFlagDisplacementMapping=TpvUInt32(1) shl 1;
+             PlanetFlagParallaxMapping=TpvUInt32(1) shl 2;
+             PlanetWaterFlagCoarseSimNormal=TpvUInt32(1) shl 3;
+             PlanetWaterFlagCalmSurfaceNormal=TpvUInt32(1) shl 4;
+             PlanetFlagGrassUnderLayers=TpvUInt32(1) shl 5;
+             PlanetWaterFlagNormalizedDownwelling=TpvUInt32(1) shl 6;
+             PlanetWaterFlagBakedSurfaceLevel=TpvUInt32(1) shl 7;
+             PlanetWaterFlagDielectricSurface=TpvUInt32(1) shl 8;
+             PlanetWaterFlagDebugOwnRadianceWeight=TpvUInt32(1) shl 9;
+             PlanetWaterFlagNeighbourLevel=TpvUInt32(1) shl 10;
+             PlanetFlagSnow=TpvUInt32(1) shl 11;
+             PlanetFlagSand=TpvUInt32(1) shl 12;
+             PlanetFlagSandBySoftness=TpvUInt32(1) shl 13;
+             // Wet bodies without rain the wetness map pass knows at once (SetWetCapsule)
+             MaxWetCapsules=16;
              // Edge length of the window of full resolution water height texels that a water probe reads back.
              // Four texels allow a bilinear lookup anywhere within one texel of the requested point, so the
              // answer still holds while the point moves on before the readback arrives.
@@ -542,14 +566,14 @@ type TpvScene3DPlanets=class;
              WaterAbsorption:TpvHalfFloatVector4; // xyz = per-channel Beer-Lambert absorption coefficient (1/m), w = IOR-based fade amount 0..1
              WaterDeepColor:TpvHalfFloatVector4; // xyz = deep water scattering color (linear), w = unused
 
-             WaterBaseColorIORs:TpvHalfFloatVector4; // xyz = water base color (linear), w = unused
+             WaterBaseColorIORsReflection:TpvHalfFloatVector4; // xyz = water base color (linear), w = screen space reflection strength
              WaterIORs:TpvHalfFloatVector4; // x = waterIOR (e.g. 1.3325), y = airIOR (e.g. 1.0), z = water surface perceptual roughness (0 = mirror), w = water surface metalness (0.9 = historical, 0 = physically correct dielectric water)
 
              WaterShoreFoam0:TpvHalfFloatVector4; // xyz = foam color (linear), w = foam depth start in meters (deeper cutoff; foam visible where waterDepth < start)
              WaterShoreFoam1:TpvHalfFloatVector4; // x = foam depth end (shallow; full foam for waterDepth <= end), y = pattern scale (1/unit along inBlock.position), z = scroll speed, w = overall foam intensity (0 = off)
  
              WaterShoreFoamExtra:TpvHalfFloatVector4; // x=breakupLow, y=breakupHigh, z=puddleFoamMinHeight, w=puddleFoamMaxHeight
-             WaterShoreFoamExtra1:TpvHalfFloatVector4; // padding (fills uvec4 waterShoreFoamExtra yzw)
+             WaterShoreFoamExtra1:TpvHalfFloatVector4; // padding (waterShoreFoamExtra.zw)
 
              WaterWaveParams0:TpvHalfFloatVector4; // x=windDirX, y=windDirY, z=windDirZ, w=waveAmplitude (visual strength, 0=disabled)
              WaterWaveParams1:TpvHalfFloatVector4; // x=waveFrequency (rad/m), y=waveSteepness (0..1), z=waveSpeed (rad/s), w=unused
@@ -605,8 +629,11 @@ type TpvScene3DPlanets=class;
              // The brushes besides the selected one (see TData.AddBrush): how many, then each
              CountAdditionalBrushes:TpvUInt32;
              AdditionalBrushesUnused0:TpvUInt32;
-             AdditionalBrushesUnused1:TpvUInt32;
-             AdditionalBrushesUnused2:TpvUInt32;
+//           AdditionalBrushesUnused1:TpvUInt32;
+//           AdditionalBrushesUnused2:TpvUInt32;
+             // The device address of the wet capsules of this frame (TWetCapsulesBuffer, PlanetWetCapsules in
+             // planet_screenspace_wetness_map.comp), 0 = none; fills uvec4 additionalBrushCountWetCapsules.zw
+             WetCapsules:TVkDeviceAddress;
              AdditionalBrushes:array[0..MaxAdditionalBrushes-1] of TAdditionalBrushData;
 
              // The volume as the frame draws it, see TVolumePlanetData
@@ -624,6 +651,26 @@ type TpvScene3DPlanets=class;
 
             end;
             PPlanetData=^TPlanetData;
+            // A wet body without rain, e.g. a character just out of the water: a standing capsule from its feet, which
+            // the wetness map pass wets, the ground under the feet included (see SetWetCapsule)
+            TWetCapsule=record
+             Feet:TpvVector3; // planet-local
+             Wetness:TpvFloat; // 0 = dry (the capsule is not used), 1 = dripping wet
+             Height:TpvFloat; // meters
+             Radius:TpvFloat; // meters
+            end;
+            PWetCapsule=^TWetCapsule;
+            TWetCapsules=array[0..MaxWetCapsules-1] of TWetCapsule;
+            // The wet capsules as the wetness map pass reads them (PlanetWetCapsules of
+            // planet_screenspace_wetness_map.comp, std430 by buffer reference)
+            TWetCapsulesBuffer=packed record
+             Count:TpvUInt32;
+             Unused0:TpvUInt32;
+             Unused1:TpvUInt32;
+             Unused2:TpvUInt32;
+             Capsules:array[0..(MaxWetCapsules*2)-1] of TpvVector4; // per capsule: [0] xyz = feet planet-local, w = wetness, [1] x = height, y = radius, zw = unused
+            end;
+            PWetCapsulesBuffer=^TWetCapsulesBuffer;
             TPlanetDataVulkanBuffers=array[0..MaxInFlightFrames-1] of TpvVulkanBuffer;
             // The texels of the point probes, one per point, see RequestWaterPointProbes
             TWaterPointProbeTexels=array[0..WaterPointProbeMaxCount-1] of TpvInt32;
@@ -1586,6 +1633,8 @@ type TpvScene3DPlanets=class;
                      ChunkSignatureMaskMapBitsData:TSignature=('M','K','D','T'); // Mask Map Data in the older format with one bit per layer, only read
                      ChunkSignatureVolumeData:TSignature=('V','L','P','G'); // Volume pages as TpvScene3DPlanetVolumeData.SaveToStream writes them (optional, only while the planet has volume)
                      ChunkSignatureWaterStoreys:TSignature=('V','L','W','T');
+                     ChunkSignatureSnowData:TSignature=('S','N','D','T'); // Snow map tiles (optional, only while snow lies), see TSnowSandMaps.SaveToStream
+                     ChunkSignatureSandData:TSignature=('S','A','N','D'); // Sand map tiles (optional, only while sand is pressed or on), see TSnowSandMaps.SaveToStream
              private
               fPlanet:TpvScene3DPlanet;
               fHeightMapResolution:TpvUInt32;
@@ -1613,6 +1662,9 @@ type TpvScene3DPlanets=class;
               // The volume as TpvScene3DPlanetVolumeData.SaveToStream writes it, empty where the planet has none
               fVolumeData:TMemoryStream;
               fWaterStoreysData:TMemoryStream;
+              // The snow and sand maps as TSnowSandMaps.SaveToStream writes them, empty where there is nothing
+              fSnowData:TMemoryStream;
+              fSandData:TMemoryStream;
               fLoadedWorld:Boolean;
               {$ifdef DEBUG}
               fWaterTest:Boolean;
@@ -3370,7 +3422,8 @@ type TpvScene3DPlanets=class;
                     MeshletPlaces:TVkDeviceAddress;
                     Targets:TVkDeviceAddress; // per tile the addresses of its indices and of its vertices, nought for a tile not filled
                     FillTiles:TVkDeviceAddress; // the tiles filled, one per workgroup of the fill pass of the surface
-                    Unused0:TVkDeviceAddress;
+//                  Unused0:TVkDeviceAddress;
+                    PlanetData:TVkDeviceAddress; // the planet data of the frame, for the lift of the vertices of the volume by snow and sand in its fill pass, nought for none
                     { Ranges:TVkDeviceAddress;
                     Indices:TVkDeviceAddress;
                     Vertices:TVkDeviceAddress; }
@@ -3610,7 +3663,8 @@ type TpvScene3DPlanets=class;
               procedure WriteRaytracingGenerationChanges(const aInFlightFrameIndex:TpvSizeInt);
               procedure SetRaytracingTileGeneration(const aTileIndex:TpvSizeInt;const aIndices,aVertices:TpvVulkanBuffer);
               procedure ReleaseRaytracingTile(const aTileIndex:TpvSizeInt);
-              procedure RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
+//            procedure RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
+              procedure RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot;const aInFlightFrameIndex:TpvSizeInt);
               procedure RecordCutLists(const aCommandBuffer:TpvVulkanCommandBuffer;const aCountCutSlots:TpvUInt32);
               procedure RecordMirror(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
               procedure ClearMirror;
@@ -3954,6 +4008,62 @@ type TpvScene3DPlanets=class;
               property Resolution:TpvInt32 read fResolution;
               property MapImageView:TVkImageView read GetMapImageView;
               property ParameterImage:TpvScene3DRendererImage2D read fParameterImage;
+            end;
+            { TSnowSandMaps }
+            // The snow and sand maps with both modes of their data (CPU twin, GPU as the truth), see
+            // PasVulkan.Scene3D.Planet.SnowSand
+            TSnowSandMaps=TpvScene3DPlanetSnowSand;
+            { TRaytracingSnowSandLift }
+            // The vertices of the planet surface for the ray tracing, lifted by snow and sand as the render pass lifts
+            // them (planet_snow_raytracing_lift.comp): one copy of the visual mesh vertices, made only while the ray
+            // tracing is on. The acceleration structures of the tiles (their levels of detail and their cut surfaces)
+            // are built from it and the shaders of the hits read it (the vertices of the planet data), so that both see
+            // the surface that is drawn. Run in the frame before the update of the ray tracing (TpvScene3D), on the
+            // universal queue: the tiles whose geometry changed in this frame at once, the tiles whose snow or sand
+            // changed (planet-wide snowfall only beyond a threshold) within a budget per frame, their acceleration
+            // structures then built anew (RebuildTiles, see TpvScene3D.RaytracingOnUpdate).
+            TRaytracingSnowSandLift=class
+             public
+              const MaxTilesPerFrame=32; // tiles lifted and rebuilt per frame for changes of snow or sand
+                    GlobalThreshold=200; // units (2 cm) of planet-wide snowfall before a tile is lifted again
+              type // planet_snow_raytracing_lift.comp
+                   TPushConstants=packed record
+                    SourceVertices:TVkDeviceAddress; // the visual mesh vertices the frame draws
+                    DestinationVertices:TVkDeviceAddress; // the lifted vertices
+                    FirstVertex:TpvUInt32;
+                    CountVertices:TpvUInt32;
+                   end;
+                   PPushConstants=^TPushConstants;
+                   TTileIndices=array of TpvInt32;
+             private
+              fPlanet:TpvScene3DPlanet;
+              fVulkanDevice:TpvVulkanDevice;
+              fShaderModule:TpvVulkanShaderModule;
+              fShaderStage:TpvVulkanPipelineShaderStage;
+              fEmptyDescriptorSetLayout:TpvVulkanDescriptorSetLayout; // sets 0 and 1, the planet set is set 2
+              fPipelineLayout:TpvVulkanPipelineLayout;
+              fPipeline:TpvVulkanComputePipeline;
+              fVertexBuffer:TpvVulkanBuffer;
+              fInitialized:Boolean; // the whole buffer lifted once
+              fLastLiftFlags:TpvUInt32;
+              fPendingTiles:TSnowSandMaps.TDirtyTiles; // planet tiles still to be lifted and rebuilt
+              fCountPendingTiles:TpvSizeInt;
+              fPendingCursor:TpvSizeInt;
+              fSnowSandTiles:TSnowSandMaps.TDirtyTiles; // scratch, tiles of the snow and sand maps
+              fLiftTiles:TTileIndices; // the tiles lifted in this frame
+              fCountLiftTiles:TpvSizeInt;
+              fRebuildTiles:TTileIndices; // of those, the tiles to build anew for snow or sand
+              fCountRebuildTiles:TpvSizeInt;
+              procedure AddLiftTile(const aTileIndex:TpvInt32;const aRebuild:Boolean);
+              procedure MarkSnowSandTiles(const aFlags:TpvUInt32);
+             public
+              constructor Create(const aPlanet:TpvScene3DPlanet); reintroduce;
+              destructor Destroy; override;
+              procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+             public
+              property VertexBuffer:TpvVulkanBuffer read fVertexBuffer;
+              property RebuildTiles:TTileIndices read fRebuildTiles;
+              property CountRebuildTiles:TpvSizeInt read fCountRebuildTiles;
             end;
             { TPrecipitationMapInitialization }
             TPrecipitationMapInitialization=class
@@ -6152,7 +6262,7 @@ type TpvScene3DPlanets=class;
               destructor Destroy; override;
               procedure AllocateResources;
               procedure ReleaseResources;
-              procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex,aFrameIndex:TpvSizeInt;const aWetnessMapImageHandle:TVkImage;const aResourceDescriptorSetHandle:TVkDescriptorSet);
+              procedure Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex,aFrameIndex:TpvSizeInt;const aWetnessMapImageHandle,aSnowSandCoverMapImageHandle:TVkImage;const aResourceDescriptorSetHandle:TVkDescriptorSet);
              public
               property PushConstants:TPushConstants read fPushConstants write fPushConstants;
             end;
@@ -6785,6 +6895,7 @@ type TpvScene3DPlanets=class;
        fAirIOR:TpvFloat;                           // Air index of refraction (e.g. 1.0).
        fWaterIORBasedFadeAmount:TpvFloat;          // 0 = pure Beer-Lambert absorption, 1 = PBR-correct IOR-based waterF0 blending (packed into WaterAbsorption.w).
        fWaterSurfaceRoughness:TpvFloat;            // Perceptual roughness of the water surface (packed into WaterIORs.z). 0 = perfect mirror, the historical hard-wired value; around 0.03..0.1 spreads the sun into a glitter path.
+       fWaterScreenSpaceReflections:TpvFloat;      // Strength of the screen space reflections on the water (WaterBaseColorIORsReflection.w), 0 = sky reflection only
        fWaterSurfaceMetallic:TpvFloat;             // Metalness of the water surface (packed into WaterIORs.w). 0.9 is the historical hard-wired value, where the metal branch with its base color F0 of 1.0 returns the environment radiance almost undamped; 0 is the physically correct value for water.
        fWaterDielectricSurface:Boolean;            // Override the metalness above with the physically correct zero, so that both looks can be compared without editing the value itself.
        fWaterDebugOwnRadianceWeight:Boolean;       // Show the own radiance fraction which the water hands to the aerial perspective pass as grey on the water, instead of the water color.
@@ -7046,6 +7157,7 @@ type TpvScene3DPlanets=class;
        fGrassFlagsMapFlagsUpdate:TGrassFlagsMapFlagsUpdate;
        fGrassTrampleMapUpdate:TGrassTrampleMapUpdate;
        fFootprintMapUpdate:TFootprintMapUpdate;
+       fSnowSandMaps:TSnowSandMaps;
        fGrassFlagsMapModificationPerInFlightFrameItems:TGrassFlagsMapModificationPerInFlightFrameItems;
        fMaskMapResolution:TpvInt32; // 0 = no mask map
        fMaskMapModification:TMaskMapModification;
@@ -7186,12 +7298,15 @@ type TpvScene3DPlanets=class;
        fLastRenderModelMatrixValid:Boolean;
        fPointerToPlanetData:PPlanetData;
        fPlanetDataVulkanBuffers:TPlanetDataVulkanBuffers;
+       fLiftFlags:array[0..MaxInFlightFrames-1] of TpvUInt32;
+       fWetCapsulesVulkanBuffers:TPlanetDataVulkanBuffers; // TWetCapsulesBuffer per in-flight frame, by device address in TPlanetData.WetCapsules
        fMaterials:TMaterials;
        fPointerToMaterials:PMaterials;
        fPlanetDescriptorPool:TpvVulkanDescriptorPool;
        fPlanetDescriptorSets:array[0..MaxInFlightFrames-1] of TpvVulkanDescriptorSet;
        fRaytracingLock:TPasMPCriticalSection;
        fRaytracingTiles:TRaytracingTiles;
+       fRaytracingSnowSandLift:TRaytracingSnowSandLift; // only while the ray tracing is on
        fRaytracingTileQueue:TRaytracingTiles;
        fRaytracingTileNextQueue:TRaytracingTiles;
        fRaytracingTileQueues:TRaytracingTileQueues;
@@ -7250,10 +7365,15 @@ type TpvScene3DPlanets=class;
        fGrassTrampleInnerRadiusFactor:TpvFloat; // Fraction of a source radius that is pressed with full strength
        fFootprintsActive:boolean; // Master switch of the footprints, off by default: off = no stamps, no pass, no maps
        fFootprintMapResolution:TpvInt32; // Resolution of the footprint map, fixed once its maps exist
+       fSnowSandMapResolution:TpvInt32; // Resolution of the snow and sand maps, a property of the world, fixed at the creation of the planet
+       fSandMode:Boolean; // Sand everywhere (PLANET_FLAG_SAND)
+       fSandBySoftness:Boolean; // Sand as far as the ground is soft (PLANET_FLAG_SAND_BY_SOFTNESS, the footprint softness of the materials), where not everywhere
        fFootprintWindowSize:TpvFloat; // Edge length of the footprint map in meters
        fFootprintFadeTime:TpvFloat; // Seconds until a print has gone, it starts to fade after half of it
        fFootprintReanchorDistance:TpvFloat; // How far the center may move away from the anchor before the map follows it
        fFootprintSoftness:TFootprintMapUpdate.TMaterialSoftness; // How deep prints go into each planet material, 0 = not at all, 1 = fully
+       fWetCapsulesLock:TPasMPCriticalSection;
+       fWetCapsules:TWetCapsules; // under fWetCapsulesLock
        fGrassGroundLayerUnderLayers:boolean; // Where the grass ground texture sits in the terrain layer order
        fPrecipitationMapModificationItems:TPrecipitationMapModificationItems;
        fAtmosphereMapModificationItems:TAtmosphereMapModificationItems;
@@ -7545,6 +7665,16 @@ type TpvScene3DPlanets=class;
        // the others back to their levels of detail), the other tiles kept, and every frame the vertices of the
        // surface the frame reads; true where the acceleration structures changed
        function UpdateRaytracingCaves(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+       // The vertices of the surface the acceleration structures are built from and the shaders of the hits read:
+       // those lifted by snow and sand (TRaytracingSnowSandLift) while the ray tracing is on, else the visual mesh
+       // vertices the frame draws
+       function GetRaytracingSurfaceVertexBuffer(const aInFlightFrameIndex:TpvSizeInt):TpvVulkanBuffer;
+       // The lifted vertices of the frame, before the update of the ray tracing (see TRaytracingSnowSandLift)
+       procedure ProcessRaytracingSnowSandLift(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+       // Within the update of the ray tracing of the frame: the acceleration structures of the tiles lifted anew for
+       // snow or sand built anew (their levels of detail now, their cut surfaces with the next ray tracing state of the
+       // caves); true where any was
+       function UpdateRaytracingSnowSandTiles(const aInFlightFrameIndex:TpvSizeInt):Boolean;
        {$i PasVulkan.Scene3D.Planet.WaterGI.Public.inc}
        // The index of the planet in the hit data of all its acceleration structures (levels of detail and cave tiles)
        // made the one of its place in the list of the planets again, which changes when a planet before it is freed
@@ -7825,6 +7955,33 @@ type TpvScene3DPlanets=class;
        procedure SetFootprintCenter(const aPosition:TpvVector3);
        procedure SetFootprintSoftness(const aMaterialIndex:TpvSizeInt;const aSoftness:TpvFloat);
        procedure EnqueueFootprint(const aInFlightFrameIndex:TpvSizeInt;const aPosition,aForward:TpvVector3;const aLength,aWidth,aDepth,aRimHeight,aSide:TpvFloat);
+       // A wet body without rain in slot aIndex (0..MaxWetCapsules-1): its feet (planet-local), how wet it is (0 = dry,
+       // the slot is free then) and the size of its standing capsule. The wetness map pass wets it and the ground under it.
+       procedure SetWetCapsule(const aIndex:TpvSizeInt;const aFeet:TpvVector3;const aWetness,aHeight,aRadius:TpvFloat);
+       procedure ClearWetCapsule(const aIndex:TpvSizeInt);
+       function GetWetCapsules:TWetCapsules;
+       function UploadWetCapsules(const aInFlightFrameIndex:TpvSizeInt):TVkDeviceAddress;
+       // Snow and sand on the ground (TSnowSandMaps, planet_snow.glsl), positions planet-local, lengths in meters. Snow:
+       // aAmount meters within aRadius, fading out over aBorderRadius, never deeper than aMaxDepth (a negative aAmount
+       // takes snow away); pressed down to aDepth where it lies deeper; added everywhere up to a cap (snowfall).
+       procedure EnqueueSnow(const aPosition:TpvVector3;const aRadius,aBorderRadius,aAmount,aMaxDepth:TpvFloat);
+       procedure PressSnow(const aPosition:TpvVector3;const aRadius,aBorderRadius,aDepth:TpvFloat);
+       procedure AddSnowEverywhere(const aAmount,aMaxDepth:TpvFloat);
+       procedure ClearSnow;
+       function GetSnowDepth(const aPosition:TpvVector3):TpvFloat;
+       function HasSnow:Boolean;
+       // Sand: a dent aDent meters deep, the dents relaxing back by aRate (0..1) of the way, the displacement of the
+       // sand surface against the untouched ground
+       procedure PressSand(const aPosition:TpvVector3;const aRadius,aBorderRadius,aDent:TpvFloat);
+       procedure RelaxSand(const aPosition:TpvVector3;const aRadius,aRate:TpvFloat);
+       procedure ClearSand;
+       function GetSandDisplacement(const aPosition:TpvVector3):TpvFloat;
+       function HasSand:Boolean;
+       // The self test of the snow and sand maps on the device in both modes (TpvScene3DPlanetSnowSand.SelfTest):
+       // blocking, clears the snow and sand of the world; the count of differing texels (0 = passed) and a report
+       function SnowSandSelfTest(out aReport:string):TpvInt64;
+       procedure SetSandMode(const aSandMode:Boolean);
+       procedure SetSandBySoftness(const aSandBySoftness:Boolean);
        procedure EnqueuePrecipitationMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar);
        procedure EnqueueAtmosphereMapModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar);
        procedure EnqueueWaterModification(const aInFlightFrameIndex:TpvSizeInt;const aPosition:TpvVector3;const aRadius,aBorderRadius,aValue:TpvScalar);
@@ -7971,6 +8128,7 @@ type TpvScene3DPlanets=class;
        property AirIOR:TpvFloat read fAirIOR write fAirIOR;
        property WaterIORBasedFadeAmount:TpvFloat read fWaterIORBasedFadeAmount write fWaterIORBasedFadeAmount;
        property WaterSurfaceRoughness:TpvFloat read fWaterSurfaceRoughness write fWaterSurfaceRoughness;
+       property WaterScreenSpaceReflections:TpvFloat read fWaterScreenSpaceReflections write fWaterScreenSpaceReflections;
        property WaterSurfaceMetallic:TpvFloat read fWaterSurfaceMetallic write fWaterSurfaceMetallic;
        property WaterDielectricSurface:Boolean read fWaterDielectricSurface write fWaterDielectricSurface;
        property WaterDebugOwnRadianceWeight:Boolean read fWaterDebugOwnRadianceWeight write fWaterDebugOwnRadianceWeight;
@@ -8115,6 +8273,9 @@ type TpvScene3DPlanets=class;
        property GrassTrampleInnerRadiusFactor:TpvFloat read fGrassTrampleInnerRadiusFactor write fGrassTrampleInnerRadiusFactor;
        property FootprintsActive:boolean read fFootprintsActive write fFootprintsActive;
        property FootprintMapResolution:TpvInt32 read fFootprintMapResolution write fFootprintMapResolution;
+       property SnowSandMaps:TSnowSandMaps read fSnowSandMaps;
+       property SandMode:Boolean read fSandMode write SetSandMode;
+       property SandBySoftness:Boolean read fSandBySoftness write SetSandBySoftness;
        property FootprintWindowSize:TpvFloat read fFootprintWindowSize write fFootprintWindowSize;
        property FootprintFadeTime:TpvFloat read fFootprintFadeTime write fFootprintFadeTime;
        property FootprintReanchorDistance:TpvFloat read fFootprintReanchorDistance write fFootprintReanchorDistance;
@@ -8170,6 +8331,7 @@ type TpvScene3DPlanets=class;
        property PerInFlightFrameTileLODLevels:TPerInFlightFrameTileLODLevels read fPerInFlightFrameTileLODLevels;
        property Atmosphere:TObject read fAtmosphere write fAtmosphere;
        property RaytracingTiles:TRaytracingTiles read fRaytracingTiles;
+       property RaytracingSnowSandLift:TRaytracingSnowSandLift read fRaytracingSnowSandLift;
        property RaytracingTileQueue:TRaytracingTiles read fRaytracingTileQueue;
        property RaytracingTileQueues:TRaytracingTileQueues read fRaytracingTileQueues;
        property RaytracingTileQueueUpdateIndex:TPasMPUInt32 read fRaytracingTileQueueUpdateIndex;
@@ -8257,6 +8419,7 @@ procedure BrushesToUsedBrushes(const aBrushes:TpvScene3DPlanet.TBrushes;out aUse
 implementation
 
 uses PasVulkan.Scene3D,
+     PasVulkan.Math.Utils,
      PasVulkan.Scene3D.Planet.WaterMirror,
      PasVulkan.Scene3D.Renderer,
      PasVulkan.Scene3D.Renderer.Instance,
@@ -15221,6 +15384,8 @@ begin
  fMaskMapData:=TMemoryStream.Create;
  fVolumeData:=TMemoryStream.Create;
  fWaterStoreysData:=TMemoryStream.Create;
+ fSnowData:=TMemoryStream.Create;
+ fSandData:=TMemoryStream.Create;
 
 end;
 
@@ -15229,6 +15394,8 @@ begin
  FreeAndNil(fMaskMapData);
  FreeAndNil(fVolumeData);
  FreeAndNil(fWaterStoreysData);
+ FreeAndNil(fSnowData);
+ FreeAndNil(fSandData);
  FreeAndNil(fHeightMapData);
  FreeAndNil(fBlendMapData);
  FreeAndNil(fGrassMapData);
@@ -16359,6 +16526,16 @@ begin
   FreeAndNil(TemporaryBuffer);
  end;
 
+ // The snow and sand maps from their CPU side, which holds the same bits as the images with the CPU twin; with the
+ // GPU as the truth every tile of the images is read back first
+ fSnowData.SetSize(0);
+ fSandData.SetSize(0);
+ if assigned(fPlanet.fSnowSandMaps) then begin
+  // The flags of the sand chunk: bit 0 sand everywhere, bit 1 sand as far as the ground is soft
+  fPlanet.fSnowSandMaps.SaveMaps(aQueue,aCommandBuffer,aFence,fSnowData,fSandData,
+                                 (ord(fPlanet.fSandMode) and 1) or ((ord(fPlanet.fSandBySoftness) and 1) shl 1));
+ end;
+
 end;
 
 procedure TpvScene3DPlanet.TSerializedData.Upload(const aQueue:TpvVulkanQueue;const aCommandBuffer:TpvVulkanCommandBuffer;const aFence:TpvVulkanFence); 
@@ -16370,6 +16547,7 @@ var TemporaryBuffer:TpvVulkanBuffer;
     RippleImageIndex:TpvSizeInt;
     Surface,Converted:TMemoryStream;
     TargetMetric:Boolean;
+    SnowSandFlags:TpvUInt32;
 begin
 
  Surface:=fWaterHeightMapData;
@@ -17576,6 +17754,26 @@ begin
   FreeAndNil(TemporaryBuffer);
  end;
 
+ // The snow and sand maps into their CPU twins, from where their tiles reach the images over the next frames; a save
+ // game without them has neither
+ if assigned(fPlanet.fSnowSandMaps) then begin
+  fPlanet.fSnowSandMaps.Clear(TSnowSandMaps.TMapKind.Snow);
+  fPlanet.fSnowSandMaps.Clear(TSnowSandMaps.TMapKind.Sand);
+  fPlanet.fSandMode:=false;
+  fPlanet.fSandBySoftness:=false;
+  if fSnowData.Size>0 then begin
+   fSnowData.Seek(0,soBeginning);
+   fPlanet.fSnowSandMaps.LoadFromStream(TSnowSandMaps.TMapKind.Snow,fSnowData,SnowSandFlags);
+  end;
+  if fSandData.Size>0 then begin
+   fSandData.Seek(0,soBeginning);
+   if fPlanet.fSnowSandMaps.LoadFromStream(TSnowSandMaps.TMapKind.Sand,fSandData,SnowSandFlags) then begin
+    fPlanet.fSandMode:=(SnowSandFlags and 1)<>0;
+    fPlanet.fSandBySoftness:=(SnowSandFlags and 2)<>0;
+   end;
+  end;
+ end;
+
 end;
 
 procedure TpvScene3DPlanet.TSerializedData.Download;
@@ -17939,6 +18137,8 @@ begin
  // Without a volume chunk there is no volume
  fVolumeData.SetSize(0);
  fWaterStoreysData.SetSize(0);
+ fSnowData.SetSize(0);
+ fSandData.SetSize(0);
  fWaterSourceResolution:=fWaterMapResolution;
  fWaterSourceMetric:=false;
  fWaterHeightMapData.SetSize(0);
@@ -18281,6 +18481,21 @@ begin
      fWaterStoreysData.CopyFrom(aStream,Chunk.Size);
      fWaterStoreysData.Position:=0;
      TpvScene3DPlanetWaterSave.Inspect(fWaterStoreysData,SavedWater);
+    end else if (Chunk.Signature=TpvScene3DPlanet.TSerializedData.ChunkSignatureSnowData) or
+                (Chunk.Signature=TpvScene3DPlanet.TSerializedData.ChunkSignatureSandData) then begin
+
+     // The snow or the sand map, kept as it is until it is applied to the planet (Upload)
+     if (Chunk.Size=0) or (Chunk.Size>TpvUInt64(Size-aStream.Position)) then begin
+      raise EpvScene3DPlanet.Create('Invalid snow or sand chunk');
+     end;
+     if Chunk.Signature=TpvScene3DPlanet.TSerializedData.ChunkSignatureSnowData then begin
+      fSnowData.SetSize(0);
+      fSnowData.CopyFrom(aStream,Chunk.Size);
+     end else begin
+      fSandData.SetSize(0);
+      fSandData.CopyFrom(aStream,Chunk.Size);
+     end;
+
     end else if Chunk.Signature=TpvScene3DPlanet.TSerializedData.ChunkSignatureVolumeData then begin
 
      // The volume, kept as it is until it is applied to the planet
@@ -18930,6 +19145,22 @@ begin
    OutStream.WriteBuffer(Chunk,SizeOf(TChunk));
    fWaterStoreysData.Position:=0;
    OutStream.CopyFrom(fWaterStoreysData,fWaterStoreysData.Size);
+  end;
+
+  // Only while snow lies or sand is there; a reader without them skips the chunks like any unknown chunk
+  if fSnowData.Size>0 then begin
+   Chunk.Signature:=TpvScene3DPlanet.TSerializedData.ChunkSignatureSnowData;
+   Chunk.Size:=fSnowData.Size;
+   OutStream.WriteBuffer(Chunk,SizeOf(TChunk));
+   fSnowData.Position:=0;
+   OutStream.CopyFrom(fSnowData,fSnowData.Size);
+  end;
+  if fSandData.Size>0 then begin
+   Chunk.Signature:=TpvScene3DPlanet.TSerializedData.ChunkSignatureSandData;
+   Chunk.Size:=fSandData.Size;
+   OutStream.WriteBuffer(Chunk,SizeOf(TChunk));
+   fSandData.Position:=0;
+   OutStream.CopyFrom(fSandData,fSandData.Size);
   end;
 
   begin
@@ -29623,6 +29854,9 @@ begin
  fVulkanDevice:=fPlanet.fVulkanDevice;
  fRaytracingPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
  fRaytracingPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TRaytracingPushConstants));
+ // Set 0 = the planet set (its textures for the lift of the vertices of the volume by snow and sand, used by the fill
+ // pass of the volume only)
+ fRaytracingPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fPlanet.fScene3D).PlanetDescriptorSetLayout);
  fRaytracingPipelineLayout.Initialize;
  for RaytracingPass:=Low(TRaytracingPass) to High(TRaytracingPass) do begin
   Stream:=pvScene3DShaderVirtualFileSystem.GetFile(VolumeRaytracingShaderNames[RaytracingPass]);
@@ -29894,8 +30128,9 @@ end;
 // new generation, filled by the fill passes from the buffers of the snapshot (only these tiles), then made visible to
 // the builds of the acceleration structures and to the shaders; a tile no longer a cave tile, or without triangles,
 // let go; the state of the ray tracing of the caves with a new generation where any tile changed; called with the
-// lock held
-procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
+// lock held; the vertices of the volume lifted by snow and sand with the planet set and data of aInFlightFrameIndex
+//procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot);
+procedure TpvScene3DPlanet.TVolumeRender.RecordRaytracingFill(const aCommandBuffer:TpvVulkanCommandBuffer;const aSnapshot:PSnapshot;const aInFlightFrameIndex:TpvSizeInt);
 var TileMapSize,TileIndex,CountFill,FillIndex:TpvSizeInt;
     SurfaceCount,SurfaceTriangles,MeshletTriangles,Meshlets:TpvUInt32;
     Stamp,DenseBytes:TpvUInt64;
@@ -30122,7 +30357,23 @@ begin
                                   0,SizeOf(TRaytracingPushConstants),@PushConstants);
   aCommandBuffer.CmdDispatch(CountFill,1,1);
   if aSnapshot^.Capacity>0 then begin
-   // Every meshlet of the pool, those of the tiles filled only writing
+   // Every meshlet of the pool, those of the tiles filled only writing; their vertices lifted by snow and sand with
+   // the planet set and the planet data of this frame
+   if (aInFlightFrameIndex>=0) and
+      (aInFlightFrameIndex<MaxInFlightFrames) and
+      assigned(fPlanet.fPlanetDescriptorSets[aInFlightFrameIndex]) and
+      assigned(fPlanet.fPlanetDataVulkanBuffers[aInFlightFrameIndex]) then begin
+    PushConstants.PlanetData:=fPlanet.fPlanetDataVulkanBuffers[aInFlightFrameIndex].DeviceAddress;
+    aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         fRaytracingPipelineLayout.Handle,
+                                         0,
+                                         1,
+                                         @fPlanet.fPlanetDescriptorSets[aInFlightFrameIndex].Handle,
+                                         0,
+                                         nil);
+   end else begin
+    PushConstants.PlanetData:=0;
+   end;
    aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fRaytracingPipelines[TRaytracingPass.VolumeFill].Handle);
    aCommandBuffer.CmdPushConstants(fRaytracingPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                    0,SizeOf(TRaytracingPushConstants),@PushConstants);
@@ -31257,7 +31508,8 @@ begin
   // before and taken again for a changed surface), after the border vertices, before the builds of the ray tracing of
   // this frame
   if assigned(RaytracingSnapshot) then begin
-   RecordRaytracingFill(aCommandBuffer,RaytracingSnapshot);
+// RecordRaytracingFill(aCommandBuffer,RaytracingSnapshot);
+   RecordRaytracingFill(aCommandBuffer,RaytracingSnapshot,aInFlightFrameIndex);
   end;
 
   if (WaterMarker<>0) and (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
@@ -32937,6 +33189,321 @@ begin
   ClearImages(aCommandBuffer);
 
  end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
+
+end;
+
+{ TpvScene3DPlanet.TRaytracingSnowSandLift }
+
+constructor TpvScene3DPlanet.TRaytracingSnowSandLift.Create(const aPlanet:TpvScene3DPlanet);
+var Stream:TStream;
+    CountTiles:TpvSizeInt;
+begin
+
+ inherited Create;
+
+ fPlanet:=aPlanet;
+
+ fVulkanDevice:=fPlanet.fVulkanDevice;
+
+ fShaderModule:=nil;
+ fShaderStage:=nil;
+ fEmptyDescriptorSetLayout:=nil;
+ fPipelineLayout:=nil;
+ fPipeline:=nil;
+ fVertexBuffer:=nil;
+
+ fInitialized:=false;
+
+ CountTiles:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+
+ fPendingTiles:=nil;
+ SetLength(fPendingTiles,CountTiles);
+ FillChar(fPendingTiles[0],CountTiles*SizeOf(Boolean),#0);
+ fCountPendingTiles:=0;
+ fPendingCursor:=0;
+
+ fSnowSandTiles:=nil;
+
+ fLiftTiles:=nil;
+ SetLength(fLiftTiles,CountTiles+MaxTilesPerFrame); // the geometry changed of every tile, then those of the budget
+ fCountLiftTiles:=0;
+
+ fRebuildTiles:=nil;
+ SetLength(fRebuildTiles,MaxTilesPerFrame);
+ fCountRebuildTiles:=0;
+
+ if not assigned(fVulkanDevice) then begin
+  exit;
+ end;
+
+ // The same size and the same uses as the visual mesh vertex buffers, which it is a copy of
+ fVertexBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                       (fPlanet.fTileMapResolution*fPlanet.fTileMapResolution*fPlanet.fVisualTileResolution*fPlanet.fVisualTileResolution)*SizeOf(TpvScene3DPlanet.TMeshVertex),
+                                       TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                       TpvScene3D(fPlanet.fScene3D).AccelerationStructureInputBufferUsageFlags or
+                                       TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                       fPlanet.fGlobalBufferSharingMode,
+                                       fPlanet.fGlobalBufferQueueFamilyIndices,
+                                       0,
+                                       TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                                       0,
+                                       TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+                                       0,
+                                       0,
+                                       0,
+                                       0,
+                                       [],
+                                       0,
+                                       pvAllocationGroupIDScene3DPlanetStatic,
+                                       'TpvScene3DPlanet.TRaytracingSnowSandLift.fVertexBuffer'
+                                      );
+ fVulkanDevice.DebugUtils.SetObjectName(fVertexBuffer.Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanet.TRaytracingSnowSandLift.fVertexBuffer');
+
+ Stream:=pvScene3DShaderVirtualFileSystem.GetFile('planet_snow_raytracing_lift_comp.spv');
+ try
+  fShaderModule:=TpvVulkanShaderModule.Create(fVulkanDevice,Stream);
+ finally
+  FreeAndNil(Stream);
+ end;
+ fVulkanDevice.DebugUtils.SetObjectName(fShaderModule.Handle,VK_OBJECT_TYPE_SHADER_MODULE,'TpvScene3DPlanet.TRaytracingSnowSandLift.fShaderModule');
+
+ fShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fShaderModule,'main');
+
+ fEmptyDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fVulkanDevice);
+ fEmptyDescriptorSetLayout.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fEmptyDescriptorSetLayout.Handle,VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,'TpvScene3DPlanet.TRaytracingSnowSandLift.fEmptyDescriptorSetLayout');
+
+ fPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
+ fPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants));
+ fPipelineLayout.AddDescriptorSetLayout(fEmptyDescriptorSetLayout);
+ fPipelineLayout.AddDescriptorSetLayout(fEmptyDescriptorSetLayout);
+ fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fPlanet.fScene3D).PlanetDescriptorSetLayout);
+ fPipelineLayout.Initialize;
+ fVulkanDevice.DebugUtils.SetObjectName(fPipelineLayout.Handle,VK_OBJECT_TYPE_PIPELINE_LAYOUT,'TpvScene3DPlanet.TRaytracingSnowSandLift.fPipelineLayout');
+
+ fPipeline:=TpvVulkanComputePipeline.Create(fVulkanDevice,
+                                            pvApplication.VulkanPipelineCache,
+                                            TVkPipelineCreateFlags(0),
+                                            fShaderStage,
+                                            fPipelineLayout,
+                                            nil,
+                                            0);
+ fVulkanDevice.DebugUtils.SetObjectName(fPipeline.Handle,VK_OBJECT_TYPE_PIPELINE,'TpvScene3DPlanet.TRaytracingSnowSandLift.fPipeline');
+
+end;
+
+destructor TpvScene3DPlanet.TRaytracingSnowSandLift.Destroy;
+begin
+ FreeAndNil(fPipeline);
+ FreeAndNil(fPipelineLayout);
+ FreeAndNil(fEmptyDescriptorSetLayout);
+ FreeAndNil(fShaderStage);
+ FreeAndNil(fShaderModule);
+ FreeAndNil(fVertexBuffer);
+ fPendingTiles:=nil;
+ fSnowSandTiles:=nil;
+ fLiftTiles:=nil;
+ fRebuildTiles:=nil;
+ inherited Destroy;
+end;
+
+procedure TpvScene3DPlanet.TRaytracingSnowSandLift.AddLiftTile(const aTileIndex:TpvInt32;const aRebuild:Boolean);
+begin
+ if fPendingTiles[aTileIndex] then begin
+  fPendingTiles[aTileIndex]:=false;
+  dec(fCountPendingTiles);
+ end;
+ if fCountLiftTiles>=length(fLiftTiles) then begin
+  exit;
+ end;
+ fLiftTiles[fCountLiftTiles]:=aTileIndex;
+ inc(fCountLiftTiles);
+ if aRebuild then begin
+  fRebuildTiles[fCountRebuildTiles]:=aTileIndex;
+  inc(fCountRebuildTiles);
+ end;
+end;
+
+// The tiles of the snow and sand maps changed since the last frame as pending tiles of the planet: every planet tile
+// whose part of the octahedral map, one texel of the maps wider for the filtering, meets a changed tile
+procedure TpvScene3DPlanet.TRaytracingSnowSandLift.MarkSnowSandTiles(const aFlags:TpvUInt32);
+var Maps:TSnowSandMaps;
+    TilesPerSide,TileMapResolution,SnowTileX,SnowTileY,X0,Y0,X1,Y1,TileX,TileY,TileIndex,MapResolution,WrappedX,WrappedY:TpvInt32;
+begin
+ Maps:=fPlanet.fSnowSandMaps;
+ if not assigned(Maps) then begin
+  exit;
+ end;
+ TilesPerSide:=Maps.TilesPerSide;
+ TileMapResolution:=fPlanet.fTileMapResolution;
+ MapResolution:=Maps.Resolution;
+ if length(fSnowSandTiles)<>(TilesPerSide*TilesPerSide) then begin
+  fSnowSandTiles:=nil;
+  SetLength(fSnowSandTiles,TilesPerSide*TilesPerSide);
+ end;
+ FillChar(fSnowSandTiles[0],length(fSnowSandTiles)*SizeOf(Boolean),#0);
+ if Maps.TakeRaytracingChanges(GlobalThreshold,fSnowSandTiles) or (aFlags<>fLastLiftFlags) then begin
+  fLastLiftFlags:=aFlags;
+  for TileIndex:=0 to length(fPendingTiles)-1 do begin
+   fPendingTiles[TileIndex]:=true;
+  end;
+  fCountPendingTiles:=length(fPendingTiles);
+  exit;
+ end;
+ for SnowTileY:=0 to TilesPerSide-1 do begin
+  for SnowTileX:=0 to TilesPerSide-1 do begin
+   if fSnowSandTiles[(SnowTileY*TilesPerSide)+SnowTileX] then begin
+    // The texels of the tile, one wider, in tiles of the planet
+    X0:=Floor(((SnowTileX*TSnowSandMaps.TileSize)-1)*TileMapResolution/MapResolution);
+    Y0:=Floor(((SnowTileY*TSnowSandMaps.TileSize)-1)*TileMapResolution/MapResolution);
+    X1:=(((SnowTileX+1)*TSnowSandMaps.TileSize)+1)*TileMapResolution div MapResolution;
+    Y1:=(((SnowTileY+1)*TSnowSandMaps.TileSize)+1)*TileMapResolution div MapResolution;
+    for TileY:=Y0 to Y1 do begin
+     for TileX:=X0 to X1 do begin
+      WrapOctahedralTexelCoordinatesEx(TileX,TileY,TileMapResolution,TileMapResolution,WrappedX,WrappedY);
+      TileIndex:=(WrappedY*TileMapResolution)+WrappedX;
+      if not fPendingTiles[TileIndex] then begin
+       fPendingTiles[TileIndex]:=true;
+       inc(fCountPendingTiles);
+      end;
+     end;
+    end;
+   end;
+  end;
+ end;
+end;
+
+procedure TpvScene3DPlanet.TRaytracingSnowSandLift.Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+var SourceBuffer:TpvVulkanBuffer;
+    PushConstants:TPushConstants;
+    BufferMemoryBarrier:TVkBufferMemoryBarrier;
+    Index,TileIndex,CountTiles,Budget:TpvSizeInt;
+    VerticesPerTile:TpvUInt32;
+    RaytracingTile:TRaytracingTile;
+begin
+
+ fCountLiftTiles:=0;
+ fCountRebuildTiles:=0;
+
+ if (not assigned(fVertexBuffer)) or
+    (aInFlightFrameIndex<0) or
+    (not assigned(fPlanet.fInFlightFrameDataList[aInFlightFrameIndex])) or
+    (not assigned(fPlanet.fPlanetDescriptorSets[aInFlightFrameIndex])) then begin
+  exit;
+ end;
+
+ SourceBuffer:=fPlanet.fData.fVisualMeshVertexBuffers[fPlanet.fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1];
+ if not assigned(SourceBuffer) then begin
+  exit;
+ end;
+
+ CountTiles:=fPlanet.fTileMapResolution*fPlanet.fTileMapResolution;
+ VerticesPerTile:=fPlanet.fVisualTileResolution*fPlanet.fVisualTileResolution;
+
+ MarkSnowSandTiles(fPlanet.fLiftFlags[aInFlightFrameIndex]);
+
+ if not fInitialized then begin
+
+  // The whole buffer once, before anything is built from it: every tile, nothing to build anew
+  fInitialized:=true;
+  for TileIndex:=0 to CountTiles-1 do begin
+   AddLiftTile(TileIndex,false);
+  end;
+
+ end else begin
+
+  // The tiles whose geometry changed in this frame (their acceleration structures are built anyway)
+  if assigned(fPlanet.fRaytracingTileQueue) then begin
+   for Index:=0 to fPlanet.fRaytracingTileQueue.Count-1 do begin
+    RaytracingTile:=fPlanet.fRaytracingTileQueue[Index];
+    if assigned(RaytracingTile) and (RaytracingTile.fTileIndex>=0) and (RaytracingTile.fTileIndex<CountTiles) then begin
+     AddLiftTile(RaytracingTile.fTileIndex,false);
+    end;
+   end;
+  end;
+
+  // Then the tiles whose snow or sand changed, within the budget, going round the planet
+  Budget:=MaxTilesPerFrame;
+  Index:=0;
+  while (fCountPendingTiles>0) and (Budget>0) and (Index<CountTiles) do begin
+   TileIndex:=fPendingCursor;
+   fPendingCursor:=(fPendingCursor+1) mod CountTiles;
+   if fPendingTiles[TileIndex] then begin
+    AddLiftTile(TileIndex,true);
+    dec(Budget);
+   end;
+   inc(Index);
+  end;
+
+ end;
+
+ if fCountLiftTiles=0 then begin
+  exit;
+ end;
+
+ fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'Planet RaytracingSnowSandLift',[0.9,0.9,1.0,1.0]);
+
+ // Earlier frames built from the lifted vertices and their shaders read them
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fVertexBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
+
+ aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPipeline.Handle);
+ aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      fPipelineLayout.Handle,
+                                      2,
+                                      1,
+                                      @fPlanet.fPlanetDescriptorSets[aInFlightFrameIndex].Handle,
+                                      0,
+                                      nil);
+
+ PushConstants.SourceVertices:=SourceBuffer.DeviceAddress;
+ PushConstants.DestinationVertices:=fVertexBuffer.DeviceAddress;
+
+ if fCountLiftTiles=CountTiles then begin
+  // At 4096 squared the whole surface needs 65536 groups, one above the portable limit.
+  PushConstants.FirstVertex:=0;
+  while PushConstants.FirstVertex<(TpvUInt32(CountTiles)*VerticesPerTile) do begin
+   PushConstants.CountVertices:=Min((TpvUInt32(CountTiles)*VerticesPerTile)-PushConstants.FirstVertex,TpvUInt32(65535*256));
+   aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants),@PushConstants);
+   aCommandBuffer.CmdDispatch((PushConstants.CountVertices+255) shr 8,1,1);
+   inc(PushConstants.FirstVertex,PushConstants.CountVertices);
+  end;
+ end else begin
+  for Index:=0 to fCountLiftTiles-1 do begin
+   PushConstants.FirstVertex:=TpvUInt32(fLiftTiles[Index])*VerticesPerTile;
+   PushConstants.CountVertices:=VerticesPerTile;
+   aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TPushConstants),@PushConstants);
+   aCommandBuffer.CmdDispatch((VerticesPerTile+255) shr 8,1,1);
+  end;
+ end;
+
+ // For the builds of the acceleration structures and every shader that reads the vertices of the planet
+ BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT),
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    VK_QUEUE_FAMILY_IGNORED,
+                                                    fVertexBuffer.Handle,
+                                                    0,
+                                                    VK_WHOLE_SIZE);
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   0,
+                                   0,nil,
+                                   1,@BufferMemoryBarrier,
+                                   0,nil);
 
  fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
@@ -47483,7 +48050,8 @@ begin
                                                                                                     pvAllocationGroupIDScene3DRaytracing,
                                                                                                     'Planet');
 
-  fBLAS.AccelerationStructureGeometry.AddTriangles(fPlanet.fData.fVisualMeshVertexBuffers[fPlanet.fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1],
+//fBLAS.AccelerationStructureGeometry.AddTriangles(fPlanet.fData.fVisualMeshVertexBuffers[fPlanet.fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1],
+  fBLAS.AccelerationStructureGeometry.AddTriangles(fPlanet.GetRaytracingSurfaceVertexBuffer(aInFlightFrameIndex),
                                                    0,
                                                    fPlanet.fTileMapResolution*fPlanet.fTileMapResolution*fPlanet.fVisualTileResolution*fPlanet.fVisualTileResolution,
                                                    SizeOf(TpvScene3DPlanet.TMeshVertex),
@@ -47512,8 +48080,10 @@ begin
  end;
 
  if assigned(fBLAS) and assigned(fBLAS.AccelerationStructureGeometry) then begin
-  if fBLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress<>fPlanet.fData.fVisualMeshVertexBuffers[fPlanet.fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1].DeviceAddress then begin
-   fBLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress:=fPlanet.fData.fVisualMeshVertexBuffers[fPlanet.fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1].DeviceAddress;
+{ if fBLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress<>fPlanet.fData.fVisualMeshVertexBuffers[fPlanet.fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1].DeviceAddress then begin
+   fBLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress:=fPlanet.fData.fVisualMeshVertexBuffers[fPlanet.fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1].DeviceAddress;}
+  if fBLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress<>fPlanet.GetRaytracingSurfaceVertexBuffer(aInFlightFrameIndex).DeviceAddress then begin
+   fBLAS.AccelerationStructureGeometry.Geometries.ItemArray[0].geometry.triangles.vertexData.deviceAddress:=fPlanet.GetRaytracingSurfaceVertexBuffer(aInFlightFrameIndex).DeviceAddress;
    if assigned(fBLAS) and (fBLAS.BottomLevelAccelerationStructureInstanceList.Count>0) then begin
     fBLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].NewGeneration;
    end;
@@ -52797,9 +53367,10 @@ begin
  fComputeShaderStage:=TpvVulkanPipelineShaderStage.Create(VK_SHADER_STAGE_COMPUTE_BIT,fComputeShaderModule,'main');
 
  fPipelineLayout:=TpvVulkanPipelineLayout.Create(fVulkanDevice);
- fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fScene3D).WetnessMapDescriptorSetLayout);
- fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fScene3D).PlanetPrecipitationAtmosphereDescriptorSetLayout);
- fPipelineLayout.AddDescriptorSetLayout(TpvScene3DRendererInstance(fRendererInstance).ViewBuffersDescriptorSetLayout);
+ fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fScene3D).WetnessMapDescriptorSetLayout); // set 0 = the resources of the pass
+//fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fScene3D).PlanetPrecipitationAtmosphereDescriptorSetLayout);
+ fPipelineLayout.AddDescriptorSetLayout(TpvScene3DRendererInstance(fRendererInstance).ViewBuffersDescriptorSetLayout); // set 1 = the views
+ fPipelineLayout.AddDescriptorSetLayout(TpvScene3D(fScene3D).PlanetDescriptorSetLayout); // set 2 = the planet descriptor set, where planet_data.glsl expects it
  fPipelineLayout.AddPushConstantRange(TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                       0,
                                       SizeOf(TPushConstants));
@@ -52838,7 +53409,7 @@ procedure TpvScene3DPlanet.TWetnessMapComputePass.ReleaseResources;
 begin
 end;
 
-procedure TpvScene3DPlanet.TWetnessMapComputePass.Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex,aFrameIndex:TpvSizeInt;const aWetnessMapImageHandle:TVkImage;const aResourceDescriptorSetHandle:TVkDescriptorSet);
+procedure TpvScene3DPlanet.TWetnessMapComputePass.Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex,aFrameIndex:TpvSizeInt;const aWetnessMapImageHandle,aSnowSandCoverMapImageHandle:TVkImage;const aResourceDescriptorSetHandle:TVkDescriptorSet);
 var PlanetIndex,CountImageMemoryBarriers:TpvSizeInt;
     Planet:TpvScene3DPlanet;
     First:Boolean;
@@ -52893,6 +53464,16 @@ begin
                                                                                   ImageSubresourceRange);
       inc(CountImageMemoryBarriers);
 
+      ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                  TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                  VK_IMAGE_LAYOUT_GENERAL,
+                                                                                  VK_IMAGE_LAYOUT_GENERAL,
+                                                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                                                  aSnowSandCoverMapImageHandle,
+                                                                                  ImageSubresourceRange);
+      inc(CountImageMemoryBarriers);
+
       aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                         TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                         TVkDependencyFlags(0),
@@ -52919,9 +53500,13 @@ begin
 
       aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPipeline.Handle);
 
+      // Set 0 = the resources of the pass, set 1 = the views, set 2 = the planet descriptor set (the precipitation and
+      // atmosphere maps, the snow and sand maps and the planet data), see planet_screenspace_wetness_map.comp
       DescriptorSets[0]:=aResourceDescriptorSetHandle;
-      DescriptorSets[1]:=RendererInstance.fPrecipitationAtmosphereDescriptorSets[aInFlightFrameIndex].Handle;
-      DescriptorSets[2]:=TpvScene3DRendererInstance(fRendererInstance).ViewBuffersDescriptorSets[aInFlightFrameIndex].Handle;
+//    DescriptorSets[1]:=RendererInstance.fPrecipitationAtmosphereDescriptorSets[aInFlightFrameIndex].Handle;
+//    DescriptorSets[2]:=TpvScene3DRendererInstance(fRendererInstance).ViewBuffersDescriptorSets[aInFlightFrameIndex].Handle;
+      DescriptorSets[1]:=TpvScene3DRendererInstance(fRendererInstance).ViewBuffersDescriptorSets[aInFlightFrameIndex].Handle;
+      DescriptorSets[2]:=Planet.fPlanetDescriptorSets[aInFlightFrameIndex].Handle;
 
       aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
                                            fPipelineLayout.Handle,
@@ -52956,6 +53541,16 @@ begin
                                                                                   VK_QUEUE_FAMILY_IGNORED,
                                                                                   VK_QUEUE_FAMILY_IGNORED,
                                                                                   aWetnessMapImageHandle,
+                                                                                  ImageSubresourceRange);
+      inc(CountImageMemoryBarriers);
+
+      ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                  TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                  VK_IMAGE_LAYOUT_GENERAL,
+                                                                                  VK_IMAGE_LAYOUT_GENERAL,
+                                                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                                                  aSnowSandCoverMapImageHandle,
                                                                                   ImageSubresourceRange);
       inc(CountImageMemoryBarriers);
 
@@ -57762,6 +58357,7 @@ begin
  fAirIOR:=1.0;
  fWaterIORBasedFadeAmount:=0.0; // 0 = pure Beer-Lambert absorption, 1 = PBR-correct IOR-based waterF0 blending
  fWaterSurfaceRoughness:=0.0; // 0 = perfect mirror, which is what the shader had hard-wired before this became configurable
+ fWaterScreenSpaceReflections:=0.0; // sky reflection only unless the water settings ask for more
  fWaterSurfaceMetallic:=0.9; // 0.9 is what the shader had hard-wired before this became configurable, 0.0 would be physically correct for water
  fWaterDielectricSurface:=false; // off by default, so a planet without the setting looks exactly as before
  fWaterDebugOwnRadianceWeight:=false; // debug view, off by default
@@ -58452,6 +59048,22 @@ begin
  end;
  fFootprintMapUpdate:=TFootprintMapUpdate.Create(self);
 
+ fWetCapsulesLock:=TPasMPCriticalSection.Create;
+ FillChar(fWetCapsules,SizeOf(TWetCapsules),#0);
+
+ // Snow and sand, always there (no allocation later in the game): 4096 texels around the planet, about 6 cm per
+ // texel at 70 m radius, 32 MiB each
+ fSnowSandMapResolution:=4096;
+ fSandMode:=false;
+ fSandBySoftness:=false;
+ fSnowSandMaps:=TSnowSandMaps.Create(fVulkanDevice,
+                                     fSnowSandMapResolution,
+                                     TpvScene3D(fScene3D).CountInFlightFrames,
+                                     fInFlightFrameSharingMode,
+                                     fInFlightFrameQueueFamilyIndices,
+                                     fGlobalBufferSharingMode,
+                                     fGlobalBufferQueueFamilyIndices);
+
  fGrassGrowthDuration:=300.0;
 
  fGrassDecayRate:=0.1;
@@ -58604,6 +59216,26 @@ begin
                                                                         pvAllocationGroupIDScene3DPlanetStatic,
                                                                         'TpvScene3DPlanet.TPlanetDataVulkanBuffers['+IntToStr(InFlightFrameIndex)+']'
                                                                        );
+   fWetCapsulesVulkanBuffers[InFlightFrameIndex]:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                                                         SizeOf(TpvScene3DPlanet.TWetCapsulesBuffer),
+                                                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or
+                                                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or
+                                                                         TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                                                         TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                                                         [],
+                                                                         TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                                                                         TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         0,
+                                                                         [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                                                         0,
+                                                                         pvAllocationGroupIDScene3DPlanetStatic,
+                                                                         'TpvScene3DPlanet.fWetCapsulesVulkanBuffers['+IntToStr(InFlightFrameIndex)+']'
+                                                                        );
   end;
 
   fPlanetDescriptorPool:=TpvScene3DPlanet.CreatePlanetDescriptorPool(fVulkanDevice,TpvScene3D(fScene3D).CountInFlightFrames);
@@ -58680,6 +59312,12 @@ begin
                                                          VK_IMAGE_LAYOUT_GENERAL),
                            TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 37: footprint map parameters (stays in GENERAL layout, zero while the footprints are off)
                                                          fFootprintMapUpdate.ParameterImage.VulkanImageView.Handle,
+                                                         VK_IMAGE_LAYOUT_GENERAL),
+                           TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 38: normalized view of the snow map (stays in GENERAL layout, written by the brush pass)
+                                                         fSnowSandMaps.Images[TSnowSandMaps.TMapKind.Snow].AlternativeVulkanImageView.Handle,
+                                                         VK_IMAGE_LAYOUT_GENERAL),
+                           TVkDescriptorImageInfo.Create(TpvScene3D(fScene3D).GeneralComputeSampler.Handle, // Slot 39: normalized view of the sand map (stays in GENERAL layout, written by the brush pass)
+                                                         fSnowSandMaps.Images[TSnowSandMaps.TMapKind.Sand].AlternativeVulkanImageView.Handle,
                                                          VK_IMAGE_LAYOUT_GENERAL)];
 
    // Better a clear exception here than an out-of-bounds read inside the Vulkan driver later on
@@ -58738,6 +59376,7 @@ begin
 
   for InFlightFrameIndex:=0 to TpvScene3D(fScene3D).CountInFlightFrames-1 do begin
    fPlanetDataVulkanBuffers[InFlightFrameIndex]:=nil;
+   fWetCapsulesVulkanBuffers[InFlightFrameIndex]:=nil;
   end;
 
   fPlanetDescriptorPool:=nil;
@@ -58792,6 +59431,8 @@ begin
 
   fRaytracingTileNextQueue:=fRaytracingTileQueues[1];
 
+  fRaytracingSnowSandLift:=TRaytracingSnowSandLift.Create(self);
+
   fRaytracingCaveGeneration:=0;
 
   fRaytracingCaveTileGenerations:=nil;
@@ -58813,6 +59454,8 @@ begin
   fRaytracingLock:=nil;
 
   fRaytracingTiles:=nil;
+
+  fRaytracingSnowSandLift:=nil;
 
   for Index:=0 to 1 do begin
    fRaytracingTileQueues[Index]:=nil;
@@ -58859,6 +59502,8 @@ begin
    FreeAndNil(fRaytracingTiles);
   end;
  end;
+
+ FreeAndNil(fRaytracingSnowSandLift);
 
  fRaytracingTileQueue:=nil;
 
@@ -58918,6 +59563,7 @@ begin
 
  for InFlightFrameIndex:=0 to TpvScene3D(fScene3D).CountInFlightFrames-1 do begin
   FreeAndNil(fPlanetDataVulkanBuffers[InFlightFrameIndex]);
+  FreeAndNil(fWetCapsulesVulkanBuffers[InFlightFrameIndex]);
  end;
 
  FreeAndNil(fTiledVisualMeshIndices);
@@ -59011,6 +59657,10 @@ begin
  FreeAndNil(fGrassFlagsMapFlagsUpdate);
 
  FreeAndNil(fFootprintMapUpdate);
+
+ FreeAndNil(fWetCapsulesLock);
+
+ FreeAndNil(fSnowSandMaps);
 
  FreeAndNil(fGrassTrampleMapUpdate);
 
@@ -61762,42 +62412,70 @@ begin
    fPlanetData.HeightMapScale:=fHeightMapScale;
    fPlanetData.Flags:=0;
    if InFlightFrameData.fWireframeActive then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 0);
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 0);
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetFlagWireframe;
    end;
    if InFlightFrameData.fDisplacementMappingActive then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 1);
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 1);
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetFlagDisplacementMapping;
    end;
    if InFlightFrameData.fParallaxMappingActive then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 2);
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 2);
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetFlagParallaxMapping;
    end;
    if fWaterCoarseSimNormal then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 3); // PLANET_WATER_FLAG_COARSE_SIM_NORMAL
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 3); // PLANET_WATER_FLAG_COARSE_SIM_NORMAL
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetWaterFlagCoarseSimNormal;
    end;
    if fWaterCalmSurfaceNormal then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 4); // PLANET_WATER_FLAG_CALM_SURFACE_NORMAL
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 4); // PLANET_WATER_FLAG_CALM_SURFACE_NORMAL
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetWaterFlagCalmSurfaceNormal;
    end;
    if fGrassGroundLayerUnderLayers then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 5); // PLANET_FLAG_GRASS_UNDER_LAYERS
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 5); // PLANET_FLAG_GRASS_UNDER_LAYERS
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetFlagGrassUnderLayers;
    end;
    if fWaterNormalizedDownwelling then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 6); // PLANET_WATER_FLAG_NORMALIZED_DOWNWELLING
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 6); // PLANET_WATER_FLAG_NORMALIZED_DOWNWELLING
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetWaterFlagNormalizedDownwelling;
    end;
    if fWaterSurfaceLevelBaked then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 7); // PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 7); // PLANET_WATER_FLAG_BAKED_SURFACE_LEVEL
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetWaterFlagBakedSurfaceLevel;
    end;
    if fWaterDielectricSurface then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 8); // PLANET_WATER_FLAG_DIELECTRIC_SURFACE
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 8); // PLANET_WATER_FLAG_DIELECTRIC_SURFACE
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetWaterFlagDielectricSurface;
    end;
    if fWaterDebugOwnRadianceWeight then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 9); // PLANET_WATER_FLAG_DEBUG_OWN_RADIANCE_WEIGHT
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 9); // PLANET_WATER_FLAG_DEBUG_OWN_RADIANCE_WEIGHT
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetWaterFlagDebugOwnRadianceWeight;
    end;
    if fWaterNeighbourLevel then begin
-    fPlanetData.Flags:=fPlanetData.Flags or (1 shl 10); // PLANET_WATER_FLAG_NEIGHBOUR_LEVEL
+//  fPlanetData.Flags:=fPlanetData.Flags or (1 shl 10); // PLANET_WATER_FLAG_NEIGHBOUR_LEVEL
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetWaterFlagNeighbourLevel;
    end;
+   // The snow map is read once any snow lies, the sand map once sand is on and any dent or heap is there
+   if assigned(fSnowSandMaps) and fSnowSandMaps.HasData(TSnowSandMaps.TMapKind.Snow) then begin
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetFlagSnow;
+   end;
+   if assigned(fSnowSandMaps) and fSandMode and fSnowSandMaps.HasData(TSnowSandMaps.TMapKind.Sand) then begin
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetFlagSand;
+   end else if assigned(fSnowSandMaps) and fSandBySoftness and fSnowSandMaps.HasData(TSnowSandMaps.TMapKind.Sand) then begin
+    // Sand as far as the ground is soft (only where it does not lie everywhere)
+    fPlanetData.Flags:=fPlanetData.Flags or PlanetFlagSandBySoftness;
+   end;
+   fLiftFlags[aInFlightFrameIndex]:=fPlanetData.Flags and (PlanetFlagSnow or PlanetFlagSand or PlanetFlagSandBySoftness);
    fPlanetData.Resolutions:=((fTileMapResolution and $ffff) shl 16) or (fVisualTileResolution and $ffff);
    fPlanetData.WaterMapResolution:=fWaterMapResolution;
    fPlanetData.DecalGroupMask:=fDecalGroupMask;
-   fPlanetData.Vertices:=fData.fVisualMeshVertexBuffers[(fData.fVisualMeshVertexBufferUpdateIndex+1) and 1].DeviceAddress;
+   // The vertices the shaders of the hits read: those lifted by snow and sand while the ray tracing is on (the
+   // buffer the acceleration structures are built from)
+   if assigned(fRaytracingSnowSandLift) and assigned(fRaytracingSnowSandLift.VertexBuffer) then begin
+    fPlanetData.Vertices:=fRaytracingSnowSandLift.VertexBuffer.DeviceAddress;
+   end else begin
+    fPlanetData.Vertices:=fData.fVisualMeshVertexBuffers[(fData.fVisualMeshVertexBufferUpdateIndex+1) and 1].DeviceAddress;
+   end;
    fPlanetData.Indices:=fData.fVisualMeshIndexBuffer.DeviceAddress;
    fPlanetData.Selected:=InFlightFrameData.SelectedRegion.Vector;
    fPlanetData.SelectedColor.x:=InFlightFrameData.fSelectedColor.x;
@@ -61829,10 +62507,11 @@ begin
    fPlanetData.WaterDeepColor.y:=fWaterDeepColor.y;
    fPlanetData.WaterDeepColor.z:=fWaterDeepColor.z;
    fPlanetData.WaterDeepColor.w:=0.0;
-   fPlanetData.WaterBaseColorIORs.x:=fWaterBaseColor.x;
-   fPlanetData.WaterBaseColorIORs.y:=fWaterBaseColor.y;
-   fPlanetData.WaterBaseColorIORs.z:=fWaterBaseColor.z;
-   fPlanetData.WaterBaseColorIORs.w:=0.0;
+   fPlanetData.WaterBaseColorIORsReflection.x:=fWaterBaseColor.x;
+   fPlanetData.WaterBaseColorIORsReflection.y:=fWaterBaseColor.y;
+   fPlanetData.WaterBaseColorIORsReflection.z:=fWaterBaseColor.z;
+// fPlanetData.WaterBaseColorIORs.w:=0.0;
+   fPlanetData.WaterBaseColorIORsReflection.w:=fWaterScreenSpaceReflections;
    fPlanetData.WaterIORs.x:=fWaterIOR;
    fPlanetData.WaterIORs.y:=fAirIOR;
    fPlanetData.WaterIORs.z:=fWaterSurfaceRoughness;
@@ -62011,6 +62690,7 @@ begin
    // volume, as for the selected brush below)
    VolumeDrawn:=fVolumeRender.FrameDrawsVolume(aInFlightFrameIndex);
    fPlanetData.CountAdditionalBrushes:=InFlightFrameData.fCountAdditionalBrushes;
+   fPlanetData.WetCapsules:=UploadWetCapsules(aInFlightFrameIndex);
    for BrushIndex:=0 to InFlightFrameData.fCountAdditionalBrushes-1 do begin
     AdditionalBrush:=@InFlightFrameData.fAdditionalBrushes[BrushIndex];
     AdditionalBrushData:=@fPlanetData.AdditionalBrushes[BrushIndex];
@@ -63107,6 +63787,52 @@ begin
  end;
 end;
 
+function TpvScene3DPlanet.GetRaytracingSurfaceVertexBuffer(const aInFlightFrameIndex:TpvSizeInt):TpvVulkanBuffer;
+begin
+ if assigned(fRaytracingSnowSandLift) and assigned(fRaytracingSnowSandLift.VertexBuffer) then begin
+  result:=fRaytracingSnowSandLift.VertexBuffer;
+ end else begin
+  result:=fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1];
+ end;
+end;
+
+procedure TpvScene3DPlanet.ProcessRaytracingSnowSandLift(const aCommandBuffer:TpvVulkanCommandBuffer;const aInFlightFrameIndex:TpvSizeInt);
+begin
+ if assigned(fRaytracingSnowSandLift) then begin
+  fRaytracingSnowSandLift.Execute(aCommandBuffer,aInFlightFrameIndex);
+ end;
+end;
+
+function TpvScene3DPlanet.UpdateRaytracingSnowSandTiles(const aInFlightFrameIndex:TpvSizeInt):Boolean;
+var Index,LODLevelIndex,TileIndex:TpvSizeInt;
+    Tile:TRaytracingTile;
+    LODLevel:TRaytracingTile.TLODLevel;
+begin
+ result:=false;
+ if (not assigned(fRaytracingSnowSandLift)) or (fRaytracingSnowSandLift.CountRebuildTiles=0) or not assigned(fRaytracingTiles) then begin
+  exit;
+ end;
+ for Index:=0 to fRaytracingSnowSandLift.CountRebuildTiles-1 do begin
+  TileIndex:=fRaytracingSnowSandLift.RebuildTiles[Index];
+  if (TileIndex<0) or (TileIndex>=fRaytracingTiles.Count) then begin
+   continue;
+  end;
+  Tile:=fRaytracingTiles[TileIndex];
+  // Its levels of detail built anew from the lifted vertices, as the tiles whose geometry changed
+  Tile.Update(aInFlightFrameIndex);
+  for LODLevelIndex:=0 to Tile.LODLevels.Count-1 do begin
+   LODLevel:=Tile.LODLevels[LODLevelIndex];
+   if assigned(LODLevel.BLAS) and (LODLevel.BLAS.CountGeometries>0) then begin
+    LODLevel.BLAS.Enqueue(false);
+    if LODLevel.BLAS.BottomLevelAccelerationStructureInstanceList.Count>0 then begin
+     LODLevel.BLAS.BottomLevelAccelerationStructureInstanceList.RawItems[0].NewGeneration;
+    end;
+    result:=true;
+   end;
+  end;
+ end;
+end;
+
 function TpvScene3DPlanet.UpdateRaytracingCaves(const aInFlightFrameIndex:TpvSizeInt):Boolean;
 var State:TVolumeRender.TRaytracingState;
     TileIndex,GeometryIndex:TpvSizeInt;
@@ -63279,7 +64005,8 @@ begin
   Generation:=0;
  end;
  HasState:=false;
- SurfaceVertexBuffer:=fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1];
+//SurfaceVertexBuffer:=fData.fVisualMeshVertexBuffers[fInFlightFrameDataList[aInFlightFrameIndex].fVisualMeshVertexBufferRenderIndex and 1];
+ SurfaceVertexBuffer:=GetRaytracingSurfaceVertexBuffer(aInFlightFrameIndex);
  if length(fRaytracingCaveTileGenerations)<>fRaytracingTiles.Count then begin
   fRaytracingCaveTileGenerations:=nil;
   SetLength(fRaytracingCaveTileGenerations,fRaytracingTiles.Count);
@@ -64051,6 +64778,7 @@ end;
 function TpvScene3DPlanet.CheckRaytracingCaveHit(const aRay:TRaytracingTestRay;const aHit:TRaytracingTestHit;out aError:TpvDouble;out aType:TpvUInt32;out aText:string):TpvInt32;
 var State:TVolumeRender.TRaytracingState;
     HitPoint,Direction,Position:TpvVector3D;
+    LiftedPosition,PoolPosition:TpvVector3D;
     u,v:TpvDouble;
     TileX,TileY,TileIndex,GeometryIndex,Corner,Index,FrameIndex:TpvSizeInt;
     NeighbourX,NeighbourY,WrappedX,WrappedY:TpvInt32;
@@ -64247,6 +64975,11 @@ begin
     VertexBuffer:=fData.fVisualMeshVertexBuffers[Index];
    end;
   end;
+  if assigned(fRaytracingSnowSandLift) and
+     assigned(fRaytracingSnowSandLift.VertexBuffer) and
+     (fRaytracingSnowSandLift.VertexBuffer.DeviceAddress=VertexAddress) then begin
+   VertexBuffer:=fRaytracingSnowSandLift.VertexBuffer;
+  end;
  end;
  if (not assigned(VertexBuffer)) or (VertexBuffer.DeviceAddress<>VertexAddress) then begin
   aText:='the vertices of the geometry are none of the buffers they should be';
@@ -64286,9 +65019,31 @@ begin
     aText:='vertex '+IntToStr(Vertex)+' not one of the '+IntToStr(CountVertices)+' of its meshlet';
     exit;
    end;
-   for Word:=0 to 3 do begin
+{  for Word:=0 to 3 do begin
     if Vertices[(Vertex*4)+Word]<>Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+16+(Local*4)+Word] then begin
      aText:='vertex '+IntToStr(Vertex)+' not the one of meshlet '+IntToStr(PoolMeshlet)+' of the pool';
+     exit;
+    end;
+   end;}
+   // The same bits as in the pool, but where snow or sand lies the position lifted along its direction from the
+   // planet center (the fill pass of the volume, planet_volume_raytracing.comp): then the normal the same bits and the
+   // position on the same ray, at most the range of both maps away
+   if (fPlanetData.Flags and (PlanetFlagSnow or PlanetFlagSand or PlanetFlagSandBySoftness))=0 then begin
+    for Word:=0 to 3 do begin
+     if Vertices[(Vertex*4)+Word]<>Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+16+(Local*4)+Word] then begin
+      aText:='vertex '+IntToStr(Vertex)+' not the one of meshlet '+IntToStr(PoolMeshlet)+' of the pool';
+      exit;
+     end;
+    end;
+   end else begin
+    LiftedPosition:=TpvVector3D.Create(WordFloat(Vertices[(Vertex*4)+0]),WordFloat(Vertices[(Vertex*4)+1]),WordFloat(Vertices[(Vertex*4)+2]));
+    PoolPosition:=TpvVector3D.Create(WordFloat(Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+16+(Local*4)+0]),
+                                     WordFloat(Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+16+(Local*4)+1]),
+                                     WordFloat(Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+16+(Local*4)+2]));
+    if (Vertices[(Vertex*4)+3]<>Pool[(PoolMeshlet*(TVolumeUpdate.MeshletBytes div SizeOf(TpvUInt32)))+16+(Local*4)+3]) or
+       ((LiftedPosition-PoolPosition).Length>10.0) or
+       ((PoolPosition.Length>1e-3) and (LiftedPosition.Normalize.Cross(PoolPosition.Normalize).Length>1e-4)) then begin
+     aText:='vertex '+IntToStr(Vertex)+' not the one of meshlet '+IntToStr(PoolMeshlet)+' of the pool (lifted by snow or sand)';
      exit;
     end;
    end;
@@ -66875,7 +67630,24 @@ var SurfaceVertices:TVkDeviceAddress;
     DrawReady:Boolean;
     VolumePlanetData:TVolumePlanetData;
     MemoryBarrier:TVkMemoryBarrier;
+    Tiles:TVolumeWords;
+    Index:TpvSizeInt;
 begin
+ // Both the fill of the cave vertices and the lift of the surface read the images.
+ if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) and assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.Execute(aCommandBuffer,aInFlightFrameIndex);
+ end;
+ if assigned(fRaytracingSnowSandLift) then begin
+  ProcessRaytracingSnowSandLift(aCommandBuffer,aInFlightFrameIndex);
+  if assigned(fVolumeRender) and (fRaytracingSnowSandLift.CountRebuildTiles>0) then begin
+   SetLength(Tiles,fRaytracingSnowSandLift.CountRebuildTiles);
+   for Index:=0 to length(Tiles)-1 do begin
+    Tiles[Index]:=fRaytracingSnowSandLift.RebuildTiles[Index];
+   end;
+   // RequestRaytracingRefresh includes the adjacent cave tiles over the folds.
+   fVolumeRender.RequestRaytracingRefresh(Tiles);
+  end;
+ end;
  if assigned(fVolumeRender) then begin
   // The vertices of the surface this frame draws (see the planet render pass)
   if (aInFlightFrameIndex>=0) and assigned(fInFlightFrameDataList[aInFlightFrameIndex]) and
@@ -68128,6 +68900,204 @@ begin
  end;
 end;
 
+procedure TpvScene3DPlanet.SetWetCapsule(const aIndex:TpvSizeInt;const aFeet:TpvVector3;const aWetness,aHeight,aRadius:TpvFloat);
+var WetCapsule:PWetCapsule;
+begin
+ if (aIndex>=0) and (aIndex<MaxWetCapsules) then begin
+  fWetCapsulesLock.Acquire;
+  try
+   WetCapsule:=@fWetCapsules[aIndex];
+   WetCapsule^.Feet:=aFeet;
+   WetCapsule^.Wetness:=Min(Max(aWetness,0.0),1.0);
+   WetCapsule^.Height:=Max(aHeight,0.0);
+   WetCapsule^.Radius:=Max(aRadius,0.0);
+  finally
+   fWetCapsulesLock.Release;
+  end;
+ end;
+end;
+
+procedure TpvScene3DPlanet.ClearWetCapsule(const aIndex:TpvSizeInt);
+begin
+ if (aIndex>=0) and (aIndex<MaxWetCapsules) then begin
+  fWetCapsulesLock.Acquire;
+  try
+   FillChar(fWetCapsules[aIndex],SizeOf(TWetCapsule),#0);
+  finally
+   fWetCapsulesLock.Release;
+  end;
+ end;
+end;
+
+// Writes the wet capsules of now into the buffer of the in-flight frame and returns its device address, 0 while no
+// capsule is wet (then the wetness map pass reads nothing)
+function TpvScene3DPlanet.UploadWetCapsules(const aInFlightFrameIndex:TpvSizeInt):TVkDeviceAddress;
+var WetCapsules:TWetCapsules;
+    Buffer:TWetCapsulesBuffer;
+    Index,Count:TpvSizeInt;
+    WetCapsule:PWetCapsule;
+begin
+ result:=0;
+ if (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) or not assigned(fWetCapsulesVulkanBuffers[aInFlightFrameIndex]) then begin
+  exit;
+ end;
+ WetCapsules:=GetWetCapsules;
+ FillChar(Buffer,SizeOf(TWetCapsulesBuffer),#0);
+ Count:=0;
+ for Index:=0 to MaxWetCapsules-1 do begin
+  WetCapsule:=@WetCapsules[Index];
+  if WetCapsule^.Wetness>0.0 then begin
+   Buffer.Capsules[(Count*2)+0]:=TpvVector4.InlineableCreate(WetCapsule^.Feet,WetCapsule^.Wetness);
+   Buffer.Capsules[(Count*2)+1]:=TpvVector4.InlineableCreate(WetCapsule^.Height,WetCapsule^.Radius,0.0,0.0);
+   inc(Count);
+  end;
+ end;
+ if Count=0 then begin
+  exit;
+ end;
+ Buffer.Count:=Count;
+ fVulkanDevice.MemoryStaging.Upload(fVulkanUniversalQueue,
+                                    fVulkanUniversalCommandBuffer,
+                                    fVulkanUniversalFence,
+                                    Buffer,
+                                    fWetCapsulesVulkanBuffers[aInFlightFrameIndex],
+                                    0,
+                                    SizeOf(TWetCapsulesBuffer));
+ result:=fWetCapsulesVulkanBuffers[aInFlightFrameIndex].DeviceAddress;
+end;
+
+function TpvScene3DPlanet.GetWetCapsules:TWetCapsules;
+begin
+ fWetCapsulesLock.Acquire;
+ try
+  result:=fWetCapsules;
+ finally
+  fWetCapsulesLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanet.EnqueueSnow(const aPosition:TpvVector3;const aRadius,aBorderRadius,aAmount,aMaxDepth:TpvFloat);
+begin
+ if assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.Add(TSnowSandMaps.TMapKind.Snow,aPosition,aRadius,aBorderRadius,aAmount,aMaxDepth,true);
+ end;
+end;
+
+procedure TpvScene3DPlanet.PressSnow(const aPosition:TpvVector3;const aRadius,aBorderRadius,aDepth:TpvFloat);
+begin
+ if assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.PressTo(TSnowSandMaps.TMapKind.Snow,aPosition,aRadius,aBorderRadius,Max(aDepth,0.0));
+ end;
+end;
+
+procedure TpvScene3DPlanet.AddSnowEverywhere(const aAmount,aMaxDepth:TpvFloat);
+begin
+ if assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.AddEverywhere(TSnowSandMaps.TMapKind.Snow,aAmount,aMaxDepth);
+ end;
+end;
+
+procedure TpvScene3DPlanet.ClearSnow;
+begin
+ if assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.Clear(TSnowSandMaps.TMapKind.Snow);
+ end;
+end;
+
+function TpvScene3DPlanet.GetSnowDepth(const aPosition:TpvVector3):TpvFloat;
+begin
+ if assigned(fSnowSandMaps) and (aPosition.Length>1e-3) then begin
+  result:=Max(fSnowSandMaps.GetValue(TSnowSandMaps.TMapKind.Snow,aPosition),0.0);
+ end else begin
+  result:=0.0;
+ end;
+end;
+
+function TpvScene3DPlanet.HasSnow:Boolean;
+begin
+ result:=assigned(fSnowSandMaps) and fSnowSandMaps.HasData(TSnowSandMaps.TMapKind.Snow);
+end;
+
+procedure TpvScene3DPlanet.PressSand(const aPosition:TpvVector3;const aRadius,aBorderRadius,aDent:TpvFloat);
+begin
+ if assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.PressTo(TSnowSandMaps.TMapKind.Sand,aPosition,aRadius,aBorderRadius,-Max(aDent,0.0));
+ end;
+end;
+
+procedure TpvScene3DPlanet.RelaxSand(const aPosition:TpvVector3;const aRadius,aRate:TpvFloat);
+begin
+ if assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.RelaxToZero(TSnowSandMaps.TMapKind.Sand,aPosition,aRadius,aRate);
+ end;
+end;
+
+procedure TpvScene3DPlanet.ClearSand;
+begin
+ if assigned(fSnowSandMaps) then begin
+  fSnowSandMaps.Clear(TSnowSandMaps.TMapKind.Sand);
+ end;
+end;
+
+function TpvScene3DPlanet.GetSandDisplacement(const aPosition:TpvVector3):TpvFloat;
+begin
+ if assigned(fSnowSandMaps) and (aPosition.Length>1e-3) then begin
+  result:=fSnowSandMaps.GetValue(TSnowSandMaps.TMapKind.Sand,aPosition);
+ end else begin
+  result:=0.0;
+ end;
+end;
+
+function TpvScene3DPlanet.HasSand:Boolean;
+begin
+ result:=assigned(fSnowSandMaps) and fSnowSandMaps.HasData(TSnowSandMaps.TMapKind.Sand);
+end;
+
+procedure TpvScene3DPlanet.SetSandMode(const aSandMode:Boolean);
+begin
+ fSandMode:=aSandMode;
+end;
+
+procedure TpvScene3DPlanet.SetSandBySoftness(const aSandBySoftness:Boolean);
+begin
+ fSandBySoftness:=aSandBySoftness;
+end;
+
+function TpvScene3DPlanet.SnowSandSelfTest(out aReport:string):TpvInt64;
+var Queue:TpvVulkanQueue;
+    CommandPool:TpvVulkanCommandPool;
+    CommandBuffer:TpvVulkanCommandBuffer;
+    Fence:TpvVulkanFence;
+begin
+ aReport:='';
+ if (not assigned(fVulkanDevice)) or not assigned(fSnowSandMaps) then begin
+  aReport:='no device or no snow and sand maps';
+  result:=-1;
+  exit;
+ end;
+ Queue:=fVulkanDevice.UniversalQueue;
+ CommandPool:=TpvVulkanCommandPool.Create(fVulkanDevice,fVulkanDevice.UniversalQueueFamilyIndex,TVkCommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+ try
+  CommandBuffer:=TpvVulkanCommandBuffer.Create(CommandPool,VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+  try
+   Fence:=TpvVulkanFence.Create(fVulkanDevice);
+   try
+    fVulkanDevice.DebugUtils.SetObjectName(Fence.Handle,VK_OBJECT_TYPE_FENCE,'TpvScene3DPlanet.SnowSandSelfTest.Fence');
+    result:=fSnowSandMaps.SelfTest(Queue,CommandBuffer,Fence,fBottomRadius,aReport);
+   finally
+    FreeAndNil(Fence);
+   end;
+  finally
+   FreeAndNil(CommandBuffer);
+  end;
+ finally
+  FreeAndNil(CommandPool);
+ end;
+ if assigned(pvApplication) then begin
+  pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.SnowSandSelfTest',aReport);
+ end;
+end;
+
 {$ifdef PasVulkanPlanetGrassAgeMapSyncConsolidate}
 procedure TpvScene3DPlanet.RecordGrassAgeMapSimulationsOnUpdateQueue(const aInFlightFrameIndex:TpvSizeInt);
 begin
@@ -68351,6 +69321,7 @@ begin
   fAirIOR:=TPasJSON.GetNumber(JSONWaterObject.Properties['airior'],fAirIOR);
   fWaterIORBasedFadeAmount:=TPasJSON.GetNumber(JSONWaterObject.Properties['iorbasedfadeamount'],fWaterIORBasedFadeAmount);
   fWaterSurfaceRoughness:=TPasJSON.GetNumber(JSONWaterObject.Properties['roughness'],fWaterSurfaceRoughness);
+  fWaterScreenSpaceReflections:=TPasJSON.GetNumber(JSONWaterObject.Properties['screenspacereflections'],fWaterScreenSpaceReflections);
   fWaterSurfaceMetallic:=TPasJSON.GetNumber(JSONWaterObject.Properties['metallic'],fWaterSurfaceMetallic);
   fWaterDielectricSurface:=TPasJSON.GetBoolean(JSONWaterObject.Properties['dielectricsurface'],fWaterDielectricSurface);
   fWaterDebugOwnRadianceWeight:=TPasJSON.GetBoolean(JSONWaterObject.Properties['debugownradianceweight'],fWaterDebugOwnRadianceWeight);

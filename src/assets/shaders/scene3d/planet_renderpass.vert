@@ -9,8 +9,9 @@
 #extension GL_EXT_nonuniform_qualifier : enable
 #extension GL_EXT_control_flow_attributes : enable
 
-#if defined(VOLUME_ALL)
-  // Every live meshlet of the volume, pulled from its pool by device address (planet_volume_draw.glsl)
+//#if defined(VOLUME_ALL)
+#if defined(VOLUME_ALL) || defined(USE_BUFFER_REFERENCE) || defined(RAYTRACING)
+  // Also the indexed draw reads the source of a volume vertex.
   #extension GL_EXT_buffer_reference2 : enable
   #extension GL_EXT_buffer_reference_uvec2 : enable
 #endif
@@ -59,9 +60,13 @@ layout(location = 0) out OutBlock {
 #ifdef VELOCITY
   vec4 previousClipSpace;
   vec4 currentClipSpace;
-#endif  
+#endif
 } outBlock;
 #endif
+
+// The lift by snow and sand (x = snow depth, y = sand displacement, meters), see planet_snow_render.glsl and
+// inSnowSand of planet_renderpass.frag
+layout(location = 12) out vec2 outSnowSand;
 
 struct View {
   mat4 viewMatrix;
@@ -87,7 +92,15 @@ layout(set = 2, binding = 0) uniform sampler2D uTextures[]; // 0 = height map, 1
 #include "octahedralmap.glsl"
 #include "tangentspacebasis.glsl"
 
-#if defined(VOLUME_ALL)
+// The same binding as array textures, for the blend map (the sand by the softness of the ground)
+layout(set = 2, binding = 0) uniform sampler2DArray uArrayTextures[];
+
+#define PLANET_SNOW_TEXTURES uTextures
+#define PLANET_SNOW_ARRAY_TEXTURES uArrayTextures
+#include "planet_snow_render.glsl"
+
+//#if defined(VOLUME_ALL)
+#if defined(VOLUME_ALL) || defined(USE_BUFFER_REFERENCE)
 #include "planet_volume_meshlet.glsl"
 #include "planet_volume_draw.glsl"
 #endif
@@ -124,10 +137,13 @@ void main(){
     outWorldSpacePosition = vec3(0.0);
     outCameraPosition = vec3(0.0);
 #endif
+    outSnowSand = vec2(0.0);
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  uvec4 vertexData = volumeDrawMeshletVertex(meshletIndex, volumeDrawMeshletTriangle(meshletIndex, triangleIndex)[uint(gl_VertexIndex) % 3u]);
+  //uvec4 vertexData = volumeDrawMeshletVertex(meshletIndex, volumeDrawMeshletTriangle(meshletIndex, triangleIndex)[uint(gl_VertexIndex) % 3u]);
+  uint local = volumeDrawMeshletTriangle(meshletIndex, triangleIndex)[uint(gl_VertexIndex) % 3u];
+  uvec4 vertexData = volumeDrawMeshletVertex(meshletIndex, local);
   vec3 inVector = uintBitsToFloat(vertexData.xyz);
   vec2 inOctahedralEncodedNormal = unpackSnorm2x16(vertexData.w);
 #endif
@@ -155,7 +171,8 @@ void main(){
   // The indirect lighting draw of the pools already supplies the exact
   // surface. Only terrain vertices receive the rock displacement.
   //if((planetData.flagsResolutions.x & (1u << 1u)) != 0){
-  if((pushConstants.unused0 == 0.0) && ((planetData.flagsResolutions.x & (1u << 1u)) != 0)){
+//if((pushConstants.unused0 == 0.0) && ((planetData.flagsResolutions.x & (1u << 1u)) != 0)){
+  if((pushConstants.unused0 == 0.0) && ((planetData.flagsResolutions.x & PLANET_FLAG_DISPLACEMENT_MAPPING) != 0u)){
 
     layerMaterialSetup(sphereNormal);
 
@@ -166,6 +183,37 @@ void main(){
     position -= normal * displacement * 0.25;
 
   }
+
+  // Snow and sand lift the ground (planet_snow_render.glsl), terrain vertices only; those of the volume by the share
+  // of the band around the height map surface, so that the seam to the surface stays closed
+  vec2 snowSand = vec2(0.0);
+  if((pushConstants.unused0 == 0.0) && planetSnowSandActive()){
+    snowSand = planetSnowSandValues(sphereNormal);
+#if defined(VOLUME_ALL)
+    if(!volumeDrawSurfaceVertex(meshletIndex, local)){
+      snowSand *= planetSnowSandVolumeShare(inVector, sphereNormal);
+    }
+#else
+    // A culled volume uses this same vertex shader with the pool as vertex and
+    // index buffer. gl_VertexIndex includes vertexOffset from planet_volume_cull.comp.
+    if(pushConstants.volumeCapacity != 0u){
+#if defined(USE_BUFFER_REFERENCE)
+      uint byteOffset = uint(gl_VertexIndex) * 16u;
+      uint slot = byteOffset / MESH_MESHLET_BYTES;
+      uint local = ((byteOffset % MESH_MESHLET_BYTES) - MESH_MESHLET_VERTICES_OFFSET) / 16u;
+      if((slot < pushConstants.volumeCapacity) && (local < uint(MESH_MESHLET_VERTICES)) && !volumeDrawSurfaceVertex(slot, local)){
+        snowSand *= planetSnowSandVolumeShare(inVector, sphereNormal);
+      }
+#else
+      snowSand *= planetSnowSandVolumeShare(inVector, sphereNormal);
+#endif
+    }
+#endif
+    const vec3 snowSandOffset = (planetData.modelMatrix * vec4(sphereNormal * (snowSand.x + snowSand.y), 0.0)).xyz;
+    position += snowSandOffset;
+    worldSpacePosition += snowSandOffset;
+  }
+  outSnowSand = snowSand;
 
   vec4 viewSpacePosition = viewMatrix * vec4(position, 1.0);
   viewSpacePosition.xyz /= viewSpacePosition.w;

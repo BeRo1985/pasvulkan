@@ -1364,6 +1364,10 @@ type EpvScene3D=class(Exception);
             { TMaterial }
             TMaterial=class(TBaseObject)
              public
+              // The bits of TShaderData.Flags2, the same values as the MATERIAL_FLAGS2_* definitions of
+              // globaldescriptorset.glsl (compared there by an automatic test)
+              const MaterialFlags2SnowLayer=TpvUInt32(1) shl 0;
+                    MaterialFlags2ReceiveSnow=TpvUInt32(1) shl 1;
               type TAlphaMode=
                     (
                      Opaque=0,
@@ -1572,7 +1576,8 @@ type EpvScene3D=class(Exception);
                        // uvec4 uAlphaCutOffFlags end
                        // uvec4 DecalGroupMask begin
                        DecalGroupMask:TpvUInt32;
-                       ReservedA:TpvUInt32;
+//                     ReservedA:TpvUInt32;
+                       Flags2:TpvUInt32; // the second flag word, MaterialFlags2* (decalGroupMaskFlags.y in GLSL)
                        ReservedB:TpvUInt32;
                        ReservedC:TpvUInt32;
                        // uvec4 DecalGroupMask end
@@ -1607,6 +1612,13 @@ type EpvScene3D=class(Exception);
                      // An application that sets that to the groups 0..15, for example, makes decals of the
                      // groups 16..31 land only on materials that name them.
                      DecalGroupMask:TpvUInt32;
+                     // A snow layer that an application lays on top of things: of the textures only the shape
+                     // (alpha) counts, the surface itself is snow (mesh.frag, MaterialFlags2SnowLayer).
+                     SnowLayer:boolean;
+                     // Snow that lies on the ground may also lie on what faces up of it (mesh.frag,
+                     // MaterialFlags2ReceiveSnow). Off by default; meant for things such as buildings and plants,
+                     // not for hair and fur.
+                     ReceiveSnow:boolean;
                      ForceRayOpaque:boolean;
                      NoWetness:boolean;
                      ExtendedWetness:boolean;
@@ -1649,6 +1661,8 @@ type EpvScene3D=class(Exception);
                      ReceiveShadows:true;
                      ReceiveDecals:true;
                      DecalGroupMask:$ffffffff;
+                     SnowLayer:false;
+                     ReceiveSnow:false;
                      ForceRayOpaque:false;
                      NoWetness:false;
                      ExtendedWetness:false;
@@ -12545,7 +12559,14 @@ begin
  end;
 
  fShaderData.DecalGroupMask:=fData.DecalGroupMask;
- fShaderData.ReservedA:=0;
+//fShaderData.ReservedA:=0;
+ fShaderData.Flags2:=0;
+ if fData.SnowLayer then begin
+  fShaderData.Flags2:=fShaderData.Flags2 or MaterialFlags2SnowLayer;
+ end;
+ if fData.ReceiveSnow then begin
+  fShaderData.Flags2:=fShaderData.Flags2 or MaterialFlags2ReceiveSnow;
+ end;
  fShaderData.ReservedB:=0;
  fShaderData.ReservedC:=0;
 
@@ -38557,13 +38578,18 @@ begin
    fPlanetRainStreakMeshGenerationDescriptorSetLayout:=TpvScene3DPlanet.CreatePlanetRainStreakMeshGenerationDescriptorSetLayout(fVulkanDevice);
 
    fWetnessMapDescriptorSetLayout:=TpvVulkanDescriptorSetLayout.Create(fVulkanDevice);
-   fWetnessMapDescriptorSetLayout.AddBinding(0, // DepthMap
+   fWetnessMapDescriptorSetLayout.AddBinding(0, // WetnessMap (written)
                                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                              1,
                                              TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                              []);
-   fWetnessMapDescriptorSetLayout.AddBinding(1, // WetnessMap
+   fWetnessMapDescriptorSetLayout.AddBinding(1, // DepthMap (read)
                                              VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                             1,
+                                             TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                             []);
+   fWetnessMapDescriptorSetLayout.AddBinding(2, // SnowSandCoverMap (written): snow and sand on what stands on the ground
+                                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                              1,
                                              TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
                                              []);
@@ -46052,6 +46078,20 @@ begin
     fProcessFrameTimerQueryUpdateRaytracingIndex:=fProcessFrameTimerQueries[aInFlightFrameIndex].Start(fVulkanProcessFrameQueue,CommandBuffer,'Raytracing update');
     BeginTime:=pvApplication.HighResolutionTimer.GetTime;
 
+{   // The surface vertices of the planets lifted by snow and sand, which the acceleration structures built in the
+    // update are built from (after the snow and sand maps of the frame, see ProcessPlanetGrassTrampleMapUpdates)
+    TpvScene3DPlanets(fPlanets).Lock.AcquireRead;
+    try
+     for PlanetIndex:=0 to TpvScene3DPlanets(fPlanets).Count-1 do begin
+      Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
+      if assigned(Planet) and Planet.Ready then begin
+       Planet.ProcessRaytracingSnowSandLift(CommandBuffer,aInFlightFrameIndex);
+      end;
+     end;
+    finally
+     TpvScene3DPlanets(fPlanets).Lock.ReleaseRead;
+    end;}
+
     UpdateRaytracing(CommandBuffer,aInFlightFrameIndex,true);
 
     if assigned(fRaytracing.TopLevelAccelerationStructure) and
@@ -46240,6 +46280,19 @@ begin
    //fVulkanProcessFrameQueue.Submit(1,@SubmitInfo,aWaitFence);
    SubmitPlanetTimeline(TpvScene3DPlanetTimeline.TPath.Frame,fVulkanProcessFrameQueue,SubmitInfo,aWaitFence,
                         nil,nil,GrassWait,GrassSignal);
+   // Only a successful submission on the universal queue orders these commands
+   // before a later blocking save, even when no further frame will reuse the slot.
+   TpvScene3DPlanets(fPlanets).Lock.AcquireRead;
+   try
+    for PlanetIndex:=0 to TpvScene3DPlanets(fPlanets).Count-1 do begin
+     Planet:=TpvScene3DPlanets(fPlanets).Items[PlanetIndex];
+     if assigned(Planet) and assigned(Planet.SnowSandMaps) then begin
+      Planet.SnowSandMaps.FrameSubmitted(aInFlightFrameIndex);
+     end;
+    end;
+   finally
+    TpvScene3DPlanets(fPlanets).Lock.ReleaseRead;
+   end;
    if DumpEnabled then begin
     fDebugDumpReadyCounter:=SignalSemaphoreValues[1];
     fDebugDumpReadyInFlightFrameValues[aInFlightFrameIndex]:=fDebugDumpReadyCounter;
@@ -48358,6 +48411,8 @@ begin
      end;
      Planet.RaytracingTileQueue.ClearNoFree;
     end;
+    // The tiles whose snow or sand the planet lifted anew in this frame (TpvScene3DPlanet.TRaytracingSnowSandLift)
+    Planet.UpdateRaytracingSnowSandTiles(fRaytracing.InFlightFrameIndex);
     // The cave tiles of the planet as its volume published them this frame (before the levels of detail, which they
     // take the place of; a changed surface publishes them anew, see TpvScene3DPlanet.TVolumeRender.RequestRaytracingRefresh)
     // Its index in the hit data as its place in the list of the planets (see UpdatePlanetBufRefArray)

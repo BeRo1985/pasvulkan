@@ -125,6 +125,7 @@ type { TpvScene3DRendererPassesForwardRenderPass }
        fResourceVelocity:TpvFrameGraph.TPass.TUsedImageResource;
        fResourceDepth:TpvFrameGraph.TPass.TUsedImageResource;
        fResourceWetnessMap:TpvFrameGraph.TPass.TUsedImageResource;
+       fResourceSnowSandCoverMap:TpvFrameGraph.TPass.TUsedImageResource;
        fMeshVertexShaderModule:TpvVulkanShaderModule;
        fMeshVelocityVertexShaderModule:TpvVulkanShaderModule;
        fMeshFragmentShaderModule:TpvVulkanShaderModule;
@@ -286,8 +287,14 @@ inherited Create(aFrameGraph);
                                        VK_IMAGE_LAYOUT_GENERAL,
                                        []
                                       );
+   fResourceSnowSandCoverMap:=AddImageInput('resourcetype_snowsandcovermap',
+                                             'resource_snowsandcovermap',
+                                             VK_IMAGE_LAYOUT_GENERAL,
+                                             []
+                                            );
   end else begin
    fResourceWetnessMap:=nil;
+   fResourceSnowSandCoverMap:=nil;
   end;
 
  end else begin
@@ -349,8 +356,14 @@ inherited Create(aFrameGraph);
                                        VK_IMAGE_LAYOUT_GENERAL,
                                        []
                                       );
+   fResourceSnowSandCoverMap:=AddImageInput('resourcetype_msaa_snowsandcovermap',
+                                             'resource_msaa_snowsandcovermap',
+                                             VK_IMAGE_LAYOUT_GENERAL,
+                                             []
+                                            );
   end else begin
    fResourceWetnessMap:=nil;
+   fResourceSnowSandCoverMap:=nil;
   end;
 
  end;
@@ -880,6 +893,12 @@ begin
                                             3,
                                             TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT),
                                             []);
+  // The snow and sand cover map of the wetness map pass (uSnowSandCoverMap in mesh.frag)
+  fPassVulkanDescriptorSetLayout.AddBinding(11,
+                                            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                            1,
+                                            TVkShaderStageFlags(VK_SHADER_STAGE_FRAGMENT_BIT),
+                                            []);
  end;
  fPassVulkanDescriptorSetLayout.Initialize;
 
@@ -888,7 +907,8 @@ begin
  fPassVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,3*fInstance.Renderer.CountInFlightFrames);
  fPassVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3*fInstance.Renderer.CountInFlightFrames);
  if assigned(fResourceWetnessMap) then begin
-  fPassVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1*fInstance.Renderer.CountInFlightFrames);
+//fPassVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1*fInstance.Renderer.CountInFlightFrames);
+  fPassVulkanDescriptorPool.AddDescriptorPoolSize(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*fInstance.Renderer.CountInFlightFrames); // the wetness map and the snow and sand cover map
  end;
  fPassVulkanDescriptorPool.Initialize;
 
@@ -1026,6 +1046,16 @@ begin
                                                                        TVkDescriptorImageInfo.Create(fInstance.Renderer.Scene3D.GeneralRepeatingSampler.Handle,
                                                                                                      fInstance.Renderer.Scene3D.RainStreaksNormalTexture.ImageView.Handle,
                                                                                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)],
+                                                                      [],
+                                                                      [],
+                                                                      false);
+   fPassVulkanDescriptorSets[InFlightFrameIndex].WriteToDescriptorSet(11,
+                                                                      0,
+                                                                      1,
+                                                                      TVkDescriptorType(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+                                                                      [TVkDescriptorImageInfo.Create(VK_NULL_HANDLE,
+                                                                                                     fResourceSnowSandCoverMap.VulkanImageViews[InFlightFrameIndex].Handle,
+                                                                                                     fResourceSnowSandCoverMap.ResourceTransition.Layout)],
                                                                       [],
                                                                       [],
                                                                       false);

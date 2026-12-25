@@ -31,6 +31,12 @@ layout(set = 0, binding = 8) uniform sampler2D u2DTextures[];
 
 #include "planet_displacement.glsl"
 
+// The planet descriptor set, set 2 of the terrain mesh pipeline layout, for the snow and sand maps
+layout(set = 2, binding = 0) uniform sampler2D uPlanetTextures[];
+layout(set = 2, binding = 0) uniform sampler2DArray uPlanetArrayTextures[]; // the blend map (the sand by the softness of the ground)
+#include "octahedralmap.glsl"
+#include "planet_snow_render.glsl"
+
 #define PASS_DESCRIPTOR_SET 1
 #define TERRAIN_MESH_DESCRIPTOR_SET 3
 
@@ -94,6 +100,9 @@ layout(location = 0) out OutBlock {
 
 #endif // defined(RAYTRACING)
 
+// The lift by snow and sand (x = snow depth, y = sand displacement, meters), see inSnowSand of planet_renderpass.frag
+layout(location = 12) out vec2 outSnowSand[];
+
 #if defined(MULTIVIEW)
 uint viewIndex = pushConstants.viewBaseIndex + uint(gl_ViewIndex);
 #else
@@ -118,11 +127,21 @@ void emitVertex(const in uint threadIdx, const in uvec2 aUnwrapped, const in uin
     vec3 worldSpacePosition = position;
 
     vec3 normal = octSignedDecode(encodedNormal);
-    if((planetData.flagsResolutions.x & (1u << 1u)) != 0u){
+  //if((planetData.flagsResolutions.x & (1u << 1u)) != 0u){
+    if((planetData.flagsResolutions.x & PLANET_FLAG_DISPLACEMENT_MAPPING) != 0u){
       layerMaterialSetup(sphereNormal);
       multiplanarSetup(position, vec3(1e-6), vec3(1e-6), normal);
       float displacement = 1.0 - clamp(getLayeredMultiplanarHeight(), 0.0, 1.0);
       position -= normal * displacement * 0.25;
+    }
+
+    // Snow and sand lift the ground, the same as planet_renderpass.vert does
+    vec2 snowSand = vec2(0.0);
+    if(planetSnowSandActive()){
+      snowSand = planetSnowSandValues(sphereNormal);
+      const vec3 snowSandOffset = (planetData.modelMatrix * vec4(sphereNormal * (snowSand.x + snowSand.y), 0.0)).xyz;
+      position += snowSandOffset;
+      worldSpacePosition += snowSandOffset;
     }
 
     vec4 viewSpacePositionH = viewMatrix * vec4(position, 1.0);
@@ -135,6 +154,7 @@ void emitVertex(const in uint threadIdx, const in uvec2 aUnwrapped, const in uin
     outBlock[threadIdx].triplanarPosition = triplanarPosition;
     outBlock[threadIdx].viewSpacePosition = viewSpacePositionH.xyz;
     outBlock[threadIdx].meshletID = meshletID;
+    outSnowSand[threadIdx] = snowSand;
 
 #if defined(RAYTRACING)
     outWorldSpacePosition[threadIdx] = worldSpacePosition;

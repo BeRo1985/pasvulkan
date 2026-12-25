@@ -239,14 +239,26 @@ void main(){
 
   if(threadIndex == 0u){
     //bool underWater = map(cameraPlanetPosition) <= 0.0;
-    bool underWater = wiHasGeometry() ? ((wiCameraFlags(pushConstants.viewBaseIndex) & wiSubmerged) != 0u) :
-                                       (map(cameraPlanetPosition) <= 0.0);
+    //bool underWater = wiHasGeometry() ? ((wiCameraFlags(pushConstants.viewBaseIndex) & wiSubmerged) != 0u) :
+    //                                   (map(cameraPlanetPosition) <= 0.0);
+    // 0 = above, 1 = under, 2 = so close to the rendered surface that the lens may be cut by it, see planet_water.frag.
+    // Inside a water volume of the interior, its own camera test decides, without a water line through the lens.
+    float cameraSurfaceDistance = waterSurfaceSignedDistance(cameraPlanetPosition);
+    uint underWater = (cameraSurfaceDistance < -WATER_LINE_CAMERA_BAND) ? 1u : ((cameraSurfaceDistance < WATER_LINE_CAMERA_BAND) ? 2u : 0u);
+    if(wiHasGeometry()){
+      uint cameraFlags = wiCameraFlags(pushConstants.viewBaseIndex);
+      if((cameraFlags & wiVolume) != 0u){
+        underWater = ((cameraFlags & wiSubmerged) != 0u) ? 1u : 0u;
+      }
+    }
     waterGridState.cameraPositionReferenceRadius = vec4(cameraPlanetPosition, referenceRadius);
     waterGridState.lodParameters = vec4(lodRange0, WATER_GRID_MORPH_START, WATER_GRID_MORPH_END, 0.0);
     waterGridState.maximumDepth = maximumDepth;
-    waterGridState.underWater = underWater ? 1u : 0u;
+    //waterGridState.underWater = underWater ? 1u : 0u;
+    waterGridState.underWater = underWater;
     //sharedCountIn = underWater ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
-    sharedCountIn = (underWater && !wiHasGeometry()) ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
+    //sharedCountIn = (underWater && !wiHasGeometry()) ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
+    sharedCountIn = ((underWater == 1u) && !wiHasGeometry()) ? 0u : (WATER_GRID_ROOT_NODES * WATER_GRID_ROOT_NODES);
     sharedCountNext = 0u;
     sharedCountOut = 0u;
     sharedOverflow = 0u;

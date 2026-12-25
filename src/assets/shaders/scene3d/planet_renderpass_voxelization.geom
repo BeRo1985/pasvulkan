@@ -42,6 +42,9 @@ layout(location = 0) out PlanetVertexBlock {
 
 layout(location = 10) flat out uint outCascadeIndex;
 layout(location = 11) out vec3 outVoxelPosition;
+// The lift by snow and sand, passed through (see planet_renderpass.vert and inSnowSand of planet_renderpass.frag)
+layout(location = 12) in vec2 inSnowSand[];
+layout(location = 12) out vec2 outSnowSand;
 
 #define VOXELIZATION
 #define VOXELIZATION_DESCRIPTOR_SET 4
@@ -127,6 +130,7 @@ void main(){
       outCascadeIndex = cascadeIndex;
 
       outVoxelPosition = fma(cascadeSpacePositions[currentVertexIndex].xyz, vec3(0.5), vec3(0.5));
+      outSnowSand = inSnowSand[currentVertexIndex];
 
       gl_Position = vec4(projectionVertices[currentVertexIndex].xy, fma(projectionVertices[currentVertexIndex].z, 0.5, 0.5), 1.0);
 

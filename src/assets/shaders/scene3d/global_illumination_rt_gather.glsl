@@ -106,6 +106,10 @@ struct GIGatherSurface {
 
   layout(set = GI_GATHER_PLANET_TEXTURES_SET, binding = 2) uniform sampler2D uGIPlanetHeightMaps[];     // per planet, the height map (for the volume)
 
+  layout(set = GI_GATHER_PLANET_TEXTURES_SET, binding = 3) uniform sampler2D uGIPlanetSnowMaps[];       // per planet, the snow map (normalized view, planet_snow.glsl)
+  layout(set = GI_GATHER_PLANET_TEXTURES_SET, binding = 4) uniform sampler2D uGIPlanetSandMaps[];       // per planet, the sand map (normalized view, planet_snow.glsl)
+  #include "planet_snow.glsl"
+
   // The volume of a planet (its page mirror and the grid of its fine columns through the volume info and the mesh info
   // of the planet data), for the material of a hit on the volume: the same location of the fine cell and the same
   // blend weights as the render pass of the planet (planetVolumeShade of planet_volume_render.glsl, the folds and the
@@ -208,7 +212,34 @@ vec3 giPlanetAlbedo(const in PlanetData planetData, const in uint planetIndex, c
     albedo += giPlanetMaterialAlbedo(planetData.materials[14], triplanarPosition, weights) * grass;
     weightSum += grass;
   }
-  return (weightSum > 0.0) ? (albedo / weightSum) : vec3(0.0);
+//return (weightSum > 0.0) ? (albedo / weightSum) : vec3(0.0);
+  albedo = (weightSum > 0.0) ? (albedo / weightSum) : vec3(0.0);
+  // Snow over everything as in the planet render pass (planet material 13, the cover of planet_renderpass.frag), and
+  // pressed sand a bit darker; on the volume only within the band around the height map surface, which the volume
+  // takes the lift in as well
+  if((planetData.flagsResolutions.x & (PLANET_FLAG_SNOW | PLANET_FLAG_SAND | PLANET_FLAG_SAND_BY_SOFTNESS)) != 0u){
+    // The share of planetSnowSandVolumeShare (planet_snow_render.glsl), with the height map of the planet hit
+    const float snowSandBand = uintBitsToFloat(planetData.volumeParameters.z);
+    const float snowSandShare = fromVolume ? (1.0 - smoothstep(snowSandBand * 0.5,
+                                                               snowSandBand,
+                                                               abs(length(objectPosition) - mix(planetData.bottomRadiusTopRadiusHeightMapScale.x,
+                                                                                                planetData.bottomRadiusTopRadiusHeightMapScale.y,
+                                                                                                texturePlanetOctahedralMap(uGIPlanetHeightMaps[nonuniformEXT(planetIndex)], sphereNormal).x))))
+                                           : 1.0;
+    // (by the softness of the ground the dents are where they were pressed, unweighted here: the indirect light only)
+    if((planetData.flagsResolutions.x & (PLANET_FLAG_SAND | PLANET_FLAG_SAND_BY_SOFTNESS)) != 0u){
+      const float sandDisplacement = texturePlanetOctahedralMap(uGIPlanetSandMaps[nonuniformEXT(planetIndex)], sphereNormal).x * PLANET_SAND_NORMALIZED_SCALE * snowSandShare;
+      albedo *= 1.0 - (0.25 * clamp(-sandDisplacement / 0.06, 0.0, 1.0));
+    }
+    if((planetData.flagsResolutions.x & PLANET_FLAG_SNOW) != 0u){
+      const float snowDepth = texturePlanetOctahedralMap(uGIPlanetSnowMaps[nonuniformEXT(planetIndex)], sphereNormal).x * PLANET_SNOW_NORMALIZED_SCALE * snowSandShare;
+      const float snowCover = smoothstep(0.004, 0.035, snowDepth);
+      if(snowCover > 0.0){
+        albedo = mix(albedo, giPlanetMaterialAlbedo(planetData.materials[13], triplanarPosition, weights), snowCover);
+      }
+    }
+  }
+  return albedo;
 
 #else
 
@@ -367,7 +398,7 @@ GIGatherSurface giGatherClosestHit(const in vec3 origin, const in vec3 direction
       PlanetData planetData = uRaytracingData.referencedPlanetDataArray.planetData[geometryItem.objectIndex];
       s.position = origin + (direction * s.hitDistance);
       s.normal = raytracingWaterNormal(geometryItem, uint(primitiveID), rayQueryGetIntersectionObjectToWorldEXT(rayQuery, true), direction);
-      s.albedo = waterGIAlbedo(planetData.waterBaseColorIORs, planetData.waterAbsorptionDeepColor);
+      s.albedo = waterGIAlbedo(planetData.waterBaseColorIORsReflection, planetData.waterAbsorptionDeepColor);
       // Rays leaving a pool are valid front-side hits as well. A probe
       // below the waterline must not be relocated as if buried in rock.
       s.doubleSided = true;
