@@ -70,6 +70,7 @@ type TpvScene3DPlanetTimeline=class
             TValues=record
              WaterWait,WaterSignal:TpvUInt64;
              GrassWait,GrassSignal:TpvUInt64;
+             WaterGrassWait:TpvUInt64;
             end;
             TSubmit=procedure(const aValues:TValues;const aData:Pointer) of object;
       private
@@ -119,6 +120,9 @@ begin
   end;
   if fGrassEnabled then begin
    case aPath of
+    TPath.Water:begin
+     Values.WaterGrassWait:=fGrassFromFrame;
+    end;
     TPath.Update:begin
      Values.GrassWait:=fGrassFromFrame;
      Values.GrassSignal:=fGrassFromUpdate+1;

@@ -5498,7 +5498,9 @@ type EpvScene3D=class(Exception);
        procedure SubmitPlanetQueue(const aValues:TpvScene3DPlanetTimeline.TValues;const aData:Pointer);
        procedure SubmitPlanetTimeline(const aPath:TpvScene3DPlanetTimeline.TPath;const aQueue:TpvVulkanQueue;
                                       const aSubmitInfo:TVkSubmitInfo;const aFence:TpvVulkanFence;
-                                      const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
+//                                    const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
+                                      const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64;
+                                      const aWaterGrassWait:PpvUInt64=nil);
       private
        procedure UpdateRaytracingRaytracingGroupInstanceNodeUpdateStructuresParallelForJob(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
        procedure UpdateRaytracingRaytracingGroupInstanceNodeUpdateStructuresSimpleParallelForJob(const aData:pointer;const aFromIndex,aToIndex:TPasMPInt32;const aThreadIndex:TPasMPInt32);
@@ -45257,7 +45259,8 @@ type TpvScene3DPlanetSubmit=record
       Queue:TpvVulkanQueue;
       SubmitInfo:PVkSubmitInfo;
       Fence:TpvVulkanFence;
-      WaterWait,WaterSignal,GrassWait,GrassSignal:PpvUInt64;
+//    WaterWait,WaterSignal,GrassWait,GrassSignal:PpvUInt64;
+      WaterWait,WaterSignal,GrassWait,GrassSignal,WaterGrassWait:PpvUInt64;
      end;
      PpvScene3DPlanetSubmit=^TpvScene3DPlanetSubmit;
 
@@ -45273,6 +45276,9 @@ begin
   Data^.GrassWait^:=aValues.GrassWait;
   Data^.GrassSignal^:=aValues.GrassSignal;
  end;
+ if assigned(Data^.WaterGrassWait) then begin
+  Data^.WaterGrassWait^:=aValues.WaterGrassWait;
+ end;
  // Submit raises on failure. Nothing that could fail or wait may follow
  // this call before the timeline publishes the submitted signal values.
  Data^.Queue.Submit(1,Data^.SubmitInfo,Data^.Fence);
@@ -45280,18 +45286,26 @@ end;
 
 procedure TpvScene3D.SubmitPlanetTimeline(const aPath:TpvScene3DPlanetTimeline.TPath;const aQueue:TpvVulkanQueue;
                                           const aSubmitInfo:TVkSubmitInfo;const aFence:TpvVulkanFence;
-                                          const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
+//                                        const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64);
+                                          const aWaterWait,aWaterSignal,aGrassWait,aGrassSignal:PpvUInt64;
+                                          const aWaterGrassWait:PpvUInt64);
 var Data:TpvScene3DPlanetSubmit;
-    Water,Grass:Boolean;
+//  Water,Grass:Boolean;
+    Water,Grass,WaterGrass:Boolean;
 begin
  // A missing signal slot must never result in a published counter.
  Water:=(aPath<>TpvScene3DPlanetTimeline.TPath.Frame) and assigned(fPlanetWaterSimulationTimelineSemaphore);
 {$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
  Grass:=(aPath<>TpvScene3DPlanetTimeline.TPath.Water) and assigned(fPlanetGrassAgeMapSyncTimelineSemaphore);
+ WaterGrass:=(aPath=TpvScene3DPlanetTimeline.TPath.Water) and assigned(fPlanetGrassAgeMapSyncTimelineSemaphore);
 {$else}
  Grass:=false;
+ WaterGrass:=false;
 {$endif}
- if (assigned(aWaterWait)<>Water) or (assigned(aWaterSignal)<>Water) or
+{if (assigned(aWaterWait)<>Water) or (assigned(aWaterSignal)<>Water) or
+    (assigned(aGrassWait)<>Grass) or (assigned(aGrassSignal)<>Grass) then begin}
+ if (assigned(aWaterGrassWait)<>WaterGrass) or
+    (assigned(aWaterWait)<>Water) or (assigned(aWaterSignal)<>Water) or
     (assigned(aGrassWait)<>Grass) or (assigned(aGrassSignal)<>Grass) then begin
   raise EpvScene3D.Create('Missing or unexpected planet timeline slot');
  end;
@@ -45302,6 +45316,7 @@ begin
  Data.WaterSignal:=aWaterSignal;
  Data.GrassWait:=aGrassWait;
  Data.GrassSignal:=aGrassSignal;
+ Data.WaterGrassWait:=aWaterGrassWait;
  fPlanetTimeline.Submit(aPath,SubmitPlanetQueue,@Data);
 end;
 
@@ -45623,9 +45638,13 @@ var PlanetIndex,PassIndex,CountPlanetAtmospherePrecipitationSimulationToSignalSe
     //WaterTimelineSignalValue:TpvUInt64;
     //WaterTimelineWaitValue:TpvUInt64;
     GrassWait,GrassSignal:PpvUInt64;
-    WaterWaitSemaphoreHandles:array[0..1] of TVkSemaphore;
-    WaterWaitSemaphoreDstStageFlags:array[0..1] of TVkPipelineStageFlags;
-    WaterWaitSemaphoreValues:array[0..1] of TpvUInt64;
+//  WaterWaitSemaphoreHandles:array[0..1] of TVkSemaphore;
+//  WaterWaitSemaphoreDstStageFlags:array[0..1] of TVkPipelineStageFlags;
+//  WaterWaitSemaphoreValues:array[0..1] of TpvUInt64;
+    WaterGrassWait:PpvUInt64;
+    WaterWaitSemaphoreHandles:array[0..2] of TVkSemaphore;
+    WaterWaitSemaphoreDstStageFlags:array[0..2] of TVkPipelineStageFlags;
+    WaterWaitSemaphoreValues:array[0..2] of TpvUInt64;
     CountWaterWaitSemaphores:TpvSizeInt;
     TimelineSemaphoreSubmitInfo:TVkTimelineSemaphoreSubmitInfo;
     CountWaitSemaphores:TpvSizeInt;
@@ -45893,6 +45912,18 @@ begin
      CountWaterWaitSemaphores:=1;
     end;
 
+    // The grass age pass reads flags written by the previous frame. Keep the water wait last.
+    WaterGrassWait:=nil;
+{$ifdef PasVulkanPlanetGrassAgeMapSyncSemaphore}
+    if assigned(fPlanetGrassAgeMapSyncTimelineSemaphore) then begin
+     WaterWaitSemaphoreHandles[CountWaterWaitSemaphores]:=WaterWaitSemaphoreHandles[CountWaterWaitSemaphores-1];
+     WaterWaitSemaphoreDstStageFlags[CountWaterWaitSemaphores]:=WaterWaitSemaphoreDstStageFlags[CountWaterWaitSemaphores-1];
+     WaterWaitSemaphoreHandles[CountWaterWaitSemaphores-1]:=fPlanetGrassAgeMapSyncTimelineSemaphore.Handle;
+     WaterGrassWait:=@WaterWaitSemaphoreValues[CountWaterWaitSemaphores-1];
+     inc(CountWaterWaitSemaphores);
+    end;
+{$endif}
+
     FillChar(WaterTimelineSubmitInfo,SizeOf(TVkTimelineSemaphoreSubmitInfo),#0);
     WaterTimelineSubmitInfo.sType:=VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
     WaterTimelineSubmitInfo.pNext:=nil;
@@ -45915,7 +45946,8 @@ begin
     //fPlanetWaterSimulationQueue.Submit(1,@SubmitInfo,nil);
     SubmitPlanetTimeline(TpvScene3DPlanetTimeline.TPath.Water,fPlanetWaterSimulationQueue,SubmitInfo,nil,
                          @WaterWaitSemaphoreValues[CountWaterWaitSemaphores-1],
-                         @WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores],nil,nil);
+//                       @WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores],nil,nil);
+                         @WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores],nil,nil,WaterGrassWait);
 
    end else if fEnableWater then begin
 
@@ -46193,16 +46225,29 @@ begin
     inc(CountWaitSemaphores);
    end;
 
-   if WaterGIReady and fPlanetWaterSimulationUseParallelQueue then begin
+// if WaterGIReady and fPlanetWaterSimulationUseParallelQueue then begin
+   // The flags pass must follow the grass age pass even without water GI.
+   if fEnableWater and fPlanetWaterSimulationUseParallelQueue then begin
     // Wait for this submit's value. The renderer still owns its binary
     // semaphore for the later acquisition of the simulation images.
     WaitSemaphoreHandles[CountWaitSemaphores]:=fPlanetWaterSimulationTimelineSemaphore.Handle;
     WaitSemaphoreValues[CountWaitSemaphores]:=WaterSignalSemaphoreValues[CountPlanetWaterSimulationToSignalSemaphores];
-    WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) or
+{   WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) or
                                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
     if fRaytracingActive then begin
      WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=WaitSemaphoreDstStageFlags[CountWaitSemaphores] or
                                                       TVkPipelineStageFlags(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+    end;}
+    WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or
+                                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT);
+    if WaterGIReady then begin
+     WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=WaitSemaphoreDstStageFlags[CountWaitSemaphores] or
+                                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) or
+                                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+     if fRaytracingActive then begin
+      WaitSemaphoreDstStageFlags[CountWaitSemaphores]:=WaitSemaphoreDstStageFlags[CountWaitSemaphores] or
+                                                       TVkPipelineStageFlags(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+     end;
     end;
     inc(CountWaitSemaphores);
    end;

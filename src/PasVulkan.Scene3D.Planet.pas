@@ -1363,6 +1363,7 @@ type TpvScene3DPlanets=class;
                                    const aTransferBlendMap:Boolean;
                                    const aTransferGrass:Boolean;
                                    const aTransferGrassAgeMap:Boolean;
+                                   const aTransferGrassFlagsMap:Boolean;
                                    const aTransferPrecipitation:Boolean;
                                    const aTransferAtmosphere:Boolean;
                                    const aTransferMaskMap:Boolean);
@@ -10155,6 +10156,8 @@ end;
 constructor TpvScene3DPlanet.TData.Create(const aPlanet:TpvScene3DPlanet;const aInFlightFrameIndex:TpvInt32);
 var ImageSharingMode:TVkSharingMode;
     ImageQueueFamilyIndices:TpvVulkanQueueFamilyIndices;
+    GrassSharingMode:TVkSharingMode;
+    GrassQueueFamilyIndices:TpvVulkanQueueFamilyIndices;
     HeightSharingMode:TVkSharingMode;
     HeightQueueFamilyIndices:TpvVulkanQueueFamilyIndices;
     WaterHeightMapImageSharingMode:TVkSharingMode;
@@ -10166,7 +10169,7 @@ begin
 
  fPlanet:=aPlanet;
 
- if fInFlightFrameIndex<0 then begin
+{if fInFlightFrameIndex<0 then begin
   ImageSharingMode:=TVkSharingMode.VK_SHARING_MODE_EXCLUSIVE;
   ImageQueueFamilyIndices:=[];
  end else begin
@@ -10177,6 +10180,21 @@ begin
    ImageSharingMode:=fPlanet.fInFlightFrameSharingMode;
    ImageQueueFamilyIndices:=fPlanet.fInFlightFrameQueueFamilyIndices;
   end;
+ end;}
+ ImageSharingMode:=fPlanet.fInFlightFrameSharingMode;
+ ImageQueueFamilyIndices:=fPlanet.fInFlightFrameQueueFamilyIndices;
+
+ // The three master grass images have no per-slot ownership transfer, including in single-buffer mode.
+ GrassSharingMode:=ImageSharingMode;
+ GrassQueueFamilyIndices:=ImageQueueFamilyIndices;
+ if (aInFlightFrameIndex<0) and assigned(fPlanet.fVulkanDevice) and
+    (length(fPlanet.fVulkanDevice.AllQueueFamilyIndices)>1) and
+    ((fPlanet.fVulkanDevice.UniversalQueueFamilyIndex<>fPlanet.fVulkanDevice.UpdateQueueFamilyIndex) or
+     (fPlanet.fVulkanDevice.UniversalQueueFamilyIndex<>fPlanet.fVulkanDevice.GraphicsQueueFamilyIndex) or
+     (TpvScene3D(fPlanet.fScene3D).PlanetWaterSimulationUseParallelQueue and
+      (TpvScene3D(fPlanet.fScene3D).PlanetWaterSimulationQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex))) then begin
+  GrassSharingMode:=TVkSharingMode(VK_SHARING_MODE_CONCURRENT);
+  GrassQueueFamilyIndices:=fPlanet.fVulkanDevice.AllQueueFamilyIndices;
  end;
 
  if fPlanet.fUseConcurrentWaterHeightMapImage then begin
@@ -10203,6 +10221,7 @@ begin
   fBlendMapGeneration:=0;
   fGrassMapGeneration:=0;
   fGrassAgeMapGeneration:=0;
+  fGrassFlagsMapGeneration:=0;
   fMaskMapGeneration:=0;
   fPrecipitationMapGeneration:=0;
   fPrecipitationMiniMapGeneration:=0;
@@ -10215,6 +10234,7 @@ begin
   fBlendMapGeneration:=High(TpvUInt64);
   fGrassMapGeneration:=High(TpvUInt64);
   fGrassAgeMapGeneration:=High(TpvUInt64);
+  fGrassFlagsMapGeneration:=TpvUInt64($ffffffffffffffff);
   fMaskMapGeneration:=High(TpvUInt64);
   fPrecipitationMapGeneration:=High(TpvUInt64);
   fPrecipitationMiniMapGeneration:=High(TpvUInt64);
@@ -10563,8 +10583,10 @@ begin
                                                     true,
                                                     VK_SAMPLE_COUNT_1_BIT,
                                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                                    ImageSharingMode,
-                                                    ImageQueueFamilyIndices,
+//                                                  ImageSharingMode,
+//                                                  ImageQueueFamilyIndices,
+                                                    GrassSharingMode,
+                                                    GrassQueueFamilyIndices,
                                                     pvAllocationGroupIDScene3DPlanetStatic,
                                                     'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fGrassMapImage');
    fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fGrassMapImage.VulkanImage.Handle,VK_OBJECT_TYPE_IMAGE,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fGrassMapImage.Image');
@@ -10577,8 +10599,10 @@ begin
                                                        true,
                                                        VK_SAMPLE_COUNT_1_BIT,
                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                                       ImageSharingMode,
-                                                       ImageQueueFamilyIndices,
+//                                                     ImageSharingMode,
+//                                                     ImageQueueFamilyIndices,
+                                                       GrassSharingMode,
+                                                       GrassQueueFamilyIndices,
                                                        pvAllocationGroupIDScene3DPlanetStatic,
                                                        'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fGrassAgeMapImage');
    fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fGrassAgeMapImage.VulkanImage.Handle,VK_OBJECT_TYPE_IMAGE,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fGrassAgeMapImage.Image');
@@ -10591,8 +10615,10 @@ begin
                                                          true,
                                                          VK_SAMPLE_COUNT_1_BIT,
                                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                                         ImageSharingMode,
-                                                         ImageQueueFamilyIndices,
+//                                                       ImageSharingMode,
+//                                                       ImageQueueFamilyIndices,
+                                                         GrassSharingMode,
+                                                         GrassQueueFamilyIndices,
                                                          pvAllocationGroupIDScene3DPlanetStatic,
                                                          'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fGrassFlagsMapImage');
    fPlanet.fVulkanDevice.DebugUtils.SetObjectName(fGrassFlagsMapImage.VulkanImage.Handle,VK_OBJECT_TYPE_IMAGE,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].fGrassFlagsMapImage.Image');
@@ -12072,13 +12098,15 @@ end;
 
 procedure TpvScene3DPlanet.TData.AcquireOnUniversalQueue(const aCommandBuffer:TpvVulkanCommandBuffer);
 var ImageSubresourceRange:TVkImageSubresourceRange;
-    ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+//  ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+    ImageMemoryBarriers:array[0..8] of TVkImageMemoryBarrier;
 begin
 
  if fOwnershipHolderState=TpvScene3DPlanet.TData.TOwnershipHolderState.ReleasedOnComputeQueue then begin
 
   if assigned(fPlanet.fVulkanDevice) and
-     (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+//   (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+     (fPlanet.fVulkanDevice.UpdateQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
      (fPlanet.fInFlightFrameSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE)) then begin
 
    ImageSubresourceRange:=TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
@@ -12171,6 +12199,15 @@ begin
                                                          fMaskMapImage.VulkanImage.Handle,
                                                          ImageSubresourceRange);
 
+    ImageMemoryBarriers[8]:=TVkImageMemoryBarrier.Create(0,
+                                                         TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                         fPlanet.fVulkanDevice.ComputeQueueFamilyIndex,
+                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
+                                                         fGrassFlagsMapImage.VulkanImage.Handle,
+                                                         ImageSubresourceRange);
+
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].AcquireOnUniversalQueue',[0.5,0.25,0.25,1.0]);
 
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
@@ -12179,15 +12216,18 @@ begin
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT) or
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT) or
                                      IfThen(TpvScene3D(fPlanet.fScene3D).PlanetGrassMeshShaderSupport,
-                                            TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT) or
-                                            TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT),
+//                                          TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT) or
+//                                          TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) or
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT),
                                             0) or
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) or
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT),
                                      0,
                                      0,nil,
                                      0,nil,
-                                     8,@ImageMemoryBarriers[0]);
+//                                   8,@ImageMemoryBarriers[0]);
+                                     9,@ImageMemoryBarriers[0]);
 
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
@@ -12201,13 +12241,15 @@ end;
 
 procedure TpvScene3DPlanet.TData.ReleaseOnUniversalQueue(const aCommandBuffer:TpvVulkanCommandBuffer);
 var ImageSubresourceRange:TVkImageSubresourceRange;
-    ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+//  ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+    ImageMemoryBarriers:array[0..8] of TVkImageMemoryBarrier;
 begin
 
  if fOwnershipHolderState in [TpvScene3DPlanet.TData.TOwnershipHolderState.Uninitialized,TpvScene3DPlanet.TData.TOwnershipHolderState.AcquiredOnUniversalQueue] then begin
 
   if assigned(fPlanet.fVulkanDevice) and
-     (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+//   (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+     (fPlanet.fVulkanDevice.UpdateQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
      (fPlanet.fInFlightFrameSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE)) then begin
 
    ImageSubresourceRange:=TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
@@ -12300,6 +12342,15 @@ fPlanet.fVulkanDevice.ComputeQueueFamilyIndex,
                                                         fMaskMapImage.VulkanImage.Handle,
                                                         ImageSubresourceRange);
 
+   ImageMemoryBarriers[8]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        0,
+                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                        fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
+                                                        fPlanet.fVulkanDevice.ComputeQueueFamilyIndex,
+                                                        fGrassFlagsMapImage.VulkanImage.Handle,
+                                                        ImageSubresourceRange);
+
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].ReleaseOnUniversalQueue',[0.5,0.25,0.25,1.0]);
 
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) or
@@ -12307,8 +12358,10 @@ fPlanet.fVulkanDevice.ComputeQueueFamilyIndex,
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT) or
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT) or
                                      IfThen(TpvScene3D(fPlanet.fScene3D).PlanetGrassMeshShaderSupport,
-                                            TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT) or
-                                            TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT),
+//                                          TVkShaderStageFlags(VK_SHADER_STAGE_MESH_BIT_EXT) or
+//                                          TVkShaderStageFlags(VK_SHADER_STAGE_TASK_BIT_EXT),
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) or
+                                            TVkPipelineStageFlags(VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT),
                                             0) or
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) or
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT),
@@ -12316,7 +12369,8 @@ fPlanet.fVulkanDevice.ComputeQueueFamilyIndex,
                                      0,
                                      0,nil,
                                      0,nil,
-                                     8,@ImageMemoryBarriers[0]);
+//                                   8,@ImageMemoryBarriers[0]);
+                                     9,@ImageMemoryBarriers[0]);
 
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
@@ -12330,13 +12384,15 @@ end;
 
 procedure TpvScene3DPlanet.TData.AcquireOnComputeQueue(const aCommandBuffer:TpvVulkanCommandBuffer);
 var ImageSubresourceRange:TVkImageSubresourceRange;
-    ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+//  ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+    ImageMemoryBarriers:array[0..8] of TVkImageMemoryBarrier;
 begin
 
  if fOwnershipHolderState=TpvScene3DPlanet.TData.TOwnershipHolderState.ReleasedOnUniversalQueue then begin
 
   if assigned(fPlanet.fVulkanDevice) and
-     (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+//   (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+     (fPlanet.fVulkanDevice.UpdateQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
      (fPlanet.fInFlightFrameSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE)) then begin
 
    ImageSubresourceRange:=TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
@@ -12346,7 +12402,8 @@ begin
                                                           1);
 
    ImageMemoryBarriers[0]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12359,7 +12416,8 @@ begin
                                                                                         1));
 
    ImageMemoryBarriers[1]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12372,7 +12430,8 @@ begin
                                                                                         1));
 
    ImageMemoryBarriers[2]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12385,7 +12444,8 @@ begin
                                                                                         TpvScene3DPlanet.CountBlendMapLayers));
 
    ImageMemoryBarriers[3]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12394,7 +12454,8 @@ begin
                                                         ImageSubresourceRange);
 
    ImageMemoryBarriers[4]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12403,7 +12464,8 @@ begin
                                                         ImageSubresourceRange);
 
    ImageMemoryBarriers[5]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12412,7 +12474,8 @@ begin
                                                         ImageSubresourceRange);
 
    ImageMemoryBarriers[6]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12421,7 +12484,8 @@ begin
                                                         ImageSubresourceRange);
 
    ImageMemoryBarriers[7]:=TVkImageMemoryBarrier.Create(0,
-                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
@@ -12429,14 +12493,26 @@ begin
                                                         fMaskMapImage.VulkanImage.Handle,
                                                         ImageSubresourceRange);
 
+   ImageMemoryBarriers[8]:=TVkImageMemoryBarrier.Create(0,
+//                                                      TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                        fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
+                                                        fPlanet.fVulkanDevice.ComputeQueueFamilyIndex,
+                                                        fGrassFlagsMapImage.VulkanImage.Handle,
+                                                        ImageSubresourceRange);
+
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].AcquireOnComputeQueue',[0.5,0.25,0.25,1.0]);
 
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
-                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+//                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                      0,
                                      0,nil,
                                      0,nil,
-                                     8,@ImageMemoryBarriers[0]);
+//                                   8,@ImageMemoryBarriers[0]);
+                                     9,@ImageMemoryBarriers[0]);
 
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
@@ -12450,13 +12526,15 @@ end;
 
 procedure TpvScene3DPlanet.TData.ReleaseOnComputeQueue(const aCommandBuffer:TpvVulkanCommandBuffer);
 var ImageSubresourceRange:TVkImageSubresourceRange;
-    ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+//  ImageMemoryBarriers:array[0..7] of TVkImageMemoryBarrier;
+    ImageMemoryBarriers:array[0..8] of TVkImageMemoryBarrier;
 begin
 
  if fOwnershipHolderState in [TpvScene3DPlanet.TData.TOwnershipHolderState.Uninitialized,TpvScene3DPlanet.TData.TOwnershipHolderState.AcquiredOnComputeQueue] then begin
 
   if assigned(fPlanet.fVulkanDevice) and
-     (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+//   (fPlanet.fVulkanDevice.ComputeQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
+     (fPlanet.fVulkanDevice.UpdateQueueFamilyIndex<>fPlanet.fVulkanDevice.UniversalQueueFamilyIndex) and
      (fPlanet.fInFlightFrameSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE)) then begin
 
    ImageSubresourceRange:=TVkImageSubresourceRange.Create(TVkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
@@ -12465,7 +12543,8 @@ begin
                                                           0,
                                                           1);
 
-   ImageMemoryBarriers[0]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[0]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12478,7 +12557,8 @@ begin
                                                                                         0,
                                                                                         1));
 
-   ImageMemoryBarriers[1]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[1]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12491,7 +12571,8 @@ begin
                                                                                         0,
                                                                                         1));
 
-   ImageMemoryBarriers[2]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[2]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12504,7 +12585,8 @@ begin
                                                                                         0,
                                                                                         TpvScene3DPlanet.CountBlendMapLayers));
 
-   ImageMemoryBarriers[3]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[3]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12513,7 +12595,8 @@ begin
                                                         fGrassMapImage.VulkanImage.Handle,
                                                         ImageSubresourceRange);
 
-   ImageMemoryBarriers[4]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[4]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12522,7 +12605,8 @@ begin
                                                         fGrassAgeMapImage.VulkanImage.Handle,
                                                         ImageSubresourceRange);
 
-   ImageMemoryBarriers[5]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[5]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12531,7 +12615,8 @@ begin
                                                         fPrecipitationMapImage.VulkanImage.Handle,
                                                         ImageSubresourceRange);
 
-   ImageMemoryBarriers[6]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[6]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12540,7 +12625,8 @@ begin
                                                         fAtmosphereMapImage.VulkanImage.Handle,
                                                         ImageSubresourceRange);
 
-   ImageMemoryBarriers[7]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+   ImageMemoryBarriers[7]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
                                                         0,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -12549,14 +12635,26 @@ begin
                                                         fMaskMapImage.VulkanImage.Handle,
                                                         ImageSubresourceRange);
 
+   ImageMemoryBarriers[8]:=TVkImageMemoryBarrier.Create({TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),}
+                                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                        0,
+                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                        fPlanet.fVulkanDevice.ComputeQueueFamilyIndex,
+                                                        fPlanet.fVulkanDevice.UniversalQueueFamilyIndex,
+                                                        fGrassFlagsMapImage.VulkanImage.Handle,
+                                                        ImageSubresourceRange);
+
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelBegin(aCommandBuffer,'TpvScene3DPlanet.TData['+IntToStr(fInFlightFrameIndex)+'].ReleaseOnComputeQueue',[0.5,0.25,0.25,1.0]);
 
-   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+// aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT),
                                      0,
                                      0,nil,
                                      0,nil,
-                                     8,@ImageMemoryBarriers[0]);
+//                                   8,@ImageMemoryBarriers[0]);
+                                     9,@ImageMemoryBarriers[0]);
 
    fPlanet.fVulkanDevice.DebugUtils.CmdBufLabelEnd(aCommandBuffer);
 
@@ -14965,6 +15063,7 @@ procedure TpvScene3DPlanet.TData.TransferTo(const aCommandBuffer:TpvVulkanComman
                                             const aTransferBlendMap:Boolean;
                                             const aTransferGrass:Boolean;
                                             const aTransferGrassAgeMap:Boolean;
+                                            const aTransferGrassFlagsMap:Boolean;
                                             const aTransferPrecipitation:Boolean;
                                             const aTransferAtmosphere:Boolean;
                                             const aTransferMaskMap:Boolean);
@@ -15135,6 +15234,32 @@ begin
 
    end;
 
+   // The grass flags map of the frame in flight is its own image as well (no single buffers), which the grass of that
+   // frame reads (planet descriptor set binding 2), so it takes the master's flags the same way
+   if aTransferGrassFlagsMap then begin
+
+    ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                fGrassFlagsMapImage.VulkanImage.Handle,
+                                                                                ImageSubresourceRange);
+    inc(CountImageMemoryBarriers);
+
+    ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                aInFlightFrameData.fGrassFlagsMapImage.VulkanImage.Handle,
+                                                                                ImageSubresourceRange);
+    inc(CountImageMemoryBarriers);
+
+   end;
+
    if aTransferPrecipitation then begin
 
     ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
@@ -15299,6 +15424,19 @@ begin
     aCommandBuffer.CmdCopyImage(fGrassAgeMapImage.VulkanImage.Handle,
                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                 aInFlightFrameData.fGrassAgeMapImage.VulkanImage.Handle,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1,@ImageCopies[0]);
+   end;
+
+   if aTransferGrassFlagsMap then begin
+    ImageCopy:=@ImageCopies[0];
+    ImageCopy^.srcSubresource.layerCount:=1;
+    ImageCopy^.dstSubresource.layerCount:=1;
+    ImageCopy^.extent.width:=fPlanet.fGrassMapResolution;
+    ImageCopy^.extent.height:=fPlanet.fGrassMapResolution;
+    aCommandBuffer.CmdCopyImage(fGrassFlagsMapImage.VulkanImage.Handle,
+                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                aInFlightFrameData.fGrassFlagsMapImage.VulkanImage.Handle,
                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 1,@ImageCopies[0]);
    end;
@@ -15486,6 +15624,30 @@ begin
                                                                                 VK_QUEUE_FAMILY_IGNORED,
                                                                                 VK_QUEUE_FAMILY_IGNORED,
                                                                                 aInFlightFrameData.fGrassAgeMapImage.VulkanImage.Handle,
+                                                                                ImageSubresourceRange);
+    inc(CountImageMemoryBarriers);
+
+   end;
+
+   if aTransferGrassFlagsMap then begin
+
+    ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
+                                                                                TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                fGrassFlagsMapImage.VulkanImage.Handle,
+                                                                                ImageSubresourceRange);
+    inc(CountImageMemoryBarriers);
+
+    ImageMemoryBarriers[CountImageMemoryBarriers]:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
+                                                                                TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                                                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                VK_QUEUE_FAMILY_IGNORED,
+                                                                                aInFlightFrameData.fGrassFlagsMapImage.VulkanImage.Handle,
                                                                                 ImageSubresourceRange);
     inc(CountImageMemoryBarriers);
 
@@ -17670,8 +17832,9 @@ begin
                                                                                      1));
 
     aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or
-                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+//                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or
+//                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                      TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
                                       0,
                                       0,nil,
                                       0,nil,
@@ -22719,7 +22882,8 @@ begin
                                                                                        1));
 
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+//                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
                                    0,
                                    0,nil,
                                    0,nil,
@@ -22982,7 +23146,8 @@ begin
                                                                                        1));
 
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+//                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
                                    0,
                                    0,nil,
                                    0,nil,
@@ -23354,7 +23519,8 @@ begin
                                                                                   1));
 
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+//                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
                                    0,
                                    0,nil,
                                    0,nil,
@@ -35628,7 +35794,8 @@ begin
                                                                                       1));
 
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+//                                 TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
                                    0,
                                    0,nil,
                                    0,nil,
@@ -62551,10 +62718,18 @@ begin
    fGlobalBufferQueueFamilyIndices:=nil;
   end;
 
-  if (not TpvScene3D(fScene3D).PlanetSingleBuffers) and
+{ if (not TpvScene3D(fScene3D).PlanetSingleBuffers) and
      (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.ComputeQueueFamilyIndex) and
      (length(fVulkanDevice.AllQueueFamilyIndices)>1) and
-     fVulkanDevice.PhysicalDevice.RenderDocDetected then begin
+     fVulkanDevice.PhysicalDevice.RenderDocDetected then begin}
+  // TransferData can skip an unchanged slot. Do not rely on ownership transfers in a skipped submit.
+  // The initial layout is set on graphics, the copy runs on update and the draw runs on universal.
+  if (not TpvScene3D(fScene3D).PlanetSingleBuffers) and
+     (length(fVulkanDevice.AllQueueFamilyIndices)>1) and
+     ((fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.UpdateQueueFamilyIndex) or
+      (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.GraphicsQueueFamilyIndex) or
+      ((fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.ComputeQueueFamilyIndex) and
+       fVulkanDevice.PhysicalDevice.RenderDocDetected)) then begin
    fInFlightFrameSharingMode:=TVkSharingMode(VK_SHARING_MODE_CONCURRENT);
    fInFlightFrameQueueFamilyIndices:=fVulkanDevice.AllQueueFamilyIndices;
   end else begin
@@ -65992,6 +66167,7 @@ begin
                      InFlightFrameData.fBlendMapGeneration<>fData.fBlendMapGeneration,
                      InFlightFrameData.fGrassMapGeneration<>fData.fGrassMapGeneration,
                      InFlightFrameData.fGrassAgeMapGeneration<>fData.fGrassAgeMapGeneration,
+                     InFlightFrameData.fGrassFlagsMapGeneration<>fData.fGrassFlagsMapGeneration,
                      InFlightFrameData.fPrecipitationMapGeneration<>fData.fPrecipitationMapGeneration,
                      InFlightFrameData.fAtmosphereMapGeneration<>fData.fAtmosphereMapGeneration,
                      InFlightFrameData.fMaskMapGeneration<>fData.fMaskMapGeneration
@@ -76811,7 +76987,8 @@ begin
 
   if (not TpvScene3D(fScene3D).PlanetSingleBuffers) and
      assigned(InFlightFrameData) and
-     (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.ComputeQueueFamilyIndex) and
+//   (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.ComputeQueueFamilyIndex) and
+     (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.UpdateQueueFamilyIndex) and
      (fInFlightFrameSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE)) then begin
 
    CommandBuffer:=fVulkanUniversalAcquireCommandBuffers[aInFlightFrameIndex];
@@ -76879,7 +77056,8 @@ begin
 
   if (not TpvScene3D(fScene3D).PlanetSingleBuffers) and
      assigned(InFlightFrameData) and
-     (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.ComputeQueueFamilyIndex) and
+//   (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.ComputeQueueFamilyIndex) and
+     (fVulkanDevice.UniversalQueueFamilyIndex<>fVulkanDevice.UpdateQueueFamilyIndex) and
      (fInFlightFrameSharingMode=TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE)) then begin
 
    CommandBuffer:=fVulkanUniversalReleaseCommandBuffers[aInFlightFrameIndex];
