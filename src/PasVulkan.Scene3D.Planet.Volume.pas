@@ -2143,7 +2143,7 @@ end;
 // the ground and no color page
 procedure TpvScene3DPlanetVolumeData.InitializePage(const aPage:PPage;const aPageX,aPageY,aPageZ:TpvInt32;
                                                     const aEntry:TpvUInt32);
-var Index,ColumnX,ColumnY:TpvInt32;
+var Index,ColumnX,ColumnY,Level:TpvInt32;
     Source:PPage;
     SourceSlot:TpvUInt32;
     Block:PColumnBlock;
@@ -2189,12 +2189,23 @@ begin
   end;
  end;
 
- // The normals: up along each column, where the field of an untouched or uniform page points to the air
- for Index:=0 to PageSamples-1 do begin
+ // The normals: up along each column, where the field of an untouched or uniform page points to the air; one per
+ // column, the same for all levels of it (the samples of a level follow each other column by column, see PageColumns)
+{for Index:=0 to PageSamples-1 do begin
   ColumnX:=(aPageX shl PageShift)+(Index and PageMask);
   ColumnY:=(aPageY shl PageShift)+((Index shr PageShift) and PageMask);
   Normal:=EncodeNormal(ColumnDirection(ColumnX,ColumnY));
   aPage^.Normals[Index]:=Normal;
+ end;}
+ for Index:=0 to PageColumns-1 do begin
+  ColumnX:=(aPageX shl PageShift)+(Index and PageMask);
+  ColumnY:=(aPageY shl PageShift)+((Index shr PageShift) and PageMask);
+  Normal:=EncodeNormal(ColumnDirection(ColumnX,ColumnY));
+  Level:=Index;
+  while Level<PageSamples do begin
+   aPage^.Normals[Level]:=Normal;
+   inc(Level,PageColumns);
+  end;
  end;
 
  aPage^.ColorPage:=ColorPageNone;
