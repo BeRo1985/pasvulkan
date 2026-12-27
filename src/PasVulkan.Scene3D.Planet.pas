@@ -3563,7 +3563,11 @@ type TpvScene3DPlanets=class;
             TVolumeRender=class
              public
               // The snapshot slots: one being written, one ready, and those whose publication may not have run yet
-              const SnapshotSlots=MaxInFlightFrames+2;
+              //const SnapshotSlots=MaxInFlightFrames+2;
+              // (two more: with a publication in every frame, the published ones stay held MaxInFlightFrames+1 frames
+              // and filled all but one slot, so that the meshing of a frame found no free slot whenever the timing
+              // drifted by a frame, and skipped it)
+              const SnapshotSlots=MaxInFlightFrames+4;
               type TSnapshotState=(Free,Written,Ready,Published);
                    TMirrorBuffers=array of TpvVulkanBuffer;
                    // A snapshot slot: its buffers, the number of its snapshot, the pool and capacity it belongs to,
