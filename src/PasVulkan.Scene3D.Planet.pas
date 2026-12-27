@@ -2994,6 +2994,11 @@ type TpvScene3DPlanets=class;
               // When the last batch of the physics was prepared (see PreparePhysics)
               fPhysicsBatchTime:TpvHighResolutionTime;
               fPhysicsBatched:Boolean;
+              // When the last stroke was added to a batch, for the interval of the physics during a gesture (see
+              // PreparePhysics)
+              fStrokeTime:TpvHighResolutionTime;
+              fStrokeFrame:TpvInt64;
+              fStroked:Boolean;
               // Whether the batch clears the table of the flattenings first
               fClearFlattenTable:Boolean;
               // The scratch values of the passes with phases, the grid of a wall, the snapshots of a smoothing press
@@ -27217,7 +27222,10 @@ end;
 // of the physics; the mesh info where it changed
 procedure TpvScene3DPlanet.TVolumeUpdate.PreparePhysics;
 const PhysicsBatchInterval=0.1; // seconds at least between two batches of the physics
+      GesturePhysicsBatchInterval=0.5; // the same while a gesture goes on
+      GestureIdleTime=0.15; // seconds without a stroke (at least three frames) after which a gesture counts as ended
 var BatchTime:TpvHighResolutionTime;
+    Interval:TpvDouble;
     Taken,Index,BlockIndex,Kept:TpvSizeInt;
     TileIndex,TileX,TileY,TileColumns,FirstX,FirstY,LastX,LastY,CountSquares,SquareIndex,SquareX,
     SquareY,Resolution,PhysicsSub,Band,MirrorFirst,MirrorLast:TpvInt32;
@@ -27294,9 +27302,29 @@ begin
  // At most one batch of the physics every PhysicsBatchInterval: while the ground changes in every frame (terraforming),
  // each batch makes whole tiles anew on the GPU (the clear and physics passes over all of their blocks), which cost more
  // than the strokes themselves; the tiles noted meanwhile wait for the next one (the collision lags by that long)
+ // While a gesture goes on (strokes within the last frames), a batch of whole tiles grows with all that was dug in them,
+ // so only every GesturePhysicsBatchInterval; once it ended, its last changes at once
  BatchTime:=pvApplication.HighResolutionTimer.GetTime;
- if fPhysicsBatched and
+{if fPhysicsBatched and
     (pvApplication.HighResolutionTimer.ToFloatSeconds(BatchTime-fPhysicsBatchTime)<PhysicsBatchInterval) then begin
+  exit;
+ end;}
+ // Count actual updates. A single slow frame must not extend or restart a gesture.
+ if fStroked and (BatchTime>=fStrokeTime) and (pvApplication.UpdateFrameCounter>=fStrokeFrame) and
+    (((pvApplication.UpdateFrameCounter-fStrokeFrame)<3) or
+     (pvApplication.HighResolutionTimer.ToFloatSeconds(BatchTime-fStrokeTime)<GestureIdleTime)) then begin
+  Interval:=GesturePhysicsBatchInterval;
+ end else begin
+  if fStroked and fPhysicsBatched and (fPhysicsBatchTime<fStrokeTime) then begin
+   Interval:=0.0;
+  end else begin
+   Interval:=PhysicsBatchInterval;
+  end;
+  fStroked:=false;
+ end;
+ // Rebase on the next batch if the timer went backwards.
+ if fPhysicsBatched and (BatchTime>=fPhysicsBatchTime) and
+    (pvApplication.HighResolutionTimer.ToFloatSeconds(BatchTime-fPhysicsBatchTime)<Interval) then begin
   exit;
  end;
  fPhysicsBatchTime:=BatchTime;
@@ -29874,6 +29902,11 @@ begin
  if not assigned(fStrokePipelineLayout) then begin
   CreateStrokePasses;
  end;
+
+ // A gesture goes on while strokes come (see PreparePhysics)
+ fStrokeTime:=pvApplication.HighResolutionTimer.GetTime;
+ fStrokeFrame:=pvApplication.UpdateFrameCounter;
+ fStroked:=true;
 
  // A smoothing in the batch (whose press ends where the batch fails, see AbortBatch)
  if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth then begin
