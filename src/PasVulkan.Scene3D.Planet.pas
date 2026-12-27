@@ -2991,6 +2991,9 @@ type TpvScene3DPlanets=class;
               // The page slots whose snapshot is to be forgotten, as their pages were given up
               fPendingSnapshotClears:TReadbackKeys;
               fCountPendingSnapshotClears:TpvSizeInt;
+              // When the last batch of the physics was prepared (see PreparePhysics)
+              fPhysicsBatchTime:TpvHighResolutionTime;
+              fPhysicsBatched:Boolean;
               // Whether the batch clears the table of the flattenings first
               fClearFlattenTable:Boolean;
               // The scratch values of the passes with phases, the grid of a wall, the snapshots of a smoothing press
@@ -27209,7 +27212,9 @@ end;
 // AddCornersOfColumns lists them for the blocks of the frames), each once, staged for the square pass and the cell pass
 // of the physics; the mesh info where it changed
 procedure TpvScene3DPlanet.TVolumeUpdate.PreparePhysics;
-var Taken,Index,BlockIndex,Kept:TpvSizeInt;
+const PhysicsBatchInterval=0.1; // seconds at least between two batches of the physics
+var BatchTime:TpvHighResolutionTime;
+    Taken,Index,BlockIndex,Kept:TpvSizeInt;
     TileIndex,TileX,TileY,TileColumns,FirstX,FirstY,LastX,LastY,CountSquares,SquareIndex,SquareX,
     SquareY,Resolution,PhysicsSub,Band,MirrorFirst,MirrorLast:TpvInt32;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
@@ -27282,6 +27287,16 @@ begin
  if (fCountPhysicsJobs=0) or not fPhysicsInBatch then begin
   exit;
  end;
+ // At most one batch of the physics every PhysicsBatchInterval: while the ground changes in every frame (terraforming),
+ // each batch makes whole tiles anew on the GPU (the clear and physics passes over all of their blocks), which cost more
+ // than the strokes themselves; the tiles noted meanwhile wait for the next one (the collision lags by that long)
+ BatchTime:=pvApplication.HighResolutionTimer.GetTime;
+ if fPhysicsBatched and
+    (pvApplication.HighResolutionTimer.ToFloatSeconds(BatchTime-fPhysicsBatchTime)<PhysicsBatchInterval) then begin
+  exit;
+ end;
+ fPhysicsBatchTime:=BatchTime;
+ fPhysicsBatched:=true;
  CreatePhysics;
  TileColumns:=fPhysicsMeshInfo.TileColumns;
  Resolution:=fPhysicsMesher.Resolution;
