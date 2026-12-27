@@ -313,6 +313,14 @@ type TpvScene3DPlanets=class;
               GPU,
               CPU
              );
+            // The resolution of the collision mesh of the volume: Full on the grid of the columns, Half on every second
+            // column and level (a quarter of the triangles), Adaptive (the default) for now on the full one
+            TVolumePhysicsResolution=
+             (
+              Adaptive,
+              Half,
+              Full
+             );
             TWaterTopologyMode=
              (
               GPU,
@@ -339,6 +347,7 @@ type TpvScene3DPlanets=class;
             TConfiguration=class
              private
               fVolumePhysicsMode:TVolumePhysicsMode;
+              fVolumePhysicsResolution:TVolumePhysicsResolution;
               fWaterTopologyMode:TWaterTopologyMode;
               fVolumeRayCastMode:TVolumeRayCastMode;
               fVolumeInt64Mode:TVolumeInt64Mode;
@@ -350,6 +359,8 @@ type TpvScene3DPlanets=class;
               constructor Create; reintroduce;
              public
               property VolumePhysicsMode:TVolumePhysicsMode read fVolumePhysicsMode write fVolumePhysicsMode;
+              // Taken when the collision mesh of the volume is first made (see TpvScene3DPlanet.VolumePhysicsStep)
+              property VolumePhysicsResolution:TVolumePhysicsResolution read fVolumePhysicsResolution write fVolumePhysicsResolution;
               property WaterTopologyMode:TWaterTopologyMode read fWaterTopologyMode write fWaterTopologyMode;
               property VolumeRayCastMode:TVolumeRayCastMode read fVolumeRayCastMode write fVolumeRayCastMode;
               property VolumeInt64Mode:TVolumeInt64Mode read fVolumeInt64Mode write fVolumeInt64Mode;
@@ -7647,6 +7658,7 @@ type TpvScene3DPlanets=class;
        function EnsureWaterSyncCapacity(const aTopology:TpvUInt64;const aBound,aPumps:TpvUInt32):Boolean;
        procedure PrepareWaterCapacity;
       private
+       fVolumePhysicsStep:TpvInt32; // shared by all builds of the planet, including the CPU fallback
        fVolumePhysicsModeLogged:Boolean; // whether the fall back from the GPU to the CPU for the collision mesh was logged
        fVolumePhysicsFallback:TVolumeStamps; // builds of the physics pass whose output overflowed, made on the CPU instead: tile, serial and revision per build, see HandVolumePhysicsToCPU
        fCountVolumePhysicsFallback:TpvSizeInt; // the builds there
@@ -7887,6 +7899,7 @@ type TpvScene3DPlanets=class;
        procedure AddVolumeHeightTile(const aTileIndex:TpvUInt32);
        // The collision mesh of the volume: a vertex of the physics for the copies of the builds, a tile and its
        // neighbors noted as changed, and the changed tiles handed to the builds (after the modifications of a frame)
+       function TakeVolumePhysicsStep:TpvInt32;
        function VolumePhysicsVertex(const aX,aY:TpvInt32):TpvVector3D;
        procedure MarkVolumePhysicsTile(const aTileIndex:TpvInt32);
        // A build of the physics pass whose output overflowed (its triangles cut off, or a block without its cell
@@ -8052,6 +8065,9 @@ type TpvScene3DPlanets=class;
        // height map of the tile only while its TVolumePhysicsTile.HeightStamp is this; until a mesh made from the
        // current heights is published, the collision mesh of the tile is kept as it was (it stays closed).
        function VolumePhysicsHeightStamp(const aTile:TpvSizeInt):TpvUInt64;
+       // The columns and levels per cell of the collision mesh of the volume by VolumePhysicsResolution of the
+       // configuration: 2 for Half, else 1
+       function VolumePhysicsStep:TpvInt32;
        // The collision mesh of the volume of a tile as TakeVolumePhysicsChanges took it over last (the one state of
        // every tile the builds of the collision mesh from one list of changes share, whatever is published meanwhile;
        // see TpvScene3DPlanetVolumePhysicsTiles.GetTaken); false where it had none
@@ -9172,6 +9188,7 @@ constructor TpvScene3DPlanet.TConfiguration.Create;
 begin
  inherited Create;
  fVolumePhysicsMode:=TpvScene3DPlanet.TVolumePhysicsMode.GPU;
+ fVolumePhysicsResolution:=TpvScene3DPlanet.TVolumePhysicsResolution.Adaptive;
  fWaterTopologyMode:=TpvScene3DPlanet.TWaterTopologyMode.GPU;
  fVolumeRayCastMode:=TpvScene3DPlanet.TVolumeRayCastMode.CPU;
  fVolumeInt64Mode:=TpvScene3DPlanet.TVolumeInt64Mode.Auto;
@@ -27016,11 +27033,18 @@ procedure TpvScene3DPlanet.TVolumeUpdate.CreatePhysics;
 var Index:TpvSizeInt;
     CutMaskBytes,OutputBytes:TVkDeviceSize;
     LimitValue:TpvInt64;
+    Step:TpvInt32;
 begin
  if assigned(fPhysicsMesher) then begin
   exit;
  end;
- fPhysicsMesher:=TpvScene3DPlanetVolumeMesher.Create(fData,1,fData.ColumnResolution);
+//fPhysicsMesher:=TpvScene3DPlanetVolumeMesher.Create(fData,1,fData.ColumnResolution);
+ // On the grid of the columns, or of every second one (see TpvScene3DPlanet.VolumePhysicsStep), the surface of its
+ // vertices and the cut of the physics pass on the same grid
+ Step:=fPlanet.TakeVolumePhysicsStep;
+ fPhysicsMesher:=TpvScene3DPlanetVolumeMesher.Create(fData,Step,fData.ColumnResolution div Step);
+ fPhysicsCut.Step:=Step;
+ fPhysicsCut.SurfaceResolution:=fData.ColumnResolution div Step;
  FillChar(fPhysicsMeshInfo,SizeOf(TMeshInfo),#0);
  fPhysicsMeshInfo.CountMergedPairs:=Min(fPhysicsMesher.CountMergedPairs,MaximumMergedPairs);
  for Index:=0 to fPhysicsMeshInfo.CountMergedPairs-1 do begin
@@ -27586,11 +27610,18 @@ begin
   MirrorLast:=(((fPlanet.fPhysicsResolution-2)-(TileY*fPlanet.fPhysicsTileResolution))*PhysicsSub)+(3*PhysicsSub);
   if TileX=(fData.TileMapResolution-1) then begin
    AddCorners(Resolution-(Band+2),Max(MirrorFirst,-2),Resolution+1,Min(MirrorLast,Resolution+1));
+   // The ownership check of BuildSeam also reads the next square and its drawn twins along the fold.
+   if PhysicsSub>1 then begin
+    AddCorners(Resolution-(Band+2),LastY-2,Resolution+1,Min(LastY+(2*PhysicsSub),Resolution+1));
+   end;
   end;
   MirrorFirst:=(((fPlanet.fPhysicsResolution-2)-((TileX+1)*fPlanet.fPhysicsTileResolution))*PhysicsSub)-(2*PhysicsSub);
   MirrorLast:=(((fPlanet.fPhysicsResolution-2)-(TileX*fPlanet.fPhysicsTileResolution))*PhysicsSub)+(3*PhysicsSub);
   if TileY=(fData.TileMapResolution-1) then begin
    AddCorners(Max(MirrorFirst,-2),Resolution-(Band+2),Min(MirrorLast,Resolution+1),Resolution+1);
+   if PhysicsSub>1 then begin
+    AddCorners(LastX-2,Resolution-(Band+2),Min(LastX+(2*PhysicsSub),Resolution+1),Resolution+1);
+   end;
   end;
   inc(Taken);
  end;
@@ -27848,7 +27879,8 @@ end;
 // Whether a triangle of a square of the fine grid is cut as the physics pass left the cut (only a square drawn)
 function TpvScene3DPlanet.TVolumeUpdate.PhysicsCutTriangle(const aX,aY:TpvInt32;const aSecond:Boolean):Boolean;
 begin
- result:=TpvScene3DPlanetSurfaceGrid.SquareDrawn(aX,aY,1,fData.ColumnResolution) and fPhysicsCut.Triangle(aX,aY,aSecond);
+//result:=TpvScene3DPlanetSurfaceGrid.SquareDrawn(aX,aY,1,fData.ColumnResolution) and fPhysicsCut.Triangle(aX,aY,aSecond);
+ result:=TpvScene3DPlanetSurfaceGrid.SquareDrawn(aX,aY,1,fPhysicsMesher.SurfaceResolution) and fPhysicsCut.Triangle(aX,aY,aSecond);
 end;
 
 // After the batch: the physics meshes of its tiles from the output and the copy of the cut mask. Where the output ran
@@ -27954,7 +27986,8 @@ begin
   end;
  end;
 
- SurfaceResolution:=fData.ColumnResolution;
+//SurfaceResolution:=fData.ColumnResolution;
+ SurfaceResolution:=fPhysicsMesher.SurfaceResolution;
  BlocksPerAxis:=fPhysicsMesher.BlocksPerAxis;
  BlocksPerTileAxis:=fPhysicsMeshInfo.BlocksPerTileAxis;
  TileBuilders:=nil;
@@ -28248,7 +28281,8 @@ begin
                                                                fPhysicsBatchHeightStamps[TileSlot],
                                                                Copy(fPhysicsTileBlockWords[TileIndex],0,fPhysicsTileBlockCounts[TileIndex]),
                                                                fPhysicsTileBlockCounts[TileIndex],
-                                                               TVolumePhysicsSeamCut.Create(fPhysicsCut,fData.ColumnResolution),
+//                                                             TVolumePhysicsSeamCut.Create(fPhysicsCut,fData.ColumnResolution),
+                                                               TVolumePhysicsSeamCut.Create(fPhysicsCut,fPhysicsMesher.SurfaceResolution),
                                                                SurfaceResolution);
     TileBuilders[TileSlot]:=nil;
    end;
@@ -62640,6 +62674,7 @@ begin
  fVolumePhysicsWorker:=nil;
  fVolumePhysicsClearCount:=0;
  fVolumePhysicsRevision:=0;
+ fVolumePhysicsStep:=0;
  fVolumePhysicsModeLogged:=false;
  fVolumePhysicsFallback:=nil;
  fCountVolumePhysicsFallback:=0;
@@ -74145,7 +74180,8 @@ begin
   fVolumeLock.Acquire;
   try
    for Index:=0 to fCountVolumePhysicsFallback-1 do begin
-    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(fVolumePhysicsFallback[(Index*3)+0]),fPhysicsTileResolution,VolumePhysicsVertex,1);
+//  Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(fVolumePhysicsFallback[(Index*3)+0]),fPhysicsTileResolution,VolumePhysicsVertex,1);
+    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(fVolumePhysicsFallback[(Index*3)+0]),fPhysicsTileResolution,VolumePhysicsVertex,TakeVolumePhysicsStep);
     TVolumePhysicsWorker(fVolumePhysicsWorker).Add(Builder,
                                                    fVolumePhysicsFallback[(Index*3)+1],
                                                    fVolumePhysicsFallback[(Index*3)+2],
@@ -74206,7 +74242,8 @@ begin
    if OnGPU then begin
     fVolumeUpdate.AddPhysicsJob(TpvInt32(Tiles[Index]),Serial,Revision,VolumePhysicsHeightStamp(TpvInt32(Tiles[Index])));
    end else begin
-    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(Tiles[Index]),fPhysicsTileResolution,VolumePhysicsVertex,1);
+//  Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(Tiles[Index]),fPhysicsTileResolution,VolumePhysicsVertex,1);
+    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(Tiles[Index]),fPhysicsTileResolution,VolumePhysicsVertex,TakeVolumePhysicsStep);
     TVolumePhysicsWorker(fVolumePhysicsWorker).Add(Builder,Serial,Revision,VolumePhysicsHeightStamp(TpvInt32(Tiles[Index])));
    end;
   end;
@@ -74288,6 +74325,27 @@ begin
  result:=assigned(fVolumePhysicsTiles) and
          fVolumePhysicsTiles.GetTaken(aTile,Data) and
          (Data.HeightStamp<>VolumePhysicsHeightStamp(aTile));
+end;
+
+// The first builder fixes the grid for the life of the planet. Reading the option before loading does not.
+function TpvScene3DPlanet.TakeVolumePhysicsStep:TpvInt32;
+begin
+ if fVolumePhysicsStep=0 then begin
+  fVolumePhysicsStep:=VolumePhysicsStep;
+ end;
+ result:=fVolumePhysicsStep;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.VolumePhysicsStep:TpvInt32;
+begin
+ if fVolumePhysicsStep<>0 then begin
+  result:=fVolumePhysicsStep;
+ end else if fConfiguration.fVolumePhysicsResolution=TpvScene3DPlanet.TVolumePhysicsResolution.Half then begin
+  result:=2;
+ end else begin
+  result:=1;
+ end;
 end;
 
 // The stamp of the heights of the surface of a tile and its eight neighbors, over the folds (see the declaration)

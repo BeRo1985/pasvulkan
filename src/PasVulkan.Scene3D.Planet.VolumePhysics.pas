@@ -1161,6 +1161,56 @@ var CutSquares:TFlags;
     Corners:array[0..3] of TpvInt32;
     TriangleCorners:array[0..2] of TpvInt32;
     Diagonal:Boolean;
+
+ // If a square straddles two tiles and both remove the ground under it, the tile of its own side
+ // already emits the whole square. Only the tile beyond the fold needs this check. Visit the short
+ // strips of the physics square and its mirror, including the drawn twins of undrawn band squares.
+ function OwnSideCut(const aX,aY:TpvInt32):Boolean;
+ var OwnX,OwnY,Row,Side,First,Along,Across,TestX,TestY,PhysicsX,PhysicsY:TpvInt32;
+ begin
+  result:=false;
+  if not PhysicsSquareOfSurfaceSquare(aX,aY,OwnX,OwnY) then begin
+   exit;
+  end;
+  if aX=(fSurfaceResolution-1) then begin
+   Row:=OwnY;
+  end else begin
+   Row:=OwnX;
+  end;
+  for Side:=0 to 1 do begin
+   if Side=0 then begin
+    First:=Row*fSurfaceSub;
+   end else begin
+    First:=((fPhysicsResolution-2)-Row)*fSurfaceSub;
+   end;
+   for Along:=First to (First+fSurfaceSub)-1 do begin
+    for Across:=fSurfaceResolution-Band to fSurfaceResolution-1 do begin
+     if aX=(fSurfaceResolution-1) then begin
+      TestX:=Across;
+      TestY:=Along;
+     end else begin
+      TestX:=Along;
+      TestY:=Across;
+     end;
+     if PhysicsSquareOfSurfaceSquare(TestX,TestY,PhysicsX,PhysicsY) and (PhysicsX=OwnX) and (PhysicsY=OwnY) then begin
+      if not TpvScene3DPlanetSurfaceGrid.SquareDrawn(TestX,TestY,1,fSurfaceResolution) then begin
+       if TestX=(fSurfaceResolution-1) then begin
+        TestY:=(fSurfaceResolution-2)-TestY;
+       end else begin
+        TestX:=(fSurfaceResolution-2)-TestX;
+       end;
+      end;
+      if TpvScene3DPlanetSurfaceGrid.SquareDrawn(TestX,TestY,1,fSurfaceResolution) and
+         (fCut(TestX,TestY,false) or fCut(TestX,TestY,true)) then begin
+       result:=true;
+       exit;
+      end;
+     end;
+    end;
+   end;
+  end;
+ end;
+
 begin
  fCut:=aCut;
  fCountCutSquares:=0;
@@ -1258,6 +1308,9 @@ begin
       not (SurfaceSquare^.Cut[0] and SurfaceSquare^.Cut[1]) then begin
     SquareX:=SurfaceSquare^.X;
     SquareY:=SurfaceSquare^.Y;
+    if (SurfaceSquare^.PhysicsSquare<0) and OwnSideCut(SquareX,SquareY) then begin
+     continue;
+    end;
     for Corner:=0 to 3 do begin
      TpvScene3DPlanetSurfaceGrid.WrapVertex(SquareX+(Corner and 1),SquareY+(Corner shr 1),1,fSurfaceResolution,WrappedX,WrappedY);
      Corners[Corner]:=(WrappedY*fSurfaceResolution)+WrappedX;
