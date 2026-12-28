@@ -7645,6 +7645,7 @@ type TpvScene3DPlanets=class;
        fVolumeGivenUpBatches:TpvInt64; // for the self test, see CountVolumeGivenUpBatches
        fVolumeUpdateRebuild:Boolean; // the GPU side is made anew before its next use (after a batch whose execution is not known)
        fVolumeHistory:TpvScene3DPlanetVolumeHistory; // what was done to the volume, see PasVulkan.Scene3D.Planet.VolumeHistory
+       fVolumeHistoryFoldDue:Boolean; // operations came since the history was last folded at the end of a gesture, see FoldVolumeHistory
        fVolumeEventPending:Boolean; // a stroke of the batch being built waits for its changes (see TakeVolumeBatchEvent)
        fVolumeEventPendingEvent:TpvScene3DPlanetVolumeEvent; // its event, without its changes
        fVolumeEventReplayIndex:TpvSizeInt; // the event of the history the stroke runs again (-1 for a new one)
@@ -7919,6 +7920,7 @@ type TpvScene3DPlanets=class;
        procedure NoteVolumeEvent(const aOperation:TpvScene3DPlanetVolumeOperation;const aStroke:TpvScene3DPlanetVolumeStroke;
                                  const aReplayIndex:TpvSizeInt;const aInCommit:Boolean);
        procedure TakeVolumeBatchEvent(const aEmpty:Boolean);
+       procedure FoldVolumeHistory(const aGestureEnded:Boolean);
        procedure VolumeReadPagesAround(const aKey:TpvUInt32;var aKeys:TpvScene3DPlanetVolumePageKeys;var aCount:TpvSizeInt);
        function RunVolumeStroke(const aOperation:TpvScene3DPlanetVolumeOperation;const aStroke:TpvScene3DPlanetVolumeStroke;
                                 const aReplayIndex:TpvSizeInt;const aInCommit:Boolean;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
@@ -9367,7 +9369,7 @@ end;
 // The builds in the order they came, each published and its time logged
 procedure TVolumePhysicsWorker.Execute;
 var Job:TJob;
-    Index,BlockIndex,TriangleIndex,Corner:TpvSizeInt;
+    Index,BlockIndex,TriangleIndex,Corner,CountBlockTriangles:TpvSizeInt;
     CountVertices:TpvInt32;
     HasJob:Boolean;
     CutTriangles:TpvScene3DPlanetVolumePhysicsWords;
@@ -9404,6 +9406,13 @@ begin
      // The triangles of the blocks (the vertices of the surface where their corners refer to them, see
      // TpvScene3DPlanet.TVolumeUpdate.FinishPhysics), then the seam by the cut, without the facing pairs
      CountVertices:=0;
+     // (counted first, so that their array is made once at its size, the seam growing it a little more, instead of
+     // doubling its way up and leaving the arrays outgrown behind on the heap)
+     CountBlockTriangles:=0;
+     for BlockIndex:=0 to Job.CountBlocks-1 do begin
+      inc(CountBlockTriangles,length(Job.Words[BlockIndex]) div TpvScene3DPlanet.TVolumeUpdate.PhysicsTriangleWords);
+     end;
+     SetLength(Vertices,(CountBlockTriangles*3)+((CountBlockTriangles*3) div 4)+8192);
      for BlockIndex:=0 to Job.CountBlocks-1 do begin
       for TriangleIndex:=0 to (length(Job.Words[BlockIndex]) div TpvScene3DPlanet.TVolumeUpdate.PhysicsTriangleWords)-1 do begin
        Words:=@Job.Words[BlockIndex][TriangleIndex*TpvScene3DPlanet.TVolumeUpdate.PhysicsTriangleWords];
@@ -63267,6 +63276,7 @@ begin
  fVolumeQueue:=TpvScene3DPlanetVolumeOperationQueue.Create(MaxInFlightFrames);
  fVolumeQueue.OnFinished:=FinishVolumeOperation;
  fVolumeHistory:=TpvScene3DPlanetVolumeHistory.Create;
+ fVolumeHistoryFoldDue:=false;
  fVolumeEventPending:=false;
  fVolumeEventReplayIndex:=-1;
  fVolumeEventInCommit:=false;
@@ -75196,6 +75206,23 @@ begin
  fVolumeEventInCommit:=aInCommit;
 end;
 
+// An update without operations is a chance to fold at the lower threshold. A press
+// may still be open. The volume lock is held, after the last batch of this update.
+procedure TpvScene3DPlanet.FoldVolumeHistory(const aGestureEnded:Boolean);
+const PayloadBudget=TpvInt64(16) shl 20;
+      PayloadMinimum=TpvInt64(1) shl 20;
+var Payload:TpvInt64;
+begin
+ if (not assigned(fVolumeHistory)) or fVolumeHistory.CommitOpen or fVolumeEventPending or
+    fVolumeGestureRollback then begin
+  exit;
+ end;
+ Payload:=fVolumeHistory.PayloadBytes;
+ if (Payload>PayloadBudget) or (aGestureEnded and (Payload>PayloadMinimum)) then begin
+  fVolumeHistory.FoldForBudget;
+ end;
+end;
+
 // The batch with the stroke of the event noted before was taken over: the event with the pages and samples the stroke
 // changed into the history (a commit of its own, or the commit open for a door action), or the changes of the event it
 // ran again replaced
@@ -76278,6 +76305,11 @@ begin
 //    (fVolume.CountDirtyTiles=0) and (fVolume.CountGPUInitializations=0) then begin
    if not (Rebuilt or ((Frame>=0) and fVolumeQueue.HasWork(Frame))) and (fVolume.CountDirtyKeys=0) and
       (fVolume.CountDirtyTiles=0) and (fVolume.CountGPUInitializations=0) then begin
+    // The last removal may have freed the updater before the idle update.
+    if fVolumeHistoryFoldDue then begin
+     fVolumeHistoryFoldDue:=false;
+     FoldVolumeHistory(true);
+    end;
     exit;
    end;
    // Leave the first operations in the queue while the driver builds their pipelines. A synchronous
@@ -76390,6 +76422,15 @@ begin
   FlushVolumeBatch;
   if fVolumeUpdateRebuild then begin
    exit;
+  end;
+
+  // Try the lower threshold once, on the first update without operations.
+  if CountOperations>0 then begin
+   fVolumeHistoryFoldDue:=true;
+   FoldVolumeHistory(false);
+  end else if fVolumeHistoryFoldDue then begin
+   fVolumeHistoryFoldDue:=false;
+   FoldVolumeHistory(true);
   end;
 
   // Without volume left nothing of the GPU side stays; the update command buffer that last used it has completed

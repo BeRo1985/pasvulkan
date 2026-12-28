@@ -420,6 +420,7 @@ type // Raised for a history that cannot be read or a rule that was broken
        fNextAcceptNumber:TpvUInt64;
        fFoldPoint:TpvUInt64;
        fFoldStatusRevision:TpvUInt64;
+       fFirstUnsentRevision:TpvUInt64; // session only, zero away from a host, unchanged by Clear and TakeLoaded
        fEvents:TpvScene3DPlanetVolumeEvents;
        fCountEvents:TpvSizeInt;
        fJournals:TpvScene3DPlanetVolumeJournalRecords;
@@ -518,6 +519,10 @@ type // Raised for a history that cannot be read or a rule that was broken
        // an active journal has events at or before the point. With aShift the point is moved before the first event of
        // any journal still active instead (and the fold takes what is left).
        function Fold(const aPoint,aStatusRevision:TpvUInt64;const aShift:Boolean):Boolean;
+       // The bytes the events hold in their pages, samples, inputs and bases (what folding gives back)
+       function PayloadBytes:TpvInt64;
+       // Take only whole revisions whose events are no longer needed by replay or by the host.
+       procedure FoldForBudget;
        // Undo: what undoing an active journal takes, by the pages each event changed and what it reads around them
        // (aOnReadPages, nil for nothing around); false where the journal has no event (nothing to put back or run)
        // With aColumnResolution, include the columns read around every page, even where no page is stored.
@@ -566,6 +571,7 @@ type // Raised for a history that cannot be read or a rule that was broken
        property AnswerNumber:TpvUInt64 read fAnswerNumber;
        property NextJournalID:TpvUInt64 read fNextJournalID;
        property NextOperationID:TpvUInt64 read fNextOperationID;
+       property FirstUnsentRevision:TpvUInt64 read fFirstUnsentRevision write fFirstUnsentRevision;
        property FoldPoint:TpvUInt64 read fFoldPoint;
        property FoldStatusRevision:TpvUInt64 read fFoldStatusRevision;
        property CountEvents:TpvSizeInt read fCountEvents;
@@ -1625,6 +1631,10 @@ begin
       if Event^.Kind=TEventKind.GestureEnd then begin
        Presses[Player].Smooth:=-1;
       end;
+      // The order of the next presses must not depend on a closed prefix another peer folded.
+      if Presses[Player].Smooth<0 then begin
+       Players[Event^.Gesture.Player]:=-1;
+      end;
      end;
     end;
     else begin
@@ -1780,6 +1790,102 @@ begin
  result:=Point=aPoint;
  if aShift then begin
   result:=true;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumeHistory.PayloadBytes:TpvInt64;
+var Index:TpvSizeInt;
+    Event:PpvScene3DPlanetVolumeEvent;
+begin
+ result:=0;
+ for Index:=0 to fCountEvents-1 do begin
+  Event:=@fEvents[Index];
+  inc(result,TpvInt64(length(Event^.Pages))*SizeOf(TpvUInt32));
+  inc(result,TpvInt64(length(Event^.Changes))*SizeOf(TpvScene3DPlanetVolumeSampleChange));
+  inc(result,TpvInt64(length(Event^.Inputs))*SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis));
+  inc(result,TpvInt64(length(Event^.BeforeBases))*SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis));
+  inc(result,TpvInt64(length(Event^.BeforeExceptions))*SizeOf(TpvScene3DPlanetVolumeData.TColumnBasis));
+ end;
+end;
+
+// A later undo may need strokes before its journal, even one begun after this fold. IncludePress
+// reads the tool state and IncludeGesture also reaches named strokes up to an end or an undo.
+// Keep the controls in the remaining history intact, in particular an undo ending all presses.
+procedure TpvScene3DPlanetVolumeHistory.FoldForBudget;
+type TEventKind=TpvScene3DPlanetVolumeEventKind;
+     TStrokeKind=TpvScene3DPlanetVolumeStrokeKind;
+     TPlayerMap=TpvHashMap<TpvUInt64,TpvSizeInt>;
+const FloorOpen=1;
+      UntilEnd=2;
+var Index,Open,OldState,State:TpvSizeInt;
+    Point,RequiredRevision:TpvUInt64;
+    Players:TPlayerMap;
+    Event:PpvScene3DPlanetVolumeEvent;
+    Record_:PpvScene3DPlanetVolumeJournalRecord;
+begin
+ if fCommitOpen or (fCountEvents=0) then begin
+  exit;
+ end;
+ Point:=fFoldPoint;
+ RequiredRevision:=fFoldStatusRevision;
+ Open:=0;
+ Players:=TPlayerMap.Create(0);
+ try
+  for Index:=0 to fCountEvents-1 do begin
+   Event:=@fEvents[Index];
+   if (fFirstUnsentRevision<>0) and (Event^.Revision>=fFirstUnsentRevision) then begin
+    break;
+   end;
+   if Event^.Kind=TEventKind.Undo then begin
+    Players.Clear(false);
+    Open:=0;
+   end else begin
+    OldState:=Players[Event^.Gesture.Player];
+    State:=OldState;
+    case Event^.Kind of
+     TEventKind.Stroke:begin
+      if Event^.JournalID<>0 then begin
+       Record_:=FindJournal(Event^.JournalID,false);
+       if (not assigned(Record_)) or (Record_^.Status=TpvScene3DPlanetVolumeJournalStatus.Active) then begin
+        break;
+       end;
+       if RequiredRevision<Record_^.StatusRevision then begin
+        RequiredRevision:=Record_^.StatusRevision;
+       end;
+      end;
+      if EventInEffect(Index) then begin
+       if (not NoGesture(Event^.Gesture)) or (Event^.Stroke.Kind=Ord(TStrokeKind.Smooth)) then begin
+        State:=State or UntilEnd;
+       end else if Event^.Stroke.Kind=Ord(TStrokeKind.Flatten) then begin
+        State:=State or FloorOpen;
+       end;
+      end;
+     end;
+     TEventKind.ForgetFlatten:begin
+      State:=State and not FloorOpen;
+     end;
+     TEventKind.GestureEnd:begin
+      State:=0;
+     end;
+     else begin
+     end;
+    end;
+    if State<>OldState then begin
+     Players[Event^.Gesture.Player]:=State;
+     inc(Open,Ord(State<>0)-Ord(OldState<>0));
+    end;
+   end;
+   if (Open=0) and (Event^.Revision>=RequiredRevision) and
+      ((Index+1=fCountEvents) or (fEvents[Index+1].Revision<>Event^.Revision)) then begin
+    Point:=Event^.Revision;
+   end;
+  end;
+ finally
+  Players.Free;
+ end;
+ if Point>fFoldPoint then begin
+  Fold(Point,Point,false);
  end;
 end;
 
