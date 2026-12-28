@@ -101,6 +101,10 @@ layout(push_constant) uniform PushConstants {
 #define VOLUME_NO_TARGET 2147483647
 #define VOLUME_SMOOTH_LIMIT 600000
 #define VOLUME_PUSH_LIMIT 600000
+// The limit the fit of a push is asked with, far beyond every value a sample holds (its distance comes unclamped), and
+// the bound the distance is clamped to then, the one the fit clamps to with VOLUME_PUSH_LIMIT
+#define VOLUME_PUSH_FIT_LIMIT 1000000000
+#define VOLUME_PUSH_BOUND 599400
 #define VOLUME_SMOOTH_MARGIN 4
 #define VOLUME_SMOOTH_MAXIMUM_THIN 5
 
@@ -441,6 +445,16 @@ float smoothCurrent(const in ivec3 s){
 #include "planet_volume_column_math.glsl"
 #include "planet_volume_push.glsl"
 
+// Whether one of the six neighbors of a sample lies within the limit of the push
+bool pushNeighborWithinLimit(const in ivec3 s){
+  return (abs(vcValue(stroke, s + ivec3(0, 0, -1))) < VOLUME_PUSH_LIMIT) ||
+         (abs(vcValue(stroke, s + ivec3(0, 0, 1))) < VOLUME_PUSH_LIMIT) ||
+         (abs(vcValue(stroke, s + ivec3(-1, 0, 0))) < VOLUME_PUSH_LIMIT) ||
+         (abs(vcValue(stroke, s + ivec3(1, 0, 0))) < VOLUME_PUSH_LIMIT) ||
+         (abs(vcValue(stroke, s + ivec3(0, -1, 0))) < VOLUME_PUSH_LIMIT) ||
+         (abs(vcValue(stroke, s + ivec3(0, 1, 0))) < VOLUME_PUSH_LIMIT);
+}
+
 int pushValue(const in ivec3 s){
   if((s.z < 1) || (s.z >= (volume.countLevels - 1))){
     return VOLUME_NO_CHANGE;
@@ -460,9 +474,23 @@ int pushValue(const in ivec3 s){
   }
   int value = vcValue(stroke, s);
   int fitted;
+  /*
   if((abs(value) >= VOLUME_PUSH_LIMIT) || !vcPushDistance(s, value, VOLUME_PUSH_LIMIT, fitted)){
     return VOLUME_NO_CHANGE;
   }
+  */
+  // A sample beyond the limit still moves where one of its six neighbors lies within it and its fitted distance does
+  // too (the values away from the surfaces are the distances to the ground of the height map, not to a surface pushed
+  // since), see TpvScene3DPlanetVolumeStrokes.ApplyPush
+  if(((abs(value) >= VOLUME_PUSH_LIMIT) && !pushNeighborWithinLimit(s)) ||
+     !vcPushDistance(s, value, VOLUME_PUSH_FIT_LIMIT, fitted) ||
+     ((abs(value) >= VOLUME_PUSH_LIMIT) && (abs(fitted) >= VOLUME_PUSH_LIMIT))){
+    return VOLUME_NO_CHANGE;
+  }
+  fitted = clamp(fitted, -VOLUME_PUSH_BOUND, VOLUME_PUSH_BOUND);
+  // The way towards the true distance never against the stroke: a lone sample whose neighbors are all on the other
+  // side has hardly any gradient, its distance would pull it back to the limit on every stroke (see ApplyPush)
+  fitted = ((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u) ? min(fitted, value) : max(fitted, value);
   value += vcMul(fitted - value, min(weight * 4, 1000000));
   return value + (((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u) ? -moveBy : moveBy);
 }

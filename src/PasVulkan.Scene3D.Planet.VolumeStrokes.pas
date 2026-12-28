@@ -690,6 +690,8 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        // which on Process takes nothing (0 for none), see SetHoldFrom
        fProcessingFirstSerial:TpvUInt64;
        fHoldFrom:TpvUInt64;
+       // Independent of the hold of a test. A door can move the cut up to its own operation.
+       fSaveHoldFrom:TpvUInt64;
        procedure ReserveResults(const aMore:TpvSizeInt);
        procedure AddResult(const aOperation:TpvScene3DPlanetVolumeOperation;const aState:TpvScene3DPlanetVolumeOperationState;const aMissingPages:TpvSizeInt);
        function TakeHandedOver(const aSerial:TpvUInt64):Boolean;
@@ -712,10 +714,15 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        function LastSerial:TpvUInt64;
        // Whether an operation of a number up to aSerial is still queued, being carried out or handed to a batch that
        // did not tell its result yet
-       function PendingUpTo(const aSerial:TpvUInt64):Boolean;
+       function PendingUpTo(const aSerial:TpvUInt64;const aForSave:Boolean=false):Boolean;
        // Process takes no operation of this number or later (0 for none), as for a frame that is late: for checks of
        // what waits for the operations
        procedure SetHoldFrom(const aSerial:TpvUInt64);
+       // The number held from (0 for none), see SetHoldFrom
+       function HoldFrom:TpvUInt64;
+       function SaveHeld:Boolean;
+       function HoldForSave(const aBegin:Boolean):TpvUInt64;
+       procedure EndSave;
        // Called under the queue lock before the next operation can run. The handler must not enter the queue.
        property OnFinished:TpvScene3DPlanetVolumeOperationFinished read fOnFinished write fOnFinished;
      end;
@@ -3734,6 +3741,7 @@ begin
  fNextSerial:=1;
  fProcessingFirstSerial:=0;
  fHoldFrom:=0;
+ fSaveHoldFrom:=0;
  fHandedOver:=nil;
  fCountHandedOver:=0;
  fCountOutstanding:=0;
@@ -3919,7 +3927,8 @@ begin
   end;
   Count:=0;
   while (Count<fCountOperations) and fOperations[Count].Released and
-        ((fHoldFrom=0) or (fOperations[Count].Serial<fHoldFrom)) do begin
+        ((fHoldFrom=0) or (fOperations[Count].Serial<fHoldFrom)) and
+        ((fSaveHoldFrom=0) or (fOperations[Count].Serial<fSaveHoldFrom)) do begin
    inc(Count);
   end;
   if Count>0 then begin
@@ -4038,24 +4047,31 @@ begin
  end;
 end;
 
-function TpvScene3DPlanetVolumeOperationQueue.PendingUpTo(const aSerial:TpvUInt64):Boolean;
+function TpvScene3DPlanetVolumeOperationQueue.PendingUpTo(const aSerial:TpvUInt64;const aForSave:Boolean):Boolean;
 var Index:TpvSizeInt;
+    Serial:TpvUInt64;
 begin
  result:=false;
  fLock.Acquire;
  try
-  if (fProcessingFirstSerial<>0) and (fProcessingFirstSerial<=aSerial) then begin
+  // The cut may now include a door operation submitted since the save was requested.
+  if aForSave and (fSaveHoldFrom<>0) then begin
+   Serial:=fSaveHoldFrom-1;
+  end else begin
+   Serial:=aSerial;
+  end;
+  if (fProcessingFirstSerial<>0) and (fProcessingFirstSerial<=Serial) then begin
    result:=true;
    exit;
   end;
   for Index:=0 to fCountOperations-1 do begin
-   if fOperations[Index].Serial<=aSerial then begin
+   if fOperations[Index].Serial<=Serial then begin
     result:=true;
     exit;
    end;
   end;
   for Index:=0 to fCountHandedOver-1 do begin
-   if fHandedOver[Index]<=aSerial then begin
+   if fHandedOver[Index]<=Serial then begin
     result:=true;
     exit;
    end;
@@ -4070,6 +4086,54 @@ begin
  fLock.Acquire;
  try
   fHoldFrom:=aSerial;
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanetVolumeOperationQueue.HoldFrom:TpvUInt64;
+begin
+ fLock.Acquire;
+ try
+  result:=fHoldFrom;
+  if (fSaveHoldFrom<>0) and ((result=0) or (fSaveHoldFrom<result)) then begin
+   result:=fSaveHoldFrom;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+function TpvScene3DPlanetVolumeOperationQueue.SaveHeld:Boolean;
+begin
+ fLock.Acquire;
+ try
+  result:=fSaveHoldFrom<>0;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Take the cut under the same lock as Enqueue. A fresh request replaces the cut of a previous one.
+// A door already changed in the world must take its volume operation into the same save.
+function TpvScene3DPlanetVolumeOperationQueue.HoldForSave(const aBegin:Boolean):TpvUInt64;
+begin
+ fLock.Acquire;
+ try
+  if (fSaveHoldFrom<>0) or (aBegin and (fHoldFrom=0)) then begin
+   fSaveHoldFrom:=fNextSerial;
+  end;
+  result:=fNextSerial-1;
+ finally
+  fLock.Release;
+ end;
+end;
+
+procedure TpvScene3DPlanetVolumeOperationQueue.EndSave;
+begin
+ fLock.Acquire;
+ try
+  fSaveHoldFrom:=0;
  finally
   fLock.Release;
  end;

@@ -240,8 +240,18 @@ begin
 end;
 
 // Read all neighbors before moving any sample. The fitted distance and the movement use the same units.
+// A sample whose value lies beyond the limit still moves where one of its six neighbors lies within it and its fitted
+// distance does too: the values away from the surfaces are the distances to the ground of the height map, not to a
+// surface dug or heaped up since, so that just beyond a floor pushed down (or a top pushed up) the field jumps from the
+// band to the distance to that ground, and the surface could never move further than the limit from that ground. Keep
+// the order of the operations in pushValue of planet_volume_stroke_pages.comp.
 procedure TpvScene3DPlanetVolumeStrokes.ApplyPush(const aStroke:TpvScene3DPlanetVolumeStroke);
 const Limit=600000;
+      // The limit the fit is asked with for its distance, far beyond every value a sample holds, so that the fitted
+      // distance of a sample beyond the limit comes unclamped; and the bound the distance is clamped to then, the one
+      // the fit clamps to with the limit itself
+      FitLimit=1000000000;
+      Bound=599400;
 type TChange=record
       X,Y,Level,Wanted:TpvInt32;
      end;
@@ -254,6 +264,16 @@ var Columns:TColumns;
     ColumnX,ColumnY,FirstLevel,LastLevel,LowAlong,HighAlong,Lateral,Cap,Level,Value,Weight,MoveBy:TpvInt32;
     MaskDistance,Coverage,Distance,CapsuleDistance:TpvInt32;
     Before,After:TpvScene3DPlanetVolumeData.TSample;
+ // Whether one of the six neighbors of a sample lies within the limit
+ function NeighborWithinLimit(const aX,aY,aLevel:TpvInt32):Boolean;
+ begin
+  result:=(abs(VCValue(aX,aY,aLevel-1))<Limit) or
+          (abs(VCValue(aX,aY,aLevel+1))<Limit) or
+          (abs(VCValue(aX-1,aY,aLevel))<Limit) or
+          (abs(VCValue(aX+1,aY,aLevel))<Limit) or
+          (abs(VCValue(aX,aY-1,aLevel))<Limit) or
+          (abs(VCValue(aX,aY+1,aLevel))<Limit);
+ end;
 begin
  Changes:=nil;
  Count:=0;
@@ -292,8 +312,22 @@ begin
     continue;
    end;
    Value:=VCValue(ColumnX,ColumnY,Level);
-   if (abs(Value)>=Limit) or not VCPushDistance(ColumnX,ColumnY,Level,Value,Limit,Distance) then begin
+   {if (abs(Value)>=Limit) or not VCPushDistance(ColumnX,ColumnY,Level,Value,Limit,Distance) then begin
     continue;
+   end;}
+   if ((abs(Value)>=Limit) and not NeighborWithinLimit(ColumnX,ColumnY,Level)) or
+      not VCPushDistance(ColumnX,ColumnY,Level,Value,FitLimit,Distance) or
+      ((abs(Value)>=Limit) and (abs(Distance)>=Limit)) then begin
+    continue;
+   end;
+   Distance:=Min(Max(Distance,-Bound),Bound);
+   // The way towards the true distance never against the stroke: a lone sample whose neighbors are all on the other
+   // side has hardly any gradient, its distance would pull it back to the limit on every stroke, so that it would stay
+   // behind as the surface moves past it
+   if (aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagBuild)<>0 then begin
+    Distance:=Min(Distance,Value);
+   end else begin
+    Distance:=Max(Distance,Value);
    end;
    inc(Value,VCMul(Distance-Value,Min(Weight*4,1000000)));
    if (aStroke.Flags and TpvScene3DPlanetVolumeStroke.FlagBuild)<>0 then begin

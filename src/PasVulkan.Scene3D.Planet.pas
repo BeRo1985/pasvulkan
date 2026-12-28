@@ -3138,6 +3138,9 @@ type TpvScene3DPlanets=class;
               fWaterMeshPending:Boolean;
               // Whether the batches prepared now leave the water to a later batch (see WaterDeferred)
               fWaterDeferred:Boolean;
+              // Whether the last preparation left the water to a later one as the water still works off the revisions
+              // made before (see WaterBacklogFull): the marks of the volume wait, the water is not ready for a snapshot
+              fWaterBacklog:Boolean;
               {$ifdef DEBUG}
               fWaterOverflowTest,fWaterUnmarkedAfterDrop:Boolean;
               fWaterDroppedSnapshot:TpvUInt64;
@@ -3403,6 +3406,7 @@ type TpvScene3DPlanets=class;
               procedure RecordWaterStoreys(const aCommandBuffer:TpvVulkanCommandBuffer;const aOutput,aHost:TpvVulkanBuffer;const aCapacity:TpvUInt32;
                                            const aRevision:TpvScene3DPlanetWaterGPU.TRevision=nil);
               procedure PlanWaterRevision;
+              function WaterBacklogFull:Boolean;
               //procedure SizeWaterRevision(const aMirror:TpvScene3DPlanetWaterWords);
               procedure SizeWaterRevision(const aMirror:TpvScene3DPlanetWaterWords;const aRetiring:Boolean);
               procedure ExtractWaterRevision(const aCommandBuffer:TpvVulkanCommandBuffer);
@@ -8179,6 +8183,13 @@ type TpvScene3DPlanets=class;
        // Holds the operations of the serial given and later back (0 for none), as for a frame that is late: for checks
        // of what waits for the operations
        procedure SetVolumeOperationHoldFrom(const aSerial:TpvUInt64);
+       // The serial the operations are held back from (0 for none), see SetVolumeOperationHoldFrom
+       function VolumeOperationHoldFrom:TpvUInt64;
+       function VolumeSaveHeld:Boolean;
+       function HoldVolumeForSave:TpvUInt64;
+       procedure IncludeVolumeInSave;
+       procedure EndVolumeSave;
+       function VolumeSavePending(const aSerial:TpvUInt64):Boolean;
        // The history of the volume (see PasVulkan.Scene3D.Planet.VolumeHistory): a new journal id (false where none is
        // left), a request through the one door (repeat protection, queued in order; see TpvScene3DPlanetVolumeAcceptance),
        // a number given up before it was sent, the answers to requests since the last call (in the order of their
@@ -29453,6 +29464,27 @@ begin
  fWaterStoreysResolution:=aWaterResolution;
 end;
 
+// Whether the water has so many revisions on their way to it already that a new one waits (see fWaterBacklog)
+function TpvScene3DPlanet.TVolumeUpdate.WaterBacklogFull:Boolean;
+const MaximumWaterBacklog=2;
+var Revision:TpvScene3DPlanetWaterGPU.TRevision;
+    Count:TpvSizeInt;
+begin
+ result:=false;
+ if assigned(fWaterColumns) and assigned(fPlanet.fWaterGraph) then begin
+  Count:=0;
+  Revision:=fPlanet.fWaterGraph.FirstPending;
+  while assigned(Revision) do begin
+   inc(Count);
+   if Count>=MaximumWaterBacklog then begin
+    result:=true;
+    exit;
+   end;
+   Revision:=Revision.Next;
+  end;
+ end;
+end;
+
 // The same page dirt as the square pass, folded onto the water map by the
 // column list. Only interval extraction reads the mutable volume of the batch.
 procedure TpvScene3DPlanet.TVolumeUpdate.PlanWaterRevision;
@@ -30312,8 +30344,18 @@ begin
 
  // The water texels whose storeys are asked for (the revision of the water not while it is left to a later batch)
 //PlanWaterRevision;
- if not fWaterDeferred then begin
+{if not fWaterDeferred then begin
   PlanWaterRevision;
+ end;}
+ // Nor while the water still works off the revisions made before: a revision a frame while a tool is held down piled
+ // up faster than the water takes them, so that the water came to rest only long after the strokes ended and a save
+ // waiting for it was given up. The marks of the volume stay and the first revision made once the water caught up
+ // takes them all (as after a revision that did not fit, see PlanWaterRevision).
+ if not fWaterDeferred then begin
+  fWaterBacklog:=WaterBacklogFull;
+  if not fWaterBacklog then begin
+   PlanWaterRevision;
+  end;
  end;
  PrepareWaterStoreys;
 
@@ -68706,6 +68748,36 @@ begin
  fVolumeQueue.SetHoldFrom(aSerial);
 end;
 
+function TpvScene3DPlanet.VolumeOperationHoldFrom:TpvUInt64;
+begin
+ result:=fVolumeQueue.HoldFrom;
+end;
+
+function TpvScene3DPlanet.VolumeSaveHeld:Boolean;
+begin
+ result:=fVolumeQueue.SaveHeld;
+end;
+
+function TpvScene3DPlanet.HoldVolumeForSave:TpvUInt64;
+begin
+ result:=fVolumeQueue.HoldForSave(true);
+end;
+
+procedure TpvScene3DPlanet.IncludeVolumeInSave;
+begin
+ fVolumeQueue.HoldForSave(false);
+end;
+
+procedure TpvScene3DPlanet.EndVolumeSave;
+begin
+ fVolumeQueue.EndSave;
+end;
+
+function TpvScene3DPlanet.VolumeSavePending(const aSerial:TpvUInt64):Boolean;
+begin
+ result:=fVolumeQueue.PendingUpTo(aSerial,true);
+end;
+
 function TpvScene3DPlanet.AllocateVolumeJournalID(out aID:TpvUInt64):Boolean;
 begin
  // The volume made first, so that the counter is saved with it (a save without a volume holds no history)
@@ -73180,6 +73252,11 @@ begin
    result:=false;
    exit;
   end;
+  // Marks of the volume left to a later revision of the water, as the water was still busy with the ones before
+  if assigned(fVolumeUpdate) and fVolumeUpdate.fWaterBacklog then begin
+   result:=false;
+   exit;
+  end;
   if not assigned(fWaterGraph) then begin
    result:=true;
    exit;
@@ -73296,6 +73373,7 @@ begin
   //result:=assigned(fPendingWaterData) or
   //        (assigned(fWaterGraph) and (not fWaterGraph.Idle or (assigned(fWaterGraph.Live) and fWaterGraph.Live.Adopt)));
   result:=assigned(fPendingWaterData) or fWaterCapacityRetry or
+          (assigned(fVolumeUpdate) and fVolumeUpdate.fWaterBacklog) or
           (assigned(fWaterGraph) and (not fWaterGraph.Idle or (assigned(fWaterGraph.Live) and fWaterGraph.Live.Adopt)));
  finally
   fVolumeLock.Release;
@@ -76323,7 +76401,8 @@ begin
    if assigned(fWaterGraph) then begin
     fWaterGraphClearMarker:=(fVolumeRender.NextNumber shl 1)-1;
     //fWaterGraph.FinishSurfaceTransfer;
-    if not (fWaterCapacityStopped or fWaterCapacityRetry) then begin
+    // A postponed removal still needs its surface beds before the empty transfer.
+    if not (fWaterCapacityStopped or fWaterCapacityRetry or fVolumeUpdate.fWaterBacklog) then begin
      try
       fWaterGraph.FinishSurfaceTransfer;
      except
@@ -76336,7 +76415,7 @@ begin
     end;
     fWaterGraph.PublishWith(fWaterGraphClearMarker);
    end;
-   if fWaterCapacityRetry then begin
+   if fWaterCapacityRetry or fVolumeUpdate.fWaterBacklog then begin
     // Keep the column plan until it can retry. Publish the clear now so older revisions can drain.
     fVolumeRender.RequestClear;
     exit;
@@ -76625,17 +76704,21 @@ begin
  if not fVolumeQueries.BeginView then begin
   exit;
  end;
- fVolumeQueries.SetRadii(fBottomRadius,fTopRadius);
- fVolumeQueries.Synchronize(fVolume,assigned(fPendingVolumeData),fMaskMapDataGeneration+fVolumeQueryHeightStamp);
- aView.Revision:=fVolumeQueries.Revision;
- aView.State:=fVolumeQueries.State;
- if aView.State=TVolumeQueryState.LoadPending then begin
-  fVolumeQueries.EndView;
-  exit;
+ try
+  fVolumeQueries.SetRadii(fBottomRadius,fTopRadius);
+  fVolumeQueries.Synchronize(fVolume,assigned(fPendingVolumeData),fMaskMapDataGeneration+fVolumeQueryHeightStamp);
+  aView.Revision:=fVolumeQueries.Revision;
+  aView.State:=fVolumeQueries.State;
+  if aView.State<>TVolumeQueryState.LoadPending then begin
+   aView.Queries:=fVolumeQueries;
+   aView.Active:=true;
+   result:=true;
+  end;
+ finally
+  if not result then begin
+   fVolumeQueries.EndView;
+  end;
  end;
- aView.Queries:=fVolumeQueries;
- aView.Active:=true;
- result:=true;
 end;
 
 // Gives the view of the queries of the volume back
