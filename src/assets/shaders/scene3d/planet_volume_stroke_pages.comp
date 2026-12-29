@@ -8,7 +8,10 @@
 //  Dig, Fill, Bore, Form        0: decide each column on the input fields of its level interval
 //                               1: write the samples of the accepted columns
 //  Wall                         0: written at once
-//  Push                         0: the new values into the scratch buffer, from the field before the stroke
+//  Push                         2: the values before the stroke over the whole region (written and only read pages)
+//                               3: the feet where the surface passes
+//                               4, 5, ...: the steps of the feet, an even count
+//                               0: the new values into the scratch buffer, from the field before the stroke
 //                               1: written through Delta
 //  Smooth                       0: the snapshot of the pages new to this press
 //                               1: the targets (once per press) and the changes into the scratch buffer
@@ -105,6 +108,10 @@ layout(push_constant) uniform PushConstants {
 // the bound the distance is clamped to then, the one the fit clamps to with VOLUME_PUSH_LIMIT
 #define VOLUME_PUSH_FIT_LIMIT 1000000000
 #define VOLUME_PUSH_BOUND 599400
+// The feet of a push stroke: the reach of their offsets in micrometers and the high word of none (see VCPushFootPack
+// of TpvScene3DPlanetVolumeStrokes.ApplyPush)
+#define VOLUME_PUSH_FOOT_REACH 1048575
+#define VOLUME_PUSH_FOOT_NONE 0xffffffffu
 #define VOLUME_SMOOTH_MARGIN 4
 #define VOLUME_SMOOTH_MAXIMUM_THIN 5
 
@@ -455,7 +462,208 @@ bool pushNeighborWithinLimit(const in ivec3 s){
          (abs(vcValue(stroke, s + ivec3(0, 1, 0))) < VOLUME_PUSH_LIMIT);
 }
 
-int pushValue(const in ivec3 s){
+// The feet of a push stroke on the surface as it is (see TpvScene3DPlanetVolumeStrokes.ApplyPush), for every sample of
+// the region of the stroke (the listed pages: the written ones, then those only read around them), by the place of
+// its page in the whole list (from the first page of the piece in wallCellCount on): two buffers of two words for each
+// sample at the addresses of the wall cells and of the snapshots, the second one holding the values before the stroke
+// until the first step and the extra words behind it (pushDirectionWord, pushChangedWord, pushBesideWord); the pages
+// by their keys in the map at the address of the snapshot map (the one-based place in the list, as for the press of a
+// smoothing, the count of pages in its second word)
+
+// Whether a sample of the page of the work group got a new foot, and whether the page takes a step
+shared uint pushSharedChanged;
+shared uint pushSharedActive;
+
+// The place of a sample in the distances, -1 for a sample of no listed page (SampleOf of ApplyPush)
+int pushSampleOf(const in ivec3 s){
+  if((s.z < 0) || (s.z >= (((volume.countLevels + VOLUME_PAGE_MASK) >> VOLUME_PAGE_SHIFT) << VOLUME_PAGE_SHIFT))){
+    return -1;
+  }
+  ivec2 column = volumeWrapColumn(s.xy);
+  VolumeSnapshotMap map = VolumeSnapshotMap(pushConstants.snapshotMap);
+  uint mask = map.indices[0];
+  uvec3 page = uvec3(ivec3(column, s.z)) >> uvec3(VOLUME_PAGE_SHIFT);
+  uint key = page.x | (page.y << 12u) | (page.z << 24u);
+  uint bucket = ((key ^ (key >> 16u)) * 0x9e3779b1u) & mask;
+  for(uint probe = 0u; probe <= mask; probe++){
+    uint address = 2u + (bucket * 2u);
+    uint item = map.indices[address + 1u];
+    if(item == 0u){
+      break;
+    }
+    if(map.indices[address] == key){
+      return (int(item - 1u) * VOLUME_PAGE_SAMPLES) + volumeSampleIndex(ivec3(column, s.z) & ivec3(VOLUME_PAGE_MASK));
+    }
+    bucket = (bucket + 1u) & mask;
+  }
+  return -1;
+}
+
+// The place of a neighbor of a sample at a place in the distances: within the page of the sample straight from its
+// place, else by the map
+int pushNeighborOf(const in ivec3 s, const in int place, const in ivec3 offset){
+  ivec3 local = (s & ivec3(VOLUME_PAGE_MASK)) + offset;
+  if(all(greaterThanEqual(local, ivec3(0))) && all(lessThanEqual(local, ivec3(VOLUME_PAGE_MASK)))){
+    return place + offset.x + (offset.y << VOLUME_PAGE_SHIFT) + (offset.z << (VOLUME_PAGE_SHIFT * 2));
+  }
+  return pushSampleOf(s + offset);
+}
+
+// The neighbor offsets of a sample in the order of ApplyPush: the levels below and above, the columns before and after
+// along x, then along y
+ivec3 pushOffset(const in int side){
+  return (side < 2) ? ivec3(0, 0, (side * 2) - 1) : ((side < 4) ? ivec3(((side - 2) * 2) - 1, 0, 0) : ivec3(0, ((side - 4) * 2) - 1, 0));
+}
+
+// The offset of a foot from its sample packed (VCPushFootPack of ApplyPush)
+uvec2 pushFootPack(const in ivec3 offset){
+  uvec3 u = uvec3(clamp(offset, ivec3(-VOLUME_PUSH_FOOT_REACH), ivec3(VOLUME_PUSH_FOOT_REACH)));
+  return uvec2((u.x & 0x1fffffu) | ((u.y & 0x7ffu) << 21u), ((u.y >> 11u) & 0x3ffu) | ((u.z & 0x1fffffu) << 10u));
+}
+
+// The offset of a packed foot from its sample (VCPushFootOffset of ApplyPush)
+ivec3 pushFootOffset(const in uvec2 foot){
+  ivec3 q = ivec3(int(foot.x & 0x1fffffu), int((foot.x >> 21u) | ((foot.y & 0x3ffu) << 11u)), int((foot.y >> 10u) & 0x1fffffu));
+  return q - (ivec3(greaterThanEqual(q, ivec3(0x100000))) * 0x200000);
+}
+
+// A vector in units of 32 micrometers, each component at most 20000 of them (VCPushCoarse of ApplyPush)
+ivec3 pushCoarse(const in ivec3 v){
+  return clamp(ivec3(vcMulDiv(v.x, 1, 32), vcMulDiv(v.y, 1, 32), vcMulDiv(v.z, 1, 32)), ivec3(-20000), ivec3(20000));
+}
+
+// The foot of a sample on the surface where it passes between it and its six neighbors (VCPushInitialFoot of
+// ApplyPush); false where no neighbor lies on the other side
+bool pushInitialFoot(const in ivec3 position, const in int value, const in int values[6], const in ivec3 positions[6], out ivec3 foot){
+  foot = position;
+  int count = 0;
+  int nearest = -1;
+  ivec3 crossings[3];
+  VC1U64 squares[3];
+  bool has[3];
+  [[dont_unroll]] for(int axis = 0; axis < 3; axis++){
+    has[axis] = false;
+    squares[axis] = vc1Zero();
+    crossings[axis] = ivec3(0);
+    [[dont_unroll]] for(int side = 0; side < 2; side++){
+      int other = values[(axis * 2) + side];
+      if((other < 0) != (value < 0)){
+        ivec3 crossing = vcScale(positions[(axis * 2) + side] - position, abs(value), abs(value) + abs(other));
+        VC1U64 square = vcDot64(crossing, crossing);
+        if((!has[axis]) || vc1Less(square, squares[axis])){
+          has[axis] = true;
+          squares[axis] = square;
+          crossings[axis] = crossing;
+        }
+      }
+    }
+    if(has[axis]){
+      count++;
+      if((nearest < 0) || vc1Less(squares[axis], squares[nearest])){
+        nearest = axis;
+      }
+    }
+  }
+  if(count == 0){
+    return false;
+  }
+  ivec3 a, b;
+  if(count == 3){
+    a = pushCoarse(crossings[1] - crossings[0]);
+    b = pushCoarse(crossings[2] - crossings[0]);
+  }else if(count == 2){
+    int first = has[0] ? 0 : 1;
+    int second = has[2] ? 2 : 1;
+    int third = (!has[0]) ? 0 : ((!has[1]) ? 1 : 2);
+    a = pushCoarse(crossings[second] - crossings[first]);
+    b = pushCoarse(positions[(third * 2) + 1] - positions[third * 2]);
+  }else{
+    int first = (nearest == 0) ? 1 : 0;
+    int second = (nearest == 2) ? 1 : 2;
+    a = pushCoarse(positions[(first * 2) + 1] - positions[first * 2]);
+    b = pushCoarse(positions[(second * 2) + 1] - positions[second * 2]);
+  }
+  ivec3 normal = ivec3((a.y * b.z) - (a.z * b.y), (a.z * b.x) - (a.x * b.z), (a.x * b.y) - (a.y * b.x));
+  int size = vcLength(normal);
+  if(size == 0){
+    foot = position + crossings[nearest];
+    return true;
+  }
+  int signedDistance = vcDivide(vcDot64(crossings[nearest], normal), size);
+  ivec3 direction = vcScale(normal, 1073741824, size);
+  foot = position + vcScale(direction, signedDistance, 1073741824);
+  return true;
+}
+
+// The extra words of a push stroke behind the second buffer of the feet: the directions of the columns of each page
+// (three words for each of its 64 columns), the two words of the changes of each page (one for each parity of the
+// steps) and the pages beside each page (six words each); the count of pages in the second word of the map
+uint pushPageCount(){
+  return VolumeSnapshotMap(pushConstants.snapshotMap).indices[1];
+}
+
+int pushDirectionWord(const in int page, const in int column){
+  return (int(pushPageCount()) * (VOLUME_PAGE_SAMPLES * 2)) + (page * 192) + (column * 3);
+}
+
+int pushChangedWord(const in int page, const in int parity){
+  int count = int(pushPageCount());
+  return (count * (VOLUME_PAGE_SAMPLES * 2)) + (count * 192) + (parity * count) + page;
+}
+
+int pushBesideWord(const in int page, const in int side){
+  int count = int(pushPageCount());
+  return (count * (VOLUME_PAGE_SAMPLES * 2)) + (count * 194) + (page * 6) + side;
+}
+
+// The packed foot of a sample at a place in a buffer of feet
+uvec2 pushFootAt(const in VolumeScratch feet, const in int place){
+  return uvec2(uint(feet.values[place * 2]), uint(feet.values[(place * 2) + 1]));
+}
+
+// The position of a sample of a page of the region by the directions of its columns (PositionOf of ApplyPush)
+ivec3 pushPositionOf(const in VolumeScratch extra, const in int page, const in ivec3 s){
+  int word = pushDirectionWord(page, ((s.y & VOLUME_PAGE_MASK) << VOLUME_PAGE_SHIFT) + (s.x & VOLUME_PAGE_MASK));
+  return vcScale(ivec3(extra.values[word], extra.values[word + 1], extra.values[word + 2]), vcLevel(stroke, s.z), 1073741824);
+}
+
+// The position of a sample at a place of the region at a level by the directions of the columns of its page
+// (PositionOf of ApplyPush)
+ivec3 pushPositionAt(const in VolumeScratch extra, const in int place, const in int level){
+  int word = pushDirectionWord(place / VOLUME_PAGE_SAMPLES, place & ((VOLUME_PAGE_SIZE * VOLUME_PAGE_SIZE) - 1));
+  return vcScale(ivec3(extra.values[word], extra.values[word + 1], extra.values[word + 2]), vcLevel(stroke, level), 1073741824);
+}
+
+// One step at a sample at a place: the nearest foot within the limit of its own and those of its six neighbors, the
+// first of equally near ones, its own first (the steps of ApplyPush)
+uvec2 pushFootStep(const in VolumeScratch feet, const in VolumeScratch extra, const in int page, const in ivec3 s, const in int place){
+  ivec3 position = pushPositionOf(extra, page, s);
+  uvec2 foot = pushFootAt(feet, place);
+  VC1U64 bestSquare = vc1Zero();
+  if(foot.y != VOLUME_PUSH_FOOT_NONE){
+    ivec3 own = pushFootOffset(foot);
+    bestSquare = vcDot64(own, own);
+  }
+  VC1U64 limitSquare = vc1MulU32(uint(VOLUME_PUSH_LIMIT), uint(VOLUME_PUSH_LIMIT));
+  [[dont_unroll]] for(int side = 0; side < 6; side++){
+    int other = pushNeighborOf(s, place, pushOffset(side));
+    if(other >= 0){
+      uvec2 candidate = pushFootAt(feet, other);
+      if(candidate.y != VOLUME_PUSH_FOOT_NONE){
+        // The foot of the neighbor from this sample: its offset from the neighbor and the way to the neighbor
+        ivec3 offset = pushFootOffset(candidate) + (pushPositionAt(extra, other, s.z + pushOffset(side).z) - position);
+        VC1U64 square = vcDot64(offset, offset);
+        if(vc1Less(square, limitSquare) && ((foot.y == VOLUME_PUSH_FOOT_NONE) || vc1Less(square, bestSquare))){
+          foot = pushFootPack(offset);
+          bestSquare = square;
+        }
+      }
+    }
+  }
+  return foot;
+}
+
+int pushValue(const in ivec3 s, const in int place){
   if((s.z < 1) || (s.z >= (volume.countLevels - 1))){
     return VOLUME_NO_CHANGE;
   }
@@ -482,6 +690,7 @@ int pushValue(const in ivec3 s){
   // A sample beyond the limit still moves where one of its six neighbors lies within it and its fitted distance does
   // too (the values away from the surfaces are the distances to the ground of the height map, not to a surface pushed
   // since), see TpvScene3DPlanetVolumeStrokes.ApplyPush
+  /*
   if(((abs(value) >= VOLUME_PUSH_LIMIT) && !pushNeighborWithinLimit(s)) ||
      !vcPushDistance(s, value, VOLUME_PUSH_FIT_LIMIT, fitted) ||
      ((abs(value) >= VOLUME_PUSH_LIMIT) && (abs(fitted) >= VOLUME_PUSH_LIMIT))){
@@ -491,6 +700,22 @@ int pushValue(const in ivec3 s){
   // The way towards the true distance never against the stroke: a lone sample whose neighbors are all on the other
   // side has hardly any gradient, its distance would pull it back to the limit on every stroke (see ApplyPush)
   fitted = ((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u) ? min(fitted, value) : max(fitted, value);
+  */
+  // The distance to the surface as it is (from the foot of the sample), signed as the value; none within the limit, no
+  // move (see ApplyPush)
+  uvec2 foot = pushFootAt(VolumeScratch(pushConstants.wallCells), place);
+  if(foot.y == VOLUME_PUSH_FOOT_NONE){
+    return VOLUME_NO_CHANGE;
+  }
+  ivec3 footOffset = pushFootOffset(foot);
+  VC1U64 square = vcDot64(footOffset, footOffset);
+  if(!vc1Less(square, vc1MulU32(uint(VOLUME_PUSH_LIMIT), uint(VOLUME_PUSH_LIMIT)))){
+    return VOLUME_NO_CHANGE;
+  }
+  fitted = vc1Saturate32(vc1ISqrt64(square));
+  if(value < 0){
+    fitted = -fitted;
+  }
   value += vcMul(fitted - value, min(weight * 4, 1000000));
   return value + (((stroke.kindFlagsMaskShape.y & VOLUME_STROKE_FLAG_BUILD) != 0u) ? -moveBy : moveBy);
 }
@@ -756,11 +981,120 @@ void main(){
     write = true;
 #elif defined(VOLUME_PAGES_PUSH)
   if(kind == VOLUME_STROKE_PUSH){
+    // The page in the whole list of the region (the written pages first), the two buffers of the feet and the extra
+    // words behind the second one
+    int regionPage = pushConstants.wallCellCount + int(listIndex);
+    VolumeScratch feetA = VolumeScratch(pushConstants.wallCells);
+    VolumeScratch feetB = VolumeScratch(pushConstants.snapshots);
+    if(phase == 2u){
+      // The values before the stroke into the second buffer, the directions of the columns and the pages beside
+      [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+        int place = (regionPage * VOLUME_PAGE_SAMPLES) + int(invocation << 1u) + pairIndex;
+        feetB.values[place * 2] = vcValue(stroke, samples[pairIndex]);
+      }
+      ivec3 origin = pageCoordinate << ivec3(VOLUME_PAGE_SHIFT);
+      if(invocation < uint(VOLUME_PAGE_SIZE * VOLUME_PAGE_SIZE)){
+        ivec3 direction = vcDirection(stroke, origin.xy + ivec2(int(invocation) & VOLUME_PAGE_MASK, int(invocation) >> VOLUME_PAGE_SHIFT));
+        int word = pushDirectionWord(regionPage, int(invocation));
+        feetB.values[word] = direction.x;
+        feetB.values[word + 1] = direction.y;
+        feetB.values[word + 2] = direction.z;
+      }else if(invocation < uint((VOLUME_PAGE_SIZE * VOLUME_PAGE_SIZE) + 6)){
+        int side = int(invocation) - (VOLUME_PAGE_SIZE * VOLUME_PAGE_SIZE);
+        ivec3 offset = (side < 2) ? ivec3(0, 0, (side == 0) ? -1 : VOLUME_PAGE_SIZE) :
+                       ((side < 4) ? ivec3((side == 2) ? -1 : VOLUME_PAGE_SIZE, 0, 0) : ivec3(0, (side == 4) ? -1 : VOLUME_PAGE_SIZE, 0));
+        int other = pushSampleOf(origin + offset);
+        feetB.values[pushBesideWord(regionPage, side)] = (other >= 0) ? (other / VOLUME_PAGE_SAMPLES) : -1;
+      }
+    }else if(phase == 3u){
+      // The feet where the surface passes into the first buffer; the page has changed where it has one
+      if(invocation == 0u){
+        pushSharedChanged = 0u;
+      }
+      barrier();
+      [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+        ivec3 s = samples[pairIndex];
+        int place = (regionPage * VOLUME_PAGE_SAMPLES) + int(invocation << 1u) + pairIndex;
+        int value = feetB.values[place * 2];
+        int neighborValues[6];
+        int neighborPlaces[6];
+        bool crossed = false;
+        [[dont_unroll]] for(int side = 0; side < 6; side++){
+          // A neighbor beyond the region takes the value of the sample (no ground beyond the region is read)
+          neighborPlaces[side] = pushNeighborOf(s, place, pushOffset(side));
+          neighborValues[side] = (neighborPlaces[side] >= 0) ? feetB.values[neighborPlaces[side] * 2] : value;
+          if((neighborValues[side] < 0) != (value < 0)){
+            crossed = true;
+          }
+        }
+        uvec2 foot = uvec2(VOLUME_PUSH_FOOT_NONE);
+        if(crossed){
+          ivec3 neighborPositions[6];
+          [[dont_unroll]] for(int side = 0; side < 6; side++){
+            neighborPositions[side] = (neighborPlaces[side] >= 0) ?
+                                      pushPositionAt(feetB, neighborPlaces[side], s.z + pushOffset(side).z) :
+                                      vcPosition(stroke, s + pushOffset(side));
+          }
+          ivec3 point;
+          ivec3 position = pushPositionOf(feetB, regionPage, s);
+          if(pushInitialFoot(position, value, neighborValues, neighborPositions, point)){
+            foot = pushFootPack(point - position);
+            atomicOr(pushSharedChanged, 1u);
+          }
+        }
+        feetA.values[place * 2] = int(foot.x);
+        feetA.values[(place * 2) + 1] = int(foot.y);
+      }
+      barrier();
+      if(invocation == 0u){
+        feetB.values[pushChangedWord(regionPage, 0)] = int(pushSharedChanged);
+      }
+    }else if(phase >= 4u){
+      // A step from one buffer into the other (the even steps from the first); a page whose feet and those of the
+      // pages beside it stayed the same in the step before keeps its feet
+      int parity = int(phase - 4u) & 1;
+      VolumeScratch feetIn = (parity == 0) ? feetA : feetB;
+      VolumeScratch feetOut = (parity == 0) ? feetB : feetA;
+      if(invocation == 0u){
+        uint takesStep = uint(feetB.values[pushChangedWord(regionPage, parity)]);
+        [[dont_unroll]] for(int side = 0; side < 6; side++){
+          int beside = feetB.values[pushBesideWord(regionPage, side)];
+          if(beside >= 0){
+            takesStep |= uint(feetB.values[pushChangedWord(beside, parity)]);
+          }
+        }
+        pushSharedActive = takesStep;
+        pushSharedChanged = 0u;
+      }
+      barrier();
+      bool pageTakesStep = pushSharedActive != 0u;
+      // The first step must replace the old sample values in B. After that, an inactive page
+      // already has identical feet in A and B. Still publish a zero change word for the next step.
+      if(pageTakesStep || (phase == 4u)){
+        [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
+          int place = (regionPage * VOLUME_PAGE_SAMPLES) + int(invocation << 1u) + pairIndex;
+          uvec2 old = pushFootAt(feetIn, place);
+          uvec2 foot = pageTakesStep ? pushFootStep(feetIn, feetB, regionPage, samples[pairIndex], place) : old;
+          feetOut.values[place * 2] = int(foot.x);
+          feetOut.values[(place * 2) + 1] = int(foot.y);
+          if(any(notEqual(foot, old))){
+            atomicOr(pushSharedChanged, 1u);
+          }
+        }
+      }
+      barrier();
+      if(invocation == 0u){
+        feetB.values[pushChangedWord(regionPage, parity ^ 1)] = int(pushSharedChanged);
+      }
+    }
     [[dont_unroll]] for(int pairIndex = 0; pairIndex < 2; pairIndex++){
       uint scratchIndex = (listIndex * uint(VOLUME_PAGE_SAMPLES)) + (invocation << 1u) + uint(pairIndex);
+      // The place of the sample in the region, by its page in the whole list
+      int place = (regionPage * VOLUME_PAGE_SAMPLES) + int(invocation << 1u) + pairIndex;
       if(phase == 0u){
-        scratch.values[scratchIndex] = planned[pairIndex] ? pushValue(samples[pairIndex]) : VOLUME_NO_CHANGE;
-      }else{
+        //scratch.values[scratchIndex] = planned[pairIndex] ? pushValue(samples[pairIndex]) : VOLUME_NO_CHANGE;
+        scratch.values[scratchIndex] = planned[pairIndex] ? pushValue(samples[pairIndex], place) : VOLUME_NO_CHANGE;
+      }else if(phase == 1u){
         int value = scratch.values[scratchIndex];
         if(value < VOLUME_NO_CHANGE){
           //newFields[pairIndex].z = 0;

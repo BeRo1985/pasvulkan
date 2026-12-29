@@ -2639,6 +2639,10 @@ type TpvScene3DPlanets=class;
                     PressMapOffset,PressOffset,PressInputSize:TpvSizeInt;
                     CountColumns:TpvSizeInt;
                     WallCells:TpvInt32;
+                    // The steps of the feet of a push stroke (see VCPushBandSteps) and the
+                    // pages of its region (the written ones and behind them those it only reads), the others CountPages
+                    PushIterations:TpvInt32;
+                    CountRegionPages:TpvSizeInt;
                     JournalID:TpvUInt64;
                     // Whether its pages are copied before it, so that its changes are known (see TakeOverBatch)
                     RecordChanges:Boolean;
@@ -3389,6 +3393,7 @@ type TpvScene3DPlanets=class;
               procedure TakeRenderChanges(const aSnapshotSlot:TpvSizeInt);
               procedure CreateStrokePasses;
               procedure StagePress(const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;const aBatch:PBatchStroke;const aRestart:Boolean);
+              procedure StagePushMap(const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;const aBatch:PBatchStroke);
               procedure ReadGesture(const aPointer:Pointer);
               procedure CreateMeshPasses;
               function SquareTableAddress(const aSlot:TpvSizeInt):TVkDeviceAddress;
@@ -30873,6 +30878,40 @@ end;
 {$i PasVulkan.Scene3D.Planet.VolumePlayerGestures.inc}
 {$i PasVulkan.Scene3D.Planet.VolumeGestureSnapshot.inc}
 
+// The listed pages of a push stroke by their keys, for its feet (see pushSampleOf of planet_volume_stroke_pages.comp):
+// a map as the one of a press (StagePress), the second word in a bucket the one-based place of the page in the list,
+// zero for unused, and the count of the pages in its second word
+procedure TpvScene3DPlanet.TVolumeUpdate.StagePushMap(const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;const aBatch:PBatchStroke);
+var Map:TVolumeWords;
+    Mask,Key:TpvUInt32;
+    Index,Slot,Count:TpvSizeInt;
+begin
+ // The written pages, then those only read around them
+ Count:=aPlan.CountPages+aPlan.CountPushHalo;
+ Mask:=15;
+ while TpvInt64(Mask)<(TpvInt64(Count)*2) do begin
+  Mask:=(Mask shl 1) or 1;
+ end;
+ Map:=nil;
+ SetLength(Map,2+((TpvSizeInt(Mask)+1)*2));
+ Map[0]:=Mask;
+ Map[1]:=TpvUInt32(Count);
+ for Index:=0 to Count-1 do begin
+  if Index<aPlan.CountPages then begin
+   Key:=aPlan.Pages[Index].Key;
+  end else begin
+   Key:=aPlan.PushHalo[Index-aPlan.CountPages];
+  end;
+  Slot:=((TpvUInt64(Key xor (Key shr 16))*TpvUInt64($9e3779b1)) and Mask);
+  while (Map[3+(Slot*2)]<>0) and (Map[2+(Slot*2)]<>Key) do begin
+   Slot:=(Slot+1) and Mask;
+  end;
+  Map[2+(Slot*2)]:=Key;
+  Map[3+(Slot*2)]:=Index+1;
+ end;
+ aBatch^.PressMapOffset:=Stage(Map[0],length(Map)*SizeOf(TpvUInt32));
+end;
+
 // Adds a stroke with its plan to the batch: its record, its pages (with their snapshot indices for a smoothing) and
 // its columns into the staging bytes
 procedure TpvScene3DPlanet.TVolumeUpdate.AddStroke(const aStroke:TpvScene3DPlanetVolumeStroke;const aPlan:TpvScene3DPlanetVolumeStrokes.TStrokePlan);
@@ -30887,6 +30926,7 @@ var Stroke:TStroke;
     Restart:Boolean;
     PlanPage:TpvScene3DPlanetVolumeStrokes.PPlanPage;
     PlanColumn:TpvScene3DPlanetVolumeStrokes.PColumn;
+    PageX,PageY,PageZ:TpvInt32;
 begin
  if not assigned(fStrokePipelineLayout) then begin
   CreateStrokePasses;
@@ -31059,8 +31099,40 @@ begin
   inc(fCountTouchedKeys);
  end;
 
+ // The pages a push stroke only reads around those it writes, listed behind them (bit 2 of the flags, no columns, the
+ // slot of the first written page, which the pass reads but never writes) for its feet; their columns as inputs of the
+ // map, so that a replay reads the ground the stroke read (no sample beyond them is read, see ApplyPush)
+ BatchStroke^.CountRegionPages:=aPlan.CountPages;
+ if (aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Push) and (aPlan.CountPages>0) then begin
+  for Index:=0 to aPlan.CountPushHalo-1 do begin
+   Item.Slot:=aPlan.Pages[0].Slot;
+   Item.Key:=aPlan.PushHalo[Index];
+   Item.Flags:=4;
+   Item.SnapshotIndex:=TpvUInt32($ffffffff);
+   Item.ColumnMaskLow:=0;
+   Item.ColumnMaskHigh:=0;
+   Item.Unused0:=0;
+   Item.Unused1:=0;
+   Stage(Item,SizeOf(TPageListItem));
+   fData.KeyToPage(Item.Key,PageX,PageY,PageZ);
+   if length(fInputKeys)<=fCountInputKeys then begin
+    SetLength(fInputKeys,(fCountInputKeys*2)+16);
+   end;
+   fInputKeys[fCountInputKeys]:=fData.PageKey(PageX,PageY,0);
+   inc(fCountInputKeys);
+  end;
+  BatchStroke^.CountRegionPages:=aPlan.CountPages+aPlan.CountPushHalo;
+ end;
+
  if aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Smooth then begin
   StagePress(aPlan,BatchStroke,Restart);
+ end;
+
+ // The steps of the distances of a push stroke and its pages by their keys for them
+ BatchStroke^.PushIterations:=0;
+ if (aStroke.Kind=TpvScene3DPlanetVolumeStrokeKind.Push) and (aPlan.CountPages>0) then begin
+  BatchStroke^.PushIterations:=aPlan.PushIterations;
+  StagePushMap(aPlan,BatchStroke);
  end;
 
  // The columns, staged as one block, as each staging is aligned to 16 bytes and an item has only 8
@@ -32529,9 +32601,14 @@ begin
    TpvScene3DPlanetVolumeStrokeKind.Dig,
    TpvScene3DPlanetVolumeStrokeKind.Fill,
    TpvScene3DPlanetVolumeStrokeKind.Bore,
-   TpvScene3DPlanetVolumeStrokeKind.Form,
-   TpvScene3DPlanetVolumeStrokeKind.Push:begin
+   TpvScene3DPlanetVolumeStrokeKind.Form{,
+   TpvScene3DPlanetVolumeStrokeKind.Push}:begin
     MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages);
+   end;
+   TpvScene3DPlanetVolumeStrokeKind.Push:begin
+    // The new values of the written pages, then for every page of the region the two buffers of the feet (two pages
+    // of words each) and the extra words behind them (see RecordBatch)
+    MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages+(BatchStroke^.CountRegionPages*5));
    end;
    TpvScene3DPlanetVolumeStrokeKind.Smooth:begin
     MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages);
@@ -32885,7 +32962,7 @@ var Index,PageIndex,JournalPage:TpvSizeInt;
 
  procedure DispatchPages(const aPhase:TpvUInt32);
  var Pieces:TPagesPushConstants;
-     Start,Count:TpvInt64;
+     Start,Count,CountListed:TpvInt64;
      Pipeline:TStrokePipeline;
  begin
   //aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[TStrokePipeline.Pages].Handle);
@@ -32904,9 +32981,17 @@ var Index,PageIndex,JournalPage:TpvSizeInt;
    end;
   end;
   aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fStrokePipelines[Pipeline].Handle);
+  // The feet of a push stroke over all pages of its region, the rest over the written pages
+  if (BatchStroke^.Kind=TpvScene3DPlanetVolumeStrokeKind.Push) and (aPhase>=2) then begin
+   CountListed:=BatchStroke^.CountRegionPages;
+  end else begin
+   CountListed:=BatchStroke^.CountPages;
+  end;
   Start:=0;
-  while Start<BatchStroke^.CountPages do begin
-   Count:=Min(TpvInt64(BatchStroke^.CountPages)-Start,MaximumGroups);
+  //while Start<BatchStroke^.CountPages do begin
+  // Count:=Min(TpvInt64(BatchStroke^.CountPages)-Start,MaximumGroups);
+  while Start<CountListed do begin
+   Count:=Min(TpvInt64(CountListed)-Start,MaximumGroups);
    Pieces:=PagesPushConstants;
    Pieces.Phase:=aPhase;
    Pieces.PageList:=PagesPushConstants.PageList+(TVkDeviceAddress(Start)*SizeOf(TPageListItem));
@@ -32914,6 +32999,10 @@ var Index,PageIndex,JournalPage:TpvSizeInt;
    //if Pieces.Scratch<>0 then begin
    if (Pieces.Scratch<>0) and (BatchStroke^.Kind in [TpvScene3DPlanetVolumeStrokeKind.Push,TpvScene3DPlanetVolumeStrokeKind.Smooth]) then begin
     Pieces.Scratch:=PagesPushConstants.Scratch+(TVkDeviceAddress(Start)*TpvScene3DPlanetVolumeData.PageSamples*SizeOf(TpvFloat));
+   end;
+   // The distances of a push stroke by the place of a page in the whole list, from the first page of the piece on
+   if BatchStroke^.Kind=TpvScene3DPlanetVolumeStrokeKind.Push then begin
+    Pieces.WallCellCount:=TpvInt32(Start);
    end;
    Pieces.CountPages:=TpvUInt32(Count);
    aCommandBuffer.CmdPushConstants(fStrokePipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
@@ -33186,6 +33275,22 @@ begin
    end;
    TpvScene3DPlanetVolumeStrokeKind.Push:begin
     if BatchStroke^.CountPages>0 then begin
+     // The feet on the surface as it is in the two buffers behind the new values in the scratch buffer (sized for it),
+     // the extra words behind the second one, the pages of the region by their keys in the map staged for the stroke:
+     // the values before the stroke, the feet where the surface passes, then the steps from one buffer into the
+     // other, the last one into the first, which the new values read
+     PagesPushConstants.WallCells:=fScratchBuffer.DeviceAddress+
+                                   (TVkDeviceAddress(BatchStroke^.CountPages)*TpvScene3DPlanetVolumeData.PageSamples*SizeOf(TpvInt32));
+     PagesPushConstants.Snapshots:=PagesPushConstants.WallCells+
+                                   (TVkDeviceAddress(BatchStroke^.CountRegionPages)*TpvScene3DPlanetVolumeData.PageSamples*2*SizeOf(TpvInt32));
+     DispatchPages(2);
+     ComputeBarrier;
+     DispatchPages(3);
+     for Phase:=1 to BatchStroke^.PushIterations do begin
+      ComputeBarrier;
+      DispatchPages(Phase+3);
+     end;
+     ComputeBarrier;
      DispatchPages(0);
      ComputeBarrier;
      DispatchPages(1);

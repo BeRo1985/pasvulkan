@@ -387,6 +387,11 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
              HullCenter:TpvVector3D;
              HullReach:TpvDouble;
              Layout:TFormLayout;
+             // Even number of steps of the feet in the read band, zero for the other kinds
+             PushIterations:TpvInt32;
+             // The pages a push stroke reads around those it writes (see ApplyPush), none of them made
+             PushHalo:TPageKeys;
+             CountPushHalo:TpvSizeInt;
             end;
 
             { TColumnTable }
@@ -459,6 +464,8 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        fPlanning:Boolean;
        fPlan:TStrokePlan;
        fPlanPageTable:TColumnTable;
+       // The pages of the push stroke running now by their keys (see ApplyPush)
+       fPushPageTable:TColumnTable;
        // What the flattenings kept of their columns before a walk that may not end in a stroke (see SaveGesture)
        fSavedFlattenTable:TColumnTable;
        fSavedFlattenColumns:TFlattenColumns;
@@ -866,6 +873,7 @@ begin
  fSmoothColumns:=nil;
  fPlanning:=false;
  fPlanPageTable:=TColumnTable.Create;
+ fPushPageTable:=TColumnTable.Create;
  fSavedFlattenTable:=TColumnTable.Create;
  fSavedFlattenColumns:=nil;
  fSavedCountFlattenColumns:=0;
@@ -885,6 +893,7 @@ begin
  FreeAndNil(fSmoothTable);
  fSmoothColumns:=nil;
  FreeAndNil(fPlanPageTable);
+ FreeAndNil(fPushPageTable);
  FreeAndNil(fSavedFlattenTable);
  fSavedFlattenColumns:=nil;
  inherited Destroy;
@@ -1047,6 +1056,7 @@ begin
  fPlan.Pages:=nil;
  fPlan.Ranges:=nil;
  fPlan.Columns:=nil;
+ fPlan.PushHalo:=nil;
 end;
 
 // The pages a stroke would have to make to run, by the walk of Plan without making any; the flattening table as
@@ -1119,6 +1129,9 @@ begin
  fPlan.WallCells:=0;
  FillChar(fPlan.Layout,SizeOf(TFormLayout),#0);
  fPlan.SmoothBlur:=TpvVector4D.Create(0.0,0.0,0.0,0.0);
+ fPlan.PushIterations:=0;
+ fPlan.PushHalo:=nil;
+ fPlan.CountPushHalo:=0;
  fPlanPageTable.Clear;
 
  // The frame and the reach of the brush shape, as the kinds work them out
