@@ -7593,6 +7593,7 @@ type TpvScene3DPlanets=class;
        fMaskMapDataLock:TPasMPCriticalSection; // guards fMaskMapData and the host visible copy of the mask map
        fMaskMapData:TMaskMapData; // CPU side copy of the mask map, refreshed after every change
        fVolume:TpvScene3DPlanetVolumeData; // the CPU side of the volume, nil until the planet first has volume
+       fVolumeDiagnosticHeightLock:TPasMPCriticalSection; // excludes a diagnostic scan during a height download
        fVolumeLock:TPasMPCriticalSection; // guards the creation of fVolume and its data
        fVolumeUpdate:TVolumeUpdate; // the GPU side of the volume, nil while there is none to keep
        fVolumeMeshCommandPool:TpvVulkanCommandPool; // of its own, as the batches of the meshing are recorded apart
@@ -8444,6 +8445,15 @@ type TpvScene3DPlanets=class;
        // The blocks of the physics grid the physics pass meshes for a tile (sorted); false where the volume has no GPU
        // side; for the self test
        function GetVolumePhysicsTileBlocks(const aTile:TpvSizeInt;out aBlockKeys:TVolumeWords):Boolean;
+       // Everything of the volume meshed anew from scratch on the GPU side, as after a load (for diagnosis)
+       procedure DiagRebuildVolume;
+       // The samples around a planet-local position (5 by 5 columns, 7 levels) appended to a text file (for diagnosis)
+       procedure DiagDumpVolumeSamples(const aPosition:TpvVector3D;const aFileName:TpvUTF8String);
+       // The solid samples around a planet-local position with at least aMinimumAir of their six neighbors in the air,
+       // into a text file, within aRadius along the surface and aDepth up and down, both bounded (see the
+       // implementation), the lines written bounded as well; the count of such samples (for diagnosis)
+       function DiagFindLoneSamples(const aCenter:TpvVector3D;const aRadius,aDepth:TpvDouble;const aMinimumAir:TpvInt32;
+                                    const aFileName:TpvUTF8String):TpvInt64;
        // The time the CPU waited for the batches of the meshing to finish and the time it took to finish them, in
        // seconds, and the batches, since the last call (for measurements)
        procedure TakeVolumeMeshWaitTimes(out aWaitSeconds,aFinishSeconds:TpvDouble;out aBatches:TpvSizeInt);
@@ -63344,6 +63354,7 @@ begin
 
  fVolume:=nil;
  fVolumeLock:=TPasMPCriticalSection.Create;
+ fVolumeDiagnosticHeightLock:=TPasMPCriticalSection.Create;
  fVolumeUpdate:=nil;
  fVolumeRaytracingStamp:=0;
  fVolumeMeshWaitSeconds:=0.0;
@@ -64808,6 +64819,7 @@ begin
  FreeAndNil(fVolumePhysicsTiles);
  FreeAndNil(fConfiguration);
  FreeAndNil(fVolume);
+ FreeAndNil(fVolumeDiagnosticHeightLock);
  FreeAndNil(fVolumeLock);
 //FreeAndNil(fVolumeOperationLock);
  FreeAndNil(fVolumeQueue);
@@ -67053,121 +67065,128 @@ begin
 
     fRaytracingTileQueueUpdateIndex:=(fRaytracingTileQueueUpdateIndex+1) and 1;
 
-    if fData.fCountDirtyTiles=(fTileMapResolution*fTileMapResolution) then begin
+    // A diagnostic scan reads GetHeight through VolumeColumnHeight even for columns without a page.
+    // Keep the ordinary volume queries independent of the download. The writer takes only this lock.
+    fVolumeDiagnosticHeightLock.Acquire;
+    try
+     if fData.fCountDirtyTiles=(fTileMapResolution*fTileMapResolution) then begin
 
-     fVulkanDevice.MemoryStaging.Download(fVulkanUpdateQueue,
-                                          fVulkanUpdateCommandBuffer,
-                                          fVulkanUpdateFence,
-                                          fData.fPhysicsMeshVertexBuffer,
-                                          0,
-                                          fData.fPhysicsMeshVertices.ItemArray[0],
-                                          fTileMapResolution*fTileMapResolution*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex));
+      fVulkanDevice.MemoryStaging.Download(fVulkanUpdateQueue,
+                                           fVulkanUpdateCommandBuffer,
+                                           fVulkanUpdateFence,
+                                           fData.fPhysicsMeshVertexBuffer,
+                                           0,
+                                           fData.fPhysicsMeshVertices.ItemArray[0],
+                                           fTileMapResolution*fTileMapResolution*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex));
 
-     fVulkanDevice.MemoryStaging.Download(fVulkanUpdateQueue,
-                                          fVulkanUpdateCommandBuffer,
-                                          fVulkanUpdateFence,
-                                          fData.fPhysicsMeshSlopeBuffer,
-                                          0,
-                                          fData.fPhysicsMeshSlopes.ItemArray[0],
-                                          fTileMapResolution*fTileMapResolution*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope));
-
-    end else begin
-
-     if (TpvVulkanBufferFlag.PersistentMapped in fData.fPhysicsMeshVertexBuffer.Flags) and
-        ((fData.fPhysicsMeshVertexBuffer.MemoryPropertyFlags and TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))<>0) then begin
-
-      Source:=fData.fPhysicsMeshVertexBuffer.Memory.MapMemory;
-      if assigned(Source) then begin
-       try
-        // Read by the host: the mapped range invalidated (written by the GPU), not flushed (which is for writes of the
-        // host)
-        //fData.fPhysicsMeshVertexBuffer.Flush(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
-        fData.fPhysicsMeshVertexBuffer.Invalidate(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
-        for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
-         TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
-         Move(Pointer(TpvPtrUInt(TpvPtrUInt(Source)+TpvPtrUInt(TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex))))^,
-              fData.fPhysicsMeshVertices.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
-              fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex));
-        end;
-       finally
-        fData.fPhysicsMeshVertexBuffer.Memory.UnmapMemory;
-       end;
-      end else begin
-       raise EpvVulkanException.Create('Vulkan buffer memory block map failed');
-      end;
-
-      Source:=fData.fPhysicsMeshSlopeBuffer.Memory.MapMemory;
-      if assigned(Source) then begin
-       try
-        //fData.fPhysicsMeshSlopeBuffer.Flush(Source,0,fData.fPhysicsMeshSlopeBuffer.Size);
-        fData.fPhysicsMeshSlopeBuffer.Invalidate(Source,0,fData.fPhysicsMeshSlopeBuffer.Size);
-        for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
-         TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
-         Move(Pointer(TpvPtrUInt(TpvPtrUInt(Source)+TpvPtrUInt(TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope))))^,
-              fData.fPhysicsMeshSlopes.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
-              fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope));
-        end;
-       finally
-        fData.fPhysicsMeshSlopeBuffer.Memory.UnmapMemory;
-       end;
-      end else begin
-       raise EpvVulkanException.Create('Vulkan buffer memory block map failed');
-      end;
+      fVulkanDevice.MemoryStaging.Download(fVulkanUpdateQueue,
+                                           fVulkanUpdateCommandBuffer,
+                                           fVulkanUpdateFence,
+                                           fData.fPhysicsMeshSlopeBuffer,
+                                           0,
+                                           fData.fPhysicsMeshSlopes.ItemArray[0],
+                                           fTileMapResolution*fTileMapResolution*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope));
 
      end else begin
 
-      fVulkanMemoryStagingQueue.Clear;
+      if (TpvVulkanBufferFlag.PersistentMapped in fData.fPhysicsMeshVertexBuffer.Flags) and
+         ((fData.fPhysicsMeshVertexBuffer.MemoryPropertyFlags and TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))<>0) then begin
+
+       Source:=fData.fPhysicsMeshVertexBuffer.Memory.MapMemory;
+       if assigned(Source) then begin
+        try
+         // Read by the host: the mapped range invalidated (written by the GPU), not flushed (which is for writes of the
+         // host)
+         //fData.fPhysicsMeshVertexBuffer.Flush(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
+         fData.fPhysicsMeshVertexBuffer.Invalidate(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
+         for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
+          TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
+          Move(Pointer(TpvPtrUInt(TpvPtrUInt(Source)+TpvPtrUInt(TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex))))^,
+               fData.fPhysicsMeshVertices.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
+               fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex));
+         end;
+        finally
+         fData.fPhysicsMeshVertexBuffer.Memory.UnmapMemory;
+        end;
+       end else begin
+        raise EpvVulkanException.Create('Vulkan buffer memory block map failed');
+       end;
+
+       Source:=fData.fPhysicsMeshSlopeBuffer.Memory.MapMemory;
+       if assigned(Source) then begin
+        try
+         //fData.fPhysicsMeshSlopeBuffer.Flush(Source,0,fData.fPhysicsMeshSlopeBuffer.Size);
+         fData.fPhysicsMeshSlopeBuffer.Invalidate(Source,0,fData.fPhysicsMeshSlopeBuffer.Size);
+         for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
+          TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
+          Move(Pointer(TpvPtrUInt(TpvPtrUInt(Source)+TpvPtrUInt(TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope))))^,
+               fData.fPhysicsMeshSlopes.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
+               fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope));
+         end;
+        finally
+         fData.fPhysicsMeshSlopeBuffer.Memory.UnmapMemory;
+        end;
+       end else begin
+        raise EpvVulkanException.Create('Vulkan buffer memory block map failed');
+       end;
+
+      end else begin
+
+       fVulkanMemoryStagingQueue.Clear;
+       try
+        for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
+         TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
+         fVulkanMemoryStagingQueue.EnqueueDownload(fData.fPhysicsMeshVertexBuffer,
+                                                   TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex),
+                                                   fData.fPhysicsMeshVertices.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
+                                                   fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex));
+         fVulkanMemoryStagingQueue.EnqueueDownload(fData.fPhysicsMeshSlopeBuffer,
+                                                   TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope),
+                                                   fData.fPhysicsMeshSlopes.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
+                                                   fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope));
+        end;
+       finally
+        fVulkanDevice.MemoryStaging.ProcessQueue(fVulkanUpdateQueue,
+                                                 fVulkanUpdateCommandBuffer,
+                                                 fVulkanUpdateFence,
+                                                 fVulkanMemoryStagingQueue);
+       end;
+
+      end;
+
+     end;
+
+     // After the same fence as the physics vertices. The second half of this host-visible
+     // buffer holds the fine ground ranges (planet_tiled_mesh_vertex_generation.comp).
+     if (fData.fCountDirtyTiles>0) and (fPhysicsTileResolution>=2) then begin
+      RangesPerTile:=sqr(fPhysicsTileResolution div 2);
+      RangeOffset:=TpvSizeInt(fPhysicsResolution)*fPhysicsResolution*SizeOf(TMeshVertex);
+      if length(fData.fPhysicsGroundRanges)<>(fTileMapResolution*fTileMapResolution*RangesPerTile) then begin
+       SetLength(fData.fPhysicsGroundRanges,fTileMapResolution*fTileMapResolution*RangesPerTile);
+      end;
+      Source:=fData.fPhysicsMeshVertexBuffer.Memory.MapMemory;
+      if not assigned(Source) then begin
+       raise EpvVulkanException.Create('Vulkan physics ground ranges map failed');
+      end;
       try
+       fData.fPhysicsMeshVertexBuffer.Invalidate(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
        for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
         TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
-        fVulkanMemoryStagingQueue.EnqueueDownload(fData.fPhysicsMeshVertexBuffer,
-                                                  TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex),
-                                                  fData.fPhysicsMeshVertices.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
-                                                  fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshVertex));
-        fVulkanMemoryStagingQueue.EnqueueDownload(fData.fPhysicsMeshSlopeBuffer,
-                                                  TileIndex*fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope),
-                                                  fData.fPhysicsMeshSlopes.ItemArray[TileIndex*fPhysicsTileResolution*fPhysicsTileResolution],
-                                                  fPhysicsTileResolution*fPhysicsTileResolution*SizeOf(TMeshSlope));
+        Move(Pointer(TpvPtrUInt(Source)+TpvPtrUInt(RangeOffset+(TileIndex*RangesPerTile*SizeOf(TpvVector4))))^,
+             fData.fPhysicsGroundRanges[TileIndex*RangesPerTile],RangesPerTile*SizeOf(TpvVector4));
        end;
       finally
-       fVulkanDevice.MemoryStaging.ProcessQueue(fVulkanUpdateQueue,
-                                                fVulkanUpdateCommandBuffer,
-                                                fVulkanUpdateFence,
-                                                fVulkanMemoryStagingQueue);
+       fData.fPhysicsMeshVertexBuffer.Memory.UnmapMemory;
       end;
-
      end;
 
-    end;
-
-    // After the same fence as the physics vertices. The second half of this host-visible
-    // buffer holds the fine ground ranges (planet_tiled_mesh_vertex_generation.comp).
-    if (fData.fCountDirtyTiles>0) and (fPhysicsTileResolution>=2) then begin
-     RangesPerTile:=sqr(fPhysicsTileResolution div 2);
-     RangeOffset:=TpvSizeInt(fPhysicsResolution)*fPhysicsResolution*SizeOf(TMeshVertex);
-     if length(fData.fPhysicsGroundRanges)<>(fTileMapResolution*fTileMapResolution*RangesPerTile) then begin
-      SetLength(fData.fPhysicsGroundRanges,fTileMapResolution*fTileMapResolution*RangesPerTile);
+     // The physics vertices of the height map changed on the CPU side: the queries of the volume answer from a new
+     // revision (see BeginVolumeQueries)
+     if fData.fCountDirtyTiles>0 then begin
+      inc(fVolumeQueryHeightStamp);
      end;
-     Source:=fData.fPhysicsMeshVertexBuffer.Memory.MapMemory;
-     if not assigned(Source) then begin
-      raise EpvVulkanException.Create('Vulkan physics ground ranges map failed');
-     end;
-     try
-      fData.fPhysicsMeshVertexBuffer.Invalidate(Source,0,fData.fPhysicsMeshVertexBuffer.Size);
-      for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
-       TileIndex:=fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex];
-       Move(Pointer(TpvPtrUInt(Source)+TpvPtrUInt(RangeOffset+(TileIndex*RangesPerTile*SizeOf(TpvVector4))))^,
-            fData.fPhysicsGroundRanges[TileIndex*RangesPerTile],RangesPerTile*SizeOf(TpvVector4));
-      end;
-     finally
-      fData.fPhysicsMeshVertexBuffer.Memory.UnmapMemory;
-     end;
-    end;
-
-    // The physics vertices of the height map changed on the CPU side: the queries of the volume answer from a new
-    // revision (see BeginVolumeQueries)
-    if fData.fCountDirtyTiles>0 then begin
-     inc(fVolumeQueryHeightStamp);
+    finally
+     fVolumeDiagnosticHeightLock.Release;
     end;
 
    end;
@@ -69981,6 +70000,7 @@ procedure TpvScene3DPlanet.InitVolumeTest(const aResolution:TpvInt32);
 begin
  fVolumeBrushCount:=1;
  fVolumeLock:=TPasMPCriticalSection.Create;
+ fVolumeDiagnosticHeightLock:=TPasMPCriticalSection.Create;
  fVolumeQueue:=TpvScene3DPlanetVolumeOperationQueue.Create(MaxInFlightFrames);
  fVolumeQueue.OnFinished:=FinishVolumeOperation;
  fVolumeHistory:=TpvScene3DPlanetVolumeHistory.Create;
@@ -70021,6 +70041,7 @@ begin
  FreeAndNil(fVolumeQueries);
  FreeAndNil(fVolumeQueue);
  FreeAndNil(fVolumeHistory);
+ FreeAndNil(fVolumeDiagnosticHeightLock);
  FreeAndNil(fVolumeLock);
 end;
 
@@ -74082,6 +74103,182 @@ begin
   end;
  finally
   fVolumeLock.Release;
+ end;
+end;
+
+// The GPU side uploads all its tables again with its next batch, which meshes everything anew
+procedure TpvScene3DPlanet.DiagRebuildVolume;
+begin
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   fVolumeUpdate.fUploadAllTables:=true;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// One line for the position, its nearest column and its nearest level, then one line per sample around it: its
+// offset, its fields, the height and radius it is composed of, its value and its distance from the position
+procedure TpvScene3DPlanet.DiagDumpVolumeSamples(const aPosition:TpvVector3D;const aFileName:TpvUTF8String);
+var Lines:TStringList;
+    Stream:TFileStream;
+    ColumnX,ColumnY,Level,BestLevel,X,Y,Z:TpvInt32;
+    Radius,Best:TpvDouble;
+    Sample:TpvScene3DPlanetVolumeData.TSample;
+    Position:TpvVector3D;
+begin
+ Lines:=TStringList.Create;
+ try
+  fVolumeLock.Acquire;
+  try
+   if not assigned(fVolume) then begin
+    exit;
+   end;
+   fVolumeDiagnosticHeightLock.Acquire;
+   try
+    fVolume.NearestColumn(aPosition.Normalize,ColumnX,ColumnY);
+    Radius:=aPosition.Length;
+    BestLevel:=0;
+    Best:=1e30;
+    for Level:=0 to fVolume.CountLevels-1 do begin
+     if abs(fVolume.LevelRadius(Level)-Radius)<Best then begin
+      Best:=abs(fVolume.LevelRadius(Level)-Radius);
+      BestLevel:=Level;
+     end;
+    end;
+    Lines.Add('# position '+FloatToStr(aPosition.x)+' '+FloatToStr(aPosition.y)+' '+FloatToStr(aPosition.z)+' column '+IntToStr(ColumnX)+' '+IntToStr(ColumnY)+' level '+IntToStr(BestLevel));
+    for Z:=BestLevel-3 to BestLevel+3 do begin
+     for Y:=ColumnY-2 to ColumnY+2 do begin
+      for X:=ColumnX-2 to ColumnX+2 do begin
+       fVolume.GetSample(X,Y,Z,Sample);
+       Position:=fVolume.SamplePosition(X,Y,Z);
+       Lines.Add(IntToStr(X-ColumnX)+' '+IntToStr(Y-ColumnY)+' '+IntToStr(Z-BestLevel)+
+                 ' carve '+IntToStr(Sample.Carve)+' fill '+IntToStr(Sample.Fill)+' delta '+IntToStr(Sample.Delta)+
+                 ' height '+FloatToStrF(fVolume.GetComposeHeight(X,Y,Z),ffFixed,12,4)+
+                 ' radius '+FloatToStrF(fVolume.LevelRadius(Z),ffFixed,12,4)+
+                 ' value '+FloatToStrF(fVolume.GetValue(X,Y,Z),ffFixed,12,4)+
+                 ' dist '+FloatToStrF((Position-aPosition).Length,ffFixed,8,3));
+      end;
+     end;
+    end;
+   finally
+    fVolumeDiagnosticHeightLock.Release;
+   end;
+  finally
+   fVolumeLock.Release;
+  end;
+  // Only the new lines in memory, even over long runs. The caller serializes the files.
+  if FileExists(aFileName) then begin
+   Stream:=TFileStream.Create(aFileName,fmOpenWrite or fmShareDenyWrite);
+  end else begin
+   Stream:=TFileStream.Create(aFileName,fmCreate);
+  end;
+  try
+   Stream.Position:=Stream.Size;
+   Lines.SaveToStream(Stream);
+  finally
+   FreeAndNil(Stream);
+  end;
+ finally
+  FreeAndNil(Lines);
+ end;
+end;
+
+// The columns within aRadius around the nearest column of the center (at most MaximumColumnRadius each way) and the
+// levels within aDepth of its radius (at most MaximumLevels), so that a wide call cannot scan the whole planet; at
+// most MaximumLines samples are written (one line each: position, air neighbors, value, fields, column and level),
+// all are counted
+function TpvScene3DPlanet.DiagFindLoneSamples(const aCenter:TpvVector3D;const aRadius,aDepth:TpvDouble;const aMinimumAir:TpvInt32;
+                                              const aFileName:TpvUTF8String):TpvInt64;
+const Offsets:array[0..5,0..2] of TpvInt32=((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1));
+      MaximumColumnRadius=64;
+      MaximumLevels=256;
+      MaximumLines=65536;
+var Lines:TStringList;
+    CenterX,CenterY,CenterLevel,ColumnRadius,X,Y,Level,FirstLevel,LastLevel,Air,Offset:TpvInt32;
+    ColumnX,ColumnY,Index,Count:TpvInt32;
+    Keys:TVolumeWords;
+    Spacing,Value,CenterRadius:TpvDouble;
+    Position:TpvVector3D;
+    Sample:TpvScene3DPlanetVolumeData.TSample;
+begin
+ result:=0;
+ Lines:=TStringList.Create;
+ try
+  fVolumeLock.Acquire;
+  try
+   if not assigned(fVolume) then begin
+    exit;
+   end;
+   fVolumeDiagnosticHeightLock.Acquire;
+   try
+    fVolume.NearestColumn(aCenter.Normalize,CenterX,CenterY);
+    CenterRadius:=aCenter.Length;
+    Spacing:=(fVolume.ColumnDirection(CenterX+1,CenterY)-fVolume.ColumnDirection(CenterX,CenterY)).Length*CenterRadius;
+    ColumnRadius:=Ceil(Min(Max(aRadius/Max(Spacing,1e-6),1.0),TpvDouble(MaximumColumnRadius)));
+    CenterLevel:=Round(Min(Max((CenterRadius-fVolume.BottomRadius)/fVolume.LevelHeight,0.0),fVolume.CountLevels-1));
+    // Clamp before integer conversion. Both ends are inclusive.
+    FirstLevel:=Max(Floor(Min(Max(((CenterRadius-Max(aDepth,0.0))-fVolume.BottomRadius)/fVolume.LevelHeight,1.0),
+                              TpvDouble(fVolume.CountLevels-1))),CenterLevel-(MaximumLevels shr 1));
+    LastLevel:=Min(Ceil(Min(Max(((CenterRadius+Max(aDepth,0.0))-fVolume.BottomRadius)/fVolume.LevelHeight,0.0),
+                            TpvDouble(fVolume.CountLevels-2))),CenterLevel+(MaximumLevels shr 1));
+    LastLevel:=Min(LastLevel,FirstLevel+MaximumLevels-1);
+    Lines.Add('# center column '+IntToStr(CenterX)+' '+IntToStr(CenterY)+' columns +-'+IntToStr(ColumnRadius)+' levels '+IntToStr(FirstLevel)+'..'+IntToStr(LastLevel));
+    // A window can visit the same physical column twice where the map folds onto itself.
+    Keys:=nil;
+    SetLength(Keys,sqr((2*ColumnRadius)+1));
+    Count:=0;
+    for Y:=CenterY-ColumnRadius to CenterY+ColumnRadius do begin
+     for X:=CenterX-ColumnRadius to CenterX+ColumnRadius do begin
+      TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fVolume.ColumnResolution,ColumnX,ColumnY);
+      Keys[Count]:=(TpvUInt32(ColumnY)*TpvUInt32(fVolume.ColumnResolution))+TpvUInt32(ColumnX);
+      inc(Count);
+     end;
+    end;
+    TpvTypedSort<TpvUInt32>.IntroSort(@Keys[0],0,Count-1,TpvTypedSortCompareUInt32);
+    for Index:=0 to Count-1 do begin
+     if (Index>0) and (Keys[Index]=Keys[Index-1]) then begin
+      continue;
+     end;
+     X:=TpvInt32(Keys[Index]) mod fVolume.ColumnResolution;
+     Y:=TpvInt32(Keys[Index]) div fVolume.ColumnResolution;
+     for Level:=FirstLevel to LastLevel do begin
+      Value:=fVolume.GetValue(X,Y,Level);
+      if Value<0.0 then begin
+       Air:=0;
+       for Offset:=0 to 5 do begin
+        if fVolume.GetValue(X+Offsets[Offset,0],Y+Offsets[Offset,1],Level+Offsets[Offset,2])>0.0 then begin
+         inc(Air);
+        end;
+        if (Air+(5-Offset))<aMinimumAir then begin
+         break;
+        end;
+       end;
+       if Air>=aMinimumAir then begin
+        inc(result);
+        if Lines.Count<=MaximumLines then begin
+         Position:=fVolume.SamplePosition(X,Y,Level);
+         fVolume.GetSample(X,Y,Level,Sample);
+         Lines.Add(FloatToStrF(Position.x,ffFixed,12,4)+' '+FloatToStrF(Position.y,ffFixed,12,4)+' '+FloatToStrF(Position.z,ffFixed,12,4)+
+                   ' '+IntToStr(Air)+' '+FloatToStrF(Value,ffFixed,10,4)+' '+IntToStr(Sample.Carve)+' '+IntToStr(Sample.Fill)+' '+IntToStr(Sample.Delta)+
+                   ' '+IntToStr(X)+' '+IntToStr(Y)+' '+IntToStr(Level));
+        end;
+       end;
+      end;
+     end;
+    end;
+    Lines.Add('# count '+IntToStr(result));
+   finally
+    fVolumeDiagnosticHeightLock.Release;
+   end;
+  finally
+   fVolumeLock.Release;
+  end;
+  Lines.SaveToFile(aFileName);
+ finally
+  FreeAndNil(Lines);
  end;
 end;
 
