@@ -32607,8 +32607,9 @@ begin
    end;
    TpvScene3DPlanetVolumeStrokeKind.Push:begin
     // The new values of the written pages, then for every page of the region the two buffers of the feet (two pages
-    // of words each) and the extra words behind them (see RecordBatch)
-    MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages+(BatchStroke^.CountRegionPages*5));
+    // of words each) and the extra words behind them, the positions of the samples among them (see RecordBatch)
+//  MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages+(BatchStroke^.CountRegionPages*5));
+    MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages+(BatchStroke^.CountRegionPages*8));
    end;
    TpvScene3DPlanetVolumeStrokeKind.Smooth:begin
     MaximumPhasePages:=Max(MaximumPhasePages,BatchStroke^.CountPages);

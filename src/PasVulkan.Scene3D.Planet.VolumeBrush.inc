@@ -123,13 +123,32 @@ begin
  result:=TpvVolumeArithmetic.LevelRadiusMicrometers(aLevel,fData.BottomMicrometers,fData.SpanMicrometers,fData.CountLevels-1);
 end;
 
+// The direction of a column, kept for the next time in a table of 256 by 256 columns by the low bits of their
+// coordinates (a window of a stroke fits without two columns on one entry)
 function TpvScene3DPlanetVolumeStrokes.VCDirection(const aX,aY:TpvInt32):TVCVector;
+const CacheBits=8;
+      CacheMask=(1 shl CacheBits)-1;
 var x,y:TpvInt32;
     dx,dy,dz:TpvInt64;
+    Entry:TpvSizeInt;
+    Key:TpvUInt32;
 begin
  TpvScene3DPlanetVolumeData.WrapColumn(aX,aY,fData.ColumnResolution,x,y);
- TpvVolumeArithmetic.ColumnDirectionQ30(x,y,fData.ColumnResolution,dx,dy,dz);
- result:=VCVector(dx,dy,dz);
+ if length(fDirectionCacheKeys)=0 then begin
+  SetLength(fDirectionCacheKeys,1 shl (CacheBits*2));
+  SetLength(fDirectionCacheValues,1 shl (CacheBits*2));
+  FillChar(fDirectionCacheKeys[0],length(fDirectionCacheKeys)*SizeOf(TpvUInt32),#0);
+ end;
+ Entry:=(x and CacheMask) or ((y and CacheMask) shl CacheBits);
+ Key:=(TpvUInt32(y)*TpvUInt32(fData.ColumnResolution))+TpvUInt32(x)+1;
+ if fDirectionCacheKeys[Entry]=Key then begin
+  result:=fDirectionCacheValues[Entry];
+ end else begin
+  TpvVolumeArithmetic.ColumnDirectionQ30(x,y,fData.ColumnResolution,dx,dy,dz);
+  result:=VCVector(dx,dy,dz);
+  fDirectionCacheKeys[Entry]:=Key;
+  fDirectionCacheValues[Entry]:=result;
+ end;
 end;
 
 function TpvScene3DPlanetVolumeStrokes.VCPosition(const aX,aY,aLevel:TpvInt32):TVCVector;

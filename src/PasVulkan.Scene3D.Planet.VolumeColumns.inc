@@ -17,6 +17,144 @@ end;
 
 // Keep the first piece on ties. The interval along the ray includes every
 // endpoint, even when the nearest piece alone would cover fewer levels.
+type TVCColumnPieces=record
+      Count:TpvInt32;
+      PieceFrom:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TVCVector;
+      PieceTo:array[0..TpvScene3DPlanetVolumeStroke.MaximumWay+1] of TVCVector;
+      // A sphere around all ends, in micrometers
+      CenterX:TpvDouble;
+      CenterY:TpvDouble;
+      CenterZ:TpvDouble;
+      Radius:TpvDouble;
+     end;
+
+// The pieces of the way of a stroke once, for many columns
+procedure VCColumnPiecesOf(const aOwner:TpvScene3DPlanetVolumeStrokes;const aStroke:TpvScene3DPlanetVolumeStroke;out aPieces:TVCColumnPieces);
+var Piece:TpvInt32;
+    LowX,LowY,LowZ,HighX,HighY,HighZ:TpvDouble;
+ procedure Extend(const aPoint:TVCVector);
+ begin
+  LowX:=Min(LowX,aPoint.x);
+  LowY:=Min(LowY,aPoint.y);
+  LowZ:=Min(LowZ,aPoint.z);
+  HighX:=Max(HighX,aPoint.x);
+  HighY:=Max(HighY,aPoint.y);
+  HighZ:=Max(HighZ,aPoint.z);
+ end;
+ procedure Cover(const aPoint:TVCVector);
+ begin
+  aPieces.Radius:=Max(aPieces.Radius,sqrt(sqr(aPoint.x-aPieces.CenterX)+sqr(aPoint.y-aPieces.CenterY)+sqr(aPoint.z-aPieces.CenterZ)));
+ end;
+begin
+ aPieces.Count:=Min(aOwner.VCWayPieces(aStroke),TpvScene3DPlanetVolumeStroke.MaximumWay+2);
+ LowX:=Infinity;
+ LowY:=Infinity;
+ LowZ:=Infinity;
+ HighX:=NegInfinity;
+ HighY:=NegInfinity;
+ HighZ:=NegInfinity;
+ for Piece:=0 to aPieces.Count-1 do begin
+  aOwner.VCWayPiece(aStroke,Piece,aPieces.PieceFrom[Piece],aPieces.PieceTo[Piece]);
+  Extend(aPieces.PieceFrom[Piece]);
+  Extend(aPieces.PieceTo[Piece]);
+ end;
+ aPieces.CenterX:=(LowX+HighX)*0.5;
+ aPieces.CenterY:=(LowY+HighY)*0.5;
+ aPieces.CenterZ:=(LowZ+HighZ)*0.5;
+ aPieces.Radius:=0.0;
+ for Piece:=0 to aPieces.Count-1 do begin
+  Cover(aPieces.PieceFrom[Piece]);
+  Cover(aPieces.PieceTo[Piece]);
+ end;
+end;
+
+// The same as VCColumnWay by the pieces taken once
+function VCColumnWayOf(const aPieces:TVCColumnPieces;const aDirection:TVCVector;out aClosest:TVCVector;out aLow,aHigh:TpvInt32):TpvInt32;
+var Piece,Distance,AlongFrom,AlongTo:TpvInt32;
+    Closest:TVCVector;
+begin
+ result:=High(TpvInt32);
+ aLow:=High(TpvInt32);
+ aHigh:=-High(TpvInt32);
+ for Piece:=0 to aPieces.Count-1 do begin
+  Distance:=VCColumnRay(aDirection,aPieces.PieceFrom[Piece],aPieces.PieceTo[Piece],Closest);
+  if Distance<result then begin
+   result:=Distance;
+   aClosest:=Closest;
+  end;
+  AlongFrom:=VCDot(aPieces.PieceFrom[Piece],aDirection,VCColumnOne);
+  AlongTo:=VCDot(aPieces.PieceTo[Piece],aDirection,VCColumnOne);
+  aLow:=Min(aLow,Min(AlongFrom,AlongTo));
+  aHigh:=Max(aHigh,Max(AlongFrom,AlongTo));
+ end;
+end;
+
+// Whether a column ray surely lies at least a reach away from every piece of the way: the distance of VCColumnRay in
+// double precision, with a margin of 5 mm for its rounding, so that a column it turns away would have been turned
+// away by VCColumnWayOf as well (the integer ends and the Q30 direction are exact as doubles)
+function VCColumnBeyond(const aPieces:TVCColumnPieces;const aDirection:TVCVector;const aReach:TpvInt32):Boolean;
+const Margin=5000.0;
+var Piece:TpvInt32;
+    DirectionX,DirectionY,DirectionZ,Along,StartX,StartY,StartZ,StopX,StopY,StopZ,SegmentX,SegmentY,SegmentZ,
+    SegmentSquare,Parameter,X,Y,Z,Limit:TpvDouble;
+begin
+ DirectionX:=aDirection.x/VCColumnOne;
+ DirectionY:=aDirection.y/VCColumnOne;
+ DirectionZ:=aDirection.z/VCColumnOne;
+ // First the sphere around all ends: the way lies within it, and the distance to the ray changes by no more than
+ // the distance moved
+ Along:=(aPieces.CenterX*DirectionX)+(aPieces.CenterY*DirectionY)+(aPieces.CenterZ*DirectionZ);
+ X:=aPieces.CenterX-(DirectionX*Along);
+ Y:=aPieces.CenterY-(DirectionY*Along);
+ Z:=aPieces.CenterZ-(DirectionZ*Along);
+ if ((X*X)+(Y*Y)+(Z*Z))>=sqr(aReach+Margin+aPieces.Radius) then begin
+  result:=true;
+  exit;
+ end;
+ Limit:=sqr(aReach+Margin);
+ for Piece:=0 to aPieces.Count-1 do begin
+  Along:=(aPieces.PieceFrom[Piece].x*DirectionX)+(aPieces.PieceFrom[Piece].y*DirectionY)+(aPieces.PieceFrom[Piece].z*DirectionZ);
+  StartX:=aPieces.PieceFrom[Piece].x-(DirectionX*Along);
+  StartY:=aPieces.PieceFrom[Piece].y-(DirectionY*Along);
+  StartZ:=aPieces.PieceFrom[Piece].z-(DirectionZ*Along);
+  Along:=(aPieces.PieceTo[Piece].x*DirectionX)+(aPieces.PieceTo[Piece].y*DirectionY)+(aPieces.PieceTo[Piece].z*DirectionZ);
+  StopX:=aPieces.PieceTo[Piece].x-(DirectionX*Along);
+  StopY:=aPieces.PieceTo[Piece].y-(DirectionY*Along);
+  StopZ:=aPieces.PieceTo[Piece].z-(DirectionZ*Along);
+  SegmentX:=StopX-StartX;
+  SegmentY:=StopY-StartY;
+  SegmentZ:=StopZ-StartZ;
+  SegmentSquare:=(SegmentX*SegmentX)+(SegmentY*SegmentY)+(SegmentZ*SegmentZ);
+  if SegmentSquare>0.0 then begin
+   Parameter:=Min(Max(-((StartX*SegmentX)+(StartY*SegmentY)+(StartZ*SegmentZ))/SegmentSquare,0.0),1.0);
+  end else begin
+   Parameter:=0.0;
+  end;
+  X:=StartX+(SegmentX*Parameter);
+  Y:=StartY+(SegmentY*Parameter);
+  Z:=StartZ+(SegmentZ*Parameter);
+  if ((X*X)+(Y*Y)+(Z*Z))<Limit then begin
+   result:=false;
+   exit;
+  end;
+ end;
+ result:=true;
+end;
+
+// The same as TpvScene3DPlanetVolumeStrokes.VCWayDistance by the pieces taken once
+function VCWayDistanceOf(const aPieces:TVCColumnPieces;const aPosition:TVCVector):TpvInt32;
+var Piece:TpvInt32;
+    Offset:TVCVector;
+    Nearest:TpvInt64;
+begin
+ Nearest:=High(TpvInt64);
+ for Piece:=0 to aPieces.Count-1 do begin
+  Offset:=VCSub(aPosition,VCClosest(aPosition,aPieces.PieceFrom[Piece],aPieces.PieceTo[Piece]));
+  Nearest:=Min(Nearest,VCDot64(Offset,Offset));
+ end;
+ result:=TpvVolumeArithmetic.Saturate32(TpvInt64(TpvVolumeArithmetic.ISqrt64(TpvUInt64(Nearest))));
+end;
+
 function VCColumnWay(const aOwner:TpvScene3DPlanetVolumeStrokes;const aStroke:TpvScene3DPlanetVolumeStroke;
                      const aDirection:TVCVector;out aClosest:TVCVector;out aLow,aHigh:TpvInt32):TpvInt32;
 var Piece,Distance,AlongFrom,AlongTo:TpvInt32;

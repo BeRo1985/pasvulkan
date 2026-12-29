@@ -649,8 +649,11 @@ begin
  end;
 end;
 
+// The floor of the square root: an estimate in double precision, then corrected by whole steps until its square is
+// at most the value and the square of the next one beyond it, so that the result is exact on every machine (the
+// estimate is off by less than one, whatever the rounding)
 class function TpvVolumeArithmetic.ISqrt64(const aValue:TpvUInt64):TpvUInt64;
-var Bit,Remainder,Root:TpvUInt64;
+{var Bit,Remainder,Root:TpvUInt64;
 begin
  Remainder:=aValue;
  Root:=0;
@@ -666,6 +669,28 @@ begin
    Root:=Root shr 1;
   end;
   Bit:=Bit shr 2;
+ end;
+ result:=Root;
+end;}
+const Largest=TpvUInt64($ffffffff);
+var Root:TpvUInt64;
+    Estimate:TpvDouble;
+begin
+ if aValue<2 then begin
+  result:=aValue;
+  exit;
+ end;
+ Estimate:=Sqrt(TpvDouble(aValue));
+ if Estimate>=4294967295.0 then begin
+  Root:=Largest;
+ end else begin
+  Root:=TpvUInt64(Trunc(Estimate));
+ end;
+ while (Root*Root)>aValue do begin
+  dec(Root);
+ end;
+ while (Root<Largest) and (((Root+1)*(Root+1))<=aValue) do begin
+  inc(Root);
  end;
  result:=Root;
 end;

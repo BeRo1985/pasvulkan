@@ -455,6 +455,7 @@ var Columns:TColumns;
     Center:TpvVector3D;
     HalfLength:TpvDouble;
     Direction,Closest,Position:TVCVector;
+    Pieces:TVCColumnPieces;
     ColumnX,ColumnY,FirstLevel,LastLevel,LowAlong,HighAlong,Lateral,Cap,Level,Value,Weight,MoveBy:TpvInt32;
     MaskDistance,Coverage,Distance,CapsuleDistance:TpvInt32;
     Before,After:TpvScene3DPlanetVolumeData.TSample;
@@ -679,11 +680,16 @@ begin
  // One projection per column for both the read band and the unchanged write plan. Keep the
  // columns of the stroke in order for the CPU pass. Only PlanLevels reserves write pages.
  CountColumns:=0;
+ VCColumnPiecesOf(self,aStroke,Pieces);
  for ColumnIndex:=0 to length(Columns)-1 do begin
   ColumnX:=Columns[ColumnIndex].ColumnX;
   ColumnY:=Columns[ColumnIndex].ColumnY;
   Direction:=VCDirection(ColumnX,ColumnY);
-  Lateral:=VCColumnWay(self,aStroke,Direction,Closest,LowAlong,HighAlong);
+  if VCColumnBeyond(Pieces,Direction,ReadReach) then begin
+   continue;
+  end;
+//Lateral:=VCColumnWay(self,aStroke,Direction,Closest,LowAlong,HighAlong);
+  Lateral:=VCColumnWayOf(Pieces,Direction,Closest,LowAlong,HighAlong);
   if (Lateral>=ReadReach) or (HighAlong<=0) then begin
    continue;
   end;
@@ -877,7 +883,8 @@ begin
   ColumnX:=Columns[ColumnIndex].ColumnX;
   ColumnY:=Columns[ColumnIndex].ColumnY;
   Direction:=VCDirection(ColumnX,ColumnY);
-  Lateral:=VCColumnWay(self,aStroke,Direction,Closest,LowAlong,HighAlong);
+//Lateral:=VCColumnWay(self,aStroke,Direction,Closest,LowAlong,HighAlong);
+  Lateral:=VCColumnWayOf(Pieces,Direction,Closest,LowAlong,HighAlong);
   if (Lateral>=(fVC.ShapeReach+1000)) or (HighAlong<=0) then begin
    continue;
   end;
@@ -887,7 +894,8 @@ begin
   VCMask(aStroke,ColumnX,ColumnY,MaskDistance,Coverage);
   for Level:=FirstLevel to LastLevel do begin
    Position:=VCPosition(ColumnX,ColumnY,Level);
-   CapsuleDistance:=VCWayDistance(aStroke,Position);
+// CapsuleDistance:=VCWayDistance(aStroke,Position);
+   CapsuleDistance:=VCWayDistanceOf(Pieces,Position);
    if CapsuleDistance>=fVC.ShapeReach then begin
     continue;
    end;

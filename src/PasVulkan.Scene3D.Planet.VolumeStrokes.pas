@@ -466,6 +466,10 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
        fPlanPageTable:TColumnTable;
        // The pages of the push stroke running now by their keys (see ApplyPush)
        fPushPageTable:TColumnTable;
+       // The directions of the columns worked out last, by the low bits of their coordinates (see VCDirection): the
+       // column number plus one, none where zero
+       fDirectionCacheKeys:array of TpvUInt32;
+       fDirectionCacheValues:array of TVCVector;
        // What the flattenings kept of their columns before a walk that may not end in a stroke (see SaveGesture)
        fSavedFlattenTable:TColumnTable;
        fSavedFlattenColumns:TFlattenColumns;
@@ -874,6 +878,8 @@ begin
  fPlanning:=false;
  fPlanPageTable:=TColumnTable.Create;
  fPushPageTable:=TColumnTable.Create;
+ fDirectionCacheKeys:=nil;
+ fDirectionCacheValues:=nil;
  fSavedFlattenTable:=TColumnTable.Create;
  fSavedFlattenColumns:=nil;
  fSavedCountFlattenColumns:=0;
@@ -894,6 +900,8 @@ begin
  fSmoothColumns:=nil;
  FreeAndNil(fPlanPageTable);
  FreeAndNil(fPushPageTable);
+ fDirectionCacheKeys:=nil;
+ fDirectionCacheValues:=nil;
  FreeAndNil(fSavedFlattenTable);
  fSavedFlattenColumns:=nil;
  inherited Destroy;

@@ -25,6 +25,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 
 #define USE_BUFFER_REFERENCE
+#define OCTAHEDRAL_WRAP_INSIDE_FAST_PATH // see wrapOctahedralTexelCoordinates in octahedral.glsl, the samples of a page wrap their neighbors
 
 #include "bufferreference_definitions.glsl"
 #include "octahedral.glsl"
@@ -616,6 +617,31 @@ int pushBesideWord(const in int page, const in int side){
   return (count * (VOLUME_PAGE_SAMPLES * 2)) + (count * 194) + (page * 6) + side;
 }
 
+// The position of each sample of the region, three words each behind the pages beside, written in phase 3 (the same
+// as pushPositionOf) for the steps
+int pushPositionWord(const in int place){
+  int count = int(pushPageCount());
+  return (count * ((VOLUME_PAGE_SAMPLES * 2) + 200)) + (place * 3);
+}
+
+// The place of a neighbor of a sample at a place of a page of the region, one side away (in the order of pushOffset):
+// within the page straight from its place, in the page beside it from the words of phase 2 where the neighbor needs no
+// wrapping over the folds of the map (then it lies in the page beside on that side, at the same place within its
+// page), else by the map (as pushNeighborOf)
+int pushNeighborBeside(const in VolumeScratch extra, const in int page, const in ivec3 s, const in int place, const in int side){
+  ivec3 offset = pushOffset(side);
+  ivec3 local = (s & ivec3(VOLUME_PAGE_MASK)) + offset;
+  if(all(greaterThanEqual(local, ivec3(0))) && all(lessThanEqual(local, ivec3(VOLUME_PAGE_MASK)))){
+    return place + offset.x + (offset.y << VOLUME_PAGE_SHIFT) + (offset.z << (VOLUME_PAGE_SHIFT * 2));
+  }
+  ivec3 neighbor = s + offset;
+  if(all(greaterThanEqual(neighbor.xy, ivec2(0))) && all(lessThan(neighbor.xy, ivec2(volume.columnResolution)))){
+    int beside = extra.values[pushBesideWord(page, side)];
+    return (beside >= 0) ? ((beside * VOLUME_PAGE_SAMPLES) + volumeSampleIndex(neighbor & ivec3(VOLUME_PAGE_MASK))) : -1;
+  }
+  return pushSampleOf(neighbor);
+}
+
 // The packed foot of a sample at a place in a buffer of feet
 uvec2 pushFootAt(const in VolumeScratch feet, const in int place){
   return uvec2(uint(feet.values[place * 2]), uint(feet.values[(place * 2) + 1]));
@@ -637,7 +663,9 @@ ivec3 pushPositionAt(const in VolumeScratch extra, const in int place, const in 
 // One step at a sample at a place: the nearest foot within the limit of its own and those of its six neighbors, the
 // first of equally near ones, its own first (the steps of ApplyPush)
 uvec2 pushFootStep(const in VolumeScratch feet, const in VolumeScratch extra, const in int page, const in ivec3 s, const in int place){
-  ivec3 position = pushPositionOf(extra, page, s);
+  //ivec3 position = pushPositionOf(extra, page, s);
+  int positionWord = pushPositionWord(place);
+  ivec3 position = ivec3(extra.values[positionWord], extra.values[positionWord + 1], extra.values[positionWord + 2]);
   uvec2 foot = pushFootAt(feet, place);
   VC1U64 bestSquare = vc1Zero();
   if(foot.y != VOLUME_PUSH_FOOT_NONE){
@@ -646,12 +674,15 @@ uvec2 pushFootStep(const in VolumeScratch feet, const in VolumeScratch extra, co
   }
   VC1U64 limitSquare = vc1MulU32(uint(VOLUME_PUSH_LIMIT), uint(VOLUME_PUSH_LIMIT));
   [[dont_unroll]] for(int side = 0; side < 6; side++){
-    int other = pushNeighborOf(s, place, pushOffset(side));
+    //int other = pushNeighborOf(s, place, pushOffset(side));
+    int other = pushNeighborBeside(extra, page, s, place, side);
     if(other >= 0){
       uvec2 candidate = pushFootAt(feet, other);
       if(candidate.y != VOLUME_PUSH_FOOT_NONE){
         // The foot of the neighbor from this sample: its offset from the neighbor and the way to the neighbor
-        ivec3 offset = pushFootOffset(candidate) + (pushPositionAt(extra, other, s.z + pushOffset(side).z) - position);
+        //ivec3 offset = pushFootOffset(candidate) + (pushPositionAt(extra, other, s.z + pushOffset(side).z) - position);
+        int otherWord = pushPositionWord(other);
+        ivec3 offset = pushFootOffset(candidate) + (ivec3(extra.values[otherWord], extra.values[otherWord + 1], extra.values[otherWord + 2]) - position);
         VC1U64 square = vcDot64(offset, offset);
         if(vc1Less(square, limitSquare) && ((foot.y == VOLUME_PUSH_FOOT_NONE) || vc1Less(square, bestSquare))){
           foot = pushFootPack(offset);
@@ -1021,7 +1052,8 @@ void main(){
         bool crossed = false;
         [[dont_unroll]] for(int side = 0; side < 6; side++){
           // A neighbor beyond the region takes the value of the sample (no ground beyond the region is read)
-          neighborPlaces[side] = pushNeighborOf(s, place, pushOffset(side));
+          //neighborPlaces[side] = pushNeighborOf(s, place, pushOffset(side));
+          neighborPlaces[side] = pushNeighborBeside(feetB, regionPage, s, place, side);
           neighborValues[side] = (neighborPlaces[side] >= 0) ? feetB.values[neighborPlaces[side] * 2] : value;
           if((neighborValues[side] < 0) != (value < 0)){
             crossed = true;
@@ -1044,6 +1076,12 @@ void main(){
         }
         feetA.values[place * 2] = int(foot.x);
         feetA.values[(place * 2) + 1] = int(foot.y);
+        // The position of the sample for the steps
+        ivec3 ownPosition = pushPositionOf(feetB, regionPage, s);
+        int positionWord = pushPositionWord(place);
+        feetB.values[positionWord] = ownPosition.x;
+        feetB.values[positionWord + 1] = ownPosition.y;
+        feetB.values[positionWord + 2] = ownPosition.z;
       }
       barrier();
       if(invocation == 0u){
