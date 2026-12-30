@@ -235,10 +235,25 @@ type // Words of a bit mask
      // a tile changed while its build runs is built again after it), which are being built (one build per tile at a
      // time), and the meshes published. A result is taken only where it is newer than the published one and was begun
      // after the last reset (another world), so that no old build replaces a newer state. Thread safe.
+     // With half groups (see JoinHalfGroup) the tiles of a group are built on the grid of step 2 while it is half, and
+     // on the grid of step 1 once it is promoted (see PromoteHalfGroups); in both changes the new meshes are held back
+     // until every tile of the group has one, then published together (so that no tile of a group on one grid lies next
+     // to another one of it on the other); every other tile is built on FixedStep.
      TpvScene3DPlanetVolumePhysicsTiles=class
+      public
+       // A group is Halving until each of its tiles has a mesh of step 2 (held back, then published together), Half
+       // then, and Promoting until each of them has a mesh of step 1 (likewise, the group gone then)
+       type TGroupState=
+             (
+              None,
+              Halving,
+              Half,
+              Promoting
+             );
       private
        type TTile=record
              Dirty:Boolean;
+             CheckGroup:Boolean;
              Running:Boolean;
              Listed:Boolean;
              Valid:Boolean;
@@ -248,10 +263,27 @@ type // Words of a bit mask
              // The state as of the last TakeChanges (see GetTaken)
              TakenValid:Boolean;
              Taken:TpvScene3DPlanetVolumePhysicsTileData;
+             // The step of the grid the running build is made on and of the published mesh
+             RunningStep:TpvInt32;
+             PublishedStep:TpvInt32;
+             // The group (index plus one, zero for none) and its pending mesh of the target step
+             Group:TpvInt32;
+             Staged:Boolean;
+             StagedSerial:TpvUInt64;
+             StagedRevision:TpvUInt64;
+             StagedHeightStamp:TpvUInt64;
+             StagedHasData:Boolean;
+             StagedCutTriangles:TpvScene3DPlanetVolumePhysicsWords;
+             StagedVertices:TpvVector3DynamicArray;
             end;
             PTile=^TTile;
             TTiles=array of TTile;
             TIndices=array of TpvInt32;
+            TGroup=record
+             State:TGroupState;
+             CountTiles:TpvInt32;
+            end;
+            TGroups=array of TGroup;
       private
        fLock:TPasMPCriticalSection;
        fTileMapResolution:TpvInt32;
@@ -264,8 +296,17 @@ type // Words of a bit mask
        fResetSerial:TpvUInt64;
        fGeneration:TpvUInt64;
        fCountRunning:TpvInt32;
+       fFixedStep:TpvInt32;
+       fGroups:TGroups;
        procedure MarkDirtyUnlocked(const aTile:TpvInt32);
        procedure ListChangeUnlocked(const aTile:TpvInt32);
+       procedure PublishUnlocked(const aTile:TpvInt32;const aSerial,aRevision:TpvUInt64;const aHasData:Boolean;
+                                 const aCutTriangles:TpvScene3DPlanetVolumePhysicsWords;
+                                 const aVertices:TpvVector3DynamicArray;
+                                 const aHeightStamp:TpvUInt64;const aStep:TpvInt32);
+       function StepOfUnlocked(const aTile:TpvInt32):TpvInt32;
+       procedure ReleaseGroupUnlocked(const aGroup:TpvInt32);
+       procedure ClearGroupsUnlocked;
       public
        constructor Create(const aTileMapResolution:TpvInt32); reintroduce;
        destructor Destroy; override;
@@ -289,6 +330,23 @@ type // Words of a bit mask
        function CountDirty:TpvInt32;
        function CountRunning:TpvInt32;
        function Settled:Boolean;
+       // The changed tiles not yet taken, for the half groups (see JoinHalfGroup)
+       // With aNewOnly, consume only external changes. Scheduling a transition must
+       // not start a fresh flood or cancel another promotion on the next dispatch.
+       function CopyDirty(out aTiles:TpvScene3DPlanetVolumePhysicsWords;const aNewOnly:Boolean=false):TpvInt32;
+       // Join one connected component. Outside a gesture only extend existing groups.
+       // Count old members against the limit, returning to full together on overflow.
+       // The number of new members, or -1 where the component exceeds the limit.
+       function JoinHalfGroup(const aTiles:array of TpvInt32;const aGesture:Boolean=true;const aMaximum:TpvInt32=$7fffffff):TpvInt32;
+       // Every half group promoted: its tiles noted as changed, to be built on the grid of step 1 and published together
+       // once each of them has its mesh of step 1 (see Publish); the count of the groups promoted
+       function PromoteHalfGroups(const aIncludeHalving:Boolean=false):TpvInt32;
+       // The step of the grid the running build of a tile is made on (see TakeDirty) and of its published mesh
+       function RunningStep(const aTile:TpvInt32):TpvInt32;
+       function PublishedStep(const aTile:TpvInt32):TpvInt32;
+       // The state of the group of a tile, and how many groups there are
+       function GroupState(const aTile:TpvInt32):TGroupState;
+       function CountGroups:TpvInt32;
        // Which tiles whose collision mesh is due to be built again wait (keep their mesh as it is): every such tile next
        // to a tile that waits for a mesh of the volume made from the current heights (aWaiting, over the folds), and
        // every such tile next to a waiting one, until none is left, so that two neighbors never stand on two states of
@@ -297,6 +355,8 @@ type // Words of a bit mask
        class procedure DeferTiles(const aTileMapResolution:TpvInt32;const aDue,aWaiting:array of Boolean;var aDefer:array of Boolean); static;
       public
        property TileMapResolution:TpvInt32 read fTileMapResolution;
+       // The step of the grid of every tile outside of a half group (1 by default)
+       property FixedStep:TpvInt32 read fFixedStep write fFixedStep;
      end;
 
 implementation
@@ -1487,6 +1547,8 @@ begin
  fResetSerial:=0;
  fGeneration:=0;
  fCountRunning:=0;
+ fFixedStep:=1;
+ fGroups:=nil;
 end;
 
 // Frees the published meshes
@@ -1495,6 +1557,7 @@ begin
  fTiles:=nil;
  fDirty:=nil;
  fChanges:=nil;
+ fGroups:=nil;
  FreeAndNil(fLock);
  inherited Destroy;
 end;
@@ -1538,6 +1601,9 @@ begin
  fLock.Acquire;
  try
   MarkDirtyUnlocked(aTile);
+  if (aTile>=0) and (aTile<length(fTiles)) then begin
+   fTiles[aTile].CheckGroup:=true;
+  end;
  finally
   fLock.Release;
  end;
@@ -1559,6 +1625,7 @@ begin
    for X:=TileX-1 to TileX+1 do begin
     TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fTileMapResolution,WrappedX,WrappedY);
     MarkDirtyUnlocked((WrappedY*fTileMapResolution)+WrappedX);
+    fTiles[(WrappedY*fTileMapResolution)+WrappedX].CheckGroup:=true;
    end;
   end;
  finally
@@ -1575,6 +1642,7 @@ begin
   for Index:=0 to length(fTiles)-1 do begin
    if fTiles[Index].Valid then begin
     MarkDirtyUnlocked(Index);
+    fTiles[Index].CheckGroup:=true;
    end;
   end;
  finally
@@ -1592,9 +1660,24 @@ begin
  fLock.Acquire;
  try
   fResetSerial:=fSerial;
+  // No result computed before this change belongs to the new volume. Keep the
+  // published half meshes together until their full replacements arrive.
   for Index:=0 to length(fTiles)-1 do begin
-   if fTiles[Index].Valid or fTiles[Index].Running then begin
+   if fTiles[Index].Valid or fTiles[Index].Running or fTiles[Index].Staged then begin
     MarkDirtyUnlocked(Index);
+   end;
+  end;
+  ClearGroupsUnlocked;
+  for Index:=0 to length(fTiles)-1 do begin
+   if not fTiles[Index].Valid then begin
+    fTiles[Index].PublishedStep:=0;
+   end else if (fFixedStep=1) and (fTiles[Index].PublishedStep=2) then begin
+    if length(fGroups)=0 then begin
+     SetLength(fGroups,1);
+     fGroups[0].State:=TGroupState.Promoting;
+    end;
+    fTiles[Index].Group:=1;
+    inc(fGroups[0].CountTiles);
    end;
   end;
  finally
@@ -1616,10 +1699,12 @@ begin
    Tile:=@fTiles[fDirty[Index]];
    if Tile^.Dirty and (not Tile^.Running) and (result<aMaximum) then begin
     Tile^.Dirty:=false;
+    Tile^.CheckGroup:=false;
     Tile^.Running:=true;
     inc(fCountRunning);
     inc(fSerial);
     Tile^.RunningSerial:=fSerial;
+    Tile^.RunningStep:=StepOfUnlocked(fDirty[Index]);
     if length(aTiles)<=result then begin
      SetLength(aTiles,(result*2)+16);
     end;
@@ -1650,7 +1735,7 @@ function TpvScene3DPlanetVolumePhysicsTiles.Publish(const aTile:TpvInt32;const a
                                                    const aVertices:TpvVector3DynamicArray;
                                                    const aHeightStamp:TpvUInt64):Boolean;
 var Tile:PTile;
-    Index:TpvInt32;
+    Index,Step:TpvInt32;
     HasData:Boolean;
 begin
  result:=false;
@@ -1669,31 +1754,403 @@ begin
  fLock.Acquire;
  try
   Tile:=@fTiles[aTile];
-  if Tile^.Running and (Tile^.RunningSerial=aSerial) then begin
-   Tile^.Running:=false;
-   dec(fCountRunning);
-  end;
-  if (aSerial<=fResetSerial) or (aSerial<=Tile^.PublishedSerial) then begin
+  if (not Tile^.Running) or (Tile^.RunningSerial<>aSerial) then begin
    exit;
   end;
-  Tile^.PublishedSerial:=aSerial;
+  Step:=Tile^.RunningStep;
+  Tile^.Running:=false;
+  dec(fCountRunning);
+  if (aSerial<=fResetSerial) or (aSerial<=Tile^.PublishedSerial) or (aSerial<=Tile^.StagedSerial) then begin
+   exit;
+  end;
   result:=true;
-  if (not HasData) and (not Tile^.Valid) then begin
-   exit;
+  if Tile^.Group>0 then begin
+   case fGroups[Tile^.Group-1].State of
+    TGroupState.Halving,TGroupState.Promoting:begin
+     if Step=StepOfUnlocked(aTile) then begin
+      // The mesh of the step the group changes to held back until every tile of the group has one, then all
+      // published together
+      Tile^.Staged:=true;
+      Tile^.StagedSerial:=aSerial;
+      Tile^.StagedRevision:=aRevision;
+      Tile^.StagedHeightStamp:=aHeightStamp;
+      Tile^.StagedHasData:=HasData;
+      if HasData then begin
+       Tile^.StagedCutTriangles:=Copy(aCutTriangles);
+       Tile^.StagedVertices:=Copy(aVertices);
+      end else begin
+       Tile^.StagedCutTriangles:=nil;
+       Tile^.StagedVertices:=nil;
+      end;
+      ReleaseGroupUnlocked(Tile^.Group);
+      exit;
+     end else begin
+      // An earlier build on the other grid cannot satisfy this transition.
+      Tile^.PublishedSerial:=aSerial;
+      MarkDirtyUnlocked(aTile);
+      exit;
+     end;
+    end;
+    TGroupState.Half:begin
+     // A mesh of another step than that of the group (begun before the tile joined it) is not taken: the tile is
+     // built again on the grid of the group
+     if Step<>2 then begin
+      Tile^.PublishedSerial:=aSerial;
+      MarkDirtyUnlocked(aTile);
+      exit;
+     end;
+    end;
+    else begin
+    end;
+   end;
   end;
-  inc(fGeneration);
-  Tile^.Valid:=HasData;
-  Tile^.Data.Generation:=fGeneration;
-  Tile^.Data.Revision:=aRevision;
-  Tile^.Data.HeightStamp:=aHeightStamp;
-  if HasData then begin
+  PublishUnlocked(aTile,aSerial,aRevision,HasData,aCutTriangles,aVertices,aHeightStamp,Step);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// Takes the mesh of a tile as the published one (see Publish), under the lock
+procedure TpvScene3DPlanetVolumePhysicsTiles.PublishUnlocked(const aTile:TpvInt32;const aSerial,aRevision:TpvUInt64;const aHasData:Boolean;
+                                                             const aCutTriangles:TpvScene3DPlanetVolumePhysicsWords;
+                                                             const aVertices:TpvVector3DynamicArray;
+                                                             const aHeightStamp:TpvUInt64;const aStep:TpvInt32);
+var Tile:PTile;
+begin
+ Tile:=@fTiles[aTile];
+ Tile^.PublishedSerial:=aSerial;
+ Tile^.PublishedStep:=aStep;
+ if (not aHasData) and (not Tile^.Valid) then begin
+  exit;
+ end;
+ inc(fGeneration);
+ Tile^.Valid:=aHasData;
+ Tile^.Data.Generation:=fGeneration;
+ Tile^.Data.Revision:=aRevision;
+ Tile^.Data.HeightStamp:=aHeightStamp;
+ if aHasData then begin
+  if Tile^.Staged then begin
+   // Staging already took private copies. Transfer their references under the lock.
+   Tile^.Data.CutTriangles:=aCutTriangles;
+   Tile^.Data.Vertices:=aVertices;
+  end else begin
    Tile^.Data.CutTriangles:=Copy(aCutTriangles);
    Tile^.Data.Vertices:=Copy(aVertices);
-  end else begin
-   Tile^.Data.CutTriangles:=nil;
-   Tile^.Data.Vertices:=nil;
   end;
-  ListChangeUnlocked(aTile);
+ end else begin
+  Tile^.Data.CutTriangles:=nil;
+  Tile^.Data.Vertices:=nil;
+ end;
+ ListChangeUnlocked(aTile);
+end;
+
+// The step of the grid the next build of a tile is made on: 2 in a group halving or half, 1 in a group being promoted,
+// else FixedStep
+function TpvScene3DPlanetVolumePhysicsTiles.StepOfUnlocked(const aTile:TpvInt32):TpvInt32;
+var Group:TpvInt32;
+begin
+ Group:=fTiles[aTile].Group;
+ if Group>0 then begin
+  if fGroups[Group-1].State in [TGroupState.Halving,TGroupState.Half] then begin
+   result:=2;
+  end else begin
+   result:=1;
+  end;
+ end else begin
+  result:=Max(1,fFixedStep);
+ end;
+end;
+
+// A group halving or being promoted published once every tile of it has a mesh of the step it changes to (held back,
+// or already published from before, as for a group merged in): all held back meshes at once (in one state of the list
+// of the changes, see TakeChanges); the group half then, or gone once promoted. A tile changed again meanwhile is built
+// again on the same step and published on its own later (a build of the other step is done before the tile can have
+// one held back, see Publish).
+procedure TpvScene3DPlanetVolumePhysicsTiles.ReleaseGroupUnlocked(const aGroup:TpvInt32);
+var Index,Step:TpvInt32;
+    Tile:PTile;
+    Promoted:Boolean;
+begin
+ if (aGroup<=0) or (aGroup>length(fGroups)) or
+    not (fGroups[aGroup-1].State in [TGroupState.Halving,TGroupState.Promoting]) then begin
+  exit;
+ end;
+ Promoted:=fGroups[aGroup-1].State=TGroupState.Promoting;
+ if Promoted then begin
+  Step:=1;
+ end else begin
+  Step:=2;
+ end;
+ for Index:=0 to length(fTiles)-1 do begin
+  Tile:=@fTiles[Index];
+  if (Tile^.Group=aGroup) and (not Tile^.Staged) and
+     ((Tile^.PublishedStep<>Step) or Tile^.Dirty or Tile^.Running) then begin
+   exit;
+  end;
+ end;
+ for Index:=0 to length(fTiles)-1 do begin
+  Tile:=@fTiles[Index];
+  if Tile^.Group=aGroup then begin
+   if Tile^.Staged then begin
+    PublishUnlocked(Index,Tile^.StagedSerial,Tile^.StagedRevision,Tile^.StagedHasData,
+                    Tile^.StagedCutTriangles,Tile^.StagedVertices,Tile^.StagedHeightStamp,Step);
+   end;
+   if Promoted then begin
+    Tile^.Group:=0;
+   end;
+   Tile^.Staged:=false;
+   Tile^.StagedCutTriangles:=nil;
+   Tile^.StagedVertices:=nil;
+  end;
+ end;
+ if Promoted then begin
+  fGroups[aGroup-1].State:=TGroupState.None;
+  fGroups[aGroup-1].CountTiles:=0;
+ end else begin
+  fGroups[aGroup-1].State:=TGroupState.Half;
+ end;
+end;
+
+// Every group gone (the tiles built on FixedStep from now on), the held back meshes dropped
+procedure TpvScene3DPlanetVolumePhysicsTiles.ClearGroupsUnlocked;
+var Index:TpvInt32;
+begin
+ for Index:=0 to length(fTiles)-1 do begin
+  fTiles[Index].Group:=0;
+  fTiles[Index].Staged:=false;
+  fTiles[Index].StagedSerial:=0;
+  fTiles[Index].StagedCutTriangles:=nil;
+  fTiles[Index].StagedVertices:=nil;
+ end;
+ fGroups:=nil;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.CopyDirty(out aTiles:TpvScene3DPlanetVolumePhysicsWords;const aNewOnly:Boolean):TpvInt32;
+var Index:TpvInt32;
+begin
+ aTiles:=nil;
+ fLock.Acquire;
+ try
+  result:=0;
+  SetLength(aTiles,fCountDirty);
+  for Index:=0 to fCountDirty-1 do begin
+   if fTiles[fDirty[Index]].Dirty and ((not aNewOnly) or fTiles[fDirty[Index]].CheckGroup) then begin
+    if aNewOnly then begin
+     fTiles[fDirty[Index]].CheckGroup:=false;
+    end;
+    aTiles[result]:=TpvUInt32(fDirty[Index]);
+    inc(result);
+   end;
+  end;
+  SetLength(aTiles,result);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.JoinHalfGroup(const aTiles:array of TpvInt32;const aGesture:Boolean;const aMaximum:TpvInt32):TpvInt32;
+var Index,Other,Group,OldGroup,Count,Groups,Step:TpvInt32;
+    Tile:PTile;
+    Selected,Added:array of Boolean;
+    Promoting,AllHalf:Boolean;
+begin
+ result:=0;
+ if length(aTiles)=0 then begin
+  exit;
+ end;
+ fLock.Acquire;
+ try
+  // Count each previously connected group once, even when only part of it still has pages.
+  Selected:=nil;
+  SetLength(Selected,length(fGroups)+1);
+  Added:=nil;
+  SetLength(Added,length(fTiles));
+  Group:=0;
+  Groups:=0;
+  Count:=0;
+  Promoting:=false;
+  for Index:=0 to length(aTiles)-1 do begin
+   Other:=aTiles[Index];
+   if (Other<0) or (Other>=length(fTiles)) then begin
+    continue;
+   end;
+   OldGroup:=fTiles[Other].Group;
+   if OldGroup=0 then begin
+    if not Added[Other] then begin
+     Added[Other]:=true;
+     inc(result);
+     inc(Count);
+    end;
+   end else if not Selected[OldGroup] then begin
+    Selected[OldGroup]:=true;
+    Group:=OldGroup;
+    inc(Groups);
+    inc(Count,fGroups[OldGroup-1].CountTiles);
+    Promoting:=Promoting or (fGroups[OldGroup-1].State=TGroupState.Promoting);
+   end;
+  end;
+  if (Count=0) or ((Group=0) and (not aGesture)) then begin
+   result:=0;
+   exit;
+  end;
+  if Count>aMaximum then begin
+   result:=-1;
+   if Group=0 then begin
+    exit;
+   end;
+   Step:=1;
+  end else if (not aGesture) and Promoting then begin
+   Step:=1;
+  end else begin
+   Step:=2;
+  end;
+  if (Groups=1) and (Count=fGroups[Group-1].CountTiles) and (Promoting=(Step=1)) then begin
+   exit;
+  end;
+  if Group=0 then begin
+   for Index:=0 to length(fGroups)-1 do begin
+    if fGroups[Index].State=TGroupState.None then begin
+     Group:=Index+1;
+     break;
+    end;
+   end;
+   if Group=0 then begin
+    SetLength(fGroups,length(fGroups)+1);
+    Group:=length(fGroups);
+   end;
+  end;
+  // Preserve pending results for the same target. On a reversal each discarded
+  // mesh may include an edit already taken from the dirty list.
+  AllHalf:=true;
+  for Index:=0 to length(fTiles)-1 do begin
+   Tile:=@fTiles[Index];
+   if Added[Index] or Selected[Tile^.Group] then begin
+    if Tile^.Staged and (StepOfUnlocked(Index)<>Step) then begin
+     Tile^.Staged:=false;
+     Tile^.StagedCutTriangles:=nil;
+     Tile^.StagedVertices:=nil;
+     MarkDirtyUnlocked(Index);
+    end;
+    Tile^.Group:=Group;
+    if Tile^.PublishedStep<>2 then begin
+     AllHalf:=false;
+    end;
+    if (Tile^.PublishedStep<>Step) and (not Tile^.Staged) and
+       ((not Tile^.Running) or (Tile^.RunningStep<>Step) or (Tile^.RunningSerial<=fResetSerial)) then begin
+     MarkDirtyUnlocked(Index);
+    end;
+   end;
+  end;
+  for Index:=1 to length(Selected)-1 do begin
+   if Selected[Index] then begin
+    fGroups[Index-1].State:=TGroupState.None;
+    fGroups[Index-1].CountTiles:=0;
+   end;
+  end;
+  fGroups[Group-1].CountTiles:=Count;
+  if Step=1 then begin
+   fGroups[Group-1].State:=TGroupState.Promoting;
+  end else if AllHalf then begin
+   fGroups[Group-1].State:=TGroupState.Half;
+  end else begin
+   fGroups[Group-1].State:=TGroupState.Halving;
+  end;
+  ReleaseGroupUnlocked(Group);
+ finally
+  fLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.PromoteHalfGroups(const aIncludeHalving:Boolean):TpvInt32;
+var Index,Group:TpvInt32;
+begin
+ result:=0;
+ fLock.Acquire;
+ try
+  for Group:=1 to length(fGroups) do begin
+   if (fGroups[Group-1].State=TGroupState.Half) or
+      (aIncludeHalving and (fGroups[Group-1].State=TGroupState.Halving)) then begin
+    fGroups[Group-1].State:=TGroupState.Promoting;
+    inc(result);
+    for Index:=0 to length(fTiles)-1 do begin
+     if fTiles[Index].Group=Group then begin
+      fTiles[Index].Staged:=false;
+      fTiles[Index].StagedCutTriangles:=nil;
+      fTiles[Index].StagedVertices:=nil;
+      MarkDirtyUnlocked(Index);
+     end;
+    end;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.RunningStep(const aTile:TpvInt32):TpvInt32;
+begin
+ result:=Max(1,fFixedStep);
+ if (aTile<0) or (aTile>=length(fTiles)) then begin
+  exit;
+ end;
+ fLock.Acquire;
+ try
+  if fTiles[aTile].RunningStep>0 then begin
+   result:=fTiles[aTile].RunningStep;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.PublishedStep(const aTile:TpvInt32):TpvInt32;
+begin
+ result:=0;
+ if (aTile<0) or (aTile>=length(fTiles)) then begin
+  exit;
+ end;
+ fLock.Acquire;
+ try
+  result:=fTiles[aTile].PublishedStep;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.GroupState(const aTile:TpvInt32):TGroupState;
+begin
+ result:=TGroupState.None;
+ if (aTile<0) or (aTile>=length(fTiles)) then begin
+  exit;
+ end;
+ fLock.Acquire;
+ try
+  if fTiles[aTile].Group>0 then begin
+   result:=fGroups[fTiles[aTile].Group-1].State;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.CountGroups:TpvInt32;
+var Index:TpvInt32;
+begin
+ result:=0;
+ fLock.Acquire;
+ try
+  for Index:=0 to length(fGroups)-1 do begin
+   if fGroups[Index].State<>TGroupState.None then begin
+    inc(result);
+   end;
+  end;
  finally
   fLock.Release;
  end;
@@ -1730,9 +2187,12 @@ begin
  fLock.Acquire;
  try
   fResetSerial:=fSerial;
+  ClearGroupsUnlocked;
   for Index:=0 to length(fTiles)-1 do begin
    Tile:=@fTiles[Index];
    Tile^.Dirty:=false;
+   Tile^.CheckGroup:=false;
+   Tile^.PublishedStep:=0;
    if Tile^.Valid then begin
     inc(fGeneration);
     Tile^.Valid:=false;
@@ -1837,10 +2297,17 @@ end;
 // A worker can finish between two separate counter reads. Test the queues and the list
 // still awaiting uptake as one state, including the publication of a now empty tile.
 function TpvScene3DPlanetVolumePhysicsTiles.Settled:Boolean;
+var Index:TpvInt32;
 begin
  fLock.Acquire;
  try
   result:=(fCountDirty=0) and (fCountRunning=0) and (fCountChanges=0);
+  // (a half group is still to be built on the grid of step 1 and published)
+  for Index:=0 to length(fGroups)-1 do begin
+   if fGroups[Index].State<>TGroupState.None then begin
+    result:=false;
+   end;
+  end;
  finally
   fLock.Release;
  end;

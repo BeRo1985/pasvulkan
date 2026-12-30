@@ -314,7 +314,9 @@ type TpvScene3DPlanets=class;
               CPU
              );
             // The resolution of the collision mesh of the volume: Full on the grid of the columns, Half on every second
-            // column and level (a quarter of the triangles), Adaptive (the default) for now on the full one
+            // column and level (a quarter of the triangles), Adaptive (the default) on the full one but for the tiles of
+            // a gesture and the tiles with volume next to them, on the half one while it goes on and a little after (see
+            // TpvScene3DPlanet.VolumePhysicsAdaptive)
             TVolumePhysicsResolution=
              (
               Adaptive,
@@ -3262,6 +3264,9 @@ type TpvScene3DPlanets=class;
               fPhysicsJobSerials:TVolumeStamps;
               fPhysicsJobRevisions:TVolumeStamps;
               fPhysicsJobHeightStamps:TVolumeStamps;
+              // The step of the grid each build is made on (see TpvScene3DPlanetVolumePhysicsTiles.RunningStep); a
+              // batch takes builds of one step alone, on the context of that step (see PreparePhysics)
+              fPhysicsJobSteps:TReadbackKeys;
               fCountPhysicsJobs:TpvSizeInt;
               // The tiles of the batch (with the serials, revisions and stamps of the heights of their builds), their
               // blocks and the squares around them (staged), and whether the batch recorded the physics pass for them
@@ -3269,6 +3274,7 @@ type TpvScene3DPlanets=class;
               fPhysicsBatchSerials:TVolumeStamps;
               fPhysicsBatchRevisions:TVolumeStamps;
               fPhysicsBatchHeightStamps:TVolumeStamps;
+              fPhysicsBatchStep:TpvUInt32;
               fCountPhysicsBatchTiles:TpvSizeInt;
               // Per tile of the batch whether all of its blocks are meshed (else its changed ones alone), and the serial
               // of the changes up to which the batch took them
@@ -3600,7 +3606,11 @@ type TpvScene3DPlanets=class;
               function CountPendingPhysicsTiles:TpvSizeInt;
               // A build of the collision mesh of a tile for the physics pass (taken from the tiles of the collision mesh
               // of the planet with its serial, published or given up there once done)
-              procedure AddPhysicsJob(const aTileIndex:TpvInt32;const aSerial,aRevision,aHeightStamp:TpvUInt64);
+              procedure AddPhysicsJob(const aTileIndex:TpvInt32;const aSerial,aRevision,aHeightStamp:TpvUInt64;const aStep:TpvInt32=1);
+              // Whether a gesture goes on (strokes within the last frames, see PreparePhysics), and the seconds since the
+              // last stroke (a large value before the first one)
+              function GestureGoesOn:Boolean;
+              function SecondsSinceStroke:TpvDouble;
               // The physics mesher (the grid of the fine columns with the fixed parameters of the physics), nil before
               // the first physics pass
 //            property PhysicsMesher:TpvScene3DPlanetVolumeMesher read fPhysicsMesher;
@@ -7718,6 +7728,9 @@ type TpvScene3DPlanets=class;
       private
        fVolumePhysicsStep:TpvInt32; // shared by all builds of the planet, including the CPU fallback
        fVolumePhysicsModeLogged:Boolean; // whether the fall back from the GPU to the CPU for the collision mesh was logged
+       fVolumePhysicsHalfGroupLogged:Boolean; // whether a gesture too large for a half group was logged
+       fVolumePhysicsReplica:Boolean; // A guest replays the strokes of the host, always on the full adaptive grid
+       fVolumePhysicsPromotedGroups:TpvInt64; // the half groups promoted so far, see VolumePhysicsPromotedGroups
        fVolumePhysicsFallback:TVolumeStamps; // builds of the physics pass whose output overflowed, made on the CPU instead: tile, serial and revision per build, see HandVolumePhysicsToCPU
        fCountVolumePhysicsFallback:TpvSizeInt; // the builds there
        fVolumeQueries:TpvScene3DPlanetVolumeQueries; // the questions about the ground, see BeginVolumeQueries
@@ -8127,6 +8140,16 @@ type TpvScene3DPlanets=class;
        // The columns and levels per cell of the collision mesh of the volume by VolumePhysicsResolution of the
        // configuration: 2 for Half, else 1
        function VolumePhysicsStep:TpvInt32;
+       // Whether the collision mesh of the volume has the adaptive resolution (VolumePhysicsResolution Adaptive, made by
+       // the physics pass of the GPU outside a replica): the tiles of a gesture and the tiles with volume next to them in a half group on
+       // the grid of step 2 while it goes on, all of them on the grid of step 1 again together once it ended (see
+       // DispatchVolumePhysics and TpvScene3DPlanetVolumePhysicsTiles.JoinHalfGroup)
+       function VolumePhysicsAdaptive:Boolean;
+       // The step of the grid of the published collision mesh of the volume of a tile (0 for none yet), and how many
+       // half groups were promoted so far (for the self test)
+       function VolumePhysicsTilePublishedStep(const aTile:TpvSizeInt):TpvInt32;
+       property VolumePhysicsReplica:Boolean read fVolumePhysicsReplica write fVolumePhysicsReplica;
+       property VolumePhysicsPromotedGroups:TpvInt64 read fVolumePhysicsPromotedGroups;
        // The collision mesh of the volume of a tile as TakeVolumePhysicsChanges took it over last (the one state of
        // every tile the builds of the collision mesh from one list of changes share, whatever is published meanwhile;
        // see TpvScene3DPlanetVolumePhysicsTiles.GetTaken); false where it had none
@@ -8437,7 +8460,8 @@ type TpvScene3DPlanets=class;
        // map changed under that the volume has not taken yet (zero once the meshing has caught up with every change)
        function GetVolumeMeshingBacklog:TpvSizeInt;
        // The tiles whose collision mesh of the volume is still to be made or being made, plus one while a batch of the
-       // meshing is on the GPU (zero once the physics has caught up with every change); for the self test
+       // meshing is on the GPU and one per half group not yet built on the grid of step 1 again (zero once the physics
+       // has caught up with every change); for the self test
        function GetVolumePhysicsBacklog:TpvSizeInt;
        // The GPU time of the physics pass in seconds (of the last batch with one, in all, the most of one batch) and
        // its batches, and the triangles its output holds; false where the volume has no GPU side
@@ -24780,11 +24804,13 @@ begin
  fPhysicsJobSerials:=nil;
  fPhysicsJobRevisions:=nil;
  fPhysicsJobHeightStamps:=nil;
+ fPhysicsJobSteps:=nil;
  fCountPhysicsJobs:=0;
  fPhysicsBatchTiles:=nil;
  fPhysicsBatchSerials:=nil;
  fPhysicsBatchRevisions:=nil;
  fPhysicsBatchHeightStamps:=nil;
+ fPhysicsBatchStep:=1;
  fCountPhysicsBatchTiles:=0;
  fPhysicsBlockKeys:=nil;
  fCountPhysicsBlockKeys:=0;
@@ -27602,19 +27628,44 @@ begin
 end;
 
 // A build of a tile for the physics pass, see the declaration
-procedure TpvScene3DPlanet.TVolumeUpdate.AddPhysicsJob(const aTileIndex:TpvInt32;const aSerial,aRevision,aHeightStamp:TpvUInt64);
+procedure TpvScene3DPlanet.TVolumeUpdate.AddPhysicsJob(const aTileIndex:TpvInt32;const aSerial,aRevision,aHeightStamp:TpvUInt64;const aStep:TpvInt32);
 begin
  if length(fPhysicsJobTiles)<=fCountPhysicsJobs then begin
   SetLength(fPhysicsJobTiles,(fCountPhysicsJobs*2)+16);
   SetLength(fPhysicsJobSerials,length(fPhysicsJobTiles));
   SetLength(fPhysicsJobRevisions,length(fPhysicsJobTiles));
   SetLength(fPhysicsJobHeightStamps,length(fPhysicsJobTiles));
+  SetLength(fPhysicsJobSteps,length(fPhysicsJobTiles));
  end;
  fPhysicsJobTiles[fCountPhysicsJobs]:=TpvUInt32(aTileIndex);
  fPhysicsJobSerials[fCountPhysicsJobs]:=aSerial;
  fPhysicsJobRevisions[fCountPhysicsJobs]:=aRevision;
  fPhysicsJobHeightStamps[fCountPhysicsJobs]:=aHeightStamp;
+ fPhysicsJobSteps[fCountPhysicsJobs]:=TpvUInt32(Min(Max(aStep,1),2));
  inc(fCountPhysicsJobs);
+end;
+
+// See the declaration (the same test as the interval of the physics in PreparePhysics)
+function TpvScene3DPlanet.TVolumeUpdate.GestureGoesOn:Boolean;
+const GestureIdleTime=0.15;
+var Now:TpvHighResolutionTime;
+begin
+ Now:=pvApplication.HighResolutionTimer.GetTime;
+ result:=fStroked and (Now>=fStrokeTime) and (pvApplication.UpdateFrameCounter>=fStrokeFrame) and
+         (((pvApplication.UpdateFrameCounter-fStrokeFrame)<3) or
+          (pvApplication.HighResolutionTimer.ToFloatSeconds(Now-fStrokeTime)<GestureIdleTime));
+end;
+
+// See the declaration
+function TpvScene3DPlanet.TVolumeUpdate.SecondsSinceStroke:TpvDouble;
+var Now:TpvHighResolutionTime;
+begin
+ Now:=pvApplication.HighResolutionTimer.GetTime;
+ if (fStrokeTime=0) or (Now<fStrokeTime) then begin
+  result:=1e9;
+ end else begin
+  result:=pvApplication.HighResolutionTimer.ToFloatSeconds(Now-fStrokeTime);
+ end;
 end;
 
 // The builds of the batch back to the front of the builds to do (the batch did not record the physics pass for them,
@@ -27631,17 +27682,22 @@ begin
   SetLength(fPhysicsJobRevisions,length(fPhysicsJobTiles));
   SetLength(fPhysicsJobHeightStamps,length(fPhysicsJobTiles));
  end;
+ if length(fPhysicsJobSteps)<length(fPhysicsJobTiles) then begin
+  SetLength(fPhysicsJobSteps,length(fPhysicsJobTiles));
+ end;
  for Index:=fCountPhysicsJobs-1 downto 0 do begin
   fPhysicsJobTiles[Index+fCountPhysicsBatchTiles]:=fPhysicsJobTiles[Index];
   fPhysicsJobSerials[Index+fCountPhysicsBatchTiles]:=fPhysicsJobSerials[Index];
   fPhysicsJobRevisions[Index+fCountPhysicsBatchTiles]:=fPhysicsJobRevisions[Index];
   fPhysicsJobHeightStamps[Index+fCountPhysicsBatchTiles]:=fPhysicsJobHeightStamps[Index];
+  fPhysicsJobSteps[Index+fCountPhysicsBatchTiles]:=fPhysicsJobSteps[Index];
  end;
  for Index:=0 to fCountPhysicsBatchTiles-1 do begin
   fPhysicsJobTiles[Index]:=fPhysicsBatchTiles[Index];
   fPhysicsJobSerials[Index]:=fPhysicsBatchSerials[Index];
   fPhysicsJobRevisions[Index]:=fPhysicsBatchRevisions[Index];
   fPhysicsJobHeightStamps[Index]:=fPhysicsBatchHeightStamps[Index];
+  fPhysicsJobSteps[Index]:=fPhysicsBatchStep;
  end;
  inc(fCountPhysicsJobs,fCountPhysicsBatchTiles);
  fCountPhysicsBatchTiles:=0;
@@ -27803,8 +27859,9 @@ begin
   if (TileIndex<0) or (TileIndex>=length(aContext.fTileBlocks)) then begin
    continue;
   end;
-  // (the tiles of the grid of the batch alone, whose collision mesh changes)
-  if aContext=fPhysics then begin
+  // (the tiles of the grid of the batch alone, whose collision mesh changes; with the adaptive resolution those of both
+  // grids, as a tile may be built on either)
+  if (aContext=fPhysics) or (fPlanet.fConfiguration.fVolumePhysicsResolution=TpvScene3DPlanet.TVolumePhysicsResolution.Adaptive) then begin
    AddPhysicsDirtyTile(TileIndex);
   end;
   // The stored basis also composes samples on levels without a page (volumeBaseHeight). Revisit every
@@ -27875,7 +27932,7 @@ const PhysicsBatchInterval=0.1; // seconds at least between two batches of the p
 var BatchTime:TpvHighResolutionTime;
     Interval:TpvDouble;
     Taken,Index,BlockIndex,Kept,CountTileBlocks:TpvSizeInt;
-    Full:Boolean;
+    Full,Stopped:Boolean;
     TileIndex,TileX,TileY,TileColumns,FirstX,FirstY,LastX,LastY,CountSquares,SquareIndex,SquareX,
     SquareY,Resolution,PhysicsSub,Band,MirrorFirst,MirrorLast:TpvInt32;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
@@ -27941,6 +27998,17 @@ var BatchTime:TpvHighResolutionTime;
   end;
  end;
 
+ // A build left for a later batch, in its order
+ procedure KeepJob(const aIndex:TpvSizeInt);
+ begin
+  fPhysicsJobTiles[Kept]:=fPhysicsJobTiles[aIndex];
+  fPhysicsJobSerials[Kept]:=fPhysicsJobSerials[aIndex];
+  fPhysicsJobRevisions[Kept]:=fPhysicsJobRevisions[aIndex];
+  fPhysicsJobHeightStamps[Kept]:=fPhysicsJobHeightStamps[aIndex];
+  fPhysicsJobSteps[Kept]:=fPhysicsJobSteps[aIndex];
+  inc(Kept);
+ end;
+
 begin
  // Tiles of a batch prepared but never recorded wait for the next one
  if not fPhysicsRecorded then begin
@@ -27984,6 +28052,10 @@ begin
  fPhysicsBatchTime:=BatchTime;
  fPhysicsBatched:=true;
  CreatePhysics;
+ // The batch builds on the context of the step of its first build and takes the builds of that step alone, the others
+ // wait in their order for a later batch (see TpvScene3DPlanetVolumePhysicsTiles.RunningStep)
+ fPhysicsBatchStep:=TpvUInt32(Min(Max(TpvInt32(fPhysicsJobSteps[0]),1),2));
+ fPhysics:=fPhysicsContexts[fPhysicsBatchStep-1];
 //TileColumns:=fPhysicsMeshInfo.TileColumns;
 //Resolution:=fPhysicsMesher.Resolution;
  TileColumns:=fPhysics.fMeshInfo.TileColumns;
@@ -28008,8 +28080,15 @@ begin
  // The tiles and their blocks: all of them for a tile without a build kept from before or whose heights changed since,
  // else its blocks changed since that build alone (the triangles of the others taken from it, see FinishPhysics)
  Taken:=0;
+ Kept:=0;
+ Stopped:=false;
  while Taken<fCountPhysicsJobs do begin
   TileIndex:=TpvInt32(fPhysicsJobTiles[Taken]);
+  if Stopped or (fPhysicsJobSteps[Taken]<>fPhysicsBatchStep) then begin
+   KeepJob(Taken);
+   inc(Taken);
+   continue;
+  end;
 { Full:=(not fPhysicsTileCached[TileIndex]) or
         (fPhysicsTileCachedHeightStamps[TileIndex]<>fPhysicsJobHeightStamps[Taken]);
   if Full then begin
@@ -28036,7 +28115,10 @@ begin
   end;
 //if (fCountPhysicsBatchTiles>0) and ((fCountPhysicsBlockKeys+fPhysicsTileBlockCounts[TileIndex])>PhysicsBlocksPerBatch) then begin
   if (fCountPhysicsBatchTiles>0) and ((fCountPhysicsBlockKeys+CountTileBlocks)>PhysicsBlocksPerBatch) then begin
-   break;
+   Stopped:=true;
+   KeepJob(Taken);
+   inc(Taken);
+   continue;
   end;
   if length(fPhysicsBatchTiles)<=fCountPhysicsBatchTiles then begin
    SetLength(fPhysicsBatchTiles,(fCountPhysicsBatchTiles*2)+16);
@@ -28111,14 +28193,14 @@ begin
   end;
   inc(Taken);
  end;
- Kept:=0;
+{Kept:=0;
  for Index:=Taken to fCountPhysicsJobs-1 do begin
   fPhysicsJobTiles[Kept]:=fPhysicsJobTiles[Index];
   fPhysicsJobSerials[Kept]:=fPhysicsJobSerials[Index];
   fPhysicsJobRevisions[Kept]:=fPhysicsJobRevisions[Index];
   fPhysicsJobHeightStamps[Kept]:=fPhysicsJobHeightStamps[Index];
   inc(Kept);
- end;
+ end;}
  fCountPhysicsJobs:=Kept;
 
  // The squares around the corners, each corner once, with square tables for their tiles
@@ -63382,6 +63464,9 @@ begin
  fVolumePhysicsRevision:=0;
  fVolumePhysicsStep:=0;
  fVolumePhysicsModeLogged:=false;
+ fVolumePhysicsHalfGroupLogged:=false;
+ fVolumePhysicsReplica:=false;
+ fVolumePhysicsPromotedGroups:=0;
  fVolumePhysicsFallback:=nil;
  fCountVolumePhysicsFallback:=0;
 {fVolumeOperationLock:=TPasMPCriticalSection.Create;
@@ -74076,7 +74161,8 @@ begin
  try
   result:=Ord(fVolumeMeshInFlight) and 1;
   if assigned(fVolumePhysicsTiles) then begin
-   inc(result,fVolumePhysicsTiles.CountDirty+fVolumePhysicsTiles.CountRunning);
+   // (and the half groups still to be built on the grid of step 1 again, see VolumePhysicsAdaptive)
+   inc(result,fVolumePhysicsTiles.CountDirty+fVolumePhysicsTiles.CountRunning+fVolumePhysicsTiles.CountGroups);
   end;
  finally
   fVolumeLock.Release;
@@ -75045,18 +75131,21 @@ end;
 procedure TpvScene3DPlanet.DispatchVolumePhysics;
 const MaximumRunning=8;
       MaximumRunningGPU=64;
+      PromoteDelay=1.0; // seconds after the last stroke of a gesture before its half groups are built on step 1 again
+      MaximumHalfGroup=256; // tiles at most a gesture takes into a half group at once
 var Tiles,Serials:TpvScene3DPlanetVolumePhysicsWords;
     Count,Index,NeighborX,NeighborY,WrappedX,WrappedY:TpvInt32;
     Builder:TpvScene3DPlanetVolumePhysicsTileBuilder;
     Serial,Revision:TpvUInt64;
     Data:TpvScene3DPlanetVolumePhysicsTileData;
-    HasTable,OnGPU:Boolean;
+    HasTable,OnGPU,Gesture:Boolean;
 
  // The collision builder needs the tile and one page of margin. Empty neighbors of a
  // changed tile need neither a GPU square pass nor a host copy. Keep old meshes and blocks
  // in the regular path, including a tile whose last volume page disappeared.
  function HasPages(const aTile:TpvInt32):Boolean;
  var OriginX,OriginY,X,Y,Z,PageX,PageY:TpvInt32;
+     ContextIndex:TpvSizeInt;
  begin
   result:=true;
 { if OnGPU and (aTile<length(fVolumeUpdate.fPhysicsTileBlockCounts)) and
@@ -75065,6 +75154,16 @@ var Tiles,Serials:TpvScene3DPlanetVolumePhysicsWords;
   if OnGPU and assigned(fVolumeUpdate.fPhysics) and (aTile<length(fVolumeUpdate.fPhysics.fTileBlockCounts)) and
      (fVolumeUpdate.fPhysics.fTileBlockCounts[aTile]>0) then begin
    exit;
+  end;
+  // (with the adaptive resolution the blocks of the grid of either step)
+  if OnGPU and VolumePhysicsAdaptive then begin
+   for ContextIndex:=0 to length(fVolumeUpdate.fPhysicsContexts)-1 do begin
+    if assigned(fVolumeUpdate.fPhysicsContexts[ContextIndex]) and
+       (aTile<length(fVolumeUpdate.fPhysicsContexts[ContextIndex].fTileBlockCounts)) and
+       (fVolumeUpdate.fPhysicsContexts[ContextIndex].fTileBlockCounts[aTile]>0) then begin
+     exit;
+    end;
+   end;
   end;
   OriginX:=(aTile mod fTileMapResolution)*fVolume.PagesPerTileAxis;
   OriginY:=(aTile div fTileMapResolution)*fVolume.PagesPerTileAxis;
@@ -75081,6 +75180,74 @@ var Tiles,Serials:TpvScene3DPlanetVolumePhysicsWords;
    end;
   end;
   result:=false;
+ end;
+
+ // The same domain as the build, including the blocks of both grids and the page margin.
+ function TileHasVolume(const aTile:TpvInt32):Boolean;
+ var Table:TpvScene3DPlanetVolumeData.PTileTable;
+ begin
+  // CountPages alone misses uniform entries. Use it only as a positive fast path.
+  Table:=fVolume.GetTileTableByIndex(aTile);
+  result:=(assigned(Table) and (Table^.CountPages>0)) or HasPages(aTile);
+ end;
+
+ // One flood per connected component. A half tile joins its old group to the new
+ // members, including at a fold. A change outside a gesture can also link groups.
+ procedure JoinHalfTiles(const aGesture:Boolean);
+ var Dirty:TpvScene3DPlanetVolumePhysicsWords;
+     CountDirty,CountFound,Index,Head,Tile,TileX,TileY,X,Y,WrappedX,WrappedY:TpvInt32;
+     Seen:array of Boolean;
+     Tiles:array of TpvInt32;
+
+  procedure Visit(const aTile:TpvInt32);
+  begin
+   if not Seen[aTile] then begin
+    Seen[aTile]:=true;
+    if TileHasVolume(aTile) then begin
+     Tiles[CountFound]:=aTile;
+     inc(CountFound);
+    end;
+   end;
+  end;
+
+ begin
+  CountDirty:=fVolumePhysicsTiles.CopyDirty(Dirty,true);
+  if CountDirty=0 then begin
+   exit;
+  end;
+  Seen:=nil;
+  SetLength(Seen,fTileMapResolution*fTileMapResolution);
+  Tiles:=nil;
+  SetLength(Tiles,length(Seen));
+  fVolumeLock.Acquire;
+  try
+   for Index:=0 to CountDirty-1 do begin
+    CountFound:=0;
+    Visit(TpvInt32(Dirty[Index]));
+    Head:=0;
+    while Head<CountFound do begin
+     Tile:=Tiles[Head];
+     inc(Head);
+     TileX:=Tile mod fTileMapResolution;
+     TileY:=Tile div fTileMapResolution;
+     for Y:=TileY-1 to TileY+1 do begin
+      for X:=TileX-1 to TileX+1 do begin
+       TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fTileMapResolution,WrappedX,WrappedY);
+       Visit((WrappedY*fTileMapResolution)+WrappedX);
+      end;
+     end;
+    end;
+    if (CountFound>0) and
+       (fVolumePhysicsTiles.JoinHalfGroup(Copy(Tiles,0,CountFound),aGesture,MaximumHalfGroup)<0) and
+       (not fVolumePhysicsHalfGroupLogged) then begin
+     fVolumePhysicsHalfGroupLogged:=true;
+     pvApplication.Log(LOG_INFO,'TpvScene3DPlanet.DispatchVolumePhysics','A gesture reaches more than '+IntToStr(MaximumHalfGroup)+
+                       ' tiles with volume, its collision mesh returns to the grid of step 1');
+    end;
+   end;
+  finally
+   fVolumeLock.Release;
+  end;
  end;
 
 begin
@@ -75122,7 +75289,9 @@ begin
   try
    for Index:=0 to fCountVolumePhysicsFallback-1 do begin
 //  Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(fVolumePhysicsFallback[(Index*3)+0]),fPhysicsTileResolution,VolumePhysicsVertex,1);
-    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(fVolumePhysicsFallback[(Index*3)+0]),fPhysicsTileResolution,VolumePhysicsVertex,TakeVolumePhysicsStep);
+    // (on the grid of the step of the build, see TpvScene3DPlanetVolumePhysicsTiles.RunningStep)
+    Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(fVolumePhysicsFallback[(Index*3)+0]),fPhysicsTileResolution,VolumePhysicsVertex,
+                                                             fVolumePhysicsTiles.RunningStep(TpvInt32(fVolumePhysicsFallback[(Index*3)+0])));
     TVolumePhysicsWorker(fVolumePhysicsWorker).Add(Builder,
                                                    fVolumePhysicsFallback[(Index*3)+1],
                                                    fVolumePhysicsFallback[(Index*3)+2],
@@ -75132,6 +75301,28 @@ begin
    fVolumeLock.Release;
   end;
   fCountVolumePhysicsFallback:=0;
+ end;
+
+ // The adaptive resolution: while a gesture goes on, the tiles it changes with volume and every tile with volume next to
+ // them (over and over, so that the side of a half group lies where neither side has volume, the height map alone) in
+ // a half group on the grid of step 2; PromoteDelay seconds after it ended every half group on the grid of step 1 again
+ // in the background, published together (see TpvScene3DPlanetVolumePhysicsTiles)
+ if OnGPU then begin
+  fVolumePhysicsTiles.FixedStep:=TakeVolumePhysicsStep;
+ end else begin
+  fVolumePhysicsTiles.FixedStep:=VolumePhysicsStep;
+ end;
+ if VolumePhysicsAdaptive then begin
+  Gesture:=fVolumeUpdate.GestureGoesOn;
+  if Gesture or (fVolumePhysicsTiles.CountGroups>0) then begin
+   JoinHalfTiles(Gesture);
+  end;
+  if (not Gesture) and (fVolumeUpdate.SecondsSinceStroke>=PromoteDelay) then begin
+   inc(fVolumePhysicsPromotedGroups,fVolumePhysicsTiles.PromoteHalfGroups);
+  end;
+ end else if fVolumePhysicsTiles.CountGroups>0 then begin
+  // A role change must not leave the old groups waiting for another local gesture.
+  inc(fVolumePhysicsPromotedGroups,fVolumePhysicsTiles.PromoteHalfGroups(true));
  end;
 
  if OnGPU then begin
@@ -75181,7 +75372,8 @@ begin
    // With the stamp of the heights now: the copy of the CPU takes the vertices of the physics now, and the physics
    // pass gives its result up where the stamp changed before it ends (see TVolumeUpdate.FinishPhysics)
    if OnGPU then begin
-    fVolumeUpdate.AddPhysicsJob(TpvInt32(Tiles[Index]),Serial,Revision,VolumePhysicsHeightStamp(TpvInt32(Tiles[Index])));
+    fVolumeUpdate.AddPhysicsJob(TpvInt32(Tiles[Index]),Serial,Revision,VolumePhysicsHeightStamp(TpvInt32(Tiles[Index])),
+                                fVolumePhysicsTiles.RunningStep(TpvInt32(Tiles[Index])));
    end else begin
 //  Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(Tiles[Index]),fPhysicsTileResolution,VolumePhysicsVertex,1);
     Builder:=TpvScene3DPlanetVolumePhysicsTileBuilder.Create(fVolume,TpvInt32(Tiles[Index]),fPhysicsTileResolution,VolumePhysicsVertex,TakeVolumePhysicsStep);
@@ -75278,6 +75470,25 @@ begin
 end;
 
 // See the declaration
+function TpvScene3DPlanet.VolumePhysicsTilePublishedStep(const aTile:TpvSizeInt):TpvInt32;
+begin
+ if assigned(fVolumePhysicsTiles) then begin
+  result:=fVolumePhysicsTiles.PublishedStep(aTile);
+ end else begin
+  result:=0;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.VolumePhysicsAdaptive:Boolean;
+begin
+ result:=(not fVolumePhysicsReplica) and
+         (fConfiguration.fVolumePhysicsResolution=TpvScene3DPlanet.TVolumePhysicsResolution.Adaptive) and
+         (fConfiguration.fVolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU) and
+         assigned(fVolumeUpdate);
+end;
+
+// See the declaration
 function TpvScene3DPlanet.VolumePhysicsStep:TpvInt32;
 begin
  if fVolumePhysicsStep<>0 then begin
@@ -75327,10 +75538,12 @@ begin
  result:=(not assigned(fVolumePhysicsTiles)) or fVolumePhysicsTiles.Settled;
 end;
 
-// Whether builds of the collision mesh of the volume are noted or running
+// Whether builds of the collision mesh of the volume are noted or running, or a half group is still to be built on the
+// grid of step 1 again (see VolumePhysicsAdaptive)
 function TpvScene3DPlanet.VolumePhysicsBusy:Boolean;
 begin
- result:=assigned(fVolumePhysicsTiles) and ((fVolumePhysicsTiles.CountDirty>0) or (fVolumePhysicsTiles.CountRunning>0));
+ result:=assigned(fVolumePhysicsTiles) and
+         ((fVolumePhysicsTiles.CountDirty>0) or (fVolumePhysicsTiles.CountRunning>0) or (fVolumePhysicsTiles.CountGroups>0));
 end;
 
 // The batch is recorded only as the outermost update (an update already open would take it into its own recording,
