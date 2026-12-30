@@ -72,7 +72,11 @@ unit PasVulkan.Scene3D.Planet.VolumePhysics;
 // cut, both of its triangles go, and the squares of the columns within it that are not cut are put in as triangles of
 // their own. Every vertex of the surface (the ring and those triangles) is placed onto the surface of the physics,
 // linear within the triangle of the physics square it lies in, so that the vertices along a side of a square of the
-// physics lie on that side: the mesh is closed with the remaining triangles of the height map, with T junctions.
+// physics lie on that side: the mesh is closed with the remaining triangles of the height map. Edge to edge: a square of
+// the physics next to a cut one (along a side, within the tile, away from the folds) goes as well and comes back as its
+// two triangles, each side towards a cut square split at the vertices of the surface of the columns on it (a fan around
+// the middle of the triangle, in its plane), so that the seam has no T junctions there and the two meshes of a tile can
+// share the edges along it.
 //
 // The copy. A builder takes a copy of everything it reads when it is created (the table entries and pages of the
 // volume around its tile, the vertices of the physics around it, from which the ground heights of the columns without
@@ -1213,7 +1217,8 @@ procedure TpvScene3DPlanetVolumePhysicsTileBuilder.BuildSeam(const aCut:TpvScene
                                                             var aVertices:TpvVector3DynamicArray;
                                                             var aCountVertices:TpvInt32);
 const MeshletSquaresPerSide=8;
-var CutSquares:TFlags;
+//var CutSquares:TFlags;
+var CutSquares,TransitionSquares:TFlags;
     Index,TriangleIndex,Corner,X,Y,Band,SquareX,SquareY,Left,Top,PerSide,Meshlet,MeshletX,MeshletY,SquareI,SquareJ,
     Bit,WrappedX,WrappedY:TpvInt32;
     SurfaceSquare:^TSurfaceSquare;
@@ -1268,6 +1273,94 @@ var CutSquares:TFlags;
      end;
     end;
    end;
+  end;
+ end;
+
+ // Whether the square of the physics of the tile at aSquareI, aSquareJ (within the tile) is cut, false beyond the tile
+ function SquareCut(const aSquareI,aSquareJ:TpvInt32):Boolean;
+ begin
+  result:=(aSquareI>=0) and (aSquareJ>=0) and (aSquareI<fPhysicsTileResolution) and (aSquareJ<fPhysicsTileResolution) and
+          CutSquares[(aSquareJ*fPhysicsTileResolution)+aSquareI];
+ end;
+
+ // The triangle of the height map of a transition square at aSquareI, aSquareJ with the corners aCorner0..2 (0 to 3, x
+ // in the lowest bit), facing as the height map: as it is, but with each of its sides that a cut square lies beyond
+ // split at the vertices of the surface of the columns on it, as a fan around its middle
+ procedure AddTransitionTriangle(const aSquareI,aSquareJ,aCorner0,aCorner1,aCorner2:TpvInt32);
+ var Side,CornerA,CornerB,Step,CountPoints,PointIndex:TpvInt32;
+     PointsX,PointsY:array of TpvInt32;
+     TriangleCornerIndices:array[0..2] of TpvInt32;
+     Middle,Position,Normal:TpvVector3D;
+     Split:Boolean;
+  function CornerX(const aCorner:TpvInt32):TpvInt32;
+  begin
+   result:=(Left+aSquareI+(aCorner and 1))*fSurfaceSub;
+  end;
+  function CornerY(const aCorner:TpvInt32):TpvInt32;
+  begin
+   result:=(Top+aSquareJ+(aCorner shr 1))*fSurfaceSub;
+  end;
+  function SideCut(const aCornerA,aCornerB:TpvInt32):Boolean;
+  begin
+   // The sides of the square by their corners; the diagonal has no square beyond it
+   if (aCornerA+aCornerB)=1 then begin
+    result:=SquareCut(aSquareI,aSquareJ-1);
+   end else if (aCornerA+aCornerB)=5 then begin
+    result:=SquareCut(aSquareI,aSquareJ+1);
+   end else if ((aCornerA=0) and (aCornerB=2)) or ((aCornerA=2) and (aCornerB=0)) then begin
+    result:=SquareCut(aSquareI-1,aSquareJ);
+   end else if ((aCornerA=1) and (aCornerB=3)) or ((aCornerA=3) and (aCornerB=1)) then begin
+    result:=SquareCut(aSquareI+1,aSquareJ);
+   end else begin
+    result:=false;
+   end;
+  end;
+ begin
+  TriangleCornerIndices[0]:=aCorner0;
+  TriangleCornerIndices[1]:=aCorner1;
+  TriangleCornerIndices[2]:=aCorner2;
+  PointsX:=nil;
+  PointsY:=nil;
+  SetLength(PointsX,3*fSurfaceSub);
+  SetLength(PointsY,3*fSurfaceSub);
+  CountPoints:=0;
+  Split:=false;
+  for Side:=0 to 2 do begin
+   CornerA:=TriangleCornerIndices[Side];
+   CornerB:=TriangleCornerIndices[(Side+1) mod 3];
+   PointsX[CountPoints]:=CornerX(CornerA);
+   PointsY[CountPoints]:=CornerY(CornerA);
+   inc(CountPoints);
+   if SideCut(CornerA,CornerB) then begin
+    for Step:=1 to fSurfaceSub-1 do begin
+     PointsX[CountPoints]:=CornerX(CornerA)+(((CornerX(CornerB)-CornerX(CornerA)) div fSurfaceSub)*Step);
+     PointsY[CountPoints]:=CornerY(CornerA)+(((CornerY(CornerB)-CornerY(CornerA)) div fSurfaceSub)*Step);
+     inc(CountPoints);
+     Split:=true;
+    end;
+   end;
+  end;
+  if Split then begin
+   Middle:=TpvVector3D.Create(0.0,0.0,0.0);
+   for Side:=0 to 2 do begin
+    SurfaceVertex(CornerX(TriangleCornerIndices[Side]),CornerY(TriangleCornerIndices[Side]),Position,Normal);
+    Middle:=Middle+Position;
+   end;
+   Middle:=Middle*(1.0/3.0);
+   for PointIndex:=0 to CountPoints-1 do begin
+    AddSeamVertex(aVertices,aCountVertices,Middle);
+    SurfaceVertex(PointsX[PointIndex],PointsY[PointIndex],Position,Normal);
+    AddSeamVertex(aVertices,aCountVertices,Position);
+    SurfaceVertex(PointsX[(PointIndex+1) mod CountPoints],PointsY[(PointIndex+1) mod CountPoints],Position,Normal);
+    AddSeamVertex(aVertices,aCountVertices,Position);
+    inc(fCountSurfaceTriangles);
+   end;
+  end else begin
+   for Side:=0 to 2 do begin
+    SurfaceVertex(CornerX(TriangleCornerIndices[Side]),CornerY(TriangleCornerIndices[Side]),Position,Normal);
+    AddSeamVertex(aVertices,aCountVertices,Position);
+   end;
+   inc(fCountSurfaceTriangles);
   end;
  end;
 
@@ -1331,14 +1424,34 @@ begin
    end;
   end;
 
+  Left:=fTileX*fPhysicsTileResolution;
+  Top:=fTileY*fPhysicsTileResolution;
+
+  // The transition squares: those not cut with a cut square beyond one of their sides within the tile, away from the
+  // folds (whose bands have their own rules above), and only where the surface of the columns is finer than the
+  // physics, so that there are vertices on their sides to meet
+  TransitionSquares:=nil;
+  SetLength(TransitionSquares,fPhysicsTileResolution*fPhysicsTileResolution);
+  for SquareJ:=0 to fPhysicsTileResolution-1 do begin
+   for SquareI:=0 to fPhysicsTileResolution-1 do begin
+    TransitionSquares[(SquareJ*fPhysicsTileResolution)+SquareI]:=
+     (fSurfaceSub>1) and
+     (not CutSquares[(SquareJ*fPhysicsTileResolution)+SquareI]) and
+     ((Left+SquareI)<(fPhysicsResolution-3)) and
+     ((Top+SquareJ)<(fPhysicsResolution-3)) and
+     TpvScene3DPlanetSurfaceGrid.SquareDrawn(Left+SquareI,Top+SquareJ,1,fPhysicsResolution) and
+     (SquareCut(SquareI-1,SquareJ) or SquareCut(SquareI+1,SquareJ) or SquareCut(SquareI,SquareJ-1) or SquareCut(SquareI,SquareJ+1));
+   end;
+  end;
+
   // The bits of the cut triangles, in the order of the triangles of the tile (meshlets of 8 x 8 squares, each row by
   // row, two triangles per square drawn)
   SetLength(aCutTriangles,((TileSquareCount(fTileX,fTileY,fPhysicsTileResolution,fTileMapResolution)*2)+31) shr 5);
   for Index:=0 to length(aCutTriangles)-1 do begin
    aCutTriangles[Index]:=0;
   end;
-  Left:=fTileX*fPhysicsTileResolution;
-  Top:=fTileY*fPhysicsTileResolution;
+{ Left:=fTileX*fPhysicsTileResolution;
+  Top:=fTileY*fPhysicsTileResolution;}
   PerSide:=(fPhysicsTileResolution+(MeshletSquaresPerSide-1)) div MeshletSquaresPerSide;
   Bit:=0;
   for Meshlet:=0 to (PerSide*PerSide)-1 do begin
@@ -1347,7 +1460,8 @@ begin
    for SquareJ:=MeshletY*MeshletSquaresPerSide to Min((MeshletY+1)*MeshletSquaresPerSide,fPhysicsTileResolution)-1 do begin
     for SquareI:=MeshletX*MeshletSquaresPerSide to Min((MeshletX+1)*MeshletSquaresPerSide,fPhysicsTileResolution)-1 do begin
      if TpvScene3DPlanetSurfaceGrid.SquareDrawn(Left+SquareI,Top+SquareJ,1,fPhysicsResolution) then begin
-      if CutSquares[(SquareJ*fPhysicsTileResolution)+SquareI] then begin
+//    if CutSquares[(SquareJ*fPhysicsTileResolution)+SquareI] then begin
+      if CutSquares[(SquareJ*fPhysicsTileResolution)+SquareI] or TransitionSquares[(SquareJ*fPhysicsTileResolution)+SquareI] then begin
        aCutTriangles[Bit shr 5]:=aCutTriangles[Bit shr 5] or (TpvUInt32(1) shl (Bit and 31));
        aCutTriangles[(Bit+1) shr 5]:=aCutTriangles[(Bit+1) shr 5] or (TpvUInt32(1) shl ((Bit+1) and 31));
       end;
@@ -1404,6 +1518,22 @@ begin
        AddSeamVertex(aVertices,aCountVertices,Position);
       end;
       inc(fCountSurfaceTriangles);
+     end;
+    end;
+   end;
+  end;
+
+  // The triangles of the transition squares (the rule of the surface grid, facing outwards), their sides towards the
+  // cut squares split at the vertices of the surface of the columns there
+  for SquareJ:=0 to fPhysicsTileResolution-1 do begin
+   for SquareI:=0 to fPhysicsTileResolution-1 do begin
+    if TransitionSquares[(SquareJ*fPhysicsTileResolution)+SquareI] then begin
+     if TpvScene3DPlanetSurfaceGrid.SquareDiagonal(Left+SquareI,Top+SquareJ,1,fPhysicsResolution) then begin
+      AddTransitionTriangle(SquareI,SquareJ,0,1,3);
+      AddTransitionTriangle(SquareI,SquareJ,0,3,2);
+     end else begin
+      AddTransitionTriangle(SquareI,SquareJ,0,1,2);
+      AddTransitionTriangle(SquareI,SquareJ,1,3,2);
      end;
     end;
    end;
