@@ -284,6 +284,8 @@ type TpvScene3DPlanets=class;
             TRaytracingTestHits=array of TRaytracingTestHit;
             // Words read back from the GPU side of the volume
             TVolumeWords=array of TpvUInt32;
+            // Brush center in equal-area coordinates (xy), half-width in both axes (z)
+            THeightChangeRegions=array of TpvVector4;
             {$ifdef DEBUG}
             // The live topology and the first revision waiting for a visible mesh.
             TVolumeWaterPublication=record
@@ -2872,6 +2874,12 @@ type TpvScene3DPlanets=class;
                      // layers, so track changes per horizontal block column. All its layers belong to the same tile.
                      fTileBlockWords:TPhysicsTilesBlockWords;
                      fColumnChanges:TVolumeStamps;
+                     // The layers of each changed column to build again: all for a change of the volume, only the
+                     // ground band and the levels of the pages for a change of the height map (it composes the field
+                     // only within the ground range of the heights, see TpvScene3DPlanetVolumeData.ComposeValue); empty
+                     // as First>Last, all as First=0 and Last=$7fffffff
+                     fColumnChangeFirstLayers:array of TpvInt32;
+                     fColumnChangeLastLayers:array of TpvInt32;
                      fTileCached:TPhysicsTileFlags;
                      fTileCachedHeightStamps:TVolumeStamps;
                      fCacheClearCount:TpvUInt64;
@@ -3280,6 +3288,16 @@ type TpvScene3DPlanets=class;
               // of the changes up to which the batch took them
               fPhysicsBatchFull:TPhysicsTileFlags;
               fPhysicsBatchChangeSerial:TpvUInt64;
+              // Set while the pages a change of the height map reaches are listed (see AddHeightChangedTile): the
+              // physics builds only the layers of their columns the height map composes
+              fHeightChangeMarking:Boolean;
+              // The places of the changes of the height map meanwhile, none where all pages are listed: only the columns
+              // of blocks of the physics they reach are built again
+              fHeightMarkRegions:THeightChangeRegions;
+              fHeightMarkCountRegions:TpvSizeInt;
+              // Whether the batches of the physics wait as for a gesture while the height map changes next to the volume
+              // (see PreparePhysics)
+              fHeightGesturePhysics:Boolean;
               fPhysicsBlockKeys:TReadbackKeys;
               fCountPhysicsBlockKeys:TpvSizeInt;
               fPhysicsBlockListOffset:TpvSizeInt;
@@ -3299,6 +3317,12 @@ type TpvScene3DPlanets=class;
               fPhysicsGPUTimeTotal:TpvDouble;
               fPhysicsGPUTimeMaximum:TpvDouble;
               fPhysicsGPUBatches:TpvInt64;
+              // Diagnosis: what the physics batches took since they were last read (see GetVolumePhysicsBatchStatistics)
+              fPhysicsStatisticsBatches:TpvInt64;
+              fPhysicsStatisticsTiles:TpvInt64;
+              fPhysicsStatisticsFullTiles:TpvInt64;
+              fPhysicsStatisticsBlocks:TpvInt64;
+              fPhysicsStatisticsSquares:TpvInt64;
               // The block tables of the meshing: one per tile with a meshed block, in buffers, found through the block
               // directory; the buffers still to be cleared (no meshlets) before their first use
               fBlockDirectoryBuffer:TpvVulkanBuffer;
@@ -3407,7 +3431,8 @@ type TpvScene3DPlanets=class;
               procedure AddSquare(const aKey:TpvUInt32);
               procedure AddCornersOfColumns(const aColumnX,aColumnY,aColumns:TpvInt32);
               procedure AddSquaresOfPage(const aKey:TpvUInt32);
-              procedure AddHeightChangedTile(const aTileIndex:TpvInt32);
+//            procedure AddHeightChangedTile(const aTileIndex:TpvInt32);
+              function AddHeightChangedTile(const aTileIndex:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt;const aAll:Boolean):Boolean;
               procedure PrepareSquares;
               procedure RecordSquares(const aCommandBuffer:TpvVulkanCommandBuffer);
               procedure CreateWaterStoreysPass;
@@ -3443,6 +3468,8 @@ type TpvScene3DPlanets=class;
 //            procedure AddPhysicsBlocksOfPage(const aKey:TpvUInt32);
 //            procedure DropPhysicsCache(const aTileIndex:TpvInt32);
               procedure AddPhysicsBlocksOfPage(const aContext:TPhysicsContext;const aKey:TpvUInt32);
+              // Whether a block of the physics of the batch is to be built again: its column changed, at its layer
+              function PhysicsBlockChanged(const aBlockKey:TpvUInt32):Boolean;
               procedure DropPhysicsCache(const aContext:TPhysicsContext;const aTileIndex:TpvInt32);
               procedure AddPhysicsDirtyTile(const aTileIndex:TpvInt32);
               procedure RequeuePhysicsBatch;
@@ -3620,6 +3647,11 @@ type TpvScene3DPlanets=class;
               property PhysicsGPUTimeTotal:TpvDouble read fPhysicsGPUTimeTotal;
               property PhysicsGPUTimeMaximum:TpvDouble read fPhysicsGPUTimeMaximum;
               property PhysicsGPUBatches:TpvInt64 read fPhysicsGPUBatches;
+              property PhysicsStatisticsBatches:TpvInt64 read fPhysicsStatisticsBatches write fPhysicsStatisticsBatches;
+              property PhysicsStatisticsTiles:TpvInt64 read fPhysicsStatisticsTiles write fPhysicsStatisticsTiles;
+              property PhysicsStatisticsFullTiles:TpvInt64 read fPhysicsStatisticsFullTiles write fPhysicsStatisticsFullTiles;
+              property PhysicsStatisticsBlocks:TpvInt64 read fPhysicsStatisticsBlocks write fPhysicsStatisticsBlocks;
+              property PhysicsStatisticsSquares:TpvInt64 read fPhysicsStatisticsSquares write fPhysicsStatisticsSquares;
               property PhysicsCapacity:TpvUInt32 read fPhysicsCapacity;
               // Whether the batch prepared next takes tiles of the physics mesh (only the batches of the meshing that
               // are not waited for, so that the physics pass never makes a frame wait)
@@ -7627,6 +7659,27 @@ type TpvScene3DPlanets=class;
        fVolumeHeightTileFlags:TVolumeWords;
        fVolumeHeightTiles:TVolumeWords;
        fCountVolumeHeightTiles:TpvSizeInt;
+       // The places the modifications of the height map reached since the tiles they changed were last handed to the
+       // volume (on the update thread), and whether a change of unknown places came (an upload of the whole map)
+       fHeightChangeRegions:THeightChangeRegions;
+       fCountHeightChangeRegions:TpvSizeInt;
+       fHeightChangeEverywhere:Boolean;
+       // The same handed over with the tiles, for the volume to take (under fVolumeLock): only the pages of the tiles
+       // which these places reach are meshed again (all where everywhere)
+       fVolumeHeightRegions:THeightChangeRegions;
+       fCountVolumeHeightRegions:TpvSizeInt;
+       fVolumeHeightEverywhere:Boolean;
+       // Per tile, raised whenever a change of the height map reaches a page of the volume of the tile: the heights the
+       // collision mesh of the volume depends on (see VolumePhysicsHeightStamp), instead of every change of the tile
+       fVolumeHeightGenerations:array of TpvUInt64;
+       // While the height map keeps changing next to the volume (a gesture of the height map over pages of the volume),
+       // the pages it reaches are meshed again and the tiles of its collision mesh noted at most every
+       // HeightRemeshInterval, and at once once it rests (see HeightRemeshDue): the time of the last change of the height
+       // map, of the last meshing for it, and the tiles of the collision mesh waiting for it (under fVolumeLock)
+       fHeightChangeTime:TpvHighResolutionTime;
+       fHeightRemeshTime:TpvHighResolutionTime;
+       fPendingVolumePhysicsTiles:TVolumeWords;
+       fCountPendingVolumePhysicsTiles:TpvSizeInt;
        fPendingVolumeData:TMemoryStream; // a saved volume of another grid waiting to be converted (see ConvertPendingVolume), nil while none waits
        fPendingVolumeFrame:TpvSizeInt;
        fPendingVolumeRestart:Boolean;
@@ -7969,6 +8022,20 @@ type TpvScene3DPlanets=class;
        function ValidVolumeStroke(const aStroke:TpvScene3DPlanetVolumeCanonicalStroke):Boolean;
        procedure ProcessVolumeModifications(const aInFlightFrameIndex:TpvSizeInt);
        procedure AddVolumeHeightTile(const aTileIndex:TpvUInt32);
+       // A place a modification of the height map reaches (a brush on the unit sphere, with its radius as a chord),
+       // noted until the tiles it changed are handed to the volume (see AddVolumeHeightTile); and a change of the
+       // height map of which the places are not known (an upload of the whole map)
+       procedure AddHeightChangeRegion(const aDirection:TpvVector3;const aRadius:TpvFloat);
+       procedure AddHeightChangeEverywhere;
+       // Whether to list the pages and release their collision work together
+       function HeightRemeshDue:Boolean;
+       // Whether a change at the regions reaches a page of the volume in a tile (a page whose columns, with a margin of
+       // what reads the heights around them, lie within one of them); all are when aAll
+       class function HeightRegionsTouchVolumeTile(const aVolume:TpvScene3DPlanetVolumeData;const aTileIndex:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt;const aAll:Boolean):Boolean; static;
+       class function HeightRegionsTouchVolumePage(const aVolume:TpvScene3DPlanetVolumeData;const aPageX,aPageY:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt):Boolean; static;
+       // Whether a change at the regions reaches a range of columns (from the first to the last corner), with a margin
+       // in columns around it
+       class function HeightRegionsTouchColumns(const aVolume:TpvScene3DPlanetVolumeData;const aFirstColumnX,aFirstColumnY,aLastColumnX,aLastColumnY,aMarginColumns:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt):Boolean; static;
        // The collision mesh of the volume: a vertex of the physics for the copies of the builds, a tile and its
        // neighbors noted as changed, and the changed tiles handed to the builds (after the modifications of a frame)
        function TakeVolumePhysicsStep:TpvInt32;
@@ -8469,6 +8536,9 @@ type TpvScene3DPlanets=class;
        // The GPU time of the physics pass in seconds (of the last batch with one, in all, the most of one batch) and
        // its batches, and the triangles its output holds; false where the volume has no GPU side
        function GetVolumePhysicsTiming(out aLast,aTotal,aMaximum:TpvDouble;out aBatches:TpvInt64;out aCapacity:TpvUInt32):Boolean;
+       // Diagnosis: the physics batches since the last call with aReset, their tiles (of them built whole), blocks and
+       // squares
+       function GetVolumePhysicsBatchStatistics(out aBatches,aTiles,aFullTiles,aBlocks,aSquares:TpvInt64;const aReset:Boolean):Boolean;
        // The blocks of the physics grid the physics pass meshes for a tile (sorted); false where the volume has no GPU
        // side; for the self test
        function GetVolumePhysicsTileBlocks(const aTile:TpvSizeInt;out aBlockKeys:TVolumeWords):Boolean;
@@ -24327,6 +24397,8 @@ begin
  fTileBlockWords:=nil;
  SetLength(fTileBlockWords,CountTiles);
  fColumnChanges:=nil;
+ fColumnChangeFirstLayers:=nil;
+ fColumnChangeLastLayers:=nil;
  fTileCached:=nil;
  SetLength(fTileCached,CountTiles);
  fTileCachedHeightStamps:=nil;
@@ -24836,6 +24908,15 @@ begin
  fPhysicsGPUTimeTotal:=0.0;
  fPhysicsGPUTimeMaximum:=0.0;
  fPhysicsGPUBatches:=0;
+ fPhysicsStatisticsBatches:=0;
+ fPhysicsStatisticsTiles:=0;
+ fPhysicsStatisticsFullTiles:=0;
+ fPhysicsStatisticsBlocks:=0;
+ fPhysicsStatisticsSquares:=0;
+ fHeightChangeMarking:=false;
+ fHeightMarkRegions:=nil;
+ fHeightMarkCountRegions:=0;
+ fHeightGesturePhysics:=false;
 
  // The block directory (one address per tile, zero for none) and the sizes of the block tables; the pool of meshlets
  // comes with the first block to mesh
@@ -25856,12 +25937,18 @@ end;
 // The height map changed under a tile: the squares (their bands and special flags read the height map) and the blocks
 // (their field composes with it) of every page of the tile that is not untouched listed again, as for a changed page,
 // with the same margins (so that the squares and blocks of the neighbouring tiles at its edges and over the folds come
-// along), the data of the pages unchanged; nothing for a tile without volume
-procedure TpvScene3DPlanet.TVolumeUpdate.AddHeightChangedTile(const aTileIndex:TpvInt32);
+// along), the data of the pages unchanged; nothing for a tile without volume. Only the pages the places of the changes
+// reach (see TpvScene3DPlanet.HeightRegionsTouchVolumePage), all where aAll; whether any was listed.
+//procedure TpvScene3DPlanet.TVolumeUpdate.AddHeightChangedTile(const aTileIndex:TpvInt32);
+function TpvScene3DPlanet.TVolumeUpdate.AddHeightChangedTile(const aTileIndex:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt;const aAll:Boolean):Boolean;
 var TileTable:TpvScene3DPlanetVolumeData.PTileTable;
-    PagesPerTileAxis,TileX,TileY,EntryIndex,LocalX,LocalY,PageZ:TpvInt32;
+//  PagesPerTileAxis,TileX,TileY,EntryIndex,LocalX,LocalY,PageZ:TpvInt32;
+    PagesPerTileAxis,TileX,TileY,EntryIndex,LocalX,LocalY,PageZ,LocalIndex:TpvInt32;
     Key:TpvUInt32;
+    // Per column of pages of the tile: 0 not asked yet, 1 reached, 2 not reached
+    Reached:array of TpvUInt8;
 begin
+ result:=false;
  if (aTileIndex<0) or (aTileIndex>=(fData.TileMapResolution*fData.TileMapResolution)) then begin
   exit;
  end;
@@ -25875,14 +25962,50 @@ begin
  PagesPerTileAxis:=fData.PagesPerTileAxis;
  TileX:=aTileIndex mod fData.TileMapResolution;
  TileY:=aTileIndex div fData.TileMapResolution;
+ Reached:=nil;
+ SetLength(Reached,PagesPerTileAxis*PagesPerTileAxis);
+ FillChar(Reached[0],length(Reached)*SizeOf(TpvUInt8),#0);
  for EntryIndex:=0 to length(TileTable^.Entries)-1 do begin
   if (TileTable^.Entries[EntryIndex] and TpvScene3DPlanetVolumeData.EntryPageMask)<>TpvScene3DPlanetVolumeData.EntryUntouched then begin
    LocalX:=EntryIndex mod PagesPerTileAxis;
    LocalY:=(EntryIndex div PagesPerTileAxis) mod PagesPerTileAxis;
    PageZ:=EntryIndex div (PagesPerTileAxis*PagesPerTileAxis);
+   // The layers of a column of pages share their columns, and so whether the changes reach them
+   if not aAll then begin
+    LocalIndex:=(LocalY*PagesPerTileAxis)+LocalX;
+    if Reached[LocalIndex]=0 then begin
+     if TpvScene3DPlanet.HeightRegionsTouchVolumePage(fData,(TileX*PagesPerTileAxis)+LocalX,(TileY*PagesPerTileAxis)+LocalY,aRegions,aCountRegions) then begin
+      Reached[LocalIndex]:=1;
+     end else begin
+      Reached[LocalIndex]:=2;
+     end;
+    end;
+    if Reached[LocalIndex]<>1 then begin
+     continue;
+    end;
+    // Even a single deep edit can keep the basis for the entire column. Its cut compares that
+    // basis with the current surface. List its squares and both ground spans at every depth.
+   end;
    Key:=fData.PageKey((TileX*PagesPerTileAxis)+LocalX,(TileY*PagesPerTileAxis)+LocalY,PageZ);
    AddSquaresOfPage(Key);
-   AddDirtyBlocksOfPage(Key);
+// AddDirtyBlocksOfPage(Key);
+   // (the physics builds only the layers of its columns the height map composes, see AddPhysicsBlocksOfPage)
+   fHeightChangeMarking:=true;
+   if aAll then begin
+    fHeightMarkRegions:=nil;
+    fHeightMarkCountRegions:=0;
+   end else begin
+    fHeightMarkRegions:=aRegions;
+    fHeightMarkCountRegions:=aCountRegions;
+   end;
+   try
+    AddDirtyBlocksOfPage(Key);
+   finally
+    fHeightChangeMarking:=false;
+    fHeightMarkRegions:=nil;
+    fHeightMarkCountRegions:=0;
+   end;
+   result:=true;
   end;
  end;
 end;
@@ -27719,12 +27842,36 @@ begin
  fCountPhysicsJobs:=0;
 end;
 
+// See the declaration
+function TpvScene3DPlanet.TVolumeUpdate.PhysicsBlockChanged(const aBlockKey:TpvUInt32):Boolean;
+var Column,Layer:TpvUInt32;
+    BlocksPerLayer:TpvUInt32;
+begin
+ result:=false;
+ if length(fPhysics.fColumnChanges)=0 then begin
+  exit;
+ end;
+ Column:=aBlockKey mod TpvUInt32(length(fPhysics.fColumnChanges));
+ if fPhysics.fColumnChanges[Column]=0 then begin
+  exit;
+ end;
+ if Column>=TpvUInt32(length(fPhysics.fColumnChangeFirstLayers)) then begin
+  result:=true;
+  exit;
+ end;
+ BlocksPerLayer:=TpvUInt32(length(fPhysics.fColumnChanges));
+ Layer:=aBlockKey div BlocksPerLayer;
+ result:=(TpvInt64(Layer)>=fPhysics.fColumnChangeFirstLayers[Column]) and
+         (TpvInt64(Layer)<=fPhysics.fColumnChangeLastLayers[Column]);
+end;
+
 // The blocks of the physics grid whose mesh a changed page can change, by the rules of AddDirtyBlocksOfPage on that
 // grid, each into the blocks of its tile (each once), and their tiles to be made anew (those of the grid of the batch)
 //procedure TpvScene3DPlanet.TVolumeUpdate.AddPhysicsBlocksOfPage(const aKey:TpvUInt32);
 procedure TpvScene3DPlanet.TVolumeUpdate.AddPhysicsBlocksOfPage(const aContext:TPhysicsContext;const aKey:TpvUInt32);
 const SquareMargin=3;
       CellMargin=2;
+      HeightSmoothingColumns=4;
 var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPerAxis,BlocksPerTileAxis,X,Y,Z,
     CountSquares,SquareIndex,SquareX,SquareY,TileIndex,Step:TpvInt32;
     NextSpan:TGroundSpan;
@@ -27862,6 +28009,19 @@ begin
   if (TileIndex<0) or (TileIndex>=length(aContext.fTileBlocks)) then begin
    continue;
   end;
+  // For a change of the height map only the columns of blocks it reaches: their columns with the squares their cells
+  // read around them and the smoothing of the height map as margin (see HeightRegionsTouchVolumePage)
+  if fHeightChangeMarking and (fHeightMarkCountRegions>0) and
+     (not TpvScene3DPlanet.HeightRegionsTouchColumns(fData,
+                                                     Min(Max(X*TpvScene3DPlanetVolumeMesher.BlockCells*Step,0),fData.ColumnResolution-1),
+                                                     Min(Max(Y*TpvScene3DPlanetVolumeMesher.BlockCells*Step,0),fData.ColumnResolution-1),
+                                                     Min(Max((X+1)*TpvScene3DPlanetVolumeMesher.BlockCells*Step,0),fData.ColumnResolution-1),
+                                                     Min(Max((Y+1)*TpvScene3DPlanetVolumeMesher.BlockCells*Step,0),fData.ColumnResolution-1),
+                                                     (CellMargin*Step)+HeightSmoothingColumns,
+                                                     fHeightMarkRegions,
+                                                     fHeightMarkCountRegions)) then begin
+   continue;
+  end;
   // (the tiles of the grid of the batch alone, whose collision mesh changes; with the adaptive resolution those of both
   // grids, as a tile may be built on either)
   if (aContext=fPhysics) or (fPlanet.fConfiguration.fVolumePhysicsResolution=TpvScene3DPlanet.TVolumePhysicsResolution.Adaptive) then begin
@@ -27872,10 +28032,38 @@ begin
   if length(aContext.fColumnChanges)=0 then begin
    SetLength(aContext.fColumnChanges,BlocksPerAxis*BlocksPerAxis);
   end;
+  if length(aContext.fColumnChangeFirstLayers)<>length(aContext.fColumnChanges) then begin
+   SetLength(aContext.fColumnChangeFirstLayers,length(aContext.fColumnChanges));
+   SetLength(aContext.fColumnChangeLastLayers,length(aContext.fColumnChanges));
+   for Other:=0 to length(aContext.fColumnChangeFirstLayers)-1 do begin
+    aContext.fColumnChangeFirstLayers[Other]:=1;
+    aContext.fColumnChangeLastLayers[Other]:=0;
+   end;
+  end;
+  Known:=aContext.fColumnChanges[BlockColumns[Index]]<>0;
   inc(aContext.fChangeSerial);
   aContext.fColumnChanges[BlockColumns[Index]]:=aContext.fChangeSerial;
   // The levels of the page, then the layers of the ground band of the column (see AddDirtyBlocksOfPage)
   TakeGroundSpan(aContext.fMesher,aContext.fGroundSpans,BlockColumns[Index],GroundFirst,GroundLast,NextSpan);
+  // The layers to build again: for a change of the height map only those it composes (the levels of the page and the
+  // ground band, with what was noted before), for a change of the volume all of them
+  if fHeightChangeMarking then begin
+   if (not Known) or (aContext.fColumnChangeFirstLayers[BlockColumns[Index]]>aContext.fColumnChangeLastLayers[BlockColumns[Index]]) then begin
+    aContext.fColumnChangeFirstLayers[BlockColumns[Index]]:=TpvInt32($7fffffff);
+    aContext.fColumnChangeLastLayers[BlockColumns[Index]]:=-1;
+   end;
+   StartZ:=FirstZ;
+   EndZ:=LastZ;
+   if GroundFirst<=GroundLast then begin
+    StartZ:=Min(StartZ,GroundFirst);
+    EndZ:=Max(EndZ,GroundLast);
+   end;
+   aContext.fColumnChangeFirstLayers[BlockColumns[Index]]:=Min(aContext.fColumnChangeFirstLayers[BlockColumns[Index]],StartZ);
+   aContext.fColumnChangeLastLayers[BlockColumns[Index]]:=Max(aContext.fColumnChangeLastLayers[BlockColumns[Index]],EndZ);
+  end else begin
+   aContext.fColumnChangeFirstLayers[BlockColumns[Index]]:=0;
+   aContext.fColumnChangeLastLayers[BlockColumns[Index]]:=TpvInt32($7fffffff);
+  end;
   for Pass:=0 to 1 do begin
    if Pass=0 then begin
     StartZ:=FirstZ;
@@ -27939,6 +28127,9 @@ var BatchTime:TpvHighResolutionTime;
     TileIndex,TileX,TileY,TileColumns,FirstX,FirstY,LastX,LastY,CountSquares,SquareIndex,SquareX,
     SquareY,Resolution,PhysicsSub,Band,MirrorFirst,MirrorLast:TpvInt32;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
+    ChangedColumns:TReadbackKeys;
+    CountChangedColumns:TpvSizeInt;
+    ChangedColumn:TpvUInt32;
 
  // For interior corners the four squares of SquaresAroundCorner form one rectangle in
  // union. Keep the general enumeration for folds and for either square of a merged pair.
@@ -28024,6 +28215,11 @@ begin
  if (fCountPhysicsJobs=0) or not fPhysicsInBatch then begin
   exit;
  end;
+ // The GPU already sees the new heights. A cached job cannot use them until
+ // AddHeightChangedTile has invalidated its dependent blocks and squares.
+ if fPlanet.fCountPendingVolumePhysicsTiles>0 then begin
+  exit;
+ end;
  // At most one batch of the physics every PhysicsBatchInterval: while the ground changes in every frame (terraforming),
  // each batch makes whole tiles anew on the GPU (the clear and physics passes over all of their blocks), which cost more
  // than the strokes themselves; the tiles noted meanwhile wait for the next one (the collision lags by that long)
@@ -28039,13 +28235,22 @@ begin
     (((pvApplication.UpdateFrameCounter-fStrokeFrame)<3) or
      (pvApplication.HighResolutionTimer.ToFloatSeconds(BatchTime-fStrokeTime)<GestureIdleTime)) then begin
   Interval:=GesturePhysicsBatchInterval;
+ end else if (fPlanet.fHeightChangeTime<>0) and (BatchTime>=fPlanet.fHeightChangeTime) and
+             (pvApplication.HighResolutionTimer.ToFloatSeconds(BatchTime-fPlanet.fHeightChangeTime)<GestureIdleTime) then begin
+  // The same while a gesture of the height map goes on next to the volume (its changes reach whole bands of columns of
+  // blocks), its last changes at once once it rests
+  Interval:=GesturePhysicsBatchInterval;
+  fHeightGesturePhysics:=true;
  end else begin
   if fStroked and fPhysicsBatched and (fPhysicsBatchTime<fStrokeTime) then begin
+   Interval:=0.0;
+  end else if fHeightGesturePhysics then begin
    Interval:=0.0;
   end else begin
    Interval:=PhysicsBatchInterval;
   end;
   fStroked:=false;
+  fHeightGesturePhysics:=false;
  end;
  // Rebase on the next batch if the timer went backwards.
  if fPhysicsBatched and (BatchTime>=fPhysicsBatchTime) and
@@ -28104,14 +28309,19 @@ begin
     end;
    end;
   end;}
-  Full:=(not fPhysics.fTileCached[TileIndex]) or
-        (fPhysics.fTileCachedHeightStamps[TileIndex]<>fPhysicsJobHeightStamps[Taken]);
+{ Full:=(not fPhysics.fTileCached[TileIndex]) or
+        (fPhysics.fTileCachedHeightStamps[TileIndex]<>fPhysicsJobHeightStamps[Taken]);}
+  // A new stamp of the heights alone no longer builds the whole tile: a change of the height map that reaches the
+  // volume lists the pages it reaches again (see AddHeightChangedTile), and with them the columns of blocks of the
+  // physics around them as changed, which the incremental build takes
+  Full:=not fPhysics.fTileCached[TileIndex];
   if Full then begin
    CountTileBlocks:=fPhysics.fTileBlockCounts[TileIndex];
   end else begin
    CountTileBlocks:=0;
    for BlockIndex:=0 to fPhysics.fTileBlockCounts[TileIndex]-1 do begin
-    if fPhysics.fColumnChanges[fPhysics.fTileBlocks[TileIndex][BlockIndex] mod TpvUInt32(length(fPhysics.fColumnChanges))]<>0 then begin
+//  if fPhysics.fColumnChanges[fPhysics.fTileBlocks[TileIndex][BlockIndex] mod TpvUInt32(length(fPhysics.fColumnChanges))]<>0 then begin
+    if PhysicsBlockChanged(fPhysics.fTileBlocks[TileIndex][BlockIndex]) then begin
      inc(CountTileBlocks);
     end;
    end;
@@ -28135,7 +28345,9 @@ begin
   fPhysicsBatchTiles[fCountPhysicsBatchTiles]:=TpvUInt32(TileIndex);
   fPhysicsBatchSerials[fCountPhysicsBatchTiles]:=fPhysicsJobSerials[Taken];
   fPhysicsBatchRevisions[fCountPhysicsBatchTiles]:=fPhysicsJobRevisions[Taken];
-  fPhysicsBatchHeightStamps[fCountPhysicsBatchTiles]:=fPhysicsJobHeightStamps[Taken];
+//fPhysicsBatchHeightStamps[fCountPhysicsBatchTiles]:=fPhysicsJobHeightStamps[Taken];
+  // Jobs can wait across several gestures. Stamp the heights this batch reads.
+  fPhysicsBatchHeightStamps[fCountPhysicsBatchTiles]:=fPlanet.VolumePhysicsHeightStamp(TileIndex);
   fPhysicsBatchFull[fCountPhysicsBatchTiles]:=Full;
   inc(fCountPhysicsBatchTiles);
 { if length(fPhysicsBlockKeys)<(fCountPhysicsBlockKeys+fPhysicsTileBlockCounts[TileIndex]) then begin
@@ -28155,7 +28367,8 @@ begin
    end;
   end;}
   for BlockIndex:=0 to fPhysics.fTileBlockCounts[TileIndex]-1 do begin
-   if Full or (fPhysics.fColumnChanges[fPhysics.fTileBlocks[TileIndex][BlockIndex] mod TpvUInt32(length(fPhysics.fColumnChanges))]<>0) then begin
+// if Full or (fPhysics.fColumnChanges[fPhysics.fTileBlocks[TileIndex][BlockIndex] mod TpvUInt32(length(fPhysics.fColumnChanges))]<>0) then begin
+   if Full or PhysicsBlockChanged(fPhysics.fTileBlocks[TileIndex][BlockIndex]) then begin
     fPhysicsBlockKeys[fCountPhysicsBlockKeys]:=fPhysics.fTileBlocks[TileIndex][BlockIndex];
     inc(fCountPhysicsBlockKeys);
    end;
@@ -28171,7 +28384,34 @@ begin
   FirstY:=((TileY*TileColumns) div fPhysics.fMesher.Step)-2;
   LastX:=(((TileX+1)*TileColumns) div fPhysics.fMesher.Step)+2;
   LastY:=(((TileY+1)*TileColumns) div fPhysics.fMesher.Step)+2;
-  AddCorners(FirstX,FirstY,LastX,LastY);
+//AddCorners(FirstX,FirstY,LastX,LastY);
+  if Full or (length(fPhysics.fColumnChanges)=0) then begin
+   AddCorners(FirstX,FirstY,LastX,LastY);
+  end else begin
+   // Built on the cached blocks: the states of the squares of the unchanged columns of blocks are kept from the
+   // batches before (their inputs did not change), only those of the changed columns with two corners of margin
+   // are found again, as many as the blocks built read
+   CountChangedColumns:=0;
+   for BlockIndex:=0 to fPhysics.fTileBlockCounts[TileIndex]-1 do begin
+    ChangedColumn:=fPhysics.fTileBlocks[TileIndex][BlockIndex] mod TpvUInt32(length(fPhysics.fColumnChanges));
+    if fPhysics.fColumnChanges[ChangedColumn]<>0 then begin
+     if length(ChangedColumns)<=CountChangedColumns then begin
+      SetLength(ChangedColumns,(CountChangedColumns*2)+16);
+     end;
+     ChangedColumns[CountChangedColumns]:=ChangedColumn;
+     inc(CountChangedColumns);
+    end;
+   end;
+   CountChangedColumns:=SortUniqueKeys(ChangedColumns,CountChangedColumns);
+   for Index:=0 to CountChangedColumns-1 do begin
+    SquareX:=TpvInt32(ChangedColumns[Index] mod TpvUInt32(fPhysics.fMesher.BlocksPerAxis));
+    SquareY:=TpvInt32(ChangedColumns[Index] div TpvUInt32(fPhysics.fMesher.BlocksPerAxis));
+    AddCorners(Max((SquareX*TpvScene3DPlanetVolumeMesher.BlockCells)-2,FirstX),
+               Max((SquareY*TpvScene3DPlanetVolumeMesher.BlockCells)-2,FirstY),
+               Min(((SquareX+1)*TpvScene3DPlanetVolumeMesher.BlockCells)+2,LastX),
+               Min(((SquareY+1)*TpvScene3DPlanetVolumeMesher.BlockCells)+2,LastY));
+   end;
+  end;
   // In the last column (row) of tiles also the band over the fold from the mirrored side, whose squares of the
   // surface the seam of the tile takes (see TpvScene3DPlanetVolumePhysicsTileBuilder.BuildSeam), with a square of the
   // physics of margin
@@ -28237,6 +28477,16 @@ begin
  if fCountPhysicsBlockKeys>0 then begin
   fPhysicsBlockListOffset:=Stage(fPhysicsBlockKeys[0],fCountPhysicsBlockKeys*SizeOf(TpvUInt32));
  end;
+ // Diagnosis
+ inc(fPhysicsStatisticsBatches);
+ inc(fPhysicsStatisticsTiles,fCountPhysicsBatchTiles);
+ for Index:=0 to fCountPhysicsBatchTiles-1 do begin
+  if fPhysicsBatchFull[Index] then begin
+   inc(fPhysicsStatisticsFullTiles);
+  end;
+ end;
+ inc(fPhysicsStatisticsBlocks,fCountPhysicsBlockKeys);
+ inc(fPhysicsStatisticsSquares,fCountPhysicsSquareKeys);
 {if fPhysicsMeshInfoChanged then begin
   fPhysicsMeshInfoChanged:=false;
   AddUpload(fPhysicsMeshInfoBuffer,0,fPhysicsMeshInfo,SizeOf(TMeshInfo));
@@ -28802,6 +29052,10 @@ begin
       Column:=fPhysics.fTileBlocks[TileIndex][BlockIndex] mod TpvUInt32(length(fPhysics.fColumnChanges));
       if BlockTaken[TileSlot][BlockIndex] and (fPhysics.fColumnChanges[Column]<=fPhysicsBatchChangeSerial) then begin
        fPhysics.fColumnChanges[Column]:=0;
+       if Column<TpvUInt32(length(fPhysics.fColumnChangeFirstLayers)) then begin
+        fPhysics.fColumnChangeFirstLayers[Column]:=1;
+        fPhysics.fColumnChangeLastLayers[Column]:=0;
+       end;
       end;
      end;
      fPhysics.fTileCached[TileIndex]:=true;
@@ -63448,6 +63702,17 @@ begin
  fVolumeHeightTileFlags:=nil;
  fVolumeHeightTiles:=nil;
  fCountVolumeHeightTiles:=0;
+ fHeightChangeRegions:=nil;
+ fCountHeightChangeRegions:=0;
+ fHeightChangeEverywhere:=false;
+ fVolumeHeightRegions:=nil;
+ fCountVolumeHeightRegions:=0;
+ fVolumeHeightEverywhere:=false;
+ fVolumeHeightGenerations:=nil;
+ fHeightChangeTime:=0;
+ fHeightRemeshTime:=0;
+ fPendingVolumePhysicsTiles:=nil;
+ fCountPendingVolumePhysicsTiles:=0;
  fVolumeRender:=TVolumeRender.Create(self);
  fPendingVolumeData:=nil;
  fPendingVolumeRestart:=false;
@@ -66487,6 +66752,8 @@ begin
   // unseen until something else happens to raise the same counter.
   if fData.fDirtyHeightMap then begin
    inc(fData.fHeightMapGeneration);
+   // A height map uploaded whole changes places the volume does not know
+   AddHeightChangeEverywhere;
   end;
   if fData.fDirtyBlendMap then begin
    inc(fData.fBlendMapGeneration);
@@ -66861,6 +67128,48 @@ begin
    BeginUpdate;
    try
 
+    // A generation already waiting here (e.g. direct Flatten) can share the dirty queue
+    // with the brushes below, even when it did not supply a region of its own.
+    if fData.fHeightMapProcessedGeneration<>fData.fHeightMapGeneration then begin
+     AddHeightChangeEverywhere;
+    end;
+    // Where each modification reaches is noted for the volume (see AddHeightChangeRegion): the outer radius, half as
+    // much again for the square of a brush shape, and the kernel of the smoothing and the way of the smear beyond it
+    if (aInFlightFrameIndex>=0) and (abs(fHeightMapModificationItems[aInFlightFrameIndex].Value)>1e-7) then begin
+     AddHeightChangeRegion(TpvVector3.InlineableCreate(fHeightMapModificationItems[aInFlightFrameIndex].PositionRadius.x,
+                                                       fHeightMapModificationItems[aInFlightFrameIndex].PositionRadius.y,
+                                                       fHeightMapModificationItems[aInFlightFrameIndex].PositionRadius.z),
+                           fHeightMapModificationItems[aInFlightFrameIndex].PositionRadius.w*1.5);
+    end;
+    if (aInFlightFrameIndex>=0) and (abs(fHeightMapFlattenItems[aInFlightFrameIndex].TargetHeight)>1e-7) then begin
+     AddHeightChangeRegion(fHeightMapFlattenItems[aInFlightFrameIndex].Vector,fHeightMapFlattenItems[aInFlightFrameIndex].OuterRadius*1.5);
+    end;
+    if (aInFlightFrameIndex>=0) and (abs(fHeightMapFlattenBeforeStateItems[aInFlightFrameIndex].TargetHeight)>1e-7) then begin
+     AddHeightChangeRegion(fHeightMapFlattenBeforeStateItems[aInFlightFrameIndex].Vector,fHeightMapFlattenBeforeStateItems[aInFlightFrameIndex].OuterRadius*1.5);
+    end;
+    if (aInFlightFrameIndex>=0) and (fHeightMapModificationToTargetHeightItems[aInFlightFrameIndex].Active<>0) then begin
+     AddHeightChangeRegion(TpvVector3.InlineableCreate(fHeightMapModificationToTargetHeightItems[aInFlightFrameIndex].PositionRadius.x,
+                                                       fHeightMapModificationToTargetHeightItems[aInFlightFrameIndex].PositionRadius.y,
+                                                       fHeightMapModificationToTargetHeightItems[aInFlightFrameIndex].PositionRadius.z),
+                           fHeightMapModificationToTargetHeightItems[aInFlightFrameIndex].PositionRadius.w*1.5);
+    end;
+    if (aInFlightFrameIndex>=0) and (fHeightMapBrushSmoothItems[aInFlightFrameIndex].Active<>0) then begin
+     AddHeightChangeRegion(TpvVector3.InlineableCreate(fHeightMapBrushSmoothItems[aInFlightFrameIndex].PositionRadius.x,
+                                                       fHeightMapBrushSmoothItems[aInFlightFrameIndex].PositionRadius.y,
+                                                       fHeightMapBrushSmoothItems[aInFlightFrameIndex].PositionRadius.z),
+                           (fHeightMapBrushSmoothItems[aInFlightFrameIndex].PositionRadius.w*1.5)+
+                           ((fHeightMapBrushSmoothItems[aInFlightFrameIndex].KernelRadius*4.0)/Max(1,fHeightMapResolution)));
+    end;
+    if (aInFlightFrameIndex>=0) and (fHeightMapBrushSmearItems[aInFlightFrameIndex].Active<>0) then begin
+     AddHeightChangeRegion(TpvVector3.InlineableCreate(fHeightMapBrushSmearItems[aInFlightFrameIndex].PositionRadius.x,
+                                                       fHeightMapBrushSmearItems[aInFlightFrameIndex].PositionRadius.y,
+                                                       fHeightMapBrushSmearItems[aInFlightFrameIndex].PositionRadius.z),
+                           (fHeightMapBrushSmearItems[aInFlightFrameIndex].PositionRadius.w*1.5)+
+                           (TpvVector3.InlineableCreate(fHeightMapBrushSmearItems[aInFlightFrameIndex].PositionRadius.x-fHeightMapBrushSmearItems[aInFlightFrameIndex].PreviousPosition.x,
+                                                        fHeightMapBrushSmearItems[aInFlightFrameIndex].PositionRadius.y-fHeightMapBrushSmearItems[aInFlightFrameIndex].PreviousPosition.y,
+                                                        fHeightMapBrushSmearItems[aInFlightFrameIndex].PositionRadius.z-fHeightMapBrushSmearItems[aInFlightFrameIndex].PreviousPosition.z).Length));
+    end;
+
     if (aInFlightFrameIndex>=0) and (abs(fHeightMapModificationItems[aInFlightFrameIndex].Value)>1e-7) then begin
      try
       fHeightMapModification.Execute(fVulkanUpdateCommandBuffer,fHeightMapModificationItems[aInFlightFrameIndex]);
@@ -67069,6 +67378,8 @@ begin
 
      fData.fForceAllTilesDirty:=false;
 
+     AddHeightChangeEverywhere;
+
      fData.fCountDirtyTiles:=fTileMapResolution*fTileMapResolution;
      for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
       fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex]:=QueueTileIndex;
@@ -67146,8 +67457,31 @@ begin
     // The volume under the changed surface: its squares and blocks listed again in the next frame (see
     // AddVolumeHeightTile)
     if (fData.fCountDirtyTiles>0) and assigned(fVolume) then begin
-     for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
-      AddVolumeHeightTile(fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex]);
+     // The places the changes of these tiles reached go along with them, for the volume to mesh only the pages they
+     // reach
+     fVolumeLock.Acquire;
+     try
+      // Tiles changed without a known place (none noted for them) are taken whole
+      if fHeightChangeEverywhere or
+         (fCountHeightChangeRegions=0) or
+         ((fCountVolumeHeightRegions+fCountHeightChangeRegions)>256) then begin
+       fVolumeHeightEverywhere:=true;
+       fCountVolumeHeightRegions:=0;
+      end else if not fVolumeHeightEverywhere then begin
+       if length(fVolumeHeightRegions)<(fCountVolumeHeightRegions+fCountHeightChangeRegions) then begin
+        SetLength(fVolumeHeightRegions,((fCountVolumeHeightRegions+fCountHeightChangeRegions)*2)+16);
+       end;
+       for QueueTileIndex:=0 to fCountHeightChangeRegions-1 do begin
+        fVolumeHeightRegions[fCountVolumeHeightRegions]:=fHeightChangeRegions[QueueTileIndex];
+        inc(fCountVolumeHeightRegions);
+       end;
+      end;
+      // Publish regions and tile generations as one change.
+      for QueueTileIndex:=0 to TpvSizeInt(fData.fCountDirtyTiles)-1 do begin
+       AddVolumeHeightTile(fData.fTileDirtyQueueItems.ItemArray[QueueTileIndex]);
+      end;
+     finally
+      fVolumeLock.Release;
      end;
     end;
 
@@ -67278,6 +67612,9 @@ begin
     end;
 
    end;
+   // An empty dirty queue must not lend its regions to a later change.
+   fCountHeightChangeRegions:=0;
+   fHeightChangeEverywhere:=false;
 
    if UpdateRenderIndex then begin
     TPasMPInterlocked.Write(fData.fVisualMeshVertexBufferRenderIndex,fData.fVisualMeshVertexBufferNextRenderIndex);
@@ -74163,6 +74500,7 @@ begin
  fVolumeLock.Acquire;
  try
   result:=Ord(fVolumeMeshInFlight) and 1;
+  inc(result,fCountPendingVolumePhysicsTiles);
   if assigned(fVolumePhysicsTiles) then begin
    // (and the half groups still to be built on the grid of step 1 again, see VolumePhysicsAdaptive)
    inc(result,fVolumePhysicsTiles.CountDirty+fVolumePhysicsTiles.CountRunning+fVolumePhysicsTiles.CountGroups);
@@ -74189,6 +74527,36 @@ begin
    aMaximum:=0.0;
    aBatches:=0;
    aCapacity:=0;
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.GetVolumePhysicsBatchStatistics(out aBatches,aTiles,aFullTiles,aBlocks,aSquares:TpvInt64;const aReset:Boolean):Boolean;
+begin
+ aBatches:=0;
+ aTiles:=0;
+ aFullTiles:=0;
+ aBlocks:=0;
+ aSquares:=0;
+ fVolumeLock.Acquire;
+ try
+  result:=assigned(fVolumeUpdate);
+  if result then begin
+   aBatches:=fVolumeUpdate.PhysicsStatisticsBatches;
+   aTiles:=fVolumeUpdate.PhysicsStatisticsTiles;
+   aFullTiles:=fVolumeUpdate.PhysicsStatisticsFullTiles;
+   aBlocks:=fVolumeUpdate.PhysicsStatisticsBlocks;
+   aSquares:=fVolumeUpdate.PhysicsStatisticsSquares;
+   if aReset then begin
+    fVolumeUpdate.PhysicsStatisticsBatches:=0;
+    fVolumeUpdate.PhysicsStatisticsTiles:=0;
+    fVolumeUpdate.PhysicsStatisticsFullTiles:=0;
+    fVolumeUpdate.PhysicsStatisticsBlocks:=0;
+    fVolumeUpdate.PhysicsStatisticsSquares:=0;
+   end;
   end;
  finally
   fVolumeLock.Release;
@@ -75073,10 +75441,12 @@ end;}
 // ProcessVolumeModifications)
 procedure TpvScene3DPlanet.AddVolumeHeightTile(const aTileIndex:TpvUInt32);
 var TileX,TileY,NeighbourX,NeighbourY,WrappedX,WrappedY,Tile:TpvInt32;
+    Touched:Boolean;
 begin
  if aTileIndex>=TpvUInt32(fTileMapResolution*fTileMapResolution) then begin
   exit;
  end;
+ Touched:=false;
  fVolumeLock.Acquire;
  try
   if length(fVolumeHeightTileFlags)<>(fTileMapResolution*fTileMapResolution) then begin
@@ -75084,6 +75454,7 @@ begin
    SetLength(fVolumeHeightTileFlags,fTileMapResolution*fTileMapResolution);
    FillChar(fVolumeHeightTileFlags[0],length(fVolumeHeightTileFlags)*SizeOf(TpvUInt32),#0);
    fCountVolumeHeightTiles:=0;
+   fCountPendingVolumePhysicsTiles:=0;
   end;
   TileX:=TpvInt32(aTileIndex) mod fTileMapResolution;
   TileY:=TpvInt32(aTileIndex) div fTileMapResolution;
@@ -75099,13 +75470,192 @@ begin
      fVolumeHeightTiles[fCountVolumeHeightTiles]:=TpvUInt32(Tile);
      inc(fCountVolumeHeightTiles);
     end;
+    // Whether the change reaches a page of the volume around the tile (whose squares, blocks or collision mesh read the
+    // heights of the tile at the shared edges and corners)
+    if (not Touched) and assigned(fVolume) and
+       HeightRegionsTouchVolumeTile(fVolume,Tile,fVolumeHeightRegions,fCountVolumeHeightRegions,fVolumeHeightEverywhere) then begin
+     Touched:=true;
+    end;
+   end;
+  end;
+  // The heights the collision mesh of the volume around the tile depends on changed (see VolumePhysicsHeightStamp)
+  if Touched then begin
+   if length(fVolumeHeightGenerations)<>(fTileMapResolution*fTileMapResolution) then begin
+    fVolumeHeightGenerations:=nil;
+    SetLength(fVolumeHeightGenerations,fTileMapResolution*fTileMapResolution);
+    FillChar(fVolumeHeightGenerations[0],length(fVolumeHeightGenerations)*SizeOf(TpvUInt64),#0);
+   end;
+   inc(fVolumeHeightGenerations[aTileIndex]);
+   if not fVolumeHeightEverywhere then begin
+    fHeightChangeTime:=pvApplication.HighResolutionTimer.GetTime;
+   end;
+   // Bit 0 lists the tile for meshing. Bit 1 schedules its physics neighborhood once
+   // until the same list is consumed, even across many updates.
+   if (fVolumeHeightTileFlags[aTileIndex] and 2)=0 then begin
+    if length(fPendingVolumePhysicsTiles)<=fCountPendingVolumePhysicsTiles then begin
+     SetLength(fPendingVolumePhysicsTiles,(fCountPendingVolumePhysicsTiles*2)+16);
+    end;
+    fPendingVolumePhysicsTiles[fCountPendingVolumePhysicsTiles]:=aTileIndex;
+    inc(fCountPendingVolumePhysicsTiles);
+    fVolumeHeightTileFlags[aTileIndex]:=fVolumeHeightTileFlags[aTileIndex] or 2;
    end;
   end;
  finally
   fVolumeLock.Release;
  end;
- // The collision mesh of the volume over the changed surface (its ring and cut follow the vertices of the physics)
- MarkVolumePhysicsTile(aTileIndex);
+//MarkVolumePhysicsTile(aTileIndex);
+end;
+
+// See the declaration
+procedure TpvScene3DPlanet.AddHeightChangeRegion(const aDirection:TpvVector3;const aRadius:TpvFloat);
+const MaximumRegions=256;
+var U,V,Reach:TpvDouble;
+    Kernel:TpvInt64;
+begin
+ if fHeightChangeEverywhere then begin
+  exit;
+ end;
+ // A projected square of half-width r fits a chord of 1.5*r up to r=0.4.
+ if (not (aDirection.Length>=1e-12)) or (not ((aRadius>=0.0) and (aRadius<0.6))) then begin
+  AddHeightChangeEverywhere;
+  exit;
+ end;
+ // Beyond as many as a frame of brushes ever gives, the tiles are taken whole as before
+ if fCountHeightChangeRegions>=MaximumRegions then begin
+  AddHeightChangeEverywhere;
+  exit;
+ end;
+ // In one octant r=sqrt(1-abs(z)), k=2-r*r. Each normalized axis of the unfolded
+ // equal-area map has gradient at most sqrt(k/4+4/(pi*pi*k))/2 < 0.42 per radian.
+ // Include the actual filter and interpolation footprint in their own grids.
+ TpvScene3DPlanetVolumeData.OctEqualAreaUnsignedEncode(TpvVector3D.Create(aDirection.x,aDirection.y,aDirection.z),U,V);
+ Kernel:=0;
+ if fUseHeightMapSmoothing and assigned(fHeightMapSmooth) then begin
+  Kernel:=Max(abs(TpvInt64(fHeightMapSmooth.fPushConstants.KernelRadius)),
+              abs(TpvInt64(fHeightMapSmooth.fPushConstants.AdaptiveGatingKernelRadius)));
+ end;
+ Reach:=(0.43*2.0*ArcSin(0.5*aRadius))+((Kernel+2.0)/Max(1,fHeightMapResolution))+(1.5/Max(1,fPhysicsResolution));
+ // In Low the five-square margin of a split cell can exceed the twelve
+ // fine columns already included by HeightRegionsTouchVolumePage.
+ if fVisualResolution>0 then begin
+  Reach:=Reach+Max(0.0,(5.0/fVisualResolution)-(12.0/VolumeColumnResolution));
+ end;
+ if length(fHeightChangeRegions)<=fCountHeightChangeRegions then begin
+  SetLength(fHeightChangeRegions,(fCountHeightChangeRegions*2)+16);
+ end;
+ fHeightChangeRegions[fCountHeightChangeRegions]:=TpvVector4.InlineableCreate(U,V,Reach,0.0);
+ inc(fCountHeightChangeRegions);
+end;
+
+// See the declaration
+procedure TpvScene3DPlanet.AddHeightChangeEverywhere;
+begin
+ fHeightChangeEverywhere:=true;
+ fCountHeightChangeRegions:=0;
+end;
+
+// See the declaration: due where the height map has rested for HeightGestureIdleTime (a gesture ended, or a single
+// change), else at most every HeightRemeshInterval
+function TpvScene3DPlanet.HeightRemeshDue:Boolean;
+const HeightGestureIdleTime=0.15;
+      HeightRemeshInterval=0.25;
+var Now:TpvHighResolutionTime;
+begin
+ Now:=pvApplication.HighResolutionTimer.GetTime;
+ result:=fVolumeHeightEverywhere or (fHeightChangeTime=0) or
+         (Now<fHeightChangeTime) or
+         (Now<fHeightRemeshTime) or
+         (pvApplication.HighResolutionTimer.ToFloatSeconds(Now-fHeightChangeTime)>=HeightGestureIdleTime) or
+         (pvApplication.HighResolutionTimer.ToFloatSeconds(Now-fHeightRemeshTime)>=HeightRemeshInterval);
+end;
+
+// Include the neighboring squares and cells. AddHeightChangeRegion includes the filter footprint.
+class function TpvScene3DPlanet.HeightRegionsTouchVolumePage(const aVolume:TpvScene3DPlanetVolumeData;const aPageX,aPageY:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt):Boolean;
+const MarginColumns=12;
+var FirstColumnX,FirstColumnY:TpvInt32;
+begin
+ FirstColumnX:=aPageX shl TpvScene3DPlanetVolumeData.PageShift;
+ FirstColumnY:=aPageY shl TpvScene3DPlanetVolumeData.PageShift;
+ result:=HeightRegionsTouchColumns(aVolume,FirstColumnX,FirstColumnY,
+                                   FirstColumnX+TpvScene3DPlanetVolumeData.PageSize,
+                                   FirstColumnY+TpvScene3DPlanetVolumeData.PageSize,
+                                   MarginColumns,aRegions,aCountRegions);
+end;
+
+// An edge crossing reflects both coordinates. Two crossings give the opposite
+// corner. Check each image against both axes, including the last half columns.
+class function TpvScene3DPlanet.HeightRegionsTouchColumns(const aVolume:TpvScene3DPlanetVolumeData;const aFirstColumnX,aFirstColumnY,aLastColumnX,aLastColumnY,aMarginColumns:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt):Boolean;
+var Index:TpvSizeInt;
+    Scale,X,Y,HalfX,HalfY,DX,DY,SX,SY,RX,RY:TpvDouble;
+    Region:TpvVector4;
+begin
+ result:=false;
+ Scale:=1.0/aVolume.ColumnResolution;
+ X:=(aFirstColumnX+aLastColumnX)*0.5*Scale;
+ Y:=(aFirstColumnY+aLastColumnY)*0.5*Scale;
+ HalfX:=(((aLastColumnX-aFirstColumnX)*0.5)+aMarginColumns+2)*Scale;
+ HalfY:=(((aLastColumnY-aFirstColumnY)*0.5)+aMarginColumns+2)*Scale;
+ for Index:=0 to aCountRegions-1 do begin
+  Region:=aRegions[Index];
+  DX:=abs(X-Region.x);
+  DY:=abs(Y-Region.y);
+  SX:=abs((X+Region.x)-1.0);
+  SY:=abs((Y+Region.y)-1.0);
+  RX:=HalfX+Region.z;
+  RY:=HalfY+Region.z;
+  if ((DX<=RX) and (DY<=RY)) or
+     (((1.0-DX)<=RX) and ((1.0-DY)<=RY)) or
+     (((1.0-SX)<=RX) and (SY<=RY)) or
+     ((SX<=RX) and ((1.0-SY)<=RY)) then begin
+   result:=true;
+   exit;
+  end;
+ end;
+end;
+
+// See the declaration
+class function TpvScene3DPlanet.HeightRegionsTouchVolumeTile(const aVolume:TpvScene3DPlanetVolumeData;const aTileIndex:TpvInt32;const aRegions:THeightChangeRegions;const aCountRegions:TpvSizeInt;const aAll:Boolean):Boolean;
+var TileTable:TpvScene3DPlanetVolumeData.PTileTable;
+    PagesPerTileAxis,TileX,TileY,EntryIndex,LocalIndex:TpvInt32;
+    Checked:array of Boolean;
+begin
+ result:=false;
+ if (not assigned(aVolume)) or (aTileIndex<0) or (aTileIndex>=(aVolume.TileMapResolution*aVolume.TileMapResolution)) then begin
+  exit;
+ end;
+ TileTable:=aVolume.GetTileTableByIndex(aTileIndex);
+ if not assigned(TileTable) then begin
+  exit;
+ end;
+ PagesPerTileAxis:=aVolume.PagesPerTileAxis;
+ TileX:=aTileIndex mod aVolume.TileMapResolution;
+ TileY:=aTileIndex div aVolume.TileMapResolution;
+ Checked:=nil;
+ SetLength(Checked,PagesPerTileAxis*PagesPerTileAxis);
+ for LocalIndex:=0 to length(Checked)-1 do begin
+  Checked[LocalIndex]:=false;
+ end;
+ for EntryIndex:=0 to length(TileTable^.Entries)-1 do begin
+  if (TileTable^.Entries[EntryIndex] and TpvScene3DPlanetVolumeData.EntryPageMask)<>TpvScene3DPlanetVolumeData.EntryUntouched then begin
+   if aAll then begin
+    result:=true;
+    exit;
+   end;
+   // The layers of a column of pages share their columns
+   LocalIndex:=EntryIndex mod (PagesPerTileAxis*PagesPerTileAxis);
+   if not Checked[LocalIndex] then begin
+    Checked[LocalIndex]:=true;
+    if HeightRegionsTouchVolumePage(aVolume,
+                                    (TileX*PagesPerTileAxis)+(LocalIndex mod PagesPerTileAxis),
+                                    (TileY*PagesPerTileAxis)+(LocalIndex div PagesPerTileAxis),
+                                    aRegions,
+                                    aCountRegions) then begin
+     result:=true;
+     exit;
+    end;
+   end;
+  end;
+ end;
 end;
 
 // The position of a vertex of the physics at coordinates of the physics, planet-local (the copies of the builds of
@@ -75507,20 +76057,31 @@ begin
 end;
 
 // The stamp of the heights of the surface of a tile and its eight neighbors, over the folds (see the declaration)
+// Only the changes of the height map that reach a page of the volume around a tile count (see AddVolumeHeightTile), so
+// that a change beside the volume leaves its collision mesh as it is
 function TpvScene3DPlanet.VolumePhysicsHeightStamp(const aTile:TpvSizeInt):TpvUInt64;
 var TileX,TileY,X,Y,WrappedX,WrappedY:TpvInt32;
 begin
  result:=0;
- if (not assigned(fData)) or (aTile<0) or (aTile>=length(fData.fTileGenerations)) then begin
+{if (not assigned(fData)) or (aTile<0) or (aTile>=length(fData.fTileGenerations)) then begin
   exit;
- end;
- TileX:=aTile mod fTileMapResolution;
- TileY:=aTile div fTileMapResolution;
- for Y:=TileY-1 to TileY+1 do begin
-  for X:=TileX-1 to TileX+1 do begin
-   TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fTileMapResolution,WrappedX,WrappedY);
-   result:=result+fData.fTileGenerations[(WrappedY*fTileMapResolution)+WrappedX];
+ end;}
+ fVolumeLock.Acquire;
+ try
+  if (aTile<0) or (aTile>=length(fVolumeHeightGenerations)) then begin
+   exit;
   end;
+  TileX:=aTile mod fTileMapResolution;
+  TileY:=aTile div fTileMapResolution;
+  for Y:=TileY-1 to TileY+1 do begin
+   for X:=TileX-1 to TileX+1 do begin
+    TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fTileMapResolution,WrappedX,WrappedY);
+// result:=result+fData.fTileGenerations[(WrappedY*fTileMapResolution)+WrappedX];
+    result:=result+fVolumeHeightGenerations[(WrappedY*fTileMapResolution)+WrappedX];
+   end;
+  end;
+ finally
+  fVolumeLock.Release;
  end;
 end;
 
@@ -75541,7 +76102,14 @@ end;
 
 function TpvScene3DPlanet.VolumePhysicsSettled:Boolean;
 begin
- result:=(not assigned(fVolumePhysicsTiles)) or fVolumePhysicsTiles.Settled;
+//result:=(not assigned(fVolumePhysicsTiles)) or fVolumePhysicsTiles.Settled;
+ fVolumeLock.Acquire;
+ try
+  result:=(fCountPendingVolumePhysicsTiles=0) and
+          ((not assigned(fVolumePhysicsTiles)) or fVolumePhysicsTiles.Settled);
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // See the declaration
@@ -75552,6 +76120,7 @@ begin
  fVolumeLock.Acquire;
  try
   result:=(not assigned(fPendingVolumeData)) and
+          (fCountPendingVolumePhysicsTiles=0) and
           ((not assigned(fVolumePhysicsTiles)) or
            (((not assigned(fVolume)) or (fVolumePhysicsClearCount=fVolume.ClearCount)) and
             fVolumePhysicsTiles.Current));
@@ -75564,8 +76133,16 @@ end;
 // grid of step 1 again (see VolumePhysicsAdaptive)
 function TpvScene3DPlanet.VolumePhysicsBusy:Boolean;
 begin
- result:=assigned(fVolumePhysicsTiles) and
-         ((fVolumePhysicsTiles.CountDirty>0) or (fVolumePhysicsTiles.CountRunning>0) or (fVolumePhysicsTiles.CountGroups>0));
+{result:=assigned(fVolumePhysicsTiles) and
+         ((fVolumePhysicsTiles.CountDirty>0) or (fVolumePhysicsTiles.CountRunning>0) or (fVolumePhysicsTiles.CountGroups>0));}
+ fVolumeLock.Acquire;
+ try
+  result:=(fCountPendingVolumePhysicsTiles>0) or
+          (assigned(fVolumePhysicsTiles) and
+           ((fVolumePhysicsTiles.CountDirty>0) or (fVolumePhysicsTiles.CountRunning>0) or (fVolumePhysicsTiles.CountGroups>0)));
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // The batch is recorded only as the outermost update (an update already open would take it into its own recording,
@@ -76678,7 +77255,8 @@ procedure TpvScene3DPlanet.ProcessVolumeModifications(const aInFlightFrameIndex:
 //    Operation:PVolumeOperation;
 var Frame,Index,CountOperations:TpvSizeInt;
     Published:TpvUInt64;
-    Rebuilt:Boolean;
+//  Rebuilt:Boolean;
+    Rebuilt,HeightTaken:Boolean;
 {
  // Records, submits and waits for the batch so far, takes its readback over and begins the next one
  procedure FlushBatch;
@@ -76878,14 +77456,36 @@ begin
   WaitVolumeMeshBatch;
 
   // The squares and blocks under the tiles the height map changed under in the frames before (the height map the GPU
-  // reads has the change by now, as the height map of a frame is processed after its volume)
-  for Index:=0 to fCountVolumeHeightTiles-1 do begin
+  // reads has the change by now, as the height map of a frame is processed after its volume), only the pages the places
+  // of the changes reach; while a gesture of the height map goes on, at most every HeightRemeshInterval (see
+  // HeightRemeshDue), together with the tiles of the collision mesh it changes
+{ for Index:=0 to fCountVolumeHeightTiles-1 do begin
    fVolumeUpdate.AddHeightChangedTile(TpvInt32(fVolumeHeightTiles[Index]));
    if fVolumeHeightTiles[Index]<TpvUInt32(length(fVolumeHeightTileFlags)) then begin
     fVolumeHeightTileFlags[fVolumeHeightTiles[Index]]:=0;
    end;
   end;
-  fCountVolumeHeightTiles:=0;
+  fCountVolumeHeightTiles:=0;}
+  HeightTaken:=false;
+  if (fCountVolumeHeightTiles>0) and HeightRemeshDue then begin
+   fHeightRemeshTime:=pvApplication.HighResolutionTimer.GetTime;
+   for Index:=0 to fCountVolumeHeightTiles-1 do begin
+    fVolumeUpdate.AddHeightChangedTile(TpvInt32(fVolumeHeightTiles[Index]),fVolumeHeightRegions,fCountVolumeHeightRegions,fVolumeHeightEverywhere);
+    if fVolumeHeightTiles[Index]<TpvUInt32(length(fVolumeHeightTileFlags)) then begin
+     fVolumeHeightTileFlags[fVolumeHeightTiles[Index]]:=0;
+    end;
+   end;
+   fCountVolumeHeightTiles:=0;
+   fCountVolumeHeightRegions:=0;
+   fVolumeHeightEverywhere:=false;
+   // PreparePhysics throttles GPU batches. Hand it the changed columns and their
+   // jobs together, including the last update of a gesture.
+   HeightTaken:=fCountPendingVolumePhysicsTiles>0;
+   for Index:=0 to fCountPendingVolumePhysicsTiles-1 do begin
+    MarkVolumePhysicsTile(TpvInt32(fPendingVolumePhysicsTiles[Index]));
+   end;
+   fCountPendingVolumePhysicsTiles:=0;
+  end;
 
   // The operations in order, in batches (see ExecuteVolumeOperation)
   fVolumeUpdate.BeginBatch;
@@ -77000,6 +77600,13 @@ begin
     exit;
    end;
    FreeAndNil(fVolumeUpdate);
+   // No updater remains to consume changes of the previous volume.
+   fCountPendingVolumePhysicsTiles:=0;
+   fCountVolumeHeightTiles:=0;
+   fVolumeHeightTileFlags:=nil;
+   fCountVolumeHeightRegions:=0;
+   fVolumeHeightEverywhere:=false;
+   fHeightChangeTime:=0;
    // A successful clear ends the domain of the temporary surface beds as well.
    FreeAndNil(fWaterGraphColumns);
    // And every tile with a collision mesh of the volume is made again (without volume around it, empty)
@@ -77009,7 +77616,8 @@ begin
   end else begin
    // Hand the freshly read pages to the physics pass in this submission. Later height map
    // edits still dispatch at the end of the frame. The height stamp rejects stale results.
-   if (CountOperations>0) and (fConfiguration.fVolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU) then begin
+// if (CountOperations>0) and (fConfiguration.fVolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU) then begin
+   if ((CountOperations>0) or HeightTaken) and (fConfiguration.fVolumePhysicsMode=TpvScene3DPlanet.TVolumePhysicsMode.GPU) then begin
     DispatchVolumePhysics;
    end;
    // The blocks the batches made pending meshed, a budget of them, without waiting
