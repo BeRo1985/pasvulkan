@@ -279,6 +279,10 @@ type // Words of a bit mask
              StagedHasData:Boolean;
              StagedCutTriangles:TpvScene3DPlanetVolumePhysicsWords;
              StagedVertices:TpvVector3DynamicArray;
+             // The least serial of a build that shows the last change of the volume of the tile, and the serial of the
+             // build whose mesh is published (see Current)
+             ChangeSerial:TpvUInt64;
+             ShownSerial:TpvUInt64;
             end;
             PTile=^TTile;
             TTiles=array of TTile;
@@ -334,6 +338,10 @@ type // Words of a bit mask
        function CountDirty:TpvInt32;
        function CountRunning:TpvInt32;
        function Settled:Boolean;
+       // Whether every published mesh was built after the last change of the volume of its tile, on either grid, and
+       // the changes are taken over: unlike Settled not waiting for the half groups to be built on the grid of step 1
+       // again, which changes nothing of the volume
+       function Current:Boolean;
        // The changed tiles not yet taken, for the half groups (see JoinHalfGroup)
        // With aNewOnly, consume only external changes. Scheduling a transition must
        // not start a fresh flood or cancel another promotion on the next dispatch.
@@ -1733,6 +1741,7 @@ begin
   MarkDirtyUnlocked(aTile);
   if (aTile>=0) and (aTile<length(fTiles)) then begin
    fTiles[aTile].CheckGroup:=true;
+   fTiles[aTile].ChangeSerial:=fSerial+1;
   end;
  finally
   fLock.Release;
@@ -1756,6 +1765,7 @@ begin
     TpvScene3DPlanetVolumeData.WrapColumn(X,Y,fTileMapResolution,WrappedX,WrappedY);
     MarkDirtyUnlocked((WrappedY*fTileMapResolution)+WrappedX);
     fTiles[(WrappedY*fTileMapResolution)+WrappedX].CheckGroup:=true;
+    fTiles[(WrappedY*fTileMapResolution)+WrappedX].ChangeSerial:=fSerial+1;
    end;
   end;
  finally
@@ -1773,6 +1783,7 @@ begin
    if fTiles[Index].Valid then begin
     MarkDirtyUnlocked(Index);
     fTiles[Index].CheckGroup:=true;
+    fTiles[Index].ChangeSerial:=fSerial+1;
    end;
   end;
  finally
@@ -1795,6 +1806,8 @@ begin
   for Index:=0 to length(fTiles)-1 do begin
    if fTiles[Index].Valid or fTiles[Index].Running or fTiles[Index].Staged then begin
     MarkDirtyUnlocked(Index);
+    // (a change of the volume: the mesh published is of the old state until the tile is built again)
+    fTiles[Index].ChangeSerial:=fSerial+1;
    end;
   end;
   ClearGroupsUnlocked;
@@ -1950,6 +1963,7 @@ begin
  Tile:=@fTiles[aTile];
  Tile^.PublishedSerial:=aSerial;
  Tile^.PublishedStep:=aStep;
+ Tile^.ShownSerial:=aSerial;
  if (not aHasData) and (not Tile^.Valid) then begin
   exit;
  end;
@@ -2323,6 +2337,9 @@ begin
    Tile^.Dirty:=false;
    Tile^.CheckGroup:=false;
    Tile^.PublishedStep:=0;
+   // (no mesh and nothing to show: the changes of the new world are noted anew)
+   Tile^.ChangeSerial:=0;
+   Tile^.ShownSerial:=0;
    if Tile^.Valid then begin
     inc(fGeneration);
     Tile^.Valid:=false;
@@ -2436,6 +2453,26 @@ begin
   for Index:=0 to length(fGroups)-1 do begin
    if fGroups[Index].State<>TGroupState.None then begin
     result:=false;
+   end;
+  end;
+ finally
+  fLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanetVolumePhysicsTiles.Current:Boolean;
+var Index:TpvInt32;
+begin
+ fLock.Acquire;
+ try
+  result:=fCountChanges=0;
+  if result then begin
+   for Index:=0 to length(fTiles)-1 do begin
+    if fTiles[Index].ShownSerial<fTiles[Index].ChangeSerial then begin
+     result:=false;
+     break;
+    end;
    end;
   end;
  finally

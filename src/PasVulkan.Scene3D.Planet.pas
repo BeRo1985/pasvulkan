@@ -8161,6 +8161,9 @@ type TpvScene3DPlanets=class;
        // The tiles whose collision mesh got a new generation since the last call, also those now without one
        procedure TakeVolumePhysicsChanges(out aTiles:TVolumeWords);
        function VolumePhysicsSettled:Boolean;
+       // Whether the collision mesh of the volume shows the volume as it is now, on either grid, and is taken over (the
+       // half groups may still wait for the grid of step 1, see TpvScene3DPlanetVolumePhysicsTiles.Current)
+       function VolumePhysicsCurrent:Boolean;
        // Whether builds of the collision mesh of the volume are noted or running (for tests that wait for them)
        function VolumePhysicsBusy:Boolean;
        // The ground height of a column of a volume grid as the GPU makes pages from it (see
@@ -75263,17 +75266,20 @@ begin
 
  // The volume cleared or loaded anew: every tile with a mesh or with volume built again
  if fVolumePhysicsClearCount<>fVolume.ClearCount then begin
-  fVolumePhysicsClearCount:=fVolume.ClearCount;
+//fVolumePhysicsClearCount:=fVolume.ClearCount;
   // Every tile with a mesh, and every tile whose build runs, built again; the builds begun before not taken (their
   // results belong to the old volume)
-  fVolumePhysicsTiles.Invalidate;
+//fVolumePhysicsTiles.Invalidate;
   fVolumeLock.Acquire;
   try
+   fVolumePhysicsTiles.Invalidate;
    for Index:=0 to (fTileMapResolution*fTileMapResolution)-1 do begin
     if assigned(fVolume.GetTileTableByIndex(Index)) then begin
      fVolumePhysicsTiles.MarkDirtyAround(Index);
     end;
    end;
+   // A concurrent view must see either the old count or all the new marks.
+   fVolumePhysicsClearCount:=fVolume.ClearCount;
   finally
    fVolumeLock.Release;
   end;
@@ -75536,6 +75542,22 @@ end;
 function TpvScene3DPlanet.VolumePhysicsSettled:Boolean;
 begin
  result:=(not assigned(fVolumePhysicsTiles)) or fVolumePhysicsTiles.Settled;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.VolumePhysicsCurrent:Boolean;
+begin
+ // Reset clears the old meshes before DispatchVolumePhysics marks the new world.
+ // A guest may already be reading the new volume in this interval.
+ fVolumeLock.Acquire;
+ try
+  result:=(not assigned(fPendingVolumeData)) and
+          ((not assigned(fVolumePhysicsTiles)) or
+           (((not assigned(fVolume)) or (fVolumePhysicsClearCount=fVolume.ClearCount)) and
+            fVolumePhysicsTiles.Current));
+ finally
+  fVolumeLock.Release;
+ end;
 end;
 
 // Whether builds of the collision mesh of the volume are noted or running, or a half group is still to be built on the
