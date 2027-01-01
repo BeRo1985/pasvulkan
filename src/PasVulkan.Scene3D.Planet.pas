@@ -401,6 +401,23 @@ type TpvScene3DPlanets=class;
             TVolumeTileSlots=array of TpvInt32;
             // Times of the passes of the meshing, in seconds
             TVolumeTimes=array of TpvDouble;
+            // CPU time in seconds for building and taking the wake lists since the last read with reset.
+            // Count calls, including imports and retries. TakeTiles counts the distinct tile indices returned
+            // by each successful TakeWaterWakes. TakeAll counts calls without a known extent. Both precede
+            // the actual wakes, including any override by synchronization or a full queue of point wakes.
+            TWaterWakeTimes=record
+             Notes:TpvInt64;
+             NoteSeconds:TpvDouble;
+             NoteMaximumSeconds:TpvDouble;
+             NoteTexels:TpvInt64;
+             NoteTiles:TpvInt64;
+             NoteUnknown:TpvInt64;
+             Takes:TpvInt64;
+             TakeSeconds:TpvDouble;
+             TakeMaximumSeconds:TpvDouble;
+             TakeTiles:TpvInt64;
+             TakeAll:TpvInt64;
+            end;
             // A capture of the cull of the volume for a view (see RequestVolumeCullCapture): the host buffers of its
             // lists, its commands and its bits of the frame, those of the cull of the surface (its visibility bitmaps,
             // the counters of its draw commands and of its cut commands), and what the cull worked with (the capacity
@@ -7587,6 +7604,7 @@ type TpvScene3DPlanets=class;
        fCountWaterWakes:TpvSizeInt;
        fWaterWakeOverflowLow:TpvUInt64; // first and last revision requiring every tile, 0 for none
        fWaterWakeOverflowHigh:TpvUInt64;
+       fWaterWakeTimes:TWaterWakeTimes; // guarded by fWaterWakeLock, see GetWaterWakeTimes
        fWaterDebugWindowLock:TPasMPCriticalSection; // Guards the request and the result of the water debug window
        fWaterDebugWindowRequestSerial:TpvUInt32; // Of the latest request, 0 for none yet
        fWaterDebugWindowRequestTexel:TpvInt32; // (y*fWaterMapResolution)+x of the requested window centre
@@ -8553,6 +8571,8 @@ type TpvScene3DPlanets=class;
        // Diagnosis: the physics batches since the last call with aReset, their tiles (of them built whole), blocks and
        // squares
        function GetVolumePhysicsBatchStatistics(out aBatches,aTiles,aFullTiles,aBlocks,aSquares:TpvInt64;const aReset:Boolean):Boolean;
+       // Diagnosis: the cost of the targeted wake of the water tiles since the last call with aReset
+       function GetWaterWakeTimes(const aReset:Boolean):TWaterWakeTimes;
        // The blocks of the physics grid the physics pass meshes for a tile (sorted); false where the volume has no GPU
        // side; for the self test
        function GetVolumePhysicsTileBlocks(const aTile:TpvSizeInt;out aBlockKeys:TVolumeWords):Boolean;
@@ -42824,6 +42844,9 @@ var Index,Count,Tile,Next:TpvSizeInt;
     Present,Listed:array of Boolean;
     Tiles:TpvUInt32DynamicArray;
     Row:TpvUInt32;
+    Timer:TpvHighResolutionTimer;
+    StartTime:TpvHighResolutionTime;
+    Seconds:TpvDouble;
 
  procedure Append(const aTile:TpvSizeInt);
  begin
@@ -42833,6 +42856,15 @@ var Index,Count,Tile,Next:TpvSizeInt;
  end;
 
 begin
+ Timer:=nil;
+ if assigned(pvApplication) then begin
+  Timer:=pvApplication.HighResolutionTimer;
+ end;
+ if assigned(Timer) then begin
+  StartTime:=Timer.GetTime;
+ end else begin
+  StartTime:=0;
+ end;
  Count:=0;
  if (fWaterMapResolution>0) and (length(aTexels)>0) and (length(aMarks)>=length(aTexels)) then begin
   TileResolution:=(fWaterMapResolution+(TileSize-1)) div TileSize;
@@ -42879,6 +42911,7 @@ begin
    if aNumber>fWaterWakeOverflowHigh then begin
     fWaterWakeOverflowHigh:=aNumber;
    end;
+   inc(fWaterWakeTimes.NoteUnknown);
   end else begin
    if length(fWaterWakeTiles)<(fCountWaterWakes+Count) then begin
     SetLength(fWaterWakeTiles,Min(TpvSizeInt(MaximumWaterWakeTiles),((fCountWaterWakes+Count)*2)+64));
@@ -42891,7 +42924,20 @@ begin
     fWaterWakeTiles[fCountWaterWakes]:=Tiles[Index];
     inc(fCountWaterWakes);
    end;
+   inc(fWaterWakeTimes.NoteTiles,Count);
   end;
+  // The cost for the diagnosis, see GetWaterWakeTimes
+  if assigned(Timer) then begin
+   Seconds:=Timer.ToFloatSeconds(Max(TpvInt64(0),Timer.GetTime-StartTime));
+  end else begin
+   Seconds:=0.0;
+  end;
+  inc(fWaterWakeTimes.Notes);
+  fWaterWakeTimes.NoteSeconds:=fWaterWakeTimes.NoteSeconds+Seconds;
+  if fWaterWakeTimes.NoteMaximumSeconds<Seconds then begin
+   fWaterWakeTimes.NoteMaximumSeconds:=Seconds;
+  end;
+  inc(fWaterWakeTimes.NoteTexels,length(aTexels));
  finally
   fWaterWakeLock.Release;
  end;
@@ -42902,7 +42948,19 @@ function TpvScene3DPlanet.TakeWaterWakes(const aNumber:TpvUInt64;out aTiles:TpvU
 const TileSize=TpvScene3DPlanet.TWaterSimulation.TWaterTiles.TileSize;
 var Index,Kept,Count,TileResolution:TpvSizeInt;
     Seen:array of Boolean;
+    Timer:TpvHighResolutionTimer;
+    StartTime:TpvHighResolutionTime;
+    Seconds:TpvDouble;
 begin
+ Timer:=nil;
+ if assigned(pvApplication) then begin
+  Timer:=pvApplication.HighResolutionTimer;
+ end;
+ if assigned(Timer) then begin
+  StartTime:=Timer.GetTime;
+ end else begin
+  StartTime:=0;
+ end;
  aTiles:=nil;
  Seen:=nil;
  TileResolution:=(fWaterMapResolution+(TileSize-1)) div TileSize;
@@ -42936,6 +42994,36 @@ begin
     fWaterWakeOverflowLow:=0;
     fWaterWakeOverflowHigh:=0;
    end;
+  end;
+  // The cost for the diagnosis, see GetWaterWakeTimes; the caller wakes every tile without a known extent
+  if assigned(Timer) then begin
+   Seconds:=Timer.ToFloatSeconds(Max(TpvInt64(0),Timer.GetTime-StartTime));
+  end else begin
+   Seconds:=0.0;
+  end;
+  inc(fWaterWakeTimes.Takes);
+  fWaterWakeTimes.TakeSeconds:=fWaterWakeTimes.TakeSeconds+Seconds;
+  if fWaterWakeTimes.TakeMaximumSeconds<Seconds then begin
+   fWaterWakeTimes.TakeMaximumSeconds:=Seconds;
+  end;
+  if result then begin
+   inc(fWaterWakeTimes.TakeTiles,Count);
+  end else begin
+   inc(fWaterWakeTimes.TakeAll);
+  end;
+ finally
+  fWaterWakeLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.GetWaterWakeTimes(const aReset:Boolean):TWaterWakeTimes;
+begin
+ fWaterWakeLock.Acquire;
+ try
+  result:=fWaterWakeTimes;
+  if aReset then begin
+   FillChar(fWaterWakeTimes,SizeOf(TWaterWakeTimes),#0);
   end;
  finally
   fWaterWakeLock.Release;
