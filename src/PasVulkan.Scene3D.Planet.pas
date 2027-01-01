@@ -7578,6 +7578,15 @@ type TpvScene3DPlanets=class;
        fWaterProbeResultValid:Boolean;
        fWaterProbeResultOriginX:TpvInt32; // texel coordinates of the window's first texel, before wrapping
        fWaterProbeResultOriginY:TpvInt32;
+       // The water tiles to wake once the storeys of a confirmed revision are adopted, each with the number of that
+       // revision (see ConfirmWaterRevision and TWaterSimulation.Execute), guarded by fWaterWakeLock. An overflow
+       // or an unknown extent wakes every tile on adoption of that revision.
+       fWaterWakeLock:TPasMPCriticalSection;
+       fWaterWakeNumbers:array of TpvUInt64;
+       fWaterWakeTiles:array of TpvUInt32;
+       fCountWaterWakes:TpvSizeInt;
+       fWaterWakeOverflowLow:TpvUInt64; // first and last revision requiring every tile, 0 for none
+       fWaterWakeOverflowHigh:TpvUInt64;
        fWaterDebugWindowLock:TPasMPCriticalSection; // Guards the request and the result of the water debug window
        fWaterDebugWindowRequestSerial:TpvUInt32; // Of the latest request, 0 for none yet
        fWaterDebugWindowRequestTexel:TpvInt32; // (y*fWaterMapResolution)+x of the requested window centre
@@ -7966,6 +7975,11 @@ type TpvScene3DPlanets=class;
        fGravity:TpvDouble;
       private
        {$i PasVulkan.Scene3D.Planet.WaterProbes.Private.inc}
+      private
+       // Wake the tiles of the changed columns and those connected to them. Take the union through the adopted
+       // revision, or wake every tile on false (unknown extent, restore, floor import or overflow).
+       procedure NoteWaterWakes(const aNumber:TpvUInt64;const aTexels,aMarks:TpvScene3DPlanetWaterWords);
+       function TakeWaterWakes(const aNumber:TpvUInt64;out aTiles:TpvUInt32DynamicArray):Boolean;
       private
        {$i PasVulkan.Scene3D.Planet.WaterSync.Private.inc}
       private
@@ -30126,6 +30140,7 @@ end;
 procedure TpvScene3DPlanet.TVolumeUpdate.ConfirmWaterRevision;
 var Mirror:TpvScene3DPlanetWaterWords;
     Retiring:Boolean;
+    Number:TpvUInt64;
 begin
  if not assigned(fWaterRevision) then begin
   exit;
@@ -30169,6 +30184,14 @@ begin
     fPlanet.fWaterGraph.SetImportedFloors(fWaterRevision,fWaterTexels,fWaterMarks,fPlanet.fImportedWaterFloors);
    end;
    //fPlanet.CaptureWaterProbeMap(fWaterRevision.Number,fWaterTexels);
+   // The water tiles of its changed columns, woken once it is adopted (see TWaterSimulation.Execute); noted before it is
+   // queued, so that an adoption right after finds them (one that fails to be queued only leaves a wake too many)
+   Number:=fWaterRevision.Number;
+   if length(fPlanet.fImportedWaterFloors)>0 then begin
+    fPlanet.NoteWaterWakes(Number,nil,nil);
+   end else begin
+    fPlanet.NoteWaterWakes(Number,fWaterTexels,fWaterMarks);
+   end;
    fPlanet.fWaterGraph.Confirm(fWaterRevision,Mirror);
    fWaterColumns.Confirm;
    fPlanet.fWaterCapacityRetry:=false;
@@ -42676,6 +42699,137 @@ begin
  end;
 end;
 
+// A full tunnel transmits pressure before flow in a surface tile reaches the wake threshold. The solver treats an
+// uncomputed tile as a wall. Include the whole connected part of the column list, at tile resolution. The union of
+// the previous and next columns covers both sides of a removal, even across a fold. The surface adds its own ring.
+procedure TpvScene3DPlanet.NoteWaterWakes(const aNumber:TpvUInt64;const aTexels,aMarks:TpvScene3DPlanetWaterWords);
+const MaximumWaterWakeTiles=4096;
+      TileSize=TpvScene3DPlanet.TWaterSimulation.TWaterTiles.TileSize;
+      OffsetX:array[0..3] of TpvInt32=(1,0,-1,0);
+      OffsetY:array[0..3] of TpvInt32=(0,1,0,-1);
+var Index,Count,Tile,Next:TpvSizeInt;
+    TileResolution,X,Y,Side,OtherX,OtherY:TpvInt32;
+    Present,Listed:array of Boolean;
+    Tiles:TpvUInt32DynamicArray;
+    Row:TpvUInt32;
+
+ procedure Append(const aTile:TpvSizeInt);
+ begin
+  Listed[aTile]:=true;
+  Tiles[Count]:=TpvUInt32(aTile);
+  inc(Count);
+ end;
+
+begin
+ Count:=0;
+ if (fWaterMapResolution>0) and (length(aTexels)>0) and (length(aMarks)>=length(aTexels)) then begin
+  TileResolution:=(fWaterMapResolution+(TileSize-1)) div TileSize;
+  Present:=nil;
+  Listed:=nil;
+  Tiles:=nil;
+  SetLength(Present,TileResolution*TileResolution);
+  SetLength(Listed,length(Present));
+  SetLength(Tiles,length(Present));
+  for Index:=0 to length(aTexels)-1 do begin
+   Row:=aTexels[Index] div TpvUInt32(fWaterMapResolution);
+   if Row>=TpvUInt32(fWaterMapResolution) then begin
+    Count:=0;
+    break;
+   end;
+   Tile:=((Row div TileSize)*TpvUInt32(TileResolution))+((aTexels[Index]-(Row*TpvUInt32(fWaterMapResolution))) div TileSize);
+   Present[Tile]:=true;
+   if (aMarks[Index]<>0) and not Listed[Tile] then begin
+    Append(Tile);
+   end;
+  end;
+  Next:=0;
+  while Next<Count do begin
+   X:=Tiles[Next] mod TpvUInt32(TileResolution);
+   Y:=Tiles[Next] div TpvUInt32(TileResolution);
+   inc(Next);
+   for Side:=0 to 3 do begin
+    TpvScene3DPlanetVolumeData.WrapColumn(X+OffsetX[Side],Y+OffsetY[Side],TileResolution,OtherX,OtherY);
+    Tile:=(OtherY*TileResolution)+OtherX;
+    if Present[Tile] and not Listed[Tile] then begin
+     Append(Tile);
+    end;
+   end;
+  end;
+ end;
+ // Only the finished list and its publication number are shared with the simulation. Remember an unknown extent
+ // even in the middle of a group whose other revisions have supplied tiles.
+ fWaterWakeLock.Acquire;
+ try
+  if (Count=0) or (Count>(MaximumWaterWakeTiles-fCountWaterWakes)) then begin
+   if (fWaterWakeOverflowLow=0) or (aNumber<fWaterWakeOverflowLow) then begin
+    fWaterWakeOverflowLow:=aNumber;
+   end;
+   if aNumber>fWaterWakeOverflowHigh then begin
+    fWaterWakeOverflowHigh:=aNumber;
+   end;
+  end else begin
+   if length(fWaterWakeTiles)<(fCountWaterWakes+Count) then begin
+    SetLength(fWaterWakeTiles,Min(TpvSizeInt(MaximumWaterWakeTiles),((fCountWaterWakes+Count)*2)+64));
+   end;
+   if length(fWaterWakeNumbers)<length(fWaterWakeTiles) then begin
+    SetLength(fWaterWakeNumbers,length(fWaterWakeTiles));
+   end;
+   for Index:=0 to Count-1 do begin
+    fWaterWakeNumbers[fCountWaterWakes]:=aNumber;
+    fWaterWakeTiles[fCountWaterWakes]:=Tiles[Index];
+    inc(fCountWaterWakes);
+   end;
+  end;
+ finally
+  fWaterWakeLock.Release;
+ end;
+end;
+
+// See the declaration
+function TpvScene3DPlanet.TakeWaterWakes(const aNumber:TpvUInt64;out aTiles:TpvUInt32DynamicArray):Boolean;
+const TileSize=TpvScene3DPlanet.TWaterSimulation.TWaterTiles.TileSize;
+var Index,Kept,Count,TileResolution:TpvSizeInt;
+    Seen:array of Boolean;
+begin
+ aTiles:=nil;
+ Seen:=nil;
+ TileResolution:=(fWaterMapResolution+(TileSize-1)) div TileSize;
+ SetLength(Seen,TileResolution*TileResolution);
+ fWaterWakeLock.Acquire;
+ try
+  Count:=0;
+  Kept:=0;
+  SetLength(aTiles,fCountWaterWakes);
+  for Index:=0 to fCountWaterWakes-1 do begin
+   if fWaterWakeNumbers[Index]<=aNumber then begin
+    // A group of revisions may cover the same tunnel several times. Spend only one wake per tile.
+    if not Seen[fWaterWakeTiles[Index]] then begin
+     Seen[fWaterWakeTiles[Index]]:=true;
+     aTiles[Count]:=fWaterWakeTiles[Index];
+     inc(Count);
+    end;
+   end else begin
+    fWaterWakeNumbers[Kept]:=fWaterWakeNumbers[Index];
+    fWaterWakeTiles[Kept]:=fWaterWakeTiles[Index];
+    inc(Kept);
+   end;
+  end;
+  fCountWaterWakes:=Kept;
+  SetLength(aTiles,Count);
+  result:=(Count>0) and ((fWaterWakeOverflowLow=0) or (fWaterWakeOverflowLow>aNumber));
+  if (fWaterWakeOverflowLow<>0) and (fWaterWakeOverflowLow<=aNumber) then begin
+   if fWaterWakeOverflowHigh>aNumber then begin
+    fWaterWakeOverflowLow:=aNumber+1;
+   end else begin
+    fWaterWakeOverflowLow:=0;
+    fWaterWakeOverflowHigh:=0;
+   end;
+  end;
+ finally
+  fWaterWakeLock.Release;
+ end;
+end;
+
 // Takes the point probes copied into the slot of aInFlightFrameIndex over, once its frame has completed
 {$i PasVulkan.Scene3D.Planet.WaterProbes.inc}
 {$i PasVulkan.Scene3D.Planet.WaterSync.inc}
@@ -43526,6 +43680,15 @@ begin
  finally
   fPlanet.fWaterProbeLock.Release;
  end;
+ // Discard the wake requests of the old world. New geometry can be confirmed before the saved state is restored.
+ fPlanet.fWaterWakeLock.Acquire;
+ try
+  fPlanet.fCountWaterWakes:=0;
+  fPlanet.fWaterWakeOverflowLow:=0;
+  fPlanet.fWaterWakeOverflowHigh:=0;
+ finally
+  fPlanet.fWaterWakeLock.Release;
+ end;
  if assigned(fWaterDrivers) then begin
   fWaterDrivers.fLock.Acquire;
   try
@@ -43663,6 +43826,10 @@ var SourceBufferIndex,DestinationBufferIndex:TpvSizeInt;
     InterpolationFactor:TpvFloat;
     CoupleX,CoupleY:TpvUInt32;
     RestWake:Boolean;
+    WakeTiles:TpvUInt32DynamicArray;
+    WakeKnown:Boolean;
+    WakeIndex:TpvSizeInt;
+    WakeTileX,WakeTileY:TpvInt32;
 begin
 
  WaterResting:=false;
@@ -43729,9 +43896,31 @@ begin
   inc(fStoreysGeneration);
   fPlanet.fData.fWaterActive:=true;
   fPlanet.fData.fWaterSimulationCountUnderThresholdFrames:=0;
+  // (the ground of the changed columns goes into the level bake without any water activity there, so the few ungated
+  // full bakes stay; they are cheap beside the simulation)
   fLevelBakeHeightMapGeneration:=High(TpvUInt64);
-  if assigned(fWaterTiles) then begin
+{ if assigned(fWaterTiles) then begin
    fWaterTiles.WakeAll;
+  end;}
+  // The shader adds the tile radius to each point wake. The list pass adds the computed ring.
+  // A water synchronization has no known extent here and always wakes the whole map.
+  WakeTiles:=nil;
+  WakeKnown:=false;
+  if Adopt then begin
+   WakeKnown:=fPlanet.TakeWaterWakes(Storeys.Number,WakeTiles) and not SyncWater;
+  end;
+  if assigned(fWaterTiles) then begin
+   if WakeKnown then begin
+    for WakeIndex:=0 to length(WakeTiles)-1 do begin
+     WakeTileX:=TpvInt32(WakeTiles[WakeIndex] mod fWaterTiles.fTileResolution);
+     WakeTileY:=TpvInt32(WakeTiles[WakeIndex] div fWaterTiles.fTileResolution);
+     fWaterTiles.Wake(OctEqualAreaUnsignedDecode(TpvVector2.InlineableCreate(Min(((WakeTileX+0.5)*TWaterTiles.TileSize)/fPlanet.fWaterMapResolution,1.0),
+                                                                              Min(((WakeTileY+0.5)*TWaterTiles.TileSize)/fPlanet.fWaterMapResolution,1.0))),
+                      0.0);
+    end;
+   end else begin
+    fWaterTiles.WakeAll;
+   end;
   end;
  end;
 
@@ -63951,6 +64140,12 @@ begin
  fWaterProbeEnabled:=false;
  fWaterProbeRequestedTexel:=-1;
  fWaterProbeLock:=TPasMPCriticalSection.Create;
+ fWaterWakeLock:=TPasMPCriticalSection.Create;
+ fWaterWakeNumbers:=nil;
+ fWaterWakeTiles:=nil;
+ fCountWaterWakes:=0;
+ fWaterWakeOverflowLow:=0;
+ fWaterWakeOverflowHigh:=0;
  fWaterMetrics:=TpvScene3DPlanetWaterMetrics.Create;
  fWaterDebugWindowLock:=TPasMPCriticalSection.Create;
  fWaterDebugWindowRequestSerial:=0;
@@ -65254,6 +65449,7 @@ begin
  fInFlightFrameQueueFamilyIndices:=nil;
 
  FreeAndNil(fWaterProbeLock);
+ FreeAndNil(fWaterWakeLock);
  FreeAndNil(fWaterMetrics);
  FreeAndNil(fWaterDebugWindowLock);
 
@@ -73786,6 +73982,8 @@ begin
  Restored[40]:=TpvUInt32(Header.Tick);
  Restored[41]:=TpvUInt32(Header.Tick shr 32);
  fWaterGraph.RestoreLive(Restored);
+ // Geometry prepared during a load says nothing about the extent of the restored water.
+ NoteWaterWakes(fWaterGraph.Live.Number,nil,nil);
  RefreshWaterProbeMap;
  fData.fWaterFrameIndex:=Max(TpvUInt32(1),TpvUInt32(Header.Tick));
  fWaterSimulation.fTimeAccumulator:=Phase;
