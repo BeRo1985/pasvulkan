@@ -69,11 +69,14 @@ bool wsActiveSet(WSBuffer s, WSBuffer t){
         VC1U64 magnitude = vc1Magnitude(previous);
         VC1U64 limit = vc1FromUint(WS_FLOW_LIMIT);
         delta = wsRoundShift(vc1MulLow(vc1FromUint(3u), difference), 2);
-        if((pass <= 256u) && vc1Less(vc1FromUint(4u), violation) &&
+        // The momentum of 7/8 stays for all passes, see TpvScene3DPlanetWaterStoreys.Step
+        //if((pass <= 256u) && vc1Less(vc1FromUint(4u), violation) &&
+        if(vc1Less(vc1FromUint(4u), violation) &&
            (vc1IsNegative(difference) == vc1IsNegative(previous)) &&
            !vc1LessSigned(vc1ShiftLeft(violation, 4), magnitude) &&
            !vc1Less(limit, vc1Magnitude(correction)) && !vc1Less(limit, magnitude)){
-          delta = vc1Add(delta, wsRoundShift(vc1MulLow(vc1FromUint(15u), previous), 4));
+          //delta = vc1Add(delta, wsRoundShift(vc1MulLow(vc1FromUint(15u), previous), 4));
+          delta = vc1Add(delta, wsRoundShift(vc1MulLow(vc1FromUint(7u), previous), 3));
         }
         wsWrite64(t, e, vc1Add(correction, delta));
         added = true;

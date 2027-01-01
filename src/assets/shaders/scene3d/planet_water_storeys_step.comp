@@ -150,6 +150,9 @@ void main(){
     if((lane == 3u) && (ws.scratchWords > WS_CHUNKS_USED)){
       t.w[WS_CHUNKS_USED] = 0u;
     }
+    if((lane == 4u) && (ws.scratchWords > WS_TICK_PASSES)){
+      t.w[WS_TICK_PASSES] = 0u;
+    }
     if(lane == 0u){
       //if((ws.scratchWords < 64u) || (s.w[5] > (ws.scratchWords - 64u) / 280u) ||
       //   (s.w[6] > (ws.scratchWords - 64u - 280u * s.w[5]) / 114u)){
@@ -279,6 +282,7 @@ void main(){
         s.w[50] = pass;
         s.w[51] = max(s.w[51], pass);
         s.w[52] = 0u;
+        t.w[WS_TICK_PASSES]++;
         if(pass > 20064u){
           atomicOr(s.w[0], 1u << 18u);
         }
@@ -311,7 +315,10 @@ void main(){
       stage = WS_CHECK;
     }else if(stage == WS_CHECK){
       bool changed = false;
-      if(s.w[53] != 0u){
+      // This stage follows both limits, including any continuation of the receiving limit.
+      bool capped = t.w[WS_TICK_PASSES] >= WS_TICK_PASS_LIMIT;
+      //if(s.w[53] != 0u){
+      if(!capped && (s.w[53] != 0u)){
         changed = wsActiveSet(s, t);
         if(!changed){
           changed = wsRefine(s, t);
@@ -319,7 +326,8 @@ void main(){
       }
       if(changed){
         stage = WS_PASS;
-      }else if(wsCrossed(s, t)){
+      //}else if(wsCrossed(s, t)){
+      }else if(!capped && wsCrossed(s, t)){
         stage = WS_ROUND;
       }else{
         wsFinishRooms(s, t);

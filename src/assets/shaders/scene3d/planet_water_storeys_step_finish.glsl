@@ -79,7 +79,9 @@ void wsWideFinishPressure(WSBuffer s, WSBuffer t){
       }
     }
     if(t.w[r + 2u] != 0u){
-      warm = pressure;
+      // At the pass limit the solve may disagree with the booking. Start from the amount next time.
+      //warm = pressure;
+      warm = pressure && (t.w[WS_TICK_PASSES] < WS_TICK_PASS_LIMIT);
       if(warm){
         wsWrite64(s, room + 6u, vc1Add(wsRead64(t, r), vc1Make(0u, 64u)));
       }

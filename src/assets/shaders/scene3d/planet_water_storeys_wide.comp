@@ -261,7 +261,9 @@ void wsWideControl(WSBuffer s, WSBuffer t){
         s.w[0] |= 1u << 17u;
         stage = WS_ERROR;
       }else{
-        s.w[50] = 0u;
+        // A further round goes on with the relaxed edges it kept, see wsWideRoundEdges
+        //s.w[50] = 0u;
+        s.w[50] = (s.w[49] > 1u) ? 64u : 0u;
         s.w[54] = 0u;
         //next = groups;
         // The rebuild of the lists starts the sweeps of the round, see WS_LIST_PUBLISH.
@@ -276,6 +278,7 @@ void wsWideControl(WSBuffer s, WSBuffer t){
       s.w[50] = pass;
       s.w[51] = max(s.w[51], pass);
       s.w[52] = 0u;
+      t.w[WS_TICK_PASSES]++;
       if(pass > 20064u){
         s.w[0] |= 1u << 18u;
         stage = WS_ERROR;
@@ -303,7 +306,11 @@ void wsWideControl(WSBuffer s, WSBuffer t){
     }
     alternate = (stage == WS_RECEIPTS) ? 1u : 0u;
   }else if(ws.phase == 17u){
-    if((stage == WS_CHECK) && (s.w[53] != 0u)){
+    // Phase 16 has finished all receipts before WS_CHECK. Skip both corrections and new rounds at the limit.
+    //if((stage == WS_CHECK) && (s.w[53] != 0u)){
+    if((stage == WS_CHECK) && (t.w[WS_TICK_PASSES] >= WS_TICK_PASS_LIMIT)){
+      stage = WS_FINISH;
+    }else if((stage == WS_CHECK) && (s.w[53] != 0u)){
       next = groups;
       alternate = (s.w[50] < 64u) ? groups : 0u;
     }
@@ -328,6 +335,9 @@ void wsWideControl(WSBuffer s, WSBuffer t){
         stage = WS_FINISH;
         next = groups;
       }
+    }else if(stage == WS_FINISH){
+      // A tick at the limit of its passes, see WS_TICK_PASSES
+      next = groups;
     }
   }else if(ws.phase == 33u){
     if(stage == WS_FINISH){

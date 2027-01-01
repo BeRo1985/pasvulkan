@@ -92,6 +92,10 @@ const uint WS_FALLS_REPORT = 34u;
 // The pressure chunks of the wide sweeps a tick has gone through, reset when a tick starts.
 // The host records as many chunks for the next steps (with one to spare).
 const uint WS_CHUNKS_USED = 43u;
+// The passes of all rounds of a tick so far, reset when a tick starts. At the limit book the last fully
+// limited transfers without another solve or round, see TpvScene3DPlanetWaterStoreys.Step.
+const uint WS_TICK_PASSES = 56u;
+const uint WS_TICK_PASS_LIMIT = 512u;
 // Marks the order of the lips in the step workspace as complete, written by the setup after it
 // has sorted them and cleared by the host for a new workspace, see TRevision.LipOrder.
 const uint WS_LIP_ORDER = 44u;

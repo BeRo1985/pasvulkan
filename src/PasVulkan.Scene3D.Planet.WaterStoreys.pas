@@ -3335,8 +3335,13 @@ procedure TpvScene3DPlanetWaterStoreys.Step;
 const MaximumBranchRounds=8;
       MaximumPasses=64;
       MaximumCorrections=20000;
+      // The passes of all rounds together. At the limit book the last fully limited transfers without
+      // another solve or round, see WS_TICK_PASS_LIMIT in planet_water_storeys_step_api.glsl.
+      MaximumStepPasses=512;
 var StoreyIndex,EdgeIndex,AdjacencyIndex,CountSolve,SolveIndex,SolveIndexA,SolveIndexB,Other,PressurizedStorey,
     FreeStorey,Round,BranchRound,Index,Count,First,GroupEnd,Passes,Basin,CountBasins,Strongest:TpvInt32;
+    StepPasses:TpvInt32;
+    Capped:Boolean;
     Storey:PStorey;
     Edge:PEdge;
     Head,Difference,Transfer,Column,Clearance,Sum,Available,Used,Level,Area,Mismatch,Allowed,Violation:TpvInt64;
@@ -3471,6 +3476,8 @@ begin
  fLastSweeps:=0;
  fLastLevels:=0;
  CountSolve:=0;
+ StepPasses:=0;
+ Capped:=false;
  Round:=0;
  repeat
   inc(Round);
@@ -3490,12 +3497,19 @@ begin
    fSolveIndex[StoreyIndex]:=-1;
   end;
 
-  // 2. The pipes between free storeys from the heads of the start, the kinds of the other edges, the active set empty
+  // 2. The pipes between free storeys from the heads of the start, the kinds of the other edges, the active set empty;
+  // a further round keeps the corrections of the relaxed edges that still end at a pressurized storey, as it changes
+  // only the storeys that were filled up in the round before
   for EdgeIndex:=0 to fCountEdges-1 do begin
    Edge:=@fEdges[EdgeIndex];
+   //fClamped[EdgeIndex]:=false;
+   //fClampValue[EdgeIndex]:=0;
+   //Relaxed[EdgeIndex]:=false;
    fClamped[EdgeIndex]:=false;
-   fClampValue[EdgeIndex]:=0;
-   Relaxed[EdgeIndex]:=false;
+   if not ((Round>1) and Relaxed[EdgeIndex] and (Pressurized[Edge^.StoreyA] or Pressurized[Edge^.StoreyB])) then begin
+    fClampValue[EdgeIndex]:=0;
+    Relaxed[EdgeIndex]:=false;
+   end;
    if length(CorrectionStep)>0 then begin
     CorrectionStep[EdgeIndex]:=0;
    end;
@@ -3547,9 +3561,15 @@ begin
 
   // 4. The passes of the active set: the solve with its branches, the transfers, the limit per lip (from the
   // highest lip down, all outflows over a lip and the lips above it together at most the water above that lip, after
-  // their quantization), then the receiving limit and the check against the solve
+  // their quantization), then the receiving limit and the check against the solve; a further round goes on with
+  // the corrections it kept, without the passes that fix the strongest discrepancy of each basin
   Refine:=nil;
-  Passes:=0;
+  //Passes:=0;
+  if Round>1 then begin
+   Passes:=MaximumPasses;
+  end else begin
+   Passes:=0;
+  end;
   repeat
    inc(Passes);
    if Passes>(MaximumPasses+MaximumCorrections) then begin
@@ -3794,6 +3814,13 @@ begin
     end;
    until not Changed;
 
+   // Both limits are complete. Even a settled active set could start another round at a newly filled room.
+   inc(StepPasses);
+   if StepPasses>=MaximumStepPasses then begin
+    Capped:=true;
+    break;
+   end;
+
    // Change the largest discrepancy first. Ties go to the first edge. A fresh limit must reproduce the solved
    // transfers within one amount unit before they can be booked.
    Added:=false;
@@ -3857,10 +3884,14 @@ begin
       // Accelerate successive corrections in the same direction. Restart on a reversal, near quantization
       // or outside the range of an ordinary flow. Retain the plain damped iteration for difficult splits.
       Transfer:=DivideRound(3*Difference,4);
-      if (Passes<=256) and (Violation>4) and ((Difference<0)=(CorrectionStep[EdgeIndex]<0)) and
+      // The momentum of 7/8 stays for all passes: with 15/16 only up to the pass 256, a chain of small full storeys
+      // whose inflow and outflow corrections nearly cancel each other took thousands of passes.
+      //if (Passes<=256) and (Violation>4) and ((Difference<0)=(CorrectionStep[EdgeIndex]<0)) and
+      if (Violation>4) and ((Difference<0)=(CorrectionStep[EdgeIndex]<0)) and
          (abs(CorrectionStep[EdgeIndex])<=(16*Violation)) and (abs(fClampValue[EdgeIndex])<=SolveFlowLimit) and
          (abs(CorrectionStep[EdgeIndex])<=SolveFlowLimit) then begin
-       inc(Transfer,DivideRound(15*CorrectionStep[EdgeIndex],16));
+       //inc(Transfer,DivideRound(15*CorrectionStep[EdgeIndex],16));
+       inc(Transfer,DivideRound(7*CorrectionStep[EdgeIndex],8));
       end;
       inc(fClampValue[EdgeIndex],Transfer);
       CorrectionStep[EdgeIndex]:=Transfer;
@@ -3919,6 +3950,9 @@ begin
   until not Added;
   if fLastPasses<Passes then begin
    fLastPasses:=Passes;
+  end;
+  if Capped then begin
+   break;
   end;
 
   // 5. The amounts are already available from the receiving limit.
@@ -4033,7 +4067,9 @@ begin
  // The solved heads as the start of the next solve of the storeys that stay pressurized
  for SolveIndex:=0 to CountSolve-1 do begin
   Storey:=@fStoreys[fSolveStoreys[SolveIndex]];
-  if Storey^.Pressurized then begin
+  // After a capped step start from the booked amount, as the last solve may disagree with it.
+  //if Storey^.Pressurized then begin
+  if Storey^.Pressurized and (not Capped) then begin
    Storey^.Warm:=fSolveCurrent[SolveIndex]+(HeadBias*SolveFractionOne);
    Storey^.WarmValid:=true;
   end else begin

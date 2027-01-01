@@ -376,6 +376,11 @@ void wsWideSetupEdges(WSBuffer s, WSBuffer t){
     if(keep && wsStepWall(t, e)){
       continue;
     }
+    // No edge is relaxed from a tick before, since a further round keeps the relaxed edges of
+    // the round before it, see wsWideRoundEdges
+    if(keep){
+      t.w[e + 3u] = 0u;
+    }
     if(!keep){
 #endif
     t.w[e + 3u] = 0u;
@@ -581,7 +586,9 @@ void wsWideRows(WSBuffer s, WSBuffer t){
     if(s.w[49] > s.w[5] + 1u){
       atomicOr(s.w[0], 1u << 17u);
     }
-    s.w[50] = 0u;
+    // A further round goes on with the relaxed edges it kept, see wsWideRoundEdges
+    //s.w[50] = 0u;
+    s.w[50] = (s.w[49] > 1u) ? 64u : 0u;
     s.w[53] = total;
     s.w[54] = 0u;
   }
@@ -617,12 +624,21 @@ void wsWideRoundEdges(WSBuffer s, WSBuffer t){
     bool pa = t.w[a + 2u] != 0u;
     bool pb = t.w[b + 2u] != 0u;
     uint e = wsStepEdge(i);
-    wsWrite64(t, e, vc1Zero());
+    // A further round keeps the correction of a relaxed edge that still ends at a pressurized
+    // storey, see TpvScene3DPlanetWaterStoreys.Step
+    bool keep = (s.w[49] > 1u) && (t.w[e + 3u] == 1u) && (pa || pb);
+    //wsWrite64(t, e, vc1Zero());
+    if(!keep){
+      wsWrite64(t, e, vc1Zero());
+    }
     t.w[e + 2u] = 0u;
     if(wsStepWall(t, e)){
       continue;
     }
-    t.w[e + 3u] = 0u;
+    //t.w[e + 3u] = 0u;
+    if(!keep){
+      t.w[e + 3u] = 0u;
+    }
     wsWrite64(t, e + 4u, vc1Zero());
     if(!pa && !pb){
       // During this tick a free endpoint can only become pressurized. If both are still
