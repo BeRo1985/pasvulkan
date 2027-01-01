@@ -103,6 +103,7 @@ uses {$if defined(Windows)}
      SysUtils,
      Classes,
      PasVulkan.Types,
+     PasVulkan.ExecutablePath,
      PasVulkan.CrashReport;
 
 // This unit writes the binary counterpart of what PasVulkan.CrashReport writes
@@ -1876,12 +1877,14 @@ var Directory,BaseName:TpvUTF8String;
 begin
  Directory:=aDirectory;
  if length(Directory)=0 then begin
-  Directory:=ExtractFilePath(ParamStr(0));
+//Directory:=ExtractFilePath(ParamStr(0));
+  Directory:=ExtractFilePath(pvExecutableFileName);
  end;
  if length(Directory)>0 then begin
   Directory:=IncludeTrailingPathDelimiter(Directory);
  end;
- BaseName:=ChangeFileExt(ExtractFileName(ParamStr(0)),'');
+//BaseName:=ChangeFileExt(ExtractFileName(ParamStr(0)),'');
+ BaseName:=ChangeFileExt(ExtractFileName(pvExecutableFileName),'');
  if length(BaseName)=0 then begin
   BaseName:='crash';
  end;

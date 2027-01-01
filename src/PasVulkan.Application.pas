@@ -108,6 +108,7 @@ uses {$if defined(Unix)}
      PUCU,
      Vulkan,
      PasVulkan.Types,
+     PasVulkan.ExecutablePath,
      PasVulkan.Profiler,
      PasVulkan.Math,
      PasVulkan.Framework,
@@ -4723,7 +4724,8 @@ begin
   Handle:=THandle(-1);
  end;
  if Handle<>THandle(-1) then begin
-  Header:='Log of '+TpvUTF8String(ParamStr(0))+', started '+TpvUTF8String(FormatDateTime('yyyy"-"mm"-"dd hh":"nn":"ss',Now))+{$ifdef Unix}#10{$else}#13#10{$endif};
+//Header:='Log of '+TpvUTF8String(ParamStr(0))+', started '+TpvUTF8String(FormatDateTime('yyyy"-"mm"-"dd hh":"nn":"ss',Now))+{$ifdef Unix}#10{$else}#13#10{$endif};
+  Header:='Log of '+TpvUTF8String(pvExecutableFileName)+', started '+TpvUTF8String(FormatDateTime('yyyy"-"mm"-"dd hh":"nn":"ss',Now))+{$ifdef Unix}#10{$else}#13#10{$endif};
   if LogFileLockAcquire then begin
    try
     LogFileHandle:=Handle;
@@ -4781,7 +4783,8 @@ begin
    if length(Path)>0 then begin
     Path:=IncludeTrailingPathDelimiter(Path);
     if DirectoryExists(Path) or ForceDirectories(ExcludeTrailingPathDelimiter(Path)) then begin
-     BaseName:=ExtractFileName(ChangeFileExt(ParamStr(0),'.crashlog'));
+//   BaseName:=ExtractFileName(ChangeFileExt(ParamStr(0),'.crashlog'));
+     BaseName:=ExtractFileName(ChangeFileExt(pvExecutableFileName,'.crashlog'));
      if length(BaseName)>0 then begin
       result:=Path+BaseName;
       exit;
@@ -4793,7 +4796,8 @@ begin
   end;
  end;
 
- result:=ChangeFileExt(ParamStr(0),'.crashlog');
+//result:=ChangeFileExt(ParamStr(0),'.crashlog');
+ result:=ChangeFileExt(pvExecutableFileName,'.crashlog');
 
 end;
 
@@ -5780,7 +5784,8 @@ begin
      end;
     end else begin
      // Oops!!! So use simply our own program directory then!
-     result:=ExtractFilePath(ParamStr(0));
+//   result:=ExtractFilePath(ParamStr(0));
+     result:=ExtractFilePath(pvExecutableFileName);
     end;
    end;
   end;
@@ -5869,7 +5874,8 @@ begin
      end;
     end else begin
      // Oops!!! So use simply our own program directory then!
-     result:=ExtractFilePath(ParamStr(0));
+//   result:=ExtractFilePath(ParamStr(0));
+     result:=ExtractFilePath(pvExecutableFileName);
     end;
    end;
   end;
@@ -5955,7 +5961,8 @@ begin
      end;
     end else begin
      // Oops!!! So use simply our own program directory then!
-     result:=ExtractFilePath(ParamStr(0));
+//   result:=ExtractFilePath(ParamStr(0));
+     result:=ExtractFilePath(pvExecutableFileName);
     end;
    end;
   end;
@@ -13198,13 +13205,16 @@ begin
 {$if defined(Android)}
  fBasePath:='';
 {$elseif defined(PasVulkanAdjustDelphiWorkingDirectory)}
- fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(ExpandFileName(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'..')+'..')+'..')+'assets'))));
+//fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(ExpandFileName(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'..')+'..')+'..')+'assets'))));
+ fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(ExpandFileName(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'..')+'..')+'..')+'assets'))));
 {$elseif defined(PasVulkanUseCurrentWorkingDirectory)}
  fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(GetCurrentDir))+'assets'));
 {$elseif defined(PasVulkanUseRelativeDirectory)}
- fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'assets'));
+//fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'assets'));
+ fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'assets'));
 {$else}
- fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(ExpandFileName(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'..')+'assets'))));
+//fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(ExpandFileName(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'..')+'assets'))));
+ fBasePath:=TpvUTF8String(IncludeTrailingPathDelimiter(ExpandFileName(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'..')+'assets'))));
 {$ifend}
 end;
 
@@ -22238,7 +22248,8 @@ var Index:TpvSizeInt;
 begin
 {$if defined(PasVulkanUseSDL2) and not defined(PasVulkanHeadless)}
  if aInitial then begin
-  GameControllerDBFilePath:=IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'gamecontrollerdb.txt';
+//GameControllerDBFilePath:=IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'gamecontrollerdb.txt';
+  GameControllerDBFilePath:=IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'gamecontrollerdb.txt';
   if not FileExists(GameControllerDBFilePath) then begin
 {$ifdef Unix}
    GameControllerDBFilePath:=IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'))+'.steam/root/steamapps/common/Steamworks SDK Redist/gamecontrollerdb.txt';
@@ -25341,9 +25352,11 @@ begin
  if fLogFile then begin
   if length(fLogFileName)=0 then begin
    if length(fLocalStoragePath)>0 then begin
-    fLogFileName:=TpvUTF8String(IncludeTrailingPathDelimiter(String(fLocalStoragePath))+ExtractFileName(ChangeFileExt(ParamStr(0),'.log')));
+//  fLogFileName:=TpvUTF8String(IncludeTrailingPathDelimiter(String(fLocalStoragePath))+ExtractFileName(ChangeFileExt(ParamStr(0),'.log')));
+    fLogFileName:=TpvUTF8String(IncludeTrailingPathDelimiter(String(fLocalStoragePath))+ExtractFileName(ChangeFileExt(pvExecutableFileName,'.log')));
    end else begin
-    fLogFileName:=TpvUTF8String(ChangeFileExt(ParamStr(0),'.log'));
+//  fLogFileName:=TpvUTF8String(ChangeFileExt(ParamStr(0),'.log'));
+    fLogFileName:=TpvUTF8String(ChangeFileExt(pvExecutableFileName,'.log'));
    end;
   end;
   OpenedLogFileName:=LogFileOpen(fLogFileName);

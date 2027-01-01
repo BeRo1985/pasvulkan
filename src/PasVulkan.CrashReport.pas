@@ -159,6 +159,7 @@ uses {$if defined(Windows)}
      SysUtils,
      Classes,
      PasVulkan.Types,
+     PasVulkan.ExecutablePath,
      PasVulkan.SymbolTable;
 
 // This unit provides the low level crash capture backend of PasVulkan. It sits
@@ -1194,7 +1195,8 @@ var Maps,Line:TpvRawByteString;
 begin
 
  result:=0;
- ExecutableName:=TpvRawByteString(ParamStr(0));
+//ExecutableName:=TpvRawByteString(ParamStr(0));
+ ExecutableName:=TpvRawByteString(pvExecutableFileName);
  if length(ExecutableName)=0 then begin
   exit;
  end;
@@ -1326,7 +1328,8 @@ begin
   // Without a way to ask, fall back to the executable itself, which is the
   // module every address belonged to before this could tell them apart.
   Key:=0;
-  FileName:=ParamStr(0);
+//FileName:=ParamStr(0);
+  FileName:=pvExecutableFileName;
 {$ifend}
  end;
 

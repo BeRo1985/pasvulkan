@@ -78,6 +78,7 @@ uses {$if defined(Windows)}
      PUCU,
      Vulkan,
      PasVulkan.Types,
+     PasVulkan.ExecutablePath,
      PasVulkan.Math,
      PasVulkan.Collections,
      PasVulkan.Image.BMP,
@@ -5414,7 +5415,8 @@ begin
  try
   if not ktxLoadAttempted then begin
    try
-    ktxLibraryHandle:=LoadLibrary({$ifndef fpc}PChar({$endif}{$if defined(Windows)}'ktx.dll'{$elseif defined(Darwin)}'libktx.dylib'{$else}IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libktx.so'{$ifend}{$ifndef fpc}){$endif});
+//  ktxLibraryHandle:=LoadLibrary({$ifndef fpc}PChar({$endif}{$if defined(Windows)}'ktx.dll'{$elseif defined(Darwin)}'libktx.dylib'{$else}IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libktx.so'{$ifend}{$ifndef fpc}){$endif});
+    ktxLibraryHandle:=LoadLibrary({$ifndef fpc}PChar({$endif}{$if defined(Windows)}'ktx.dll'{$elseif defined(Darwin)}'libktx.dylib'{$else}IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'libktx.so'{$ifend}{$ifndef fpc}){$endif});
     if ktxLibraryHandle<>ktxNilLibHandle then begin
      ktxTexture_CreateFromMemory:=GetProcAddress(ktxLibraryHandle,'ktxTexture_CreateFromMemory');
      ktxTexture_GetData:=GetProcAddress(ktxLibraryHandle,'ktxTexture_GetData');

@@ -739,7 +739,8 @@ procedure RegisterNVIDIAAfterMathShaderBinary(const aData;const aDataSize:TpvSiz
 implementation
 
 uses PasVulkan.Framework,
-     PasVulkan.Collections;
+     PasVulkan.Collections,
+     PasVulkan.ExecutablePath;
 
 type TShaderDebugInfoHashMap=TpvHashMap<TGFSDK_Aftermath_ShaderDebugInfoIdentifier,TBytes>;
 
@@ -1162,13 +1163,16 @@ begin
 {$if not defined(Windows)}
   // fallbacks: the bare/symlink name, then a relative path next to the binary (the SDK does not install into the system lib dirs)
   if not assigned(GFSDK_Aftermath_LibHandle) then begin
-   GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libGFSDK_Aftermath.so');
+// GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libGFSDK_Aftermath.so');
+   GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'libGFSDK_Aftermath.so');
   end;
   if not assigned(GFSDK_Aftermath_LibHandle) then begin
-   GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libGFSDK_Aftermath_Lib.x64.so');
+// GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libGFSDK_Aftermath_Lib.x64.so');
+   GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'libGFSDK_Aftermath_Lib.x64.so');
   end;
   if not assigned(GFSDK_Aftermath_LibHandle) then begin
-   GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libGFSDK_Aftermath_Lib.x86.so');
+// GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'libGFSDK_Aftermath_Lib.x86.so');
+   GFSDK_Aftermath_LibHandle:=_LoadLibrary(IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'libGFSDK_Aftermath_Lib.x86.so');
   end;
 {$ifend}
   if assigned(GFSDK_Aftermath_LibHandle) then begin

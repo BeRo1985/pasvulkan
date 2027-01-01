@@ -168,6 +168,7 @@ uses {$ifdef Windows}
      PasGLTF,
      PasDblStrUtils,
      PasVulkan.Types,
+     PasVulkan.ExecutablePath,
      PasVulkan.Utils,
      PasVulkan.Math,
      PasVulkan.Math.Double,
@@ -38913,7 +38914,8 @@ begin
    fDebugDumpReadyCounter:=0;
    FillChar(fDebugDumpReadyInFlightFrameValues,SizeOf(fDebugDumpReadyInFlightFrameValues),#0);
    if (pvScene3DDumpBoundingSpheres or pvScene3DDumpAnimationBuffers) and (not assigned(pvScene3DDebugDumpManager)) then begin
-    pvScene3DDebugDumpManager:=TpvScene3DDebugDumpManager.Create(fVulkanDevice,fCountInFlightFrames,IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'dumps');
+//  pvScene3DDebugDumpManager:=TpvScene3DDebugDumpManager.Create(fVulkanDevice,fCountInFlightFrames,IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)))+'dumps');
+    pvScene3DDebugDumpManager:=TpvScene3DDebugDumpManager.Create(fVulkanDevice,fCountInFlightFrames,IncludeTrailingPathDelimiter(ExtractFilePath(pvExecutableFileName))+'dumps');
    end;
 
    fVulkanProcessFrameQueue:=fVulkanDevice.UniversalQueue;
