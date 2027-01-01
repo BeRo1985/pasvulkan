@@ -26037,7 +26037,7 @@ begin
                      TpvScene3DPlanetVolumeData.PageSize);
 end;
 
-// Sorts a list of keys (shell sort) and keeps each once; its new count
+{// Sorts a list of keys (shell sort) and keeps each once; its new count
 class function TpvScene3DPlanet.TVolumeUpdate.SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt;
 var Index,Other,Gap:TpvSizeInt;
     Key:TpvUInt32;
@@ -26061,6 +26061,93 @@ begin
    aKeys[Other]:=Key;
   end;
   Gap:=Gap div 3;
+ end;
+ result:=1;
+ for Index:=1 to aCount-1 do begin
+  if aKeys[Index]<>aKeys[result-1] then begin
+   aKeys[result]:=aKeys[Index];
+   inc(result);
+  end;
+ end;
+end;}
+
+// Sorts a list of keys and keeps each once; its new count. Short lists by insertion, longer ones by a least
+// significant digit radix sort in three passes of eleven bits, where a pass over a digit all keys share is left out
+// (the corner, square and block keys mostly leave their upper bits zero). The lists of the corners of a batch run into
+// hundreds of thousands of keys with many repeats, which the shell sort before took tens of milliseconds for.
+class function TpvScene3DPlanet.TVolumeUpdate.SortUniqueKeys(var aKeys:TReadbackKeys;const aCount:TpvSizeInt):TpvSizeInt;
+const RadixBits=11;
+      RadixSize=1 shl RadixBits;
+      RadixMask=RadixSize-1;
+      InsertionSortLimit=64;
+var Index,Other,Pass,Shift,Sum,Value:TpvSizeInt;
+    Key,AllOr,AllAnd:TpvUInt32;
+    Counts:array[0..RadixSize-1] of TpvSizeInt;
+    Temporary,Source,Destination:TReadbackKeys;
+    InTemporary:Boolean;
+begin
+ if aCount<=1 then begin
+  result:=aCount;
+  exit;
+ end;
+ if aCount<=InsertionSortLimit then begin
+  for Index:=1 to aCount-1 do begin
+   Key:=aKeys[Index];
+   Other:=Index;
+   while (Other>0) and (aKeys[Other-1]>Key) do begin
+    aKeys[Other]:=aKeys[Other-1];
+    dec(Other);
+   end;
+   aKeys[Other]:=Key;
+  end;
+ end else begin
+  AllOr:=0;
+  AllAnd:=$ffffffff;
+  for Index:=0 to aCount-1 do begin
+   AllOr:=AllOr or aKeys[Index];
+   AllAnd:=AllAnd and aKeys[Index];
+  end;
+  Temporary:=nil;
+  SetLength(Temporary,aCount);
+  Source:=aKeys;
+  Destination:=Temporary;
+  InTemporary:=false;
+  for Pass:=0 to 2 do begin
+   Shift:=Pass*RadixBits;
+   if (((AllOr xor AllAnd) shr Shift) and RadixMask)<>0 then begin
+    FillChar(Counts,SizeOf(Counts),#0);
+    for Index:=0 to aCount-1 do begin
+     inc(Counts[(Source[Index] shr Shift) and RadixMask]);
+    end;
+    Sum:=0;
+    for Index:=0 to RadixSize-1 do begin
+     Value:=Counts[Index];
+     Counts[Index]:=Sum;
+     inc(Sum,Value);
+    end;
+    for Index:=0 to aCount-1 do begin
+     Key:=Source[Index];
+     Value:=(Key shr Shift) and RadixMask;
+     Destination[Counts[Value]]:=Key;
+     inc(Counts[Value]);
+    end;
+    // The pass wrote into the other list, which is the source of the next one
+    if InTemporary then begin
+     Source:=aKeys;
+     Destination:=Temporary;
+    end else begin
+     Source:=Temporary;
+     Destination:=aKeys;
+    end;
+    InTemporary:=not InTemporary;
+   end;
+  end;
+  if InTemporary then begin
+   Move(Temporary[0],aKeys[0],aCount*SizeOf(TpvUInt32));
+  end;
+  Source:=nil;
+  Destination:=nil;
+  Temporary:=nil;
  end;
  result:=1;
  for Index:=1 to aCount-1 do begin
@@ -27110,6 +27197,7 @@ var Index,CountColumnKeys:TpvSizeInt;
     BlocksPerAxis,BlockX,BlockY,Columns:TpvInt32;
     ColumnKeys:TReadbackKeys;
     Capacity,PartsShift,Part:TpvUInt32;
+    MergeIndex,OtherIndex,WriteIndex:TpvSizeInt;
 begin
  // Where the last batch ran out of meshlets, its blocks (which kept their previous meshlets) pending again for a pool
  // twice as large; a pool more than three quarters full (live and retired meshlets) grows before it runs out
@@ -27162,10 +27250,34 @@ begin
  if length(fMeshedBlockKeys)<(fCountMeshedBlockKeys+fCountMeshBlockKeys) then begin
   SetLength(fMeshedBlockKeys,((fCountMeshedBlockKeys+fCountMeshBlockKeys)*2)+16);
  end;
- for Index:=0 to fCountMeshBlockKeys-1 do begin
+{for Index:=0 to fCountMeshBlockKeys-1 do begin
   fMeshedBlockKeys[fCountMeshedBlockKeys+Index]:=fMeshBlockKeys[Index];
+ end;}
+//fCountMeshedBlockKeys:=SortUniqueKeys(fMeshedBlockKeys,fCountMeshedBlockKeys+fCountMeshBlockKeys);
+ // Both lists are sorted and each key in them once, so the blocks of the batch are merged into those ever meshed
+ // from the back (in place, a key in both lists twice), then the repeats taken out, in time linear in both counts
+ // instead of sorting the whole list, which grows with everything ever dug, again for each batch
+ MergeIndex:=fCountMeshedBlockKeys-1;
+ OtherIndex:=fCountMeshBlockKeys-1;
+ WriteIndex:=(fCountMeshedBlockKeys+fCountMeshBlockKeys)-1;
+ while OtherIndex>=0 do begin
+  if (MergeIndex>=0) and (fMeshedBlockKeys[MergeIndex]>fMeshBlockKeys[OtherIndex]) then begin
+   fMeshedBlockKeys[WriteIndex]:=fMeshedBlockKeys[MergeIndex];
+   dec(MergeIndex);
+  end else begin
+   fMeshedBlockKeys[WriteIndex]:=fMeshBlockKeys[OtherIndex];
+   dec(OtherIndex);
+  end;
+  dec(WriteIndex);
  end;
- fCountMeshedBlockKeys:=SortUniqueKeys(fMeshedBlockKeys,fCountMeshedBlockKeys+fCountMeshBlockKeys);
+ WriteIndex:=0;
+ for Index:=0 to (fCountMeshedBlockKeys+fCountMeshBlockKeys)-1 do begin
+  if (WriteIndex=0) or (fMeshedBlockKeys[Index]<>fMeshedBlockKeys[WriteIndex-1]) then begin
+   fMeshedBlockKeys[WriteIndex]:=fMeshedBlockKeys[Index];
+   inc(WriteIndex);
+  end;
+ end;
+ fCountMeshedBlockKeys:=WriteIndex;
  BlocksPerAxis:=fMesher.BlocksPerAxis;
  Columns:=TpvScene3DPlanetVolumeMesher.BlockCells*fMesher.Step;
  ColumnKeys:=nil;
