@@ -32,12 +32,34 @@ void main(){
 
   float fringe = pushConstants.bokehChromaticAberration; 
 
-  vec2 chromaticAberrationFringeOffset = (clamp(abs(colorA.w * inputTextureSize.y), 0.0, 1.0) * fringe) * inverseInputTextureSize.xy;
+/*vec2 chromaticAberrationFringeOffset = (clamp(abs(colorA.w * inputTextureSize.y), 0.0, 1.0) * fringe) * inverseInputTextureSize.xy;
 
-  vec3 color = vec3(textureLod(uTextureInputs[1], uvw + vec3(vec2(0.0, 1.0) * chromaticAberrationFringeOffset, 0.0), 0.0).x, 
-                    textureLod(uTextureInputs[1], uvw + vec3(vec2(-0.866, -0.5) * chromaticAberrationFringeOffset, 0.0), 0.0).y, 
-                    textureLod(uTextureInputs[1], uvw + vec3(vec2(0.866, -0.5) * chromaticAberrationFringeOffset, 0.0), 0.0).z); 
-  color.xyz = clamp(color.xyz, vec3(0.0), vec3(65504.0));
+  vec3 color = vec3(textureLod(uTextureInputs[1], uvw + vec3(vec2(0.0, 1.0) * chromaticAberrationFringeOffset, 0.0), 0.0).x,
+                    textureLod(uTextureInputs[1], uvw + vec3(vec2(-0.866, -0.5) * chromaticAberrationFringeOffset, 0.0), 0.0).y,
+                    textureLod(uTextureInputs[1], uvw + vec3(vec2(0.866, -0.5) * chromaticAberrationFringeOffset, 0.0), 0.0).z);
+  color.xyz = clamp(color.xyz, vec3(0.0), vec3(65504.0));*/
+
+  // The fringe is blended in with the blur circle, full at fringeFullCoC pixels, so that it stays small against the blur.
+  // The blend runs on c / (1 + c), so that a bright light does not spill into its neighbours.
+  const float fringeFullCoC = 8.0;
+
+  float fringeAmount = clamp(abs(colorA.w * inputTextureSize.y) / fringeFullCoC, 0.0, 1.0);
+
+  vec2 chromaticAberrationFringeOffset = fringe * inverseInputTextureSize.xy;
+
+  vec3 unshifted = clamp(textureLod(uTextureInputs[1], uvw, 0.0).xyz, vec3(0.0), vec3(65504.0));
+
+  vec3 shifted = vec3(textureLod(uTextureInputs[1], uvw + vec3(vec2(0.0, 1.0) * chromaticAberrationFringeOffset, 0.0), 0.0).x,
+                      textureLod(uTextureInputs[1], uvw + vec3(vec2(-0.866, -0.5) * chromaticAberrationFringeOffset, 0.0), 0.0).y,
+                      textureLod(uTextureInputs[1], uvw + vec3(vec2(0.866, -0.5) * chromaticAberrationFringeOffset, 0.0), 0.0).z);
+  shifted = clamp(shifted, vec3(0.0), vec3(65504.0));
+
+  // Use the equivalent positive weights to avoid subtracting two nearly equal numbers in HDR.
+  vec3 unshiftedWeight = (1.0 - fringeAmount) * (vec3(1.0) + shifted);
+  vec3 shiftedWeight = fringeAmount * (vec3(1.0) + unshifted);
+  vec3 color = ((unshiftedWeight * unshifted) + (shiftedWeight * shifted)) / (unshiftedWeight + shiftedWeight);
+  color = ((fringeAmount == 0.0) || (fringe == 0.0)) ? unshifted : color;
+  color = (fringeAmount == 1.0) ? shifted : color;
 
   color = mix(colorA.xyz, color, smoothstep(1.0 * inverseInputTextureSize.y, 2.0 * inverseInputTextureSize.y, abs(CoC))); 
 
