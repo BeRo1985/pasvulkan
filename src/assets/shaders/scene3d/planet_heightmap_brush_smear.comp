@@ -43,7 +43,8 @@ layout(set = 0, binding = 4) uniform usampler2D uMaskMap;
 
 layout(push_constant) uniform PushConstants {
   vec4 positionRadius;                             // xyz = brush center (unit sphere), w = outer radius
-  vec4 innerRadiusRateUnused;                      // x = inner radius, y = rate [0,1], z/w = unused
+  //vec4 innerRadiusRateUnused;                      // x = inner radius, y = rate [0,1], z/w = unused
+  vec4 innerRadiusRateUnused;                      // x = inner radius, y = rate [0,1], z = pickup pass
   vec4 previousPosition;                           // xyz = previous brush center (unit sphere), w = unused
   uvec4 tileMapResolutionShiftBrushIndexBrushRotation; // x = dirty size, y = shift, z = brush index, w = brush rotation (float bits)
   uint maskBits;                                   // mask map bits which protect the ground from this modification, 0 = none
@@ -99,6 +100,15 @@ void main(){
 
     if(d > 0.0){
 
+      // Phase two owns one texel. Phase one sampled the old buffer across workgroups.
+      if(pushConstants.innerRadiusRateUnused.z > 0.5){
+        float pickup = 1.0 - clamp(pushConstants.innerRadiusRateUnused.y, 0.0, 1.0);
+        float previous = imageLoad(uSmearBuffer, texel).x;
+        float canvas = imageLoad(uImageHeightMap, texel).x;
+        imageStore(uSmearBuffer, texel, vec4(clamp(mix(previous, canvas, pickup), 0.0, 1.0)));
+        return;
+      }
+
       {
         uvec2 tileMapXY = uvec2(texel) >> pushConstants.tileMapResolutionShiftBrushIndexBrushRotation.y;
         uint tileMapIndex = (tileMapXY.y * pushConstants.tileMapResolutionShiftBrushIndexBrushRotation.x) + tileMapXY.x;
@@ -117,18 +127,18 @@ void main(){
       float smear_h = sampleSmearBufferAt(srcDir, texSize);
 
       float canvas_h = imageLoad(uImageHeightMap, texel).x;
-      float smear_h_local = imageLoad(uSmearBuffer, texel).x;
+      //float smear_h_local = imageLoad(uSmearBuffer, texel).x;
 
       // Stamp displaced smear buffer onto canvas, weighted by brush shape and rate.
       float new_canvas = mix(canvas_h, smear_h, d * rate);
 
       // Update smear buffer: absorb some of the (new) canvas for next frame.
       // pickup controls how quickly the buffer forgets old values and takes on new ones.
-      float pickup = 1.0 - rate; // complementary to rate: high rate = less pickup
-      float new_smear = mix(smear_h_local, new_canvas, pickup);
+      //float pickup = 1.0 - rate; // complementary to rate: high rate = less pickup
+      //float new_smear = mix(smear_h_local, new_canvas, pickup);
 
       imageStore(uImageHeightMap, texel, vec4(clamp(new_canvas, 0.0, 1.0)));
-      imageStore(uSmearBuffer,    texel, vec4(clamp(new_smear,  0.0, 1.0)));
+      //imageStore(uSmearBuffer,    texel, vec4(clamp(new_smear,  0.0, 1.0)));
 
     }
 

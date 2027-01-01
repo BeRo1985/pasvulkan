@@ -140,6 +140,10 @@ type TpvScene3DPlanets=class;
              CountBrushes=TpvScene3DPlanetVolumeStrokes.MaximumShapeCount;
              BrushSize=256;
              BrushSmoothLevels=16;
+             // Calls of ProcessModifications in a row without any modification of the height map after which an untagged stroke
+             // that reads the before state or smears counts as ended, as a frame of a held stroke may come without its
+             // modification (see EndHeightMapBeforeStateStroke for the end the caller knows of)
+             HeightMapBeforeStateIdleModificationCount=4;
              // Descriptor count of binding 0 of the planet descriptor set layout: 11 planet textures +
              // BrushSmoothLevels smoothed brush textures + 9 water and grass textures + 2 footprint textures (map
              // and parameters) + 2 snow and sand maps. Must match the array size in the shaders and the number of the
@@ -5834,7 +5838,8 @@ type TpvScene3DPlanets=class;
              public
               type TPushConstants=packed record
                     PositionRadius:TpvVector4;        // xyz = position, w = outer radius
-                    InnerRadiusRateUnused:TpvVector4; // x=innerRadius, y=rate, z/w=unused
+                    //InnerRadiusRateUnused:TpvVector4; // x=innerRadius, y=rate, z/w=unused
+                    InnerRadiusRateUnused:TpvVector4; // x=innerRadius, y=rate, z=pickup pass
                     PreviousPosition:TpvVector4;      // xyz = previous brush center (unit sphere), w=unused
                     TileMapResolution:TpvUInt32;
                     TileMapShift:TpvUInt32;
@@ -7889,6 +7894,14 @@ type TpvScene3DPlanets=class;
        fHeightMapModificationToTargetHeightItems:THeightMapModificationToTargetHeightItems;
        fHeightMapBrushSmoothItems:THeightMapBrushSmoothItems;
        fHeightMapBrushSmearItems:THeightMapBrushSmearItems;
+       // The end of a stroke that reads the before state or smears, asked for by the caller (see
+       // EndHeightMapBeforeStateStroke), and the calls of ProcessModifications in a row without any modification of
+       // the height map: either lets the next such stroke take a fresh snapshot
+       fHeightMapBeforeStateEndRequested:TPasMPBool32;
+       fHeightMapIdleModificationCount:TpvSizeInt;
+       // 0 automatic, 1 first stamp, 2 continuation. Travels with the slot of the stamp, never with an idle frame.
+       fHeightMapStrokeTags:array[0..MaxInFlightFrames-1] of TpvInt32;
+       fHeightMapStrokeTagged:Boolean;
        fBlendMapModificationItems:TBlendMapModificationItems;
        fBlendMapUpdateGeneration:TpvUInt64;
        fBlendMapTransferGeneration:TpvUInt64;
@@ -8180,6 +8193,12 @@ type TpvScene3DPlanets=class;
        procedure CaptureSmearBuffer(const aCommandBuffer:TpvVulkanCommandBuffer);
        procedure ReleaseSmearBuffer;
        procedure EnqueueHeightMapBrushSmear(const aInFlightFrameIndex:TpvSizeInt;const aPosition,aPreviousPosition:TpvVector3;const aRadius,aBorderRadius,aRate:TpvFloat;const aBrushIndex:TpvUInt32;const aBrushRotation:TpvFloat;const aMaskBits:TpvUInt32=0);
+       // A stroke that reads the before state (smoothing, to target height, flatten to the before state) or smears
+       // has ended, or turned into another one: the next one takes a fresh snapshot of the height map
+       procedure EndHeightMapBeforeStateStroke;
+       // Together with the stamp in this slot. A tagged stroke can pause for any number of frames. A new
+       // stroke releases the previous images just before capturing its own, in the order the stamps are used.
+       procedure TagHeightMapBeforeStateStroke(const aInFlightFrameIndex:TpvSizeInt;const aContinue:Boolean);
        // Mask map: CountMaskMapLayers layers whose meaning is up to the application, in the octahedral layout of the
        // height map at a resolution of its own (aMaskMapResolution of the constructor, 0 = no mask map). Every
        // parameter that takes mask bits names layers with them, bit i for layer i. A layer stores per texel the
@@ -50635,6 +50654,7 @@ end;
 
 procedure TpvScene3DPlanet.THeightMapBrushSmear.Execute(const aCommandBuffer:TpvVulkanCommandBuffer;const aItem:THeightMapBrushSmearItem);
 var ImageMemoryBarrier:TVkImageMemoryBarrier;
+    PickupBarrier:TVkMemoryBarrier;
     BufferMemoryBarrier:TVkBufferMemoryBarrier;
     ImageMemoryBarriers:array[0..1] of TVkImageMemoryBarrier;
 begin
@@ -50752,6 +50772,26 @@ begin
  if assigned(fPlanet.fVulkanDevice.BreadcrumbBuffer) then begin
   fPlanet.fVulkanDevice.BreadcrumbBuffer.EndBreadcrumb(aCommandBuffer.Handle);
  end;
+
+ // The displaced reads of the smear buffer must all finish before pickup overwrites any source.
+ // Pickup reads the new height at the same texel. Both images stay in GENERAL between the passes.
+ PickupBarrier:=TVkMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT),
+                                        TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
+ aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                                   0,
+                                   1,@PickupBarrier,
+                                   0,nil,
+                                   0,nil);
+ fPushConstants.InnerRadiusRateUnused.z:=1.0;
+ aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
+                                 TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),
+                                 0,
+                                 SizeOf(TPushConstants),
+                                 @fPushConstants);
+ aCommandBuffer.CmdDispatch((fPlanet.fHeightMapResolution+15) shr 4,
+                            (fPlanet.fHeightMapResolution+15) shr 4,
+                            1);
 
  // HeightMap back: GENERAL => SHADER_READ_ONLY_OPTIMAL
  // SmearBuffer stays GENERAL
@@ -64452,6 +64492,11 @@ begin
 
  FillChar(fHeightMapBrushSmearItems,SizeOf(THeightMapBrushSmearItems),#0);
 
+ fHeightMapBeforeStateEndRequested:=false;
+ FillChar(fHeightMapStrokeTags,SizeOf(fHeightMapStrokeTags),#0);
+ fHeightMapStrokeTagged:=false;
+ fHeightMapIdleModificationCount:=0;
+
  FillChar(fBlendMapModificationItems,SizeOf(TBlendMapModificationItems),#0);
 
  fBlendMapUpdateGeneration:=0;
@@ -67093,6 +67138,7 @@ end;
 
 procedure TpvScene3DPlanet.ProcessModifications(const aInFlightFrameIndex:TpvSizeInt);
 var QueueTileIndex,Steps:TpvSizeInt;
+    StrokeTag:TpvInt32;
     TileIndex:TpvUInt32;
     Source:Pointer;
     UpdateRenderIndex,UpdateWaterVisibility,
@@ -67515,6 +67561,8 @@ begin
     ((aInFlightFrameIndex>=0) and (fHeightMapBrushSmoothItems[aInFlightFrameIndex].Active<>0)) or
     ((aInFlightFrameIndex>=0) and (fHeightMapBrushSmearItems[aInFlightFrameIndex].Active<>0)) then begin
 
+  fHeightMapIdleModificationCount:=0;
+
   if assigned(fVulkanDevice) then begin
 
    WaitOnceOnPreviousFrameForCheck;
@@ -67598,6 +67646,20 @@ begin
         (fHeightMapBrushSmoothItems[aInFlightFrameIndex].Active<>0) or
         (fHeightMapBrushSmearItems[aInFlightFrameIndex].Active<>0)) then begin
 
+     // A map upload or an intervening ordinary edit also invalidates a continued stroke.
+     StrokeTag:=TPasMPInterlocked.Exchange(fHeightMapStrokeTags[aInFlightFrameIndex],TpvInt32(0));
+     if TPasMPInterlocked.Exchange(fHeightMapBeforeStateEndRequested,TPasMPBool32(false)) or
+        (StrokeTag=1) or ((StrokeTag<>0)<>fHeightMapStrokeTagged) or
+        (fData.fHeightMapProcessedGeneration<>fData.fHeightMapGeneration) then begin
+      if fData.fHeightMapBeforeStateValid then begin
+       ReleaseHeightMapBeforeState;
+      end;
+      if fData.fHeightMapSmearBufferValid then begin
+       ReleaseSmearBuffer;
+      end;
+     end;
+
+     fHeightMapStrokeTagged:=StrokeTag<>0;
      if not fData.fHeightMapBeforeStateValid then begin
       CaptureHeightMapBeforeState(fVulkanUpdateCommandBuffer);
      end;
@@ -67646,6 +67708,12 @@ begin
      end;
 
     end else begin
+
+     fHeightMapStrokeTagged:=false;
+     if aInFlightFrameIndex>=0 then begin
+      TPasMPInterlocked.Write(fHeightMapStrokeTags[aInFlightFrameIndex],TpvInt32(0));
+     end;
+     TPasMPInterlocked.Write(fHeightMapBeforeStateEndRequested,TPasMPBool32(false));
 
      if fData.fHeightMapBeforeStateValid then begin
       ReleaseHeightMapBeforeState;
@@ -68016,6 +68084,24 @@ begin
     TPasMPInterlocked.Write(fData.fVisualMeshVertexBufferRenderIndex,fData.fVisualMeshVertexBufferNextRenderIndex);
    end;
 
+  end;
+
+ end else begin
+
+  // The idle timeout is only for callers without explicit stroke boundaries. In particular, delivery
+  // gaps between two stamps of the same stroke must not change its source.
+  if fHeightMapIdleModificationCount<HeightMapBeforeStateIdleModificationCount then begin
+   inc(fHeightMapIdleModificationCount);
+  end;
+  if TPasMPInterlocked.Exchange(fHeightMapBeforeStateEndRequested,TPasMPBool32(false)) or
+     ((not fHeightMapStrokeTagged) and (fHeightMapIdleModificationCount>=HeightMapBeforeStateIdleModificationCount)) then begin
+   fHeightMapStrokeTagged:=false;
+   if fData.fHeightMapBeforeStateValid then begin
+    ReleaseHeightMapBeforeState;
+   end;
+   if fData.fHeightMapSmearBufferValid then begin
+    ReleaseSmearBuffer;
+   end;
   end;
 
  end;
@@ -69056,6 +69142,19 @@ end;
 procedure TpvScene3DPlanet.ReleaseSmearBuffer;
 begin
  fData.fHeightMapSmearBufferValid:=false;
+end;
+
+procedure TpvScene3DPlanet.TagHeightMapBeforeStateStroke(const aInFlightFrameIndex:TpvSizeInt;const aContinue:Boolean);
+begin
+ if (aInFlightFrameIndex>=0) and (aInFlightFrameIndex<MaxInFlightFrames) then begin
+  TPasMPInterlocked.Write(fHeightMapStrokeTags[aInFlightFrameIndex],TpvInt32(1+ord(aContinue)));
+ end;
+end;
+
+procedure TpvScene3DPlanet.EndHeightMapBeforeStateStroke;
+begin
+ // Taken up by the next ProcessModifications, on the thread that owns the snapshots
+ TPasMPInterlocked.Write(fHeightMapBeforeStateEndRequested,TPasMPBool32(true));
 end;
 
 procedure TpvScene3DPlanet.EnqueueHeightMapBrushSmear(const aInFlightFrameIndex:TpvSizeInt;const aPosition,aPreviousPosition:TpvVector3;const aRadius,aBorderRadius,aRate:TpvFloat;const aBrushIndex:TpvUInt32;const aBrushRotation:TpvFloat;const aMaskBits:TpvUInt32=0);
