@@ -49,11 +49,16 @@
  * 11. Make sure the code runs on all platforms with Vulkan support           *
  *                                                                            *
  ******************************************************************************)
+// On Linux use the file backing this program's code, also when the dynamic loader was run directly.
+// Neither argv[0] nor PATH establishes where the program may load a library from. Remember the path before
+// any worker starts, and do not resolve it again in the crash reporter.
+(*
 // The file name of the running program, for everything found beside it (assets, libraries, crash logs). On Unix
 // ParamStr(0) is what /proc/self/exe points to, and that is the dynamic loader itself where the program was started
 // through it (for example "/lib64/ld-linux-x86-64.so.2 ./program", or a loader that stands in for another C library):
 // then the program is taken from argv[0] instead, as the loader passes it on, relative to the current directory or
 // searched along PATH, with its symbolic links resolved like those of /proc/self/exe. Everywhere else ParamStr(0).
+*)
 unit PasVulkan.ExecutablePath;
 {$i PasVulkan.inc}
 {$ifndef fpc}
@@ -73,8 +78,11 @@ uses {$if defined(fpc) and defined(Unix)}
      Classes,
      PasVulkan.Types;
 
+// Recognizes common loader names. The name alone cannot identify the executable.
+(*
 // Whether the name (with or without its path) is that of a dynamic loader: "ld-" and then ".so" somewhere later, as in
 // ld-linux-x86-64.so.2, ld-linux-aarch64.so.1, ld-linux.so.2 or ld-musl-x86_64.so.1
+*)
 function pvIsDynamicLoaderFileName(const aFileName:String):Boolean;
 
 // A program argument as argv[0] has it, made into a file name: with a path delimiter relative to aCurrentDirectory
@@ -88,6 +96,7 @@ function pvExecutableFileName:String;
 implementation
 
 function pvIsDynamicLoaderFileName(const aFileName:String):Boolean;
+(*
 var Name:String;
     Position:TpvSizeInt;
 begin
@@ -98,10 +107,69 @@ begin
   result:=Position>3;
  end;
 end;
+*)
+var Name,Stem:String;
+    Position:TpvSizeInt;
+
+ function Version(const aText:String):Boolean;
+ var Index:TpvSizeInt;
+ begin
+  result:=false;
+  for Index:=1 to length(aText) do begin
+   if aText[Index] in ['0'..'9'] then begin
+    result:=true;
+   end else if (aText[Index]='.') and result then begin
+    result:=false;
+   end else begin
+    result:=false;
+    exit;
+   end;
+  end;
+ end;
+
+begin
+ result:=false;
+ Name:=ExtractFileName(aFileName);
+ Position:=Pos('.so',Name);
+ if (Position<3) or ((Position+2<length(Name)) and
+    ((Name[Position+3]<>'.') or not Version(Copy(Name,Position+4,length(Name))))) then begin
+  exit;
+ end;
+ Stem:=Copy(Name,1,Position-1);
+ result:=(Stem='ld') or (Stem='ld64') or (Stem='ld-linux') or (Stem='ld-elf') or (Stem='ld-elf32') or
+         (Stem='ld-uClibc') or ((length(Stem)>9) and (Copy(Stem,1,9)='ld-linux-')) or
+         ((length(Stem)>8) and (Copy(Stem,1,8)='ld-musl-')) or
+         ((Copy(Stem,1,3)='ld-') and Version(Copy(Stem,4,length(Stem))));
+end;
+
+{$if defined(fpc) and defined(Unix) and not (defined(Darwin) or defined(Android))}
+function ResolveSymbolicLinks(const aFileName:String):String; forward;
+{$ifend}
 
 function pvResolveProgramArgument(const aArgument,aCurrentDirectory,aSearchPath:String):String;
 var Directory,Candidate,Rest:String;
     Position:TpvSizeInt;
+
+ function ResolveCandidate(const aName:String):String;
+{$if defined(fpc) and defined(Unix) and not (defined(Darwin) or defined(Android))}
+ var Info:Stat;
+ begin
+  // The kernel must see the links before any '..' following them is interpreted.
+  result:='';
+  if (fpStat(RawByteString(aName),Info)=0) and fpS_ISREG(Info.st_mode) then begin
+   if aName[1]='/' then begin
+    result:=ResolveSymbolicLinks(aName);
+   end else begin
+    result:=ResolveSymbolicLinks(IncludeTrailingPathDelimiter(GetCurrentDir)+aName);
+   end;
+  end;
+ end;
+{$else}
+ begin
+  result:=ExpandFileName(aName);
+ end;
+{$ifend}
+
 begin
  result:='';
  if length(aArgument)=0 then begin
@@ -109,9 +177,11 @@ begin
  end;
  if Pos(PathDelim,aArgument)>0 then begin
   if aArgument[1]=PathDelim then begin
-   result:=ExpandFileName(aArgument);
+// result:=ExpandFileName(aArgument);
+   result:=ResolveCandidate(aArgument);
   end else begin
-   result:=ExpandFileName(IncludeTrailingPathDelimiter(aCurrentDirectory)+aArgument);
+// result:=ExpandFileName(IncludeTrailingPathDelimiter(aCurrentDirectory)+aArgument);
+   result:=ResolveCandidate(IncludeTrailingPathDelimiter(aCurrentDirectory)+aArgument);
   end;
  end else begin
   Rest:=aSearchPath;
@@ -129,7 +199,8 @@ begin
    end else if Directory[1]<>PathDelim then begin
     Directory:=IncludeTrailingPathDelimiter(aCurrentDirectory)+Directory;
    end;
-   Candidate:=ExpandFileName(IncludeTrailingPathDelimiter(Directory)+aArgument);
+// Candidate:=ExpandFileName(IncludeTrailingPathDelimiter(Directory)+aArgument);
+   Candidate:=ResolveCandidate(IncludeTrailingPathDelimiter(Directory)+aArgument);
    if FileExists(Candidate) then begin
     result:=Candidate;
     exit;
@@ -203,7 +274,91 @@ begin
 end;
 {$ifend}
 
+{$if defined(fpc) and defined(Linux) and not defined(Android)}
+// /proc/self/exe can name the interpreter. The address of this unit in the program identifies the right
+// file even if the interpreter has been renamed. A library must not report itself as the program.
+function LinuxProgramFileName:String;
+var Handle:THandle;
+    Buffer:array[0..4095] of AnsiChar;
+    Count,Index,Start:TpvSizeInt;
+    Line,Chunk:RawByteString;
+    Address:TpvUInt64;
+
+ function ContainsAddress(const aLine:RawByteString):Boolean;
+ var Dash,Space:TpvSizeInt;
+     First,Limit:TpvUInt64;
+     Code:TpvInt32;
+ begin
+  result:=false;
+  Dash:=Pos('-',aLine);
+  Space:=Pos(' ',aLine);
+  if (Dash<2) or (Space<=(Dash+1)) then begin
+   exit;
+  end;
+  Val('$'+Copy(aLine,1,Dash-1),First,Code);
+  if (Code<>0) or (Address<First) then begin
+   exit;
+  end;
+  Val('$'+Copy(aLine,Dash+1,Space-Dash-1),Limit,Code);
+  result:=(Code=0) and (Address<Limit);
+ end;
+
+begin
+ // The string overload reads up to PATH_MAX. ParamStr(0) in the Linux RTL holds only 255 bytes.
+ result:=String(fpReadLink('/proc/self/exe'));
+ if length(result)=0 then begin
+  result:=ParamStr(0);
+ end;
+ if IsLibrary then begin
+  exit;
+ end;
+ Address:=TpvPtrUInt(@pvExecutableFileName);
+ Handle:=FileOpen('/proc/self/maps',fmOpenRead or fmShareDenyNone);
+ if Handle<>THandle(-1) then begin
+  try
+   Line:='';
+   repeat
+    Count:=FileRead(Handle,Buffer[0],SizeOf(Buffer));
+    Start:=0;
+    for Index:=0 to Count-1 do begin
+     if Buffer[Index]=#10 then begin
+      SetString(Chunk,@Buffer[Start],Index-Start);
+      Line:=Line+Chunk;
+      if ContainsAddress(Line) then begin
+       Start:=Pos('/',Line);
+       // maps escapes a newline as \012, indistinguishable from that literal sequence.
+       if (Start>0) and (Pos('\012',Line)=0) then begin
+        result:=String(Copy(Line,Start,length(Line)));
+       end;
+       exit;
+      end;
+      Start:=Index+1;
+      Line:='';
+     end;
+    end;
+    if Start<Count then begin
+     SetString(Chunk,@Buffer[Start],Count-Start);
+     Line:=Line+Chunk;
+    end;
+   until Count<=0;
+  finally
+   FileClose(Handle);
+  end;
+ end;
+end;
+
+var ProgramFileNameAtStartup:String;
+{$ifend}
+
 function pvExecutableFileName:String;
+{$if defined(fpc) and defined(Linux) and not defined(Android)}
+begin
+ result:=ProgramFileNameAtStartup;
+end;
+
+initialization
+ ProgramFileNameAtStartup:=LinuxProgramFileName;
+{$else}
 {$if defined(fpc) and defined(Unix) and not (defined(Darwin) or defined(Android))}
 var Argument,Resolved:String;
 {$ifend}
@@ -213,14 +368,18 @@ begin
  // Started through the dynamic loader: the program is the one the loader was given, which it passes on as argv[0]
  if pvIsDynamicLoaderFileName(result) and (argc>0) and assigned(argv) and assigned(argv[0]) then begin
   Argument:=String(RawByteString(argv[0]));
-  if not pvIsDynamicLoaderFileName(Argument) then begin
+//if not pvIsDynamicLoaderFileName(Argument) then begin
+  if (fpGetUID=fpGetEUID) and (fpGetGID=fpGetEGID) and (not pvIsDynamicLoaderFileName(Argument)) then begin
    Resolved:=pvResolveProgramArgument(Argument,GetCurrentDir,GetEnvironmentVariable('PATH'));
-   if length(Resolved)>0 then begin
-    result:=ResolveSymbolicLinks(Resolved);
+// if length(Resolved)>0 then begin
+//  result:=ResolveSymbolicLinks(Resolved);
+   if (length(Resolved)>0) and (fpAccess(PAnsiChar(Resolved),X_OK)=0) then begin
+    result:=Resolved;
    end;
   end;
  end;
 {$ifend}
 end;
+{$ifend}
 
 end.
