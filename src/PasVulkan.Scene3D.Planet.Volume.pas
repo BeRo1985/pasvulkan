@@ -516,6 +516,9 @@ type // Raised for volume data that cannot be read or does not fit
        // The pages the GPU is to initialize itself
        fGPUInitializations:TGPUInitializations;
        fCountGPUInitializations:TpvSizeInt;
+       // For each slot how many of these pages are in it, so that ColumnSourcePage finds a page still to be made by
+       // the GPU without going through the whole list for each page (a large brush makes thousands of pages at once)
+       fGPUInitializationSlotCounts:TpvUInt32DynamicArray;
        // The journals by id
        fJournals:TJournals;
        fCountJournals:TpvSizeInt;
@@ -549,6 +552,8 @@ type // Raised for volume data that cannot be read or does not fit
        fTransactionCountDirtyKeys:TpvSizeInt;
        fTransactionCountDirtyTiles:TpvSizeInt;
        fTransactionCountGPUInitializations:TpvSizeInt;
+       // The original list where TakeGPUInitializations handed it out during this transaction
+       fTransactionGPUInitializations:TGPUInitializations;
        fTransactionCountPages:TpvSizeInt;
        // The keys of pages whose content may have changed since TakeSyncKeys took them last (doubles allowed), and
        // whether everything may have changed (after a Clear, or more changes than the list holds)
@@ -566,6 +571,9 @@ type // Raised for volume data that cannot be read or does not fit
        procedure NoteTable(const aTileIndex:TpvSizeInt);
        procedure NoteJournal(const aIndex:TpvSizeInt);
        procedure ReserveMaking(const aCount:TpvSizeInt;const aForGPU:Boolean);
+       procedure EnsureGPUInitializationSlot(const aSlot:TpvUInt32);
+       procedure NoteGPUInitializationSlot(const aSlot:TpvUInt32);
+       procedure ForgetGPUInitializationSlot(const aSlot:TpvUInt32);
        function GetTileTable(const aPageX,aPageY:TpvInt32;const aCreate:Boolean):PTileTable;
        function GetEntryPointer(const aPageX,aPageY,aPageZ:TpvInt32;const aCreate:Boolean):PpvUInt32;
        procedure MarkDirty(const aEntry:PpvUInt32;const aKey:TpvUInt32;const aWithData:Boolean);
@@ -1092,6 +1100,7 @@ begin
  fCountDirtyTiles:=0;
  fGPUInitializations:=nil;
  fCountGPUInitializations:=0;
+ fGPUInitializationSlotCounts:=nil;
  fJournals:=nil;
  fCountJournals:=0;
  fClearCount:=0;
@@ -2043,7 +2052,7 @@ end;
 // pages of a column differ); nil where the column of pages has no stored page, or only pages whose data the GPU has
 // still to make (those of the batch being prepared, whose copies here hold the height map of this side only)
 function TpvScene3DPlanetVolumeData.ColumnSourcePage(const aPageX,aPageY:TpvInt32;out aSlot:TpvUInt32):PPage;
-var PageZ,Index:TpvInt32;
+var PageZ{,Index}:TpvInt32;
     Entry:PpvUInt32;
     Slot:TpvUInt32;
     Pending:Boolean;
@@ -2054,13 +2063,14 @@ begin
   Entry:=GetEntryPointer(aPageX,aPageY,PageZ,false);
   if assigned(Entry) and ((Entry^ and EntryPageMask)>=EntryFirstPage) then begin
    Slot:=(Entry^ and EntryPageMask)-EntryFirstPage;
-   Pending:=false;
+{  Pending:=false;
    for Index:=0 to fCountGPUInitializations-1 do begin
     if fGPUInitializations[Index].Slot=Slot then begin
      Pending:=true;
      break;
     end;
-   end;
+   end;}
+   Pending:=(Slot<TpvUInt32(length(fGPUInitializationSlotCounts))) and (fGPUInitializationSlotCounts[Slot]<>0);
    if not Pending then begin
     aSlot:=Slot;
     result:=GetSlotPage(Slot);
@@ -3280,7 +3290,14 @@ begin
    end;
   end;
   for Index:=0 to fCountGPUInitializations-1 do begin
+   ForgetGPUInitializationSlot(fGPUInitializations[Index].Slot);
    fGPUInitializations[Index].Slot:=PageMap[fGPUInitializations[Index].Slot];
+   if fGPUInitializations[Index].Source<>TpvUInt32($ffffffff) then begin
+    fGPUInitializations[Index].Source:=PageMap[fGPUInitializations[Index].Source];
+   end;
+  end;
+  for Index:=0 to fCountGPUInitializations-1 do begin
+   NoteGPUInitializationSlot(fGPUInitializations[Index].Slot);
   end;
   // The lowest page of each column of pages, which the column blocks point at, found again where it moved to
   for TileIndex:=0 to length(fTileTables)-1 do begin
@@ -3811,6 +3828,7 @@ begin
   ColumnBlock(PageX,PageY)^.Detached:=nil;
  end;
  fTransactionActive:=false;
+ fTransactionGPUInitializations:=nil;
  fTransactionPages:=nil;
  fTransactionDetached:=nil;
  fCountTransactionPages:=0;
@@ -3896,6 +3914,21 @@ begin
  // The lists for the GPU
  fCountDirtyKeys:=fTransactionCountDirtyKeys;
  fCountDirtyTiles:=fTransactionCountDirtyTiles;
+ if assigned(fTransactionGPUInitializations) then begin
+  // The list was taken. Drop its replacements and restore the original prefix, including its counts.
+  for Index:=0 to fCountGPUInitializations-1 do begin
+   ForgetGPUInitializationSlot(fGPUInitializations[Index].Slot);
+  end;
+  fGPUInitializations:=fTransactionGPUInitializations;
+  fTransactionGPUInitializations:=nil;
+  for Index:=0 to fTransactionCountGPUInitializations-1 do begin
+   NoteGPUInitializationSlot(fGPUInitializations[Index].Slot);
+  end;
+ end else begin
+  for Index:=fTransactionCountGPUInitializations to fCountGPUInitializations-1 do begin
+   ForgetGPUInitializationSlot(fGPUInitializations[Index].Slot);
+  end;
+ end;
  fCountGPUInitializations:=fTransactionCountGPUInitializations;
 
  fTransactionPages:=nil;
@@ -3977,6 +4010,35 @@ begin
  fTransactionJournals[fCountTransactionJournals].Index:=aIndex;
  fTransactionJournals[fCountTransactionJournals].CountEntries:=fJournals[aIndex].CountEntries;
  inc(fCountTransactionJournals);
+end;
+
+// Makes room in the counts of the pages still to be made by the GPU for a slot, before anything of its page changes
+procedure TpvScene3DPlanetVolumeData.EnsureGPUInitializationSlot(const aSlot:TpvUInt32);
+var OldLength,Index:TpvSizeInt;
+begin
+ OldLength:=length(fGPUInitializationSlotCounts);
+ if OldLength<=TpvSizeInt(aSlot) then begin
+  SetLength(fGPUInitializationSlotCounts,(TpvSizeInt(aSlot)*2)+256);
+  for Index:=OldLength to length(fGPUInitializationSlotCounts)-1 do begin
+   fGPUInitializationSlotCounts[Index]:=0;
+  end;
+ end;
+end;
+
+// Counts a page still to be made by the GPU in its slot (the room made by EnsureGPUInitializationSlot)
+procedure TpvScene3DPlanetVolumeData.NoteGPUInitializationSlot(const aSlot:TpvUInt32);
+begin
+ if TpvSizeInt(aSlot)<length(fGPUInitializationSlotCounts) then begin
+  inc(fGPUInitializationSlotCounts[aSlot]);
+ end;
+end;
+
+// Takes a page still to be made by the GPU out of the count of its slot again
+procedure TpvScene3DPlanetVolumeData.ForgetGPUInitializationSlot(const aSlot:TpvUInt32);
+begin
+ if (TpvSizeInt(aSlot)<length(fGPUInitializationSlotCounts)) and (fGPUInitializationSlotCounts[aSlot]>0) then begin
+  dec(fGPUInitializationSlotCounts[aSlot]);
+ end;
 end;
 
 // Makes the room making aCount pages takes in the lists (marks and initializations for the GPU, slots given back,
@@ -4504,6 +4566,7 @@ begin
   exit;
  end;
  try
+  EnsureGPUInitializationSlot(Slot);
   Entry:=GetEntryPointer(aPageX,aPageY,aPageZ,true);
   Previous:=Entry^ and EntryPageMask;
   result:=GetSlotPage(Slot);
@@ -4530,14 +4593,24 @@ begin
  GPUInitialization^.Previous:=Previous;
  GPUInitialization^.Source:=Source;
  inc(fCountGPUInitializations);
+ NoteGPUInitializationSlot(Slot);
 
 end;
 
 // Hands out the pages the GPU is to initialize since the last call
 function TpvScene3DPlanetVolumeData.TakeGPUInitializations(out aInitializations:TGPUInitializations):TpvSizeInt;
+var Index:TpvSizeInt;
 begin
  result:=fCountGPUInitializations;
  aInitializations:=Copy(fGPUInitializations,0,fCountGPUInitializations);
+ for Index:=0 to fCountGPUInitializations-1 do begin
+  ForgetGPUInitializationSlot(fGPUInitializations[Index].Slot);
+ end;
+ // Keep the original array on the first take only. New pages must not overwrite the prefix needed on rollback.
+ if fTransactionActive and (fTransactionCountGPUInitializations>0) and (not assigned(fTransactionGPUInitializations)) then begin
+  fTransactionGPUInitializations:=fGPUInitializations;
+  fGPUInitializations:=nil;
+ end;
  fCountGPUInitializations:=0;
 end;
 
@@ -4634,6 +4707,7 @@ begin
  fCountDirtyTiles:=0;
  fGPUInitializations:=nil;
  fCountGPUInitializations:=0;
+ fGPUInitializationSlotCounts:=nil;
  for Index:=0 to fCountJournals-1 do begin
   fJournals[Index].Entries:=nil;
  end;
