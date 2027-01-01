@@ -243,7 +243,11 @@ type // Raised for storeys or water that do not fit
             TTexels=array of TTexel;
 
             // A storey: its texel (slot), its boundaries in height units, its amount, whether it is under pressure, the
-            // biased head of the last implicit solve (Warm, valid with WarmValid) and its edges in the adjacency list
+            // biased head of the last implicit solve (Warm, valid with WarmValid) and its edges in the adjacency list.
+            // Rise is a driving head above its water for the next step while it is free, in height units (at most
+            // 2^30-1, the bits over the two flags of the storey word of the GPU state), reset by the step: the column
+            // of a smooth endpoint of the surface that is not lent to the step, or the rise of a body in the water, which
+            // change the head and never the amount (see planet_water_storeys_couple.comp)
             TStorey=record
              Texel:TpvInt32;
              Bottom:TpvInt32;
@@ -254,6 +258,7 @@ type // Raised for storeys or water that do not fit
              Warm:TpvInt64;
              FirstEdge:TpvInt32;
              CountEdges:TpvInt32;
+             Rise:TpvInt64;
             end;
             PStorey=^TStorey;
             TStoreys=array of TStorey;
@@ -523,6 +528,8 @@ type // Raised for storeys or water that do not fit
        function StoreyAtHeight(const aX,aY,aHeight:TpvInt32):TpvInt32;
        procedure AddAmount(const aStorey:TpvInt32;const aAmount:TpvInt64);
        procedure SetAmount(const aStorey:TpvInt32;const aAmount:TpvInt64);
+       // The driving head of a storey for the next step (see TStorey.Rise)
+       procedure SetRise(const aStorey:TpvInt32;const aRise:TpvInt64);
        procedure SetPressurized(const aStorey:TpvInt32;const aPressurized:Boolean);
        function StoreyColumn(const aStorey:TpvInt32):TpvInt64;
        function StoreyHead(const aStorey:TpvInt32;const aPressurized:Boolean):TpvInt64; overload;
@@ -593,6 +600,7 @@ type // Raised for storeys or water that do not fit
       private
        fWater:TpvScene3DPlanetWaterStoreys;
        fAmounts:TDoubles;
+       fRise:TDoubles;
        fBoundAmounts:TDoubles;
        fBoundTargets:TpvScene3DPlanetWaterStoreys.TInt32Array;
        fPressurized:TBooleans;
@@ -1644,6 +1652,14 @@ begin
   raise EpvScene3DPlanetWaterStoreys.Create('Negative water');
  end;
  fStoreys[aStorey].Amount:=aAmount;
+end;
+
+procedure TpvScene3DPlanetWaterStoreys.SetRise(const aStorey:TpvInt32;const aRise:TpvInt64);
+begin
+ if (aRise<0) or (aRise>$3fffffff) then begin
+  raise EpvScene3DPlanetWaterStoreys.Create('Driving head out of range');
+ end;
+ fStoreys[aStorey].Rise:=aRise;
 end;
 
 // Sets whether a storey is under pressure (a siphon filled in advance), with no solved head yet
@@ -3463,9 +3479,14 @@ begin
   end;
   fLastRounds:=Round;
 
-  // 1. The heads at the start of the step (the slot head of a storey pressurized in this round)
+  // 1. The heads at the start of the step (the slot head of a storey pressurized in this round); a free storey drives
+  // with its rise as well (see TStorey.Rise), as the start of the round of the GPU adds it
   for StoreyIndex:=0 to fCountStoreys-1 do begin
+// fHeads[StoreyIndex]:=StoreyHead(StoreyIndex,Pressurized[StoreyIndex]);
    fHeads[StoreyIndex]:=StoreyHead(StoreyIndex,Pressurized[StoreyIndex]);
+   if not Pressurized[StoreyIndex] then begin
+    inc(fHeads[StoreyIndex],fStoreys[StoreyIndex].Rise);
+   end;
    fSolveIndex[StoreyIndex]:=-1;
   end;
 
@@ -4050,6 +4071,11 @@ begin
    Fall^.Drop:=TpvInt32(TpvInt64(Edge^.Low)-Level);
    Fall^.Amount:=abs(Transfer);
   end;
+ end;
+
+ // The driving heads belong to this step alone, as the finish of the GPU clears them from the storey word
+ for StoreyIndex:=0 to fCountStoreys-1 do begin
+  fStoreys[StoreyIndex].Rise:=0;
  end;
 
  inc(fSteps);
@@ -5264,6 +5290,7 @@ begin
   fBoundTargets[Index]:=fWater.BoundTarget(@fWater.BoundAmounts[Index]);
  end;
  SetLength(fAmounts,fWater.CountStoreys);
+ SetLength(fRise,fWater.CountStoreys);
  SetLength(fPressurized,fWater.CountStoreys);
  SetLength(fWarm,fWater.CountStoreys);
  SetLength(fWarmValid,fWater.CountStoreys);
@@ -5272,6 +5299,7 @@ begin
  SetLength(fOutflows,fWater.CountStoreys);
  for Index:=0 to fWater.CountStoreys-1 do begin
   fAmounts[Index]:=fWater.Storeys[Index].Amount;
+  fRise[Index]:=fWater.Storeys[Index].Rise;
   fPressurized[Index]:=fWater.Storeys[Index].Pressurized;
   fWarmValid[Index]:=false;
   fWarm[Index]:=0.0;
@@ -5691,6 +5719,9 @@ begin
 
   for StoreyIndex:=0 to fWater.CountStoreys-1 do begin
    fHeads[StoreyIndex]:=Head(StoreyIndex,Pressurized[StoreyIndex]);
+   if not Pressurized[StoreyIndex] then begin
+    fHeads[StoreyIndex]:=fHeads[StoreyIndex]+fRise[StoreyIndex];
+   end;
    if Pressurized[StoreyIndex] then begin
     if fWarmValid[StoreyIndex] and fOldPressurized[StoreyIndex] then begin
      Current[StoreyIndex]:=fWarm[StoreyIndex];
@@ -6078,6 +6109,7 @@ begin
 
  for StoreyIndex:=0 to fWater.CountStoreys-1 do begin
   fAmounts[StoreyIndex]:=Max(0.0,Tentative[StoreyIndex]);
+  fRise[StoreyIndex]:=0.0;
  end;
  for EdgeIndex:=0 to fWater.CountEdges-1 do begin
   case Kinds[EdgeIndex] of

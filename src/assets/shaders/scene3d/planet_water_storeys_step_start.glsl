@@ -534,7 +534,9 @@ void wsRoundStart(WSBuffer s, WSBuffer t){
     VC1U64 column = wsColumn(wsRead64(s, room + 3u), wsArea(s, room));
     bool underPressure = t.w[r + 2u] != 0u;
     VC1U64 head = wsHead(s, room, column, underPressure);
-    if(wsStepCoupled() && !underPressure){
+    // An imported test state can supply a driving head without surface coupling.
+    //if(wsStepCoupled() && !underPressure){
+    if(!underPressure){
       // Displacing a free surface changes only its driving head, never its inventory.
       head = vc1Add(head, vc1FromUint(s.w[room + 5u] >> 2u));
     }

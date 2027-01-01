@@ -187,7 +187,8 @@ begin
   result[Offset+1]:=TpvUInt32(Storey^.Bottom);
   result[Offset+2]:=TpvUInt32(Storey^.Ceiling);
   Put64(Offset+3,Storey^.Amount);
-  result[Offset+5]:=Ord(Storey^.Pressurized) or (Ord(Storey^.WarmValid) shl 1);
+//result[Offset+5]:=Ord(Storey^.Pressurized) or (Ord(Storey^.WarmValid) shl 1);
+  result[Offset+5]:=Ord(Storey^.Pressurized) or (Ord(Storey^.WarmValid) shl 1) or (TpvUInt32(Storey^.Rise and $3fffffff) shl 2);
   Put64(Offset+6,Storey^.Warm);
   result[Offset+8]:=Storey^.FirstEdge;
   result[Offset+9]:=Storey^.CountEdges;

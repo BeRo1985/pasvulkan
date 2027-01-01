@@ -130,12 +130,26 @@ float wcRain(uvec2 p){
 
 // A smooth endpoint lends the solver only the unspent part of its column.
 // Inflows of the current surface pass are not available for a second transfer.
+// It drives with its whole column nevertheless: the part not lent is its rise,
+// which changes the head of the step and never its amount. Seen with the lent
+// part alone, a high endpoint that spends much to the surface looked dry to the
+// graph, which fed it from the volume beside it and kept a standing spike.
+// A sleeping endpoint is a wall. It skips the finish that clears the driving
+// head, so it must neither lend water nor write a rise.
+void wcRise(WSBuffer s, uint t, uint top, float depth, VC1U64 loan){
+  float lent = wcDepth(loan, float(s.w[t + 3u]) / wcOne);
+  uint rise = uint(roundEven(clamp(depth - lent, 0.0, 512.0) * wcUnits));
+  uint word = s.w[top + 5u];
+  s.w[top + 5u] = (word & 3u) | (min((word >> 2u) + rise, 0x3fffffffu) << 2u);
+}
+
 void wcBeforeStep(WSBuffer s, uint t, uint top, uint key, ivec2 p){
   uint flags = s.w[t + 8u];
   if(((flags & wcAwake) == 0u) || (pushConstants.frameIndex == 0u)){
     return;
   }
   float depth = inWaterHeightMap.values[key];
+  VC1U64 loan = vc1Zero();
   if(!waterStoreysVolume(flags)){
     vec4 flow = vec4(waterFlowMap.values[getFlowMapIndex(p)]);
     float area = wcMapArea(key);
@@ -144,7 +158,8 @@ void wcBeforeStep(WSBuffer s, uint t, uint top, uint key, ivec2 p){
     // The open surface has no pressure warm start. Keep its temporary loan here until
     // the final booking, including across a tick resumed by a later command buffer.
     //wsWrite64(s, top + 3u, wcAmount(left, area, false));
-    VC1U64 loan = wcAmount(left, area, false);
+    //VC1U64 loan = wcAmount(left, area, false);
+    loan = wcAmount(left, area, false);
     wsWrite64(s, top + 3u, loan);
     wsWrite64(s, top + 6u, loan);
   }else{
@@ -162,6 +177,10 @@ void wcBeforeStep(WSBuffer s, uint t, uint top, uint key, ivec2 p){
     }
   }
   wcStoreyDrivers(s, t, p);
+  // After the drivers, which set the rise of a body in the water
+  if(!waterStoreysVolume(flags)){
+    wcRise(s, t, top, depth, loan);
+  }
 }
 
 // The solver compacts falls in ascending edge order. Both endpoints must
