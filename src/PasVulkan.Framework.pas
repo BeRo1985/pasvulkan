@@ -12407,11 +12407,15 @@ begin
  __android_log_write(ANDROID_LOG_DEBUG,'PasVulkanFramework','Entering TpvVulkanDevice.AddQueues');
 {$ifend}
 
- QueueKindQueueCounts[TQueueKind.Universal]:=High(TpvInt32);
- QueueKindQueueCounts[TQueueKind.Present]:=High(TpvInt32);
- QueueKindQueueCounts[TQueueKind.Graphics]:=High(TpvInt32);
- QueueKindQueueCounts[TQueueKind.Compute]:=High(TpvInt32);
- QueueKindQueueCounts[TQueueKind.Transfer]:=High(TpvInt32);
+ // Only as many queues as are really used, and not all that a family offers: every queue takes hardware
+ // channels of the GPU, which all running programs share, so with all of them (27 on a RTX 4090) a second
+ // program at the same time can fail at vkCreateDevice with VK_ERROR_INITIALIZATION_FAILED. The counts of
+ // the kinds that share a family are added up and limited to what the family has.
+ QueueKindQueueCounts[TQueueKind.Universal]:=3; // The main queue, a parallel simulation queue and the update queue
+ QueueKindQueueCounts[TQueueKind.Present]:=1;
+ QueueKindQueueCounts[TQueueKind.Graphics]:=1;
+ QueueKindQueueCounts[TQueueKind.Compute]:=2; // The second one is the update queue where there is only one universal queue
+ QueueKindQueueCounts[TQueueKind.Transfer]:=1;
 
  for QueueKind:=Low(TQueueKind) to High(TQueueKind) do begin
   QueueKindQueueFamilyIndices[QueueKind]:=-1;
