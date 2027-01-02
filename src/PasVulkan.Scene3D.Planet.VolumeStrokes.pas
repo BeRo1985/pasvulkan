@@ -404,6 +404,7 @@ type // The kinds of strokes, see the unit comment; the ordinals are what the GP
               fCount:TpvInt32;
               fMask:TpvInt32;
               procedure Grow;
+              function HashSlot(const aKey:TpvInt64):TpvInt32; inline;
              public
               constructor Create; reintroduce;
               destructor Destroy; override;
@@ -767,14 +768,21 @@ end;
 procedure TpvScene3DPlanetVolumeStrokes.TColumnTable.Grow;
 var OldKeys:TColumnKeys;
     OldSlots:TColumnSlots;
+    NewKeys:TColumnKeys;
+    NewSlots:TColumnSlots;
     Index:TpvInt32;
 begin
  OldKeys:=fKeys;
  OldSlots:=fSlots;
- fKeys:=nil;
+{fKeys:=nil;
  fSlots:=nil;
  SetLength(fKeys,Max(4096,(fMask+1)*2));
- SetLength(fSlots,length(fKeys));
+ SetLength(fSlots,length(fKeys));}
+ // If allocation fails, the old mask and count must still refer to the old arrays.
+ SetLength(NewKeys,Max(4096,(fMask+1)*2));
+ SetLength(NewSlots,length(NewKeys));
+ fKeys:=NewKeys;
+ fSlots:=NewSlots;
  fMask:=length(fKeys)-1;
  for Index:=0 to fMask do begin
   fKeys[Index]:=-1;
@@ -787,6 +795,14 @@ begin
  end;
 end;
 
+// The first slot of a key: the key multiplied by the 64 bit golden ratio, its upper half. The keys hold the level of
+// a column from bit 40 on, which the 32 bit multiplier before (its product taken from bit 8 to bit 39) left out
+// entirely, so that all levels of one column probed the same run of slots.
+function TpvScene3DPlanetVolumeStrokes.TColumnTable.HashSlot(const aKey:TpvInt64):TpvInt32;
+begin
+ result:=TpvInt32(TpvUInt32((TpvUInt64(aKey)*TpvUInt64($9e3779b97f4a7c15)) shr 32)) and fMask;
+end;
+
 // The record index of a column, -1 where it has none
 function TpvScene3DPlanetVolumeStrokes.TColumnTable.Find(const aKey:TpvInt64):TpvInt32;
 var Index:TpvInt32;
@@ -795,7 +811,8 @@ begin
  if fMask<0 then begin
   exit;
  end;
- Index:=TpvInt32(TpvUInt32((TpvUInt64(aKey)*TpvUInt64(2654435761)) shr 8)) and fMask;
+//Index:=TpvInt32(TpvUInt32((TpvUInt64(aKey)*TpvUInt64(2654435761)) shr 8)) and fMask;
+ Index:=HashSlot(aKey);
  while fKeys[Index]>=0 do begin
   if fKeys[Index]=aKey then begin
    result:=fSlots[Index];
@@ -812,7 +829,8 @@ begin
  if (fCount*2)>=(fMask+1) then begin
   Grow;
  end;
- Index:=TpvInt32(TpvUInt32((TpvUInt64(aKey)*TpvUInt64(2654435761)) shr 8)) and fMask;
+//Index:=TpvInt32(TpvUInt32((TpvUInt64(aKey)*TpvUInt64(2654435761)) shr 8)) and fMask;
+ Index:=HashSlot(aKey);
  while fKeys[Index]>=0 do begin
   Index:=(Index+1) and fMask;
  end;
@@ -832,9 +850,15 @@ end;
 
 // Becomes a copy of another table, with arrays of its own
 procedure TpvScene3DPlanetVolumeStrokes.TColumnTable.Assign(const aOther:TColumnTable);
+var NewKeys:TColumnKeys;
+    NewSlots:TColumnSlots;
 begin
- fKeys:=Copy(aOther.fKeys,0,length(aOther.fKeys));
- fSlots:=Copy(aOther.fSlots,0,length(aOther.fSlots));
+//fKeys:=Copy(aOther.fKeys,0,length(aOther.fKeys));
+//fSlots:=Copy(aOther.fSlots,0,length(aOther.fSlots));
+ NewKeys:=Copy(aOther.fKeys,0,length(aOther.fKeys));
+ NewSlots:=Copy(aOther.fSlots,0,length(aOther.fSlots));
+ fKeys:=NewKeys;
+ fSlots:=NewSlots;
  fCount:=aOther.fCount;
  fMask:=aOther.fMask;
 end;

@@ -405,6 +405,27 @@ type TpvScene3DPlanets=class;
             TVolumeTileSlots=array of TpvInt32;
             // Times of the passes of the meshing, in seconds
             TVolumeTimes=array of TpvDouble;
+            // CPU cost of one step of the preparation of the volume batches since the last read with reset: how
+            // often it ran, the keys (or pages) it had in all and at most at once, its time in all and at most, in
+            // seconds (zero without an application or timer)
+            TVolumeCost=record
+             Count:TpvInt64;
+             Keys:TpvInt64;
+             MaximumKeys:TpvInt64;
+             Seconds:TpvDouble;
+             MaximumSeconds:TpvDouble;
+            end;
+            // The steps: the sorts of the corner and square lists of the meshing and of the physics, the merge of the
+            // blocks of a batch into those ever meshed (its keys the count of the merged list), and the plans of the
+            // strokes with the reservation of their pages (their keys the pages of each plan)
+            TVolumePrepareTimes=record
+             CornerSorts:TVolumeCost;
+             SquareSorts:TVolumeCost;
+             PhysicsCornerSorts:TVolumeCost;
+             PhysicsSquareSorts:TVolumeCost;
+             MeshedMerges:TVolumeCost;
+             Plans:TVolumeCost;
+            end;
             // CPU time in seconds for building and taking the wake lists since the last read with reset.
             // Count calls, including imports and retries. TakeTiles counts the distinct tile indices returned
             // by each successful TakeWaterWakes. TakeAll counts calls without a known extent. Both precede
@@ -3351,6 +3372,9 @@ type TpvScene3DPlanets=class;
               fPhysicsStatisticsFullTiles:TpvInt64;
               fPhysicsStatisticsBlocks:TpvInt64;
               fPhysicsStatisticsSquares:TpvInt64;
+              // Diagnosis: the CPU cost of the sorts and merges of the preparation (see GetVolumePrepareTimes; the
+              // plans of the strokes are counted by the planet)
+              fPrepareTimes:TVolumePrepareTimes;
               // The block tables of the meshing: one per tile with a meshed block, in buffers, found through the block
               // directory; the buffers still to be cleared (no meshlets) before their first use
               fBlockDirectoryBuffer:TpvVulkanBuffer;
@@ -3680,6 +3704,7 @@ type TpvScene3DPlanets=class;
               property PhysicsStatisticsFullTiles:TpvInt64 read fPhysicsStatisticsFullTiles write fPhysicsStatisticsFullTiles;
               property PhysicsStatisticsBlocks:TpvInt64 read fPhysicsStatisticsBlocks write fPhysicsStatisticsBlocks;
               property PhysicsStatisticsSquares:TpvInt64 read fPhysicsStatisticsSquares write fPhysicsStatisticsSquares;
+              property PrepareTimes:TVolumePrepareTimes read fPrepareTimes write fPrepareTimes;
               property PhysicsCapacity:TpvUInt32 read fPhysicsCapacity;
               // Whether the batch prepared next takes tiles of the physics mesh (only the batches of the meshing that
               // are not waited for, so that the physics pass never makes a frame wait)
@@ -7617,6 +7642,7 @@ type TpvScene3DPlanets=class;
        fWaterWakeOverflowLow:TpvUInt64; // first and last revision requiring every tile, 0 for none
        fWaterWakeOverflowHigh:TpvUInt64;
        fWaterWakeTimes:TWaterWakeTimes; // guarded by fWaterWakeLock, see GetWaterWakeTimes
+       fVolumePlanCost:TVolumeCost; // the plans of the strokes, under fVolumeLock, see GetVolumePrepareTimes
        fWaterDebugWindowLock:TPasMPCriticalSection; // Guards the request and the result of the water debug window
        fWaterDebugWindowRequestSerial:TpvUInt32; // Of the latest request, 0 for none yet
        fWaterDebugWindowRequestTexel:TpvInt32; // (y*fWaterMapResolution)+x of the requested window centre
@@ -8601,6 +8627,13 @@ type TpvScene3DPlanets=class;
        function GetVolumePhysicsBatchStatistics(out aBatches,aTiles,aFullTiles,aBlocks,aSquares:TpvInt64;const aReset:Boolean):Boolean;
        // Diagnosis: the cost of the targeted wake of the water tiles since the last call with aReset
        function GetWaterWakeTimes(const aReset:Boolean):TWaterWakeTimes;
+       // Diagnosis: the CPU cost of the preparation of the volume batches (sorts, merges, plans of the strokes) since
+       // the last call with aReset; all zero without a volume
+       function GetVolumePrepareTimes(const aReset:Boolean):TVolumePrepareTimes;
+       // Adds a run of a step to its cost, from its start time (see VolumeCostStart) and its keys
+       class procedure AddVolumeCost(var aCost:TVolumeCost;const aStartTime:TpvHighResolutionTime;const aKeys:TpvInt64); static;
+       // The start time of a step for AddVolumeCost, zero without an application or timer
+       class function VolumeCostStart:TpvHighResolutionTime; static;
        // The blocks of the physics grid the physics pass meshes for a tile (sorted); false where the volume has no GPU
        // side; for the self test
        function GetVolumePhysicsTileBlocks(const aTile:TpvSizeInt;out aBlockKeys:TVolumeWords):Boolean;
@@ -25116,6 +25149,7 @@ begin
  fPhysicsStatisticsFullTiles:=0;
  fPhysicsStatisticsBlocks:=0;
  fPhysicsStatisticsSquares:=0;
+ FillChar(fPrepareTimes,SizeOf(TVolumePrepareTimes),#0);
  fHeightChangeMarking:=false;
  fHeightMarkRegions:=nil;
  fHeightMarkCountRegions:=0;
@@ -27387,6 +27421,7 @@ var Index,CountColumnKeys:TpvSizeInt;
     ColumnKeys:TReadbackKeys;
     Capacity,PartsShift,Part:TpvUInt32;
     MergeIndex,OtherIndex,WriteIndex:TpvSizeInt;
+    StartTime:TpvHighResolutionTime;
 begin
  // Where the last batch ran out of meshlets, its blocks (which kept their previous meshlets) pending again for a pool
  // twice as large; a pool more than three quarters full (live and retired meshlets) grows before it runs out
@@ -27446,6 +27481,7 @@ begin
  // Both lists are sorted and each key in them once, so the blocks of the batch are merged into those ever meshed
  // from the back (in place, a key in both lists twice), then the repeats taken out, in time linear in both counts
  // instead of sorting the whole list, which grows with everything ever dug, again for each batch
+ StartTime:=TpvScene3DPlanet.VolumeCostStart;
  MergeIndex:=fCountMeshedBlockKeys-1;
  OtherIndex:=fCountMeshBlockKeys-1;
  WriteIndex:=(fCountMeshedBlockKeys+fCountMeshBlockKeys)-1;
@@ -27467,6 +27503,7 @@ begin
   end;
  end;
  fCountMeshedBlockKeys:=WriteIndex;
+ TpvScene3DPlanet.AddVolumeCost(fPrepareTimes.MeshedMerges,StartTime,fCountMeshedBlockKeys);
  BlocksPerAxis:=fMesher.BlocksPerAxis;
  Columns:=TpvScene3DPlanetVolumeMesher.BlockCells*fMesher.Step;
  ColumnKeys:=nil;
@@ -28196,7 +28233,12 @@ var PageX,PageY,PageZ,FirstX,FirstY,LastX,LastY,FirstZ,LastZ,Resolution,BlocksPe
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
     Column,BlockKey:TpvUInt32;
     Known:Boolean;
+    NewBlockKeys:TReadbackKeys;
+    CountNewBlockKeys,NewIndex,WriteIndex:TpvSizeInt;
+    HasBlockWords:Boolean;
 begin
+ NewBlockKeys:=nil;
+ CountNewBlockKeys:=0;
  CreatePhysics;
  fData.KeyToPage(aKey,PageX,PageY,PageZ);
 {Step:=fPhysicsMesher.Step;
@@ -28403,7 +28445,7 @@ begin
     if (Low<Count) and (aContext.fTileBlocks[TileIndex][Low]=BlockKey) then begin
      continue;
     end;
-    if length(aContext.fTileBlocks[TileIndex])<=Count then begin
+{   if length(aContext.fTileBlocks[TileIndex])<=Count then begin
      SetLength(aContext.fTileBlocks[TileIndex],(Count*2)+16);
     end;
     // Keep the keys on both grids. Only a tile already built has an array of triangle references to move.
@@ -28420,8 +28462,49 @@ begin
      aContext.fTileBlocks[TileIndex][Other]:=aContext.fTileBlocks[TileIndex][Other-1];
     end;
     aContext.fTileBlocks[TileIndex][Low]:=BlockKey;
-    aContext.fTileBlockCounts[TileIndex]:=Count+1;
+    aContext.fTileBlockCounts[TileIndex]:=Count+1;}
+    // The blocks not in the tile yet, collected for one merge below instead of moving the rest of the tile for each
+    if length(NewBlockKeys)<=CountNewBlockKeys then begin
+     SetLength(NewBlockKeys,(CountNewBlockKeys*2)+16);
+    end;
+    NewBlockKeys[CountNewBlockKeys]:=BlockKey;
+    inc(CountNewBlockKeys);
    end;
+  end;
+  // Both passes in ascending order each, possibly overlapping: sorted and each once, then merged into the sorted
+  // blocks of the tile from the back in one go, the triangle references moving with their keys where the tile has
+  // them (only a tile already built has an array of them), the new blocks without any
+  if CountNewBlockKeys>0 then begin
+   CountNewBlockKeys:=SortUniqueKeys(NewBlockKeys,CountNewBlockKeys);
+   Count:=aContext.fTileBlockCounts[TileIndex];
+   if length(aContext.fTileBlocks[TileIndex])<(Count+CountNewBlockKeys) then begin
+    SetLength(aContext.fTileBlocks[TileIndex],((Count+CountNewBlockKeys)*2)+16);
+   end;
+   HasBlockWords:=length(aContext.fTileBlockWords[TileIndex])>0;
+   if HasBlockWords and (length(aContext.fTileBlockWords[TileIndex])<length(aContext.fTileBlocks[TileIndex])) then begin
+    SetLength(aContext.fTileBlockWords[TileIndex],length(aContext.fTileBlocks[TileIndex]));
+   end;
+   Other:=Count-1;
+   NewIndex:=CountNewBlockKeys-1;
+   WriteIndex:=(Count+CountNewBlockKeys)-1;
+   while NewIndex>=0 do begin
+    if (Other>=0) and (aContext.fTileBlocks[TileIndex][Other]>NewBlockKeys[NewIndex]) then begin
+     aContext.fTileBlocks[TileIndex][WriteIndex]:=aContext.fTileBlocks[TileIndex][Other];
+     if HasBlockWords then begin
+      aContext.fTileBlockWords[TileIndex][WriteIndex]:=aContext.fTileBlockWords[TileIndex][Other];
+     end;
+     dec(Other);
+    end else begin
+     aContext.fTileBlocks[TileIndex][WriteIndex]:=NewBlockKeys[NewIndex];
+     if HasBlockWords then begin
+      aContext.fTileBlockWords[TileIndex][WriteIndex]:=nil;
+     end;
+     dec(NewIndex);
+    end;
+    dec(WriteIndex);
+   end;
+   aContext.fTileBlockCounts[TileIndex]:=Count+CountNewBlockKeys;
+   CountNewBlockKeys:=0;
   end;
   aContext.fGroundSpans[BlockColumns[Index]]:=NextSpan;
  end;
@@ -28445,6 +28528,8 @@ var BatchTime:TpvHighResolutionTime;
     ChangedColumns:TReadbackKeys;
     CountChangedColumns:TpvSizeInt;
     ChangedColumn:TpvUInt32;
+    StartTime:TpvHighResolutionTime;
+    CountKeys:TpvSizeInt;
 
  // For interior corners the four squares of SquaresAroundCorner form one rectangle in
  // union. Keep the general enumeration for folds and for either square of a merged pair.
@@ -28762,7 +28847,10 @@ begin
  fCountPhysicsJobs:=Kept;
 
  // The squares around the corners, each corner once, with square tables for their tiles
+ StartTime:=TpvScene3DPlanet.VolumeCostStart;
+ CountKeys:=fCountPhysicsCornerKeys;
  fCountPhysicsCornerKeys:=SortUniqueKeys(fPhysicsCornerKeys,fCountPhysicsCornerKeys);
+ TpvScene3DPlanet.AddVolumeCost(fPrepareTimes.PhysicsCornerSorts,StartTime,CountKeys);
  Squares:=nil;
  for Index:=0 to fCountPhysicsCornerKeys-1 do begin
 //CountSquares:=fPhysicsMesher.SquaresAroundCorner(fPhysicsCornerKeys[Index],Squares);
@@ -28784,7 +28872,10 @@ begin
  fCountPhysicsCornerKeys:=0;
 
  // Both lists, each once, staged
+ StartTime:=TpvScene3DPlanet.VolumeCostStart;
+ CountKeys:=fCountPhysicsSquareKeys;
  fCountPhysicsSquareKeys:=SortUniqueKeys(fPhysicsSquareKeys,fCountPhysicsSquareKeys);
+ TpvScene3DPlanet.AddVolumeCost(fPrepareTimes.PhysicsSquareSorts,StartTime,CountKeys);
  if fCountPhysicsSquareKeys>0 then begin
   fPhysicsSquareListOffset:=Stage(fPhysicsSquareKeys[0],fCountPhysicsSquareKeys*SizeOf(TpvUInt32));
  end;
@@ -29964,6 +30055,8 @@ var Index,CountColumns:TpvSizeInt;
     PageX,PageY,PageZ,CountSquares,SquareIndex:TpvInt32;
     ColumnKeys:TReadbackKeys;
     Squares:TpvScene3DPlanetVolumeMesher.TSquareKeys;
+    StartTime:TpvHighResolutionTime;
+    CountKeys:TpvSizeInt;
 begin
  // The page columns of the touched pages, each once (the pages above each other share their squares)
  ColumnKeys:=nil;
@@ -29978,7 +30071,10 @@ begin
  end;
 
  // The squares around the listed corners, each corner once
+ StartTime:=TpvScene3DPlanet.VolumeCostStart;
+ CountKeys:=fCountCornerKeys;
  fCountCornerKeys:=SortUniqueKeys(fCornerKeys,fCountCornerKeys);
+ TpvScene3DPlanet.AddVolumeCost(fPrepareTimes.CornerSorts,StartTime,CountKeys);
  Squares:=nil;
  for Index:=0 to fCountCornerKeys-1 do begin
   CountSquares:=fMesher.SquaresAroundCorner(fCornerKeys[Index],Squares);
@@ -29989,7 +30085,10 @@ begin
  fCountCornerKeys:=0;
 
  // The squares, each once, staged
+ StartTime:=TpvScene3DPlanet.VolumeCostStart;
+ CountKeys:=fCountSquareKeys;
  fCountSquareKeys:=SortUniqueKeys(fSquareKeys,fCountSquareKeys);
+ TpvScene3DPlanet.AddVolumeCost(fPrepareTimes.SquareSorts,StartTime,CountKeys);
  if fCountSquareKeys>0 then begin
   fSquareListOffset:=Stage(fSquareKeys[0],fCountSquareKeys*SizeOf(TpvUInt32));
  end;
@@ -75291,6 +75390,56 @@ begin
  end;
 end;
 
+function TpvScene3DPlanet.GetVolumePrepareTimes(const aReset:Boolean):TVolumePrepareTimes;
+var Empty:TVolumePrepareTimes;
+begin
+ FillChar(result,SizeOf(TVolumePrepareTimes),#0);
+ fVolumeLock.Acquire;
+ try
+  if assigned(fVolumeUpdate) then begin
+   result:=fVolumeUpdate.PrepareTimes;
+   if aReset then begin
+    FillChar(Empty,SizeOf(TVolumePrepareTimes),#0);
+    fVolumeUpdate.PrepareTimes:=Empty;
+   end;
+  end;
+  result.Plans:=fVolumePlanCost;
+  if aReset then begin
+   FillChar(fVolumePlanCost,SizeOf(TVolumeCost),#0);
+  end;
+ finally
+  fVolumeLock.Release;
+ end;
+end;
+
+class function TpvScene3DPlanet.VolumeCostStart:TpvHighResolutionTime;
+begin
+ if assigned(pvApplication) and assigned(pvApplication.HighResolutionTimer) then begin
+  result:=pvApplication.HighResolutionTimer.GetTime;
+ end else begin
+  result:=0;
+ end;
+end;
+
+class procedure TpvScene3DPlanet.AddVolumeCost(var aCost:TVolumeCost;const aStartTime:TpvHighResolutionTime;const aKeys:TpvInt64);
+var Seconds:TpvDouble;
+begin
+ if assigned(pvApplication) and assigned(pvApplication.HighResolutionTimer) and (aStartTime<>0) then begin
+  Seconds:=pvApplication.HighResolutionTimer.ToFloatSeconds(Max(TpvInt64(0),pvApplication.HighResolutionTimer.GetTime-aStartTime));
+ end else begin
+  Seconds:=0.0;
+ end;
+ inc(aCost.Count);
+ inc(aCost.Keys,aKeys);
+ if aCost.MaximumKeys<aKeys then begin
+  aCost.MaximumKeys:=aKeys;
+ end;
+ aCost.Seconds:=aCost.Seconds+Seconds;
+ if aCost.MaximumSeconds<Seconds then begin
+  aCost.MaximumSeconds:=Seconds;
+ end;
+end;
+
 // The GPU side uploads all its tables again with its next batch, which meshes everything anew
 procedure TpvScene3DPlanet.DiagRebuildVolume;
 begin
@@ -77160,6 +77309,7 @@ function TpvScene3DPlanet.RunVolumeStroke(const aOperation:TpvScene3DPlanetVolum
                                           const aReplayIndex:TpvSizeInt;const aInCommit:Boolean;out aMissingPages:TpvSizeInt):TpvScene3DPlanetVolumeOperationState;
 var Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
 //  Index:TpvSizeInt;
+    StartTime:TpvHighResolutionTime;
 begin
  aMissingPages:=0;
  if fVolumeUpdate.CountBatchStrokes>0 then begin
@@ -77182,7 +77332,9 @@ begin
   result:=RefuseVolumeOperation(aOperation,TpvScene3DPlanetVolumeRefusal.GestureEnded);
   exit;
  end;
+ StartTime:=VolumeCostStart;
  fVolumeStrokes.Plan(aStroke,Plan);
+ AddVolumeCost(fVolumePlanCost,StartTime,Plan.CountPages);
  if not Plan.Complete then begin
   aMissingPages:=Plan.MissingPages;
   result:=VolumePagesState(Plan.MissingPages,Plan.CountPages);
@@ -77783,6 +77935,7 @@ function TpvScene3DPlanet.ExecuteVolumeOperation(const aOperation:TpvScene3DPlan
 var Plan:TpvScene3DPlanetVolumeStrokes.TStrokePlan;
     NeededPages:TpvSizeInt;
     Refusal:TpvScene3DPlanetVolumeRefusal;
+    StartTime:TpvHighResolutionTime;
 
  // A failed attempt to restart with the same key must not leave the old picture
  // available to the following continuation. Other keys belong to earlier presses.
@@ -77851,7 +78004,9 @@ begin
     result:=RefuseVolumeOperation(aOperation,TpvScene3DPlanetVolumeRefusal.GestureEnded);
     exit;
    end;
+   StartTime:=VolumeCostStart;
    fVolumeStrokes.Plan(aOperation.Stroke,Plan);
+   AddVolumeCost(fVolumePlanCost,StartTime,Plan.CountPages);
    if not Plan.Complete then begin
     aMissingPages:=Plan.MissingPages;
     result:=VolumePagesState(Plan.MissingPages,Plan.CountPages);
