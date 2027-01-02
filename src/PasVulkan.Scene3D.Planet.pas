@@ -11489,9 +11489,11 @@ begin
    // be done with it, instead of reading a single buffer that the GPU may not have written yet.
    for ReadbackIndex:=0 to Min(Max(TpvScene3D(fPlanet.fScene3D).CountInFlightFrames,1),MaxInFlightFrames)-1 do begin
 
+    // MemoryStaging.Download copies from the readback buffer if the allocation is not persistently mapped.
     fWaterMiniMapHostBuffers[ReadbackIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                                     fPlanet.fWaterMiniMapResolution*fPlanet.fWaterMiniMapResolution*SizeOf(TpvFloat),
-                                                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                                                    //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                                                    TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                                                     fPlanet.fGlobalBufferSharingMode,
                                                                     fPlanet.fGlobalBufferQueueFamilyIndices,
                                                                     TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -11511,7 +11513,8 @@ begin
 
     fWaterFlowMagnitudeHostBuffers[ReadbackIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                                           fPlanet.fWaterMiniMapResolution*fPlanet.fWaterMiniMapResolution*SizeOf(TpvFloat),
-                                                                          TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                                                          //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                                                          TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                                                           fPlanet.fGlobalBufferSharingMode,
                                                                           fPlanet.fGlobalBufferQueueFamilyIndices,
                                                                           TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -11531,7 +11534,8 @@ begin
 
     fWaterProbeHostBuffers[ReadbackIndex]:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                                                   WaterProbeWindowSize*WaterProbeWindowSize*SizeOf(TpvFloat),
-                                                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                                                  //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                                                   fPlanet.fGlobalBufferSharingMode,
                                                                   fPlanet.fGlobalBufferQueueFamilyIndices,
                                                                   TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -40893,9 +40897,11 @@ begin
 
   // Levelling of standing water: header, the list position of each tile, the body slots, then a label and a body
   // slot per cell of the computed tiles it has room for
+  // Also a transfer source: the debug window of the water copies the header and the body slots out of it
   fLevelBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
                                        TVkDeviceSize(LevelHeaderSize+fWaterTiles.fCountTiles+(LevelMaxBodies*LevelBodySize)+(fLevelMaxTiles*TWaterTiles.TileSize*TWaterTiles.TileSize*2))*SizeOf(TpvUInt32),
-                                       TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                       //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                       TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
                                        fPlanet.fGlobalBufferSharingMode,
                                        fPlanet.fGlobalBufferQueueFamilyIndices,
                                        0,
@@ -43161,7 +43167,8 @@ begin
  if not assigned(HostBuffer) then begin
   HostBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                      WaterPointProbeLevelOffset+(WaterPointProbeMaxCount*2*SizeOf(TpvFloat)),
-                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                     //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                      fPlanet.fGlobalBufferSharingMode,
                                      fPlanet.fGlobalBufferQueueFamilyIndices,
                                      TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -43270,14 +43277,16 @@ begin
 
  // Both copies into the host buffer have to be visible to the host
  BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
-                                                    TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                    //TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     HostBuffer.Handle,
                                                     0,
                                                     VK_WHOLE_SIZE);
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   //TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    0,
                                    0,nil,
                                    1,@BufferMemoryBarrier,
@@ -43438,7 +43447,8 @@ begin
  if not assigned(HostBuffer) then begin
   HostBuffer:=TpvVulkanBuffer.Create(fPlanet.fVulkanDevice,
                                      WaterDebugTilesOffset+(WaterDebugMaxTiles*SizeOf(TpvUInt32)),
-                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                     //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                     TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                      fPlanet.fGlobalBufferSharingMode,
                                      fPlanet.fGlobalBufferQueueFamilyIndices,
                                      TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -43700,14 +43710,16 @@ begin
 
  // Host visibility of the copies, and the next writes of the source buffers ordered after these reads of them
  BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
-                                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                        //TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                        TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
                                                         VK_QUEUE_FAMILY_IGNORED,
                                                         VK_QUEUE_FAMILY_IGNORED,
                                                         HostBuffer.Handle,
                                                         0,
                                                         VK_WHOLE_SIZE);
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   //TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    0,
                                    0,nil,
                                    1,@BufferMemoryBarriers[0],
@@ -45336,14 +45348,16 @@ begin
                                 @WaterFlowMagnitudeBufferCopy);
 
    BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
-                                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                          //TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
                                                           VK_QUEUE_FAMILY_IGNORED,
                                                           VK_QUEUE_FAMILY_IGNORED,
                                                           fPlanet.fData.fWaterFlowMagnitudeHostBuffers[aInFlightFrameIndex].Handle,
                                                           0,
                                                           VK_WHOLE_SIZE);
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                     //TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                      0,
                                      0,nil,
                                      1,@BufferMemoryBarriers[0],
@@ -45912,14 +45926,16 @@ begin
                                 @WaterMiniMapBufferCopy);
 
    BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
-                                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                          //TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                          TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
                                                           VK_QUEUE_FAMILY_IGNORED,
                                                           VK_QUEUE_FAMILY_IGNORED,
                                                           fPlanet.fData.fWaterMiniMapHostBuffers[aInFlightFrameIndex].Handle,
                                                           0,
                                                           fPlanet.fData.fWaterMiniMapHostBuffers[aInFlightFrameIndex].Size);
    aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                     //TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                     TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                      0,
                                      0,nil,
                                      1,@BufferMemoryBarriers[0],
@@ -46014,14 +46030,16 @@ begin
 
   // Host visibility of the copy, and the next shader write of the height buffer ordered after this read of it
   BufferMemoryBarriers[0]:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
-                                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                         //TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                         TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
                                                          VK_QUEUE_FAMILY_IGNORED,
                                                          VK_QUEUE_FAMILY_IGNORED,
                                                          fPlanet.fData.fWaterProbeHostBuffers[aInFlightFrameIndex].Handle,
                                                          0,
                                                          VK_WHOLE_SIZE);
   aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    //TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                    TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                     0,
                                     0,nil,
                                     1,@BufferMemoryBarriers[0],
@@ -46834,9 +46852,11 @@ begin
   exit;
  end;
 
+ // Also a transfer source: the debug window of the water copies the computed tiles out of it
  fStateBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
                                       TVkDeviceSize(fCountTiles)*2*SizeOf(TpvUInt32),
-                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                      //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                      TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
                                       fPlanet.fGlobalBufferSharingMode,
                                       fPlanet.fGlobalBufferQueueFamilyIndices,
                                       0,
@@ -47598,9 +47618,11 @@ begin
  fInitialClearPending:=true;
 
  if assigned(fVulkanDevice) then begin
+  // Also a transfer source: the debug window of the water copies the bodies out of it
   fBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
                                   SizeOf(TUploadData)+(MaxBodies*SizeOf(TpvVector4)),
-                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                  //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                                  TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
                                   fPlanet.fGlobalBufferSharingMode,
                                   fPlanet.fGlobalBufferQueueFamilyIndices,
                                   0,
@@ -47979,7 +48001,8 @@ begin
   for Index:=0 to TpvScene3D(fPlanet.fScene3D).CountInFlightFrames-1 do begin
    fHostBuffers[Index]:=TpvVulkanBuffer.Create(fVulkanDevice,
                                                SizeOf(TReadbackData),
-                                               TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                               //TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                               TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                                fPlanet.fGlobalBufferSharingMode,
                                                fPlanet.fGlobalBufferQueueFamilyIndices,
                                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -48517,14 +48540,16 @@ begin
  aCommandBuffer.CmdCopyBuffer(fBuffer.Handle,fHostBuffers[aInFlightFrameIndex].Handle,1,@BufferCopy);
 
  BufferMemoryBarrier:=TVkBufferMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT),
-                                                    TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                    //TVkAccessFlags(VK_ACCESS_HOST_READ_BIT),
+                                                    TVkAccessFlags(VK_ACCESS_HOST_READ_BIT) or TVkAccessFlags(VK_ACCESS_TRANSFER_READ_BIT),
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     VK_QUEUE_FAMILY_IGNORED,
                                                     fHostBuffers[aInFlightFrameIndex].Handle,
                                                     0,
                                                     VK_WHOLE_SIZE);
  aCommandBuffer.CmdPipelineBarrier(TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   //TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT),
+                                   TVkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) or TVkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT),
                                    0,
                                    0,nil,
                                    1,@BufferMemoryBarrier,

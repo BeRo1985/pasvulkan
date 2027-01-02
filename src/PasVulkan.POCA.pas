@@ -489,11 +489,13 @@ begin
  if length(s)=1 then begin
   case s[1] of
    'x','r':begin
-    aValue.Num:=Vector2^.x;
+    //aValue.Num:=Vector2^.x;
+    POCASetValueNumber(aValue,Vector2^.x);
     result:=true;
    end;
    'y','g':begin
-    aValue.Num:=Vector2^.y;
+    //aValue.Num:=Vector2^.y;
+    POCASetValueNumber(aValue,Vector2^.y);
     result:=true;
    end;
    else begin
@@ -712,7 +714,8 @@ begin
  if (aCountArguments=1) and (POCAGhostGetType(aThis)=@POCAVector2Ghost) and (POCAGhostGetType(aArguments^[0])=@POCAVector2Ghost) then begin
   Vector2:=POCAGhostFastGetPointer(aThis);
   OtherVector2:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=Vector2^.Dot(OtherVector2^);
+  //result.Num:=Vector2^.Dot(OtherVector2^);
+  POCASetValueNumber(result,Vector2^.Dot(OtherVector2^));
  end else begin
   result:=POCAValueNull;
  end;
@@ -739,7 +742,8 @@ begin
  if (aCountArguments=1) and (POCAGhostGetType(aThis)=@POCAVector2Ghost) and (POCAGhostGetType(aArguments^[0])=@POCAVector2Ghost) then begin
   Vector2:=POCAGhostFastGetPointer(aThis);
   OtherVector2:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=(Vector2^-OtherVector2^).Length;
+  //result.Num:=(Vector2^-OtherVector2^).Length;
+  POCASetValueNumber(result,(Vector2^-OtherVector2^).Length);
  end else begin
   result:=POCAValueNull;
  end;
@@ -1202,15 +1206,18 @@ begin
  if length(s)=1 then begin
   case s[1] of
    'x','r':begin
-    aValue.Num:=Vector3^.x;
+    //aValue.Num:=Vector3^.x;
+    POCASetValueNumber(aValue,Vector3^.x);
     result:=true;
    end;
    'y','g':begin
-    aValue.Num:=Vector3^.y;
+    //aValue.Num:=Vector3^.y;
+    POCASetValueNumber(aValue,Vector3^.y);
     result:=true;
    end;
    'z','b':begin
-    aValue.Num:=Vector3^.z;
+    //aValue.Num:=Vector3^.z;
+    POCASetValueNumber(aValue,Vector3^.z);
     result:=true;
    end;
    else begin
@@ -1443,7 +1450,8 @@ begin
  if (aCountArguments=1) and (POCAGhostGetType(aThis)=@POCAVector3Ghost) and (POCAGhostGetType(aArguments^[0])=@POCAVector3Ghost) then begin
   Vector3:=POCAGhostFastGetPointer(aThis);
   OtherVector3:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=Vector3^.Dot(OtherVector3^);
+  //result.Num:=Vector3^.Dot(OtherVector3^);
+  POCASetValueNumber(result,Vector3^.Dot(OtherVector3^));
  end else begin
   result:=POCAValueNull;
  end;
@@ -1470,7 +1478,8 @@ begin
  if (aCountArguments=1) and (POCAGhostGetType(aThis)=@POCAVector3Ghost) and (POCAGhostGetType(aArguments^[0])=@POCAVector3Ghost) then begin
   Vector3:=POCAGhostFastGetPointer(aThis);
   OtherVector3:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=(Vector3^-OtherVector3^).Length;
+  //result.Num:=(Vector3^-OtherVector3^).Length;
+  POCASetValueNumber(result,(Vector3^-OtherVector3^).Length);
  end else begin
   result:=POCAValueNull;
  end;
@@ -1951,19 +1960,23 @@ begin
  if length(s)=1 then begin
   case s[1] of
    'x','r':begin
-    aValue.Num:=Vector4^.x;
+    //aValue.Num:=Vector4^.x;
+    POCASetValueNumber(aValue,Vector4^.x);
     result:=true;
    end;
    'y','g':begin
-    aValue.Num:=Vector4^.y;
+    //aValue.Num:=Vector4^.y;
+    POCASetValueNumber(aValue,Vector4^.y);
     result:=true;
    end;
    'z','b':begin
-    aValue.Num:=Vector4^.z;
+    //aValue.Num:=Vector4^.z;
+    POCASetValueNumber(aValue,Vector4^.z);
     result:=true;
    end;
    'w','a':begin
-    aValue.Num:=Vector4^.w;
+    //aValue.Num:=Vector4^.w;
+    POCASetValueNumber(aValue,Vector4^.w);
     result:=true;
    end;
    else begin
@@ -2222,7 +2235,8 @@ begin
  if (aCountArguments=1) and (POCAGhostGetType(aThis)=@POCAVector4Ghost) and (POCAGhostGetType(aArguments^[0])=@POCAVector4Ghost) then begin
   Vector4:=POCAGhostFastGetPointer(aThis);
   OtherVector4:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=Vector4^.Dot(OtherVector4^);
+  //result.Num:=Vector4^.Dot(OtherVector4^);
+  POCASetValueNumber(result,Vector4^.Dot(OtherVector4^));
  end else begin
   result:=POCAValueNull;
  end;
@@ -2250,7 +2264,8 @@ begin
  if (aCountArguments=1) and (POCAGhostGetType(aThis)=@POCAVector4Ghost) and (POCAGhostGetType(aArguments^[0])=@POCAVector4Ghost) then begin
   Vector4:=POCAGhostFastGetPointer(aThis);
   OtherVector4:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=(Vector4^-OtherVector4^).Length;
+  //result.Num:=(Vector4^-OtherVector4^).Length;
+  POCASetValueNumber(result,(Vector4^-OtherVector4^).Length);
  end else begin
   result:=POCAValueNull;
  end;
@@ -2731,19 +2746,23 @@ begin
  if length(s)=1 then begin
   case s[1] of
    'x':begin
-    aValue.Num:=Quaternion^.x;
+    //aValue.Num:=Quaternion^.x;
+    POCASetValueNumber(aValue,Quaternion^.x);
     result:=true;
    end;
    'y':begin
-    aValue.Num:=Quaternion^.y;
+    //aValue.Num:=Quaternion^.y;
+    POCASetValueNumber(aValue,Quaternion^.y);
     result:=true;
    end;
    'z':begin
-    aValue.Num:=Quaternion^.z;
+    //aValue.Num:=Quaternion^.z;
+    POCASetValueNumber(aValue,Quaternion^.z);
     result:=true;
    end;
    'w':begin
-    aValue.Num:=Quaternion^.w;
+    //aValue.Num:=Quaternion^.w;
+    POCASetValueNumber(aValue,Quaternion^.w);
     result:=true;
    end;
    else begin
@@ -3045,7 +3064,8 @@ begin
  if (aCountArguments=1) and (POCAGhostGetType(aThis)=@POCAQuaternionGhost) and (POCAGhostGetType(aArguments^[0])=@POCAQuaternionGhost) then begin
   Quaternion:=POCAGhostFastGetPointer(aThis);
   OtherQuaternion:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=Quaternion^.Dot(OtherQuaternion^);
+  //result.Num:=Quaternion^.Dot(OtherQuaternion^);
+  POCASetValueNumber(result,Quaternion^.Dot(OtherQuaternion^));
  end else begin
   result:=POCAValueNull;
  end;
@@ -3903,31 +3923,40 @@ begin
  Matrix3x3:=PpvMatrix3x3D(PPOCAGhost(aGhost)^.Ptr);
  s:=POCAGetStringValue(aContext,aKey);
  if s='m00' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[0,0];
+  //aValue.Num:=Matrix3x3^.RawComponents[0,0];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[0,0]);
   result:=true;
  end else if s='m01' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[0,1];
+  //aValue.Num:=Matrix3x3^.RawComponents[0,1];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[0,1]);
   result:=true;
  end else if s='m02' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[0,2];
+  //aValue.Num:=Matrix3x3^.RawComponents[0,2];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[0,2]);
   result:=true;
  end else if s='m10' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[1,0];
+  //aValue.Num:=Matrix3x3^.RawComponents[1,0];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[1,0]);
   result:=true;
  end else if s='m11' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[1,1];
+  //aValue.Num:=Matrix3x3^.RawComponents[1,1];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[1,1]);
   result:=true;
  end else if s='m12' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[1,2];
+  //aValue.Num:=Matrix3x3^.RawComponents[1,2];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[1,2]);
   result:=true;
  end else if s='m20' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[2,0];
+  //aValue.Num:=Matrix3x3^.RawComponents[2,0];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[2,0]);
   result:=true;
  end else if s='m21' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[2,1];
+  //aValue.Num:=Matrix3x3^.RawComponents[2,1];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[2,1]);
   result:=true;
  end else if s='m22' then begin
-  aValue.Num:=Matrix3x3^.RawComponents[2,2];
+  //aValue.Num:=Matrix3x3^.RawComponents[2,2];
+  POCASetValueNumber(aValue,Matrix3x3^.RawComponents[2,2]);
   result:=true;
  end else begin
   result:=false;
@@ -4470,7 +4499,8 @@ var Matrix3x3:PpvMatrix3x3D;
 begin
  if (aCountArguments=1) and (POCAGhostGetType(aArguments^[0])=@POCAMatrix3x3Ghost) then begin
   Matrix3x3:=POCAGhostFastGetPointer(aArguments^[0]);
-  result.Num:=Matrix3x3^.Determinant;
+  //result.Num:=Matrix3x3^.Determinant;
+  POCASetValueNumber(result,Matrix3x3^.Determinant);
  end else begin
   result:=POCAValueNull;
  end;
@@ -5008,52 +5038,68 @@ begin
  Matrix4x4:=PpvMatrix4x4D(PPOCAGhost(aGhost)^.Ptr);
  s:=POCAGetStringValue(aContext,aKey);
  if s='m00' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[0,0];
+  //aValue.Num:=Matrix4x4^.RawComponents[0,0];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[0,0]);
   result:=true;
  end else if s='m01' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[0,1];
+  //aValue.Num:=Matrix4x4^.RawComponents[0,1];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[0,1]);
   result:=true;
  end else if s='m02' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[0,2];
+  //aValue.Num:=Matrix4x4^.RawComponents[0,2];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[0,2]);
   result:=true;
  end else if s='m03' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[0,3];
+  //aValue.Num:=Matrix4x4^.RawComponents[0,3];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[0,3]);
   result:=true;
  end else if s='m10' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[1,0];
+  //aValue.Num:=Matrix4x4^.RawComponents[1,0];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[1,0]);
   result:=true;
  end else if s='m11' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[1,1];
+  //aValue.Num:=Matrix4x4^.RawComponents[1,1];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[1,1]);
   result:=true;
  end else if s='m12' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[1,2];
+  //aValue.Num:=Matrix4x4^.RawComponents[1,2];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[1,2]);
   result:=true;
  end else if s='m13' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[1,3];
+  //aValue.Num:=Matrix4x4^.RawComponents[1,3];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[1,3]);
   result:=true;
  end else if s='m20' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[2,0];
+  //aValue.Num:=Matrix4x4^.RawComponents[2,0];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[2,0]);
   result:=true;
  end else if s='m21' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[2,1];
+  //aValue.Num:=Matrix4x4^.RawComponents[2,1];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[2,1]);
   result:=true;
  end else if s='m22' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[2,2];
+  //aValue.Num:=Matrix4x4^.RawComponents[2,2];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[2,2]);
   result:=true;
  end else if s='m23' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[2,3];
+  //aValue.Num:=Matrix4x4^.RawComponents[2,3];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[2,3]);
   result:=true;
  end else if s='m30' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[3,0];
+  //aValue.Num:=Matrix4x4^.RawComponents[3,0];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[3,0]);
   result:=true;
  end else if s='m31' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[3,1];
+  //aValue.Num:=Matrix4x4^.RawComponents[3,1];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[3,1]);
   result:=true;
  end else if s='m32' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[3,2];
+  //aValue.Num:=Matrix4x4^.RawComponents[3,2];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[3,2]);
   result:=true;
  end else if s='m33' then begin
-  aValue.Num:=Matrix4x4^.RawComponents[3,3];
+  //aValue.Num:=Matrix4x4^.RawComponents[3,3];
+  POCASetValueNumber(aValue,Matrix4x4^.RawComponents[3,3]);
   result:=true;
  end else begin
   result:=false;
@@ -5673,7 +5719,8 @@ var Matrix4x4:PpvMatrix4x4D;
 begin
  if (aCountArguments=0) and (POCAGhostGetType(aThis)=@POCAMatrix4x4Ghost) then begin
   Matrix4x4:=POCAGhostFastGetPointer(aThis);
-  result.Num:=Matrix4x4^.Determinant;
+  //result.Num:=Matrix4x4^.Determinant;
+  POCASetValueNumber(result,Matrix4x4^.Determinant);
  end else begin
   result:=POCAValueNull;
  end;
