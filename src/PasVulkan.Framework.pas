@@ -12625,6 +12625,7 @@ var Index,SubIndex,Count:TpvSizeInt;
     Queue:TVkQueue;
     QueueFamily:TVkUInt32;
     DeviceCreateInfo:TVkDeviceCreateInfo;
+    DeviceCreateResult:TVkResult;
     Found:Boolean;
 begin
 
@@ -13182,7 +13183,36 @@ begin
    fOnBeforeDeviceCreate(self,@DeviceCreateInfo);
   end;
 
-  VulkanCheckResult(fInstance.Commands.CreateDevice(fPhysicalDevice.fPhysicalDeviceHandle,@DeviceCreateInfo,fAllocationCallbacks,@fDeviceHandle));
+  // The hardware channels behind the queues are shared by all running programs, so a device can be refused
+  // although its families offer the queues asked for. Then it is tried again with one queue less in the
+  // family with the most, down to one queue per family. The kinds of queues share what is left, as on
+  // hardware that has no more from the beginning.
+  repeat
+   fDeviceHandle:=VK_NULL_HANDLE;
+   DeviceCreateResult:=fInstance.Commands.CreateDevice(fPhysicalDevice.fPhysicalDeviceHandle,@DeviceCreateInfo,fAllocationCallbacks,@fDeviceHandle);
+   if (DeviceCreateResult<>VK_ERROR_INITIALIZATION_FAILED) and
+      (DeviceCreateResult<>VK_ERROR_TOO_MANY_OBJECTS) and
+      (DeviceCreateResult<>VK_ERROR_OUT_OF_HOST_MEMORY) and
+      (DeviceCreateResult<>VK_ERROR_OUT_OF_DEVICE_MEMORY) then begin
+    break;
+   end;
+   DeviceQueueCreateInfo:=nil;
+   for Index:=0 to length(fDeviceQueueCreateInfos)-1 do begin
+    if (fDeviceQueueCreateInfos[Index].queueCount>1) and
+       ((not assigned(DeviceQueueCreateInfo)) or
+        (fDeviceQueueCreateInfos[Index].queueCount>DeviceQueueCreateInfo^.queueCount)) then begin
+     DeviceQueueCreateInfo:=@fDeviceQueueCreateInfos[Index];
+    end;
+   end;
+   if not assigned(DeviceQueueCreateInfo) then begin
+    break;
+   end;
+   dec(DeviceQueueCreateInfo^.queueCount);
+   VulkanDebugLn('vkCreateDevice failed with '+TpvUTF8String(VulkanErrorToString(DeviceCreateResult))+
+                 ', trying again with '+TpvUTF8String(IntToStr(DeviceQueueCreateInfo^.queueCount))+
+                 ' queue(s) of queue family '+TpvUTF8String(IntToStr(DeviceQueueCreateInfo^.queueFamilyIndex)));
+  until false;
+  VulkanCheckResult(DeviceCreateResult);
 
   begin
 
