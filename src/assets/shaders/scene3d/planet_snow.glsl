@@ -34,5 +34,7 @@
 #define PLANET_SNOW_BRUSH_OPERATION_MASK 0xfu
 #define PLANET_SNOW_BRUSH_FLAG_RAGGED (1u << 8u)
 #define PLANET_SNOW_BRUSH_FLAG_SIGNED (1u << 9u) // the sand map: signed values
+#define PLANET_SNOW_BRUSH_FLAG_WEIGHTED (1u << 10u) // a planet-wide add weighted per place, see the weights of the brush pass
+#define PLANET_SNOW_ATMOSPHERE_WEIGHT_RESOLUTION 256 // TpvScene3DPlanet.TSnowSandMaps.AtmosphereWeightResolution
 
 #endif

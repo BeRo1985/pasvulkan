@@ -115,6 +115,10 @@ type { TpvScene3DPlanetSnowSand }
              OperationMask=$f;
              FlagRagged=TpvUInt32(1) shl 8; // PLANET_SNOW_BRUSH_FLAG_*
              FlagSigned=TpvUInt32(1) shl 9;
+             // A planet-wide add weighted per place by the atmosphere (AddEverywhereByWeights): the weights of
+             // the command, 0..255 on a grid of AtmosphereWeightResolution texels per side in the layout of the map
+             FlagWeighted=TpvUInt32(1) shl 10;
+             AtmosphereWeightResolution=256;
        type TMapKind=
              (
               Snow=0,
@@ -154,9 +158,13 @@ type { TpvScene3DPlanetSnowSand }
              Target:TpvInt32; // map units
              RaggedAmplitude:TpvUInt32; // in 1/16 nominal texels
              Seed:TpvUInt32;
+             WeightsAddressLow:TpvUInt32; // device address of the weights of a FlagWeighted add, one uint per weight
+             WeightsAddressHigh:TpvUInt32;
             end;
             PBrushPushConstants=^TBrushPushConstants;
             TBrushWindows=array[0..MaxWindows-1] of TBrushPushConstants;
+            // Raw 16 bits per texel (the sand map as two's complement)
+            TCPUValues=array of TpvUInt16;
             // A brush as it is enqueued, all of it already in the integers of the push constants except the windows
             TBrush=record
              Operation:TpvUInt32;
@@ -167,10 +175,11 @@ type { TpvScene3DPlanetSnowSand }
              Amount:TpvInt32;
              Target:TpvInt32;
              Seed:TpvUInt32;
+             Weights:TCPUValues; // FlagWeighted: AtmosphereWeightResolution squared weights 0..255, else empty
             end;
             PBrush=^TBrush;
             // Raw 16 bits per texel (the sand map as two's complement)
-            TCPUValues=array of TpvUInt16;
+            //TCPUValues=array of TpvUInt16;
             TDirtyTiles=array of Boolean;
             TCommandKind=
              (
@@ -261,6 +270,7 @@ type { TpvScene3DPlanetSnowSand }
        fDescriptorSets:TMapDescriptorSets;
        fStagingBuffers:TInFlightFrameBuffers; // host visible, MaxUploadTilesPerFrame tiles each
        fReadbackBuffers:TInFlightFrameBuffers; // host visible, MaxReadbackTilesPerFrame tiles each
+       fWeightBuffers:TInFlightFrameBuffers; // host visible, the weights of one FlagWeighted add per frame, one uint each
        fReadbacks:TInFlightFrameReadbacks; // the tiles recorded for reading back per in-flight frame
        fCountReadbacks:TInFlightFrameCounts;
        // The software image without a device (the automatic tests), and what each in-flight frame read back of it
@@ -299,6 +309,9 @@ type { TpvScene3DPlanetSnowSand }
        procedure FinishReadback;
        procedure LogCPUCost(const aTime:TpvHighResolutionTime);
        procedure RunOnSoftwareImage(const aCommand:TCommand);
+       // The weights of a FlagWeighted add into a host visible buffer at aOffset, and its device address into the
+       // push constants of its windows
+       procedure WriteWeights(const aBuffer:TpvVulkanBuffer;const aOffset:TVkDeviceSize;const aBrush:TBrush;var aWindows:TBrushWindows;const aCountWindows:TpvInt32);
        procedure SetMode(const aMode:TMode);
       public
        constructor Create(const aVulkanDevice:TpvVulkanDevice;
@@ -312,14 +325,22 @@ type { TpvScene3DPlanetSnowSand }
        // The windows of a brush on a map of aResolution texels per side, returns their count (0 = no effect)
        class function BuildBrushWindows(const aBrush:TBrush;const aResolution:TpvInt32;out aWindows:TBrushWindows):TpvInt32; static;
        // One texel of a window of a brush, the same integer arithmetic as planet_snow_brush.glsl
-       class function ApplyBrushTexel(const aPushConstants:TBrushPushConstants;const aTargetX,aTargetY,aOld,aMinimum,aMaximum:TpvInt32):TpvInt32; static;
+       //class function ApplyBrushTexel(const aPushConstants:TBrushPushConstants;const aTargetX,aTargetY,aOld,aMinimum,aMaximum:TpvInt32):TpvInt32; static;
+       class function ApplyBrushTexel(const aPushConstants:TBrushPushConstants;const aTargetX,aTargetY,aOld,aMinimum,aMaximum:TpvInt32;const aWeight:TpvInt32=255):TpvInt32; static;
+       // The weight 0..255 of a FlagWeighted add at a texel of a map of aResolution texels per side, 255 without weights
+       class function AtmosphereWeightAt(const aWeights:TCPUValues;const aResolution,aX,aY:TpvInt32):TpvInt32; static;
        // One window of a brush on a whole map in one array (the software image, the tests)
-       class procedure ApplyWindow(var aValues:TCPUValues;const aResolution:TpvInt32;const aSigned:Boolean;const aPushConstants:TBrushPushConstants); static;
+       //class procedure ApplyWindow(var aValues:TCPUValues;const aResolution:TpvInt32;const aSigned:Boolean;const aPushConstants:TBrushPushConstants); static;
+       class procedure ApplyWindow(var aValues:TCPUValues;const aResolution:TpvInt32;const aSigned:Boolean;const aPushConstants:TBrushPushConstants;const aWeights:TCPUValues=nil); static;
        // Brushes in meters, aPosition planet-local
        procedure Add(const aMap:TMapKind;const aPosition:TpvVector3;const aRadius,aBorderRadius,aAmount,aMaxDepth:TpvFloat;const aRagged:Boolean);
        procedure PressTo(const aMap:TMapKind;const aPosition:TpvVector3;const aRadius,aBorderRadius,aDepth:TpvFloat);
        procedure RelaxToZero(const aMap:TMapKind;const aPosition:TpvVector3;const aRadius,aRate:TpvFloat);
        procedure AddEverywhere(const aMap:TMapKind;const aAmount,aCap:TpvFloat);
+       // As AddEverywhere, with the share of each place given by aWeights (AtmosphereWeightResolution squared values
+       // 0..255 in the layout of the map, nearest weight per texel), none where the weight is 0. The CPU side and the
+       // GPU work with the same weights of the command, so both stay the same.
+       procedure AddEverywhereByWeights(const aMap:TMapKind;const aAmount,aCap:TpvFloat;const aWeights:TCPUValues);
        procedure Clear(const aMap:TMapKind;const aValue:TpvFloat=0.0);
        // The value of a map at a planet-local position (its direction counts) in meters, bilinear from the CPU side,
        // and how far it is the state of the map
@@ -462,6 +483,9 @@ type TSnowSandGlobalParallelForData=record
       Signed:Boolean;
       Seq:TpvUInt64;
       PushConstants:TpvScene3DPlanetSnowSand.TBrushPushConstants;
+      Weights:TpvScene3DPlanetSnowSand.TCPUValues; // of a FlagWeighted add, else empty
+      Resolution:TpvInt32; // texels of the map per side
+      TilesPerSide:TpvInt32;
      end;
      PSnowSandGlobalParallelForData=^TSnowSandGlobalParallelForData;
 
@@ -469,24 +493,48 @@ type TSnowSandGlobalParallelForData=record
 // brush does not depend on the place), so that untouched ground costs one texel
 procedure TpvScene3DPlanetSnowSandGlobalParallelForMethod(const aJob:PPasMPJob;const aThreadIndex:TPasMPInt32;const aData:pointer;const aFromIndex,aToIndex:TPasMPNativeInt);
 var Data:PSnowSandGlobalParallelForData;
-    TileIndex,Index,Old,New:TpvInt32;
+    TileIndex,Index,Old,New,Weight,TileX,TileY,CellX0,CellY0,CellX1,CellY1,CellX,CellY:TpvInt32;
     Tile:TpvScene3DPlanetSnowSand.PTile;
-    Changed:Boolean;
+    Changed,Weighted,UniformWeight:Boolean;
 begin
  Data:=aData;
+ Weighted:=length(Data^.Weights)>0;
  for TileIndex:=aFromIndex to aToIndex do begin
   Tile:=Pointer(TpvPtrUInt(Data^.Tiles)+(TpvPtrUInt(TileIndex)*SizeOf(TpvScene3DPlanetSnowSand.TTile)));
   if Data^.Seq<=Tile^.ReplayAfter then begin
    continue;
   end;
   Changed:=false;
+  TileX:=TileIndex mod Data^.TilesPerSide;
+  TileY:=TileIndex div Data^.TilesPerSide;
+  // A weighted add keeps a uniform tile uniform only where all weights over it are the same
+  Weight:=255;
+  UniformWeight:=true;
+  if Weighted then begin
+   Weight:=TpvScene3DPlanetSnowSand.AtmosphereWeightAt(Data^.Weights,Data^.Resolution,TileX*TpvScene3DPlanetSnowSand.TileSize,TileY*TpvScene3DPlanetSnowSand.TileSize);
+   CellX0:=((TileX*TpvScene3DPlanetSnowSand.TileSize)*TpvScene3DPlanetSnowSand.AtmosphereWeightResolution) div Data^.Resolution;
+   CellY0:=((TileY*TpvScene3DPlanetSnowSand.TileSize)*TpvScene3DPlanetSnowSand.AtmosphereWeightResolution) div Data^.Resolution;
+   CellX1:=((((TileX+1)*TpvScene3DPlanetSnowSand.TileSize)-1)*TpvScene3DPlanetSnowSand.AtmosphereWeightResolution) div Data^.Resolution;
+   CellY1:=((((TileY+1)*TpvScene3DPlanetSnowSand.TileSize)-1)*TpvScene3DPlanetSnowSand.AtmosphereWeightResolution) div Data^.Resolution;
+   for CellY:=CellY0 to CellY1 do begin
+    for CellX:=CellX0 to CellX1 do begin
+     if Min(TpvInt32(Data^.Weights[(CellY*TpvScene3DPlanetSnowSand.AtmosphereWeightResolution)+CellX]),255)<>Weight then begin
+      UniformWeight:=false;
+     end;
+    end;
+   end;
+   if (not UniformWeight) and (length(Tile^.Values)=0) then begin
+    Data^.Instance.MaterializeTile(Tile^);
+   end;
+  end;
   if length(Tile^.Values)=0 then begin
    if Data^.Signed then begin
     Old:=TpvInt16(Tile^.Uniform);
    end else begin
     Old:=Tile^.Uniform;
    end;
-   New:=TpvScene3DPlanetSnowSand.ApplyBrushTexel(Data^.PushConstants,0,0,Old,Data^.Minimum,Data^.Maximum);
+   //New:=TpvScene3DPlanetSnowSand.ApplyBrushTexel(Data^.PushConstants,0,0,Old,Data^.Minimum,Data^.Maximum);
+   New:=TpvScene3DPlanetSnowSand.ApplyBrushTexel(Data^.PushConstants,0,0,Old,Data^.Minimum,Data^.Maximum,Weight);
    if New<>Old then begin
     Tile^.Uniform:=TpvUInt16(New and $ffff);
     Changed:=true;
@@ -498,7 +546,14 @@ begin
     end else begin
      Old:=Tile^.Values[Index];
     end;
-    New:=TpvScene3DPlanetSnowSand.ApplyBrushTexel(Data^.PushConstants,0,0,Old,Data^.Minimum,Data^.Maximum);
+    if Weighted and not UniformWeight then begin
+     Weight:=TpvScene3DPlanetSnowSand.AtmosphereWeightAt(Data^.Weights,
+                                                         Data^.Resolution,
+                                                         (TileX*TpvScene3DPlanetSnowSand.TileSize)+(Index mod TpvScene3DPlanetSnowSand.TileSize),
+                                                         (TileY*TpvScene3DPlanetSnowSand.TileSize)+(Index div TpvScene3DPlanetSnowSand.TileSize));
+    end;
+    //New:=TpvScene3DPlanetSnowSand.ApplyBrushTexel(Data^.PushConstants,0,0,Old,Data^.Minimum,Data^.Maximum);
+    New:=TpvScene3DPlanetSnowSand.ApplyBrushTexel(Data^.PushConstants,0,0,Old,Data^.Minimum,Data^.Maximum,Weight);
     if New<>Old then begin
      Tile^.Values[Index]:=TpvUInt16(New and $ffff);
      Changed:=true;
@@ -734,6 +789,24 @@ begin
                                                   pvAllocationGroupIDScene3DPlanetStatic,
                                                   'TpvScene3DPlanetSnowSand.fReadbackBuffers['+IntToStr(Index)+']');
   fVulkanDevice.DebugUtils.SetObjectName(fReadbackBuffers[Index].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanetSnowSand.fReadbackBuffers['+IntToStr(Index)+']');
+  fWeightBuffers[Index]:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                                AtmosphereWeightResolution*AtmosphereWeightResolution*SizeOf(TpvUInt32),
+                                                TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                                aBufferSharingMode,
+                                                aBufferQueueFamilyIndices,
+                                                TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                [TpvVulkanBufferFlag.PersistentMappedIfPossible],
+                                                0,
+                                                pvAllocationGroupIDScene3DPlanetStatic,
+                                                'TpvScene3DPlanetSnowSand.fWeightBuffers['+IntToStr(Index)+']');
+  fVulkanDevice.DebugUtils.SetObjectName(fWeightBuffers[Index].Handle,VK_OBJECT_TYPE_BUFFER,'TpvScene3DPlanetSnowSand.fWeightBuffers['+IntToStr(Index)+']');
  end;
 
  // Binding 0: the integer view of the map a brush works on
@@ -805,6 +878,7 @@ begin
  for Index:=0 to MaxInFlightFrames-1 do begin
   FreeAndNil(fStagingBuffers[Index]);
   FreeAndNil(fReadbackBuffers[Index]);
+  FreeAndNil(fWeightBuffers[Index]);
   fReadbacks[Index]:=nil;
   fSoftwareReadbackValues[Index]:=nil;
  end;
@@ -1044,9 +1118,22 @@ begin
 
 end;
 
-class function TpvScene3DPlanetSnowSand.ApplyBrushTexel(const aPushConstants:TBrushPushConstants;const aTargetX,aTargetY,aOld,aMinimum,aMaximum:TpvInt32):TpvInt32;
+class function TpvScene3DPlanetSnowSand.AtmosphereWeightAt(const aWeights:TCPUValues;const aResolution,aX,aY:TpvInt32):TpvInt32;
+begin
+ // The nearest weight, the same integer arithmetic as planet_snow_brush.comp
+ if length(aWeights)<(AtmosphereWeightResolution*AtmosphereWeightResolution) then begin
+  result:=255;
+ end else begin
+  result:=Min(TpvInt32(aWeights[(((aY*AtmosphereWeightResolution) div aResolution)*AtmosphereWeightResolution)+
+                                ((aX*AtmosphereWeightResolution) div aResolution)]),255);
+ end;
+end;
+
+//class function TpvScene3DPlanetSnowSand.ApplyBrushTexel(const aPushConstants:TBrushPushConstants;const aTargetX,aTargetY,aOld,aMinimum,aMaximum:TpvInt32):TpvInt32;
+class function TpvScene3DPlanetSnowSand.ApplyBrushTexel(const aPushConstants:TBrushPushConstants;const aTargetX,aTargetY,aOld,aMinimum,aMaximum:TpvInt32;const aWeight:TpvInt32):TpvInt32;
 var Operation,Range,n,d,t,t2,s,DistanceSquared,InnerSquared,OuterSquared:TpvUInt32;
     UnwrappedX,UnwrappedY,Weight,InnerRadius,OuterRadius,Noise,Offset,dx,dy,ix,iy,Shift:TpvInt32;
+    Amount:TpvInt32;
 
  function WeightAt(const aX,aY:TpvInt32):TpvInt32;
  begin
@@ -1092,7 +1179,14 @@ begin
 
  if Operation=OperationGlobalAddCapped then begin
 
-  result:=Min(aOld+aPushConstants.Amount,Max(aOld,aPushConstants.Target));
+  // Weighted per place: its share of the amount, rounded, none at weight 0
+  if (aPushConstants.Operation and FlagWeighted)<>0 then begin
+   Amount:=((aPushConstants.Amount*Min(Max(aWeight,0),255))+127) div 255;
+  end else begin
+   Amount:=aPushConstants.Amount;
+  end;
+  //result:=Min(aOld+aPushConstants.Amount,Max(aOld,aPushConstants.Target));
+  result:=Min(aOld+Amount,Max(aOld,aPushConstants.Target));
 
  end else if Operation=OperationGlobalSet then begin
 
@@ -1137,7 +1231,8 @@ begin
 
 end;
 
-class procedure TpvScene3DPlanetSnowSand.ApplyWindow(var aValues:TCPUValues;const aResolution:TpvInt32;const aSigned:Boolean;const aPushConstants:TBrushPushConstants);
+//class procedure TpvScene3DPlanetSnowSand.ApplyWindow(var aValues:TCPUValues;const aResolution:TpvInt32;const aSigned:Boolean;const aPushConstants:TBrushPushConstants);
+class procedure TpvScene3DPlanetSnowSand.ApplyWindow(var aValues:TCPUValues;const aResolution:TpvInt32;const aSigned:Boolean;const aPushConstants:TBrushPushConstants;const aWeights:TCPUValues);
 var x,y,TargetX,TargetY,Old,New,Minimum,Maximum:TpvInt32;
     Value:PpvUInt16;
 begin
@@ -1164,7 +1259,8 @@ begin
    end else begin
     Old:=Value^;
    end;
-   New:=ApplyBrushTexel(aPushConstants,TargetX,TargetY,Old,Minimum,Maximum);
+   //New:=ApplyBrushTexel(aPushConstants,TargetX,TargetY,Old,Minimum,Maximum);
+   New:=ApplyBrushTexel(aPushConstants,TargetX,TargetY,Old,Minimum,Maximum,AtmosphereWeightAt(aWeights,aResolution,TargetX,TargetY));
    Value^:=TpvUInt16(New and $ffff);
   end;
  end;
@@ -1268,6 +1364,13 @@ begin
   Data.Signed:=aMap=TMapKind.Sand;
   Data.Seq:=aSeq;
   Data.PushConstants:=Windows[0];
+  if (aBrush.Operation and FlagWeighted)<>0 then begin
+   Data.Weights:=aBrush.Weights;
+  end else begin
+   Data.Weights:=nil;
+  end;
+  Data.Resolution:=fResolution;
+  Data.TilesPerSide:=fTilesPerSide;
   if (not fSnapshotPending) and assigned(pvApplication) and assigned(pvApplication.PasMPInstance) then begin
    pvApplication.PasMPInstance.Invoke(pvApplication.PasMPInstance.ParallelFor(@Data,
                                                                               0,
@@ -1367,6 +1470,7 @@ begin
   end;
   for Index:=fCountCommands to (fCommandHead+fCountCommands)-1 do begin
    fCommands[Index].Values:=nil;
+   fCommands[Index].Brush.Weights:=nil;
   end;
   fCommandHead:=0;
  end;
@@ -1510,6 +1614,39 @@ begin
   Brush.Target:=Min(Max(round(aCap*UnitsPerMeter),0),SnowMaximum);
  end;
  Brush.Amount:=Min(Max(round(aAmount*UnitsPerMeter),0),65535);
+ EnqueueBrush(aMap,Brush);
+end;
+
+procedure TpvScene3DPlanetSnowSand.AddEverywhereByWeights(const aMap:TMapKind;const aAmount,aCap:TpvFloat;const aWeights:TCPUValues);
+var Brush:TBrush;
+    Index:TpvSizeInt;
+    Any:Boolean;
+begin
+ if (aAmount<=0.0) or (length(aWeights)<>(AtmosphereWeightResolution*AtmosphereWeightResolution)) then begin
+  exit;
+ end;
+ // Nothing to do where every weight is zero
+ Any:=false;
+ for Index:=0 to length(aWeights)-1 do begin
+  if aWeights[Index]<>0 then begin
+   Any:=true;
+   break;
+  end;
+ end;
+ if not Any then begin
+  exit;
+ end;
+ FillChar(Brush,SizeOf(TBrush),#0);
+ Brush.Operation:=OperationGlobalAddCapped or FlagWeighted;
+ if aMap=TMapKind.Sand then begin
+  Brush.Operation:=Brush.Operation or FlagSigned;
+  Brush.Target:=Min(Max(round(aCap*UnitsPerMeter),SandMinimum),SandMaximum);
+ end else begin
+  Brush.Target:=Min(Max(round(aCap*UnitsPerMeter),0),SnowMaximum);
+ end;
+ Brush.Amount:=Min(Max(round(aAmount*UnitsPerMeter),0),65535);
+ // A copy of its own, the caller may reuse its array
+ Brush.Weights:=Copy(aWeights);
  EnqueueBrush(aMap,Brush);
 end;
 
@@ -1830,6 +1967,8 @@ var Reference:TpvScene3DPlanetSnowSand;
     Instances:array[0..1] of TpvScene3DPlanetSnowSand;
     p:TpvVector3;
     OldMode:TMode;
+    Weights:TCPUValues;
+    WeightX,WeightY:TpvInt32;
 const ModeNames:array[TMode] of string=('CPU twin','GPU truth');
 begin
  result:=0;
@@ -1842,6 +1981,20 @@ begin
  OldMode:=fMode;
  Values:=nil;
  ReferenceValues:=nil;
+ // The weights of the weighted planet-wide adds: none on one half, full and graded stripes on the other
+ Weights:=nil;
+ SetLength(Weights,AtmosphereWeightResolution*AtmosphereWeightResolution);
+ for WeightY:=0 to AtmosphereWeightResolution-1 do begin
+  for WeightX:=0 to AtmosphereWeightResolution-1 do begin
+   if WeightX<(AtmosphereWeightResolution div 2) then begin
+    Weights[(WeightY*AtmosphereWeightResolution)+WeightX]:=0;
+   end else if ((WeightY shr 3) and 1)=0 then begin
+    Weights[(WeightY*AtmosphereWeightResolution)+WeightX]:=255;
+   end else begin
+    Weights[(WeightY*AtmosphereWeightResolution)+WeightX]:=((WeightX*7)+(WeightY*3)) and 255;
+   end;
+  end;
+ end;
  for ModeIndex:=0 to 1 do begin
   Reference:=TpvScene3DPlanetSnowSand.Create(nil,fResolution,1,TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),nil,TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),nil);
   try
@@ -1878,7 +2031,12 @@ begin
        Instances[MapIndex].RelaxToZero(TMapKind.Sand,p,2.0,0.3);
       end;
       4:begin
-       Instances[MapIndex].AddEverywhere(TMapKind.Snow,0.002,0.5);
+       //Instances[MapIndex].AddEverywhere(TMapKind.Snow,0.002,0.5);
+       if ((Step shr 3) and 1)=0 then begin
+        Instances[MapIndex].AddEverywhere(TMapKind.Snow,0.002,0.5);
+       end else begin
+        Instances[MapIndex].AddEverywhereByWeights(TMapKind.Snow,0.002,0.5,Weights);
+       end;
       end;
       5:begin
        Instances[MapIndex].Add(TMapKind.Snow,TpvVector3.InlineableCreate(0.0,0.3,-0.95).Normalize*aPlanetRadius,3.0,1.0,0.1,1.0,false);
@@ -2349,6 +2507,34 @@ begin
  end;
 end;
 
+// See the declaration
+procedure TpvScene3DPlanetSnowSand.WriteWeights(const aBuffer:TpvVulkanBuffer;const aOffset:TVkDeviceSize;const aBrush:TBrush;var aWindows:TBrushWindows;const aCountWindows:TpvInt32);
+var MappedPointer:Pointer;
+    Values:PpvUInt32;
+    Index:TpvSizeInt;
+    WindowIndex:TpvInt32;
+    Address:TVkDeviceAddress;
+begin
+ if ((aBrush.Operation and FlagWeighted)=0) or (length(aBrush.Weights)<>(AtmosphereWeightResolution*AtmosphereWeightResolution)) then begin
+  exit;
+ end;
+ MappedPointer:=aBuffer.Memory.MapMemory(aOffset,AtmosphereWeightResolution*AtmosphereWeightResolution*SizeOf(TpvUInt32));
+ try
+  Values:=MappedPointer;
+  for Index:=0 to length(aBrush.Weights)-1 do begin
+   Values^:=Min(TpvUInt32(aBrush.Weights[Index]),255);
+   inc(Values);
+  end;
+ finally
+  aBuffer.Memory.UnmapMemory;
+ end;
+ Address:=aBuffer.DeviceAddress+aOffset;
+ for WindowIndex:=0 to aCountWindows-1 do begin
+  aWindows[WindowIndex].WeightsAddressLow:=TpvUInt32(TpvUInt64(Address) and $ffffffff);
+  aWindows[WindowIndex].WeightsAddressHigh:=TpvUInt32(TpvUInt64(Address) shr 32);
+ end;
+end;
+
 // A command on the software image (no device)
 procedure TpvScene3DPlanetSnowSand.RunOnSoftwareImage(const aCommand:TCommand);
 var Windows:TBrushWindows;
@@ -2359,7 +2545,8 @@ begin
   TCommandKind.Brush:begin
    CountWindows:=BuildBrushWindows(aCommand.Brush,fResolution,Windows);
    for WindowIndex:=0 to CountWindows-1 do begin
-    ApplyWindow(fSoftwareValues[aCommand.Map],fResolution,aCommand.Map=TMapKind.Sand,Windows[WindowIndex]);
+    //ApplyWindow(fSoftwareValues[aCommand.Map],fResolution,aCommand.Map=TMapKind.Sand,Windows[WindowIndex]);
+    ApplyWindow(fSoftwareValues[aCommand.Map],fResolution,aCommand.Map=TMapKind.Sand,Windows[WindowIndex],aCommand.Brush.Weights);
    end;
   end;
   TCommandKind.SetTile:begin
@@ -2397,6 +2584,7 @@ var Taken:TCommands;
     Map:TMapKind;
     CountReadbacks:TpvSizeInt;
     Software:Boolean;
+    WeightedTaken:Boolean;
  procedure Barrier(const aMap:TMapKind;const aDestinationStage:TVkPipelineStageFlags;const aDestinationAccess:TVkAccessFlags);
  begin
   ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
@@ -2444,6 +2632,7 @@ begin
 
   // The commands of this frame, in their order, up to the budget (the first one over it waits with all after it)
   BrushWindows:=0;
+  WeightedTaken:=false;
   Uploads:=0;
   SetLength(Taken,Min(fCountCommands,MaxBrushWindowsPerFrame+MaxUploadTilesPerFrame+16));
   SetLength(UploadSlots,length(Taken));
@@ -2456,6 +2645,13 @@ begin
       CountWindows:=BuildBrushWindows(Command^.Brush,fResolution,Windows);
       if (BrushWindows+CountWindows)>MaxBrushWindowsPerFrame then begin
        break;
+      end;
+      // One weighted add per frame, its weights have one buffer per in-flight frame
+      if (Command^.Brush.Operation and FlagWeighted)<>0 then begin
+       if WeightedTaken then begin
+        break;
+       end;
+       WeightedTaken:=true;
       end;
       inc(BrushWindows,CountWindows);
       UploadSlots[CountTaken]:=-1;
@@ -2481,6 +2677,7 @@ begin
     end;
     Taken[CountTaken]:=Command^;
     Command^.Values:=nil;
+    Command^.Brush.Weights:=nil;
     inc(CountTaken);
     inc(fCommandHead);
     dec(fCountCommands);
@@ -2592,6 +2789,8 @@ begin
                                           @fDescriptorSets[Command^.Map].Handle,
                                           0,
                                           nil);
+     // At most one weighted add in the commands of a frame, see the taking of them above
+     WriteWeights(fWeightBuffers[aInFlightFrameIndex],0,Command^.Brush,Windows,CountWindows);
      for WindowIndex:=0 to CountWindows-1 do begin
       Barrier(Command^.Map,TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
       aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,
@@ -2726,6 +2925,8 @@ var Map:TMapKind;
     Region:TVkBufferImageCopy;
     Values:TCPUValues;
     Uploads,CountUploads:TpvSizeInt;
+    WeightBuffer:TpvVulkanBuffer;
+    Weighted,CountWeighted:TpvSizeInt;
  procedure Barrier(const aMap:TMapKind;const aDestinationStage:TVkPipelineStageFlags;const aDestinationAccess:TVkAccessFlags);
  begin
   ImageMemoryBarrier:=TVkImageMemoryBarrier.Create(TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT) or
@@ -2746,6 +2947,8 @@ var Map:TMapKind;
  end;
 begin
 
+ WeightBuffer:=nil;
+
  if fMode<>TMode.GPUTruth then begin
   exit;
  end;
@@ -2762,6 +2965,7 @@ begin
     RunOnSoftwareImage(fCommands[fCommandHead]);
     fRecordedSeq:=fCommands[fCommandHead].Seq;
     fCommands[fCommandHead].Values:=nil;
+    fCommands[fCommandHead].Brush.Weights:=nil;
     inc(fCommandHead);
     dec(fCountCommands);
    end;
@@ -2841,6 +3045,33 @@ begin
                                          'TpvScene3DPlanetSnowSand.SnapshotNow.UploadBuffer');
    end;
    try
+    // The weights of the weighted adds among them, each in its own part of one buffer
+    CountWeighted:=0;
+    for Index:=0 to fCountCommands-1 do begin
+     if (fCommands[fCommandHead+Index].Kind=TCommandKind.Brush) and ((fCommands[fCommandHead+Index].Brush.Operation and FlagWeighted)<>0) then begin
+      inc(CountWeighted);
+     end;
+    end;
+    Weighted:=0;
+    if CountWeighted>0 then begin
+     WeightBuffer:=TpvVulkanBuffer.Create(fVulkanDevice,
+                                          TVkDeviceSize(CountWeighted)*AtmosphereWeightResolution*AtmosphereWeightResolution*SizeOf(TpvUInt32),
+                                          TVkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) or TVkBufferUsageFlags(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR),
+                                          TVkSharingMode(VK_SHARING_MODE_EXCLUSIVE),
+                                          [],
+                                          TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) or TVkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          [],
+                                          0,
+                                          pvAllocationGroupIDScene3DPlanetStatic,
+                                          'TpvScene3DPlanetSnowSand.SnapshotNow.WeightBuffer');
+    end;
 
     if assigned(UploadBuffer) then begin
      MappedPointer:=UploadBuffer.Memory.MapMemory(0,UploadBuffer.Size);
@@ -2897,6 +3128,10 @@ begin
        if CountWindows>0 then begin
         aCommandBuffer.CmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,fPipelines[Command^.Map].Handle);
         aCommandBuffer.CmdBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fPipelineLayout.Handle,0,1,@fDescriptorSets[Command^.Map].Handle,0,nil);
+        if assigned(WeightBuffer) and ((Command^.Brush.Operation and FlagWeighted)<>0) then begin
+         WriteWeights(WeightBuffer,TVkDeviceSize(Weighted)*AtmosphereWeightResolution*AtmosphereWeightResolution*SizeOf(TpvUInt32),Command^.Brush,Windows,CountWindows);
+         inc(Weighted);
+        end;
         for WindowIndex:=0 to CountWindows-1 do begin
          Barrier(Command^.Map,TVkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),TVkAccessFlags(VK_ACCESS_SHADER_READ_BIT) or TVkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT));
          aCommandBuffer.CmdPushConstants(fPipelineLayout.Handle,TVkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT),0,SizeOf(TBrushPushConstants),@Windows[WindowIndex]);
@@ -2947,6 +3182,7 @@ begin
     end;
     for Index:=0 to fCountCommands-1 do begin
      fCommands[fCommandHead+Index].Values:=nil;
+     fCommands[fCommandHead+Index].Brush.Weights:=nil;
     end;
     fCommandHead:=0;
     fCountCommands:=0;
@@ -2981,6 +3217,7 @@ begin
 
    finally
     FreeAndNil(UploadBuffer);
+    FreeAndNil(WeightBuffer);
    end;
 
   finally

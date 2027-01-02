@@ -74,7 +74,8 @@ uint planetSnowBrushWeight(const in ivec2 aUnwrapped, const in ivec2 aTarget){
 }
 
 // The new value of a texel, aMinimum and aMaximum the range of the map
-int planetSnowBrushApply(const in ivec2 aTarget, const in int aOld, const in int aMinimum, const in int aMaximum){
+//int planetSnowBrushApply(const in ivec2 aTarget, const in int aOld, const in int aMinimum, const in int aMaximum){
+int planetSnowBrushApply(const in ivec2 aTarget, const in int aOld, const in int aMinimum, const in int aMaximum, const in int aWeight){
 
   const uint operation = pushConstants.operation & PLANET_SNOW_BRUSH_OPERATION_MASK;
   const int amount = pushConstants.amount;
@@ -84,7 +85,10 @@ int planetSnowBrushApply(const in ivec2 aTarget, const in int aOld, const in int
 
   if(operation == PLANET_SNOW_BRUSH_OPERATION_GLOBAL_ADD_CAPPED){
 
-    value = min(aOld + amount, max(aOld, target));
+    // Weighted per place (aWeight 0..255): its share of the amount, rounded, none at weight 0
+    const int share = ((pushConstants.operation & PLANET_SNOW_BRUSH_FLAG_WEIGHTED) != 0u) ? (((amount * clamp(aWeight, 0, 255)) + 127) / 255) : amount;
+    //value = min(aOld + amount, max(aOld, target));
+    value = min(aOld + share, max(aOld, target));
 
   }else if(operation == PLANET_SNOW_BRUSH_OPERATION_GLOBAL_SET){
 

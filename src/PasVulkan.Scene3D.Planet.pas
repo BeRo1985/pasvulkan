@@ -1249,6 +1249,7 @@ type TpvScene3DPlanets=class;
               fPrecipitationMiniMapData:TPrecipitationMapData; 
               fAtmosphereMapData:TAtmosphereMapData;
               fAtmosphereMiniMapData:TAtmosphereMapData;
+              fAtmosphereMiniMapDataLock:TPasMPCriticalSection;
               fBlendMiniMapData:TBlendMapData;
               fWaterMiniMapData:TWaterMapData;
               fWaterFlowMiniMapData:TWaterMapData; // mean flow speed per mini map texel, zero while the simulation sleeps
@@ -1350,6 +1351,7 @@ type TpvScene3DPlanets=class;
               fMinMaxHeightFactor:TpvVector4;
               fHeightFactorExponent:TpvFloat;
               fBufferImageCopies:array[0..4095] of TVkBufferImageCopy;
+              function GetAtmosphereMiniMapData:TAtmosphereMapData;
              public
               constructor Create(const aPlanet:TpvScene3DPlanet;const aInFlightFrameIndex:TpvInt32); reintroduce;
               destructor Destroy; override;
@@ -1464,7 +1466,8 @@ type TpvScene3DPlanets=class;
               property PrecipitationMapData:TPrecipitationMapData read fPrecipitationMapData;
               property PrecipitationMiniMapData:TPrecipitationMapData read fPrecipitationMiniMapData;
               property AtmosphereMapData:TAtmosphereMapData read fAtmosphereMapData;
-              property AtmosphereMiniMapData:TAtmosphereMapData read fAtmosphereMiniMapData;
+              //property AtmosphereMiniMapData:TAtmosphereMapData read fAtmosphereMiniMapData;
+              property AtmosphereMiniMapData:TAtmosphereMapData read GetAtmosphereMiniMapData;
               property BlendMiniMapData:TBlendMapData read fBlendMiniMapData;
               property WaterMiniMapData:TWaterMapData read fWaterMiniMapData;
               property WaterFlowMiniMapData:TWaterMapData read fWaterFlowMiniMapData;
@@ -8098,6 +8101,7 @@ type TpvScene3DPlanets=class;
        function CreateVolumeReadbackBuffer(const aSize:TVkDeviceSize;const aName:TpvUTF8String):TpvVulkanBuffer;
        function ReadVolumeReadbackBuffer(const aBuffer:TpvVulkanBuffer;const aSize:TVkDeviceSize;out aWords:TVolumeWords):Boolean;
        function GetMaskMapBitsUnlocked(const aNormal:TpvVector3):TpvUInt32;
+       function SampleAtmosphere(const aUV:TpvVector2;const aData:TData.TAtmosphereMapData):TpvScalar;
       public
        // The indices of the surface drawn by the vertex path (and of its physics mesh) for every tile and every level of
        // detail, from the vertices of the tiles (TileMapResolution² tiles of TileResolution² vertices); without an
@@ -8807,6 +8811,9 @@ type TpvScene3DPlanets=class;
        procedure EnqueueSnow(const aPosition:TpvVector3;const aRadius,aBorderRadius,aAmount,aMaxDepth:TpvFloat);
        procedure PressSnow(const aPosition:TpvVector3;const aRadius,aBorderRadius,aDepth:TpvFloat);
        procedure AddSnowEverywhere(const aAmount,aMaxDepth:TpvFloat);
+       // As AddSnowEverywhere, each place with its share by the atmosphere there (0..1 of the amount), none without
+       // atmosphere; the atmosphere from the minimap of this machine, see the implementation
+       procedure AddSnowEverywhereByAtmosphere(const aAmount,aMaxDepth:TpvFloat);
        procedure ClearSnow;
        function GetSnowDepth(const aPosition:TpvVector3):TpvFloat;
        function HasSnow:Boolean;
@@ -10546,6 +10553,17 @@ end;
 
 { TpvScene3DPlanet.TData }
 
+// Keep the published array alive for the whole query. The draw thread replaces it only after the download.
+function TpvScene3DPlanet.TData.GetAtmosphereMiniMapData:TAtmosphereMapData;
+begin
+ fAtmosphereMiniMapDataLock.Acquire;
+ try
+  result:=fAtmosphereMiniMapData;
+ finally
+  fAtmosphereMiniMapDataLock.Release;
+ end;
+end;
+
 constructor TpvScene3DPlanet.TData.Create(const aPlanet:TpvScene3DPlanet;const aInFlightFrameIndex:TpvInt32);
 var ImageSharingMode:TVkSharingMode;
     ImageQueueFamilyIndices:TpvVulkanQueueFamilyIndices;
@@ -10561,6 +10579,8 @@ begin
  inherited Create;
 
  fPlanet:=aPlanet;
+
+ fAtmosphereMiniMapDataLock:=TPasMPCriticalSection.Create;
 
 {if fInFlightFrameIndex<0 then begin
   ImageSharingMode:=TVkSharingMode.VK_SHARING_MODE_EXCLUSIVE;
@@ -12486,6 +12506,8 @@ begin
  FreeAndNil(fRayIntersectionResultBuffer);
 
  FreeAndNil(fSelectedRegionProperty);
+
+ FreeAndNil(fAtmosphereMiniMapDataLock);
 
  FreeAndNil(fSelectedColorProperty);
 
@@ -78951,6 +78973,35 @@ begin
  end;
 end;
 
+procedure TpvScene3DPlanet.AddSnowEverywhereByAtmosphere(const aAmount,aMaxDepth:TpvFloat);
+var Weights:TSnowSandMaps.TCPUValues;
+    AtmosphereData:TData.TAtmosphereMapData;
+    x,y:TpvInt32;
+    Value:TpvScalar;
+begin
+ if assigned(fSnowSandMaps) and (aAmount>0.0) then begin
+  // The atmosphere per weight from the minimap of this machine (see GetAtmosphere), quantized to 0..255. The map
+  // of the atmosphere comes from filtered brushes and a simulation in floating point on the GPU, so that another
+  // machine can see slightly other values at the edges of an atmosphere and lay slightly other snow there.
+  Weights:=nil;
+  // A single generation for the entire brush, even when the draw thread publishes a new one in the meantime
+  AtmosphereData:=fData.AtmosphereMiniMapData;
+  SetLength(Weights,TSnowSandMaps.AtmosphereWeightResolution*TSnowSandMaps.AtmosphereWeightResolution);
+  for y:=0 to TSnowSandMaps.AtmosphereWeightResolution-1 do begin
+   for x:=0 to TSnowSandMaps.AtmosphereWeightResolution-1 do begin
+    Value:=SampleAtmosphere(TpvVector2.InlineableCreate((x+0.5)/TSnowSandMaps.AtmosphereWeightResolution,
+                                                        (y+0.5)/TSnowSandMaps.AtmosphereWeightResolution),
+                            AtmosphereData);
+    if IsNaN(Value) or IsInfinite(Value) then begin
+     Value:=0.0;
+    end;
+    Weights[(y*TSnowSandMaps.AtmosphereWeightResolution)+x]:=Min(Max(round(Value*255.0),0),255);
+   end;
+  end;
+  fSnowSandMaps.AddEverywhereByWeights(TSnowSandMaps.TMapKind.Snow,aAmount,aMaxDepth,Weights);
+ end;
+end;
+
 procedure TpvScene3DPlanet.ClearSnow;
 begin
  if assigned(fSnowSandMaps) then begin
@@ -79633,6 +79684,7 @@ procedure TpvScene3DPlanet.PrepareAtmospherePrecipitationSimulation(const aQueue
                                                                     const aFence:TpvVulkanFence;
                                                                     const aInFlightFrameIndex:TpvSizeInt);
 var InFlightFrameData:TData;
+    AtmosphereData:TData.TAtmosphereMapData;
 begin
  if assigned(fVulkanDevice) and (aInFlightFrameIndex>=0) then begin
   InFlightFrameData:=fInFlightFrameDataList[aInFlightFrameIndex];
@@ -79640,14 +79692,25 @@ begin
    
    // Handle atmosphere minimap downloads 
    if fData.fAtmosphereMiniMapTransferGeneration<>fData.fAtmosphereMiniMapGeneration then begin
-    fData.fAtmosphereMiniMapTransferGeneration:=fData.fAtmosphereMiniMapGeneration;
+    // Download into a new array without holding a lock across the queue wait.
+    //fData.fAtmosphereMiniMapTransferGeneration:=fData.fAtmosphereMiniMapGeneration;
+    AtmosphereData:=nil;
+    SetLength(AtmosphereData,fAtmosphereMiniMapResolution*fAtmosphereMiniMapResolution);
     fVulkanDevice.MemoryStaging.Download(aQueue,
                                          aCommandBuffer,
                                          aFence,
                                          fData.fAtmosphereMiniMapBuffer,
                                          0,
-                                         fData.fAtmosphereMiniMapData[0],
+                                         //fData.fAtmosphereMiniMapData[0],
+                                         AtmosphereData[0],
                                          fAtmosphereMiniMapResolution*fAtmosphereMiniMapResolution*SizeOf(TpvUInt8));
+    fData.fAtmosphereMiniMapDataLock.Acquire;
+    try
+     fData.fAtmosphereMiniMapData:=AtmosphereData;
+     fData.fAtmosphereMiniMapTransferGeneration:=fData.fAtmosphereMiniMapGeneration;
+    finally
+     fData.fAtmosphereMiniMapDataLock.Release;
+    end;
    end;
 
    // Handle precipitation minimap downloads
@@ -80424,6 +80487,11 @@ begin
 end;
 
 function TpvScene3DPlanet.GetAtmosphere(const aUV:TpvVector2):TpvScalar;
+begin
+ result:=SampleAtmosphere(aUV,fData.AtmosphereMiniMapData);
+end;
+
+function TpvScene3DPlanet.SampleAtmosphere(const aUV:TpvVector2;const aData:TData.TAtmosphereMapData):TpvScalar;
 const c1d255=1.0/255.0;
 var UV:TpvVector2;
     TexelX,TexelY:TpvFloat;
@@ -80432,7 +80500,8 @@ var UV:TpvVector2;
     v00,v01,v10,v11:TpvScalar;
 begin
 
- if length(fData.fAtmosphereMiniMapData)>0 then begin
+ //if length(fData.fAtmosphereMiniMapData)>0 then begin
+ if length(aData)>0 then begin
 
   UV:=WrapOctahedralCoordinates(aUV);
 
@@ -80448,16 +80517,20 @@ begin
   xi:=Min(Max(xi,0),fAtmosphereMiniMapResolution-1);
   yi:=Min(Max(yi,0),fAtmosphereMiniMapResolution-1);
 
-  v00:=fData.fAtmosphereMiniMapData[(yi*fAtmosphereMiniMapResolution)+xi]*c1d255;
+  //v00:=fData.fAtmosphereMiniMapData[(yi*fAtmosphereMiniMapResolution)+xi]*c1d255;
+  v00:=aData[(yi*fAtmosphereMiniMapResolution)+xi]*c1d255;
 
   WrapOctahedralTexelCoordinatesEx(xi+1,yi,fAtmosphereMiniMapResolution,fAtmosphereMiniMapResolution,tx,ty);
-  v01:=fData.fAtmosphereMiniMapData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
+  //v01:=fData.fAtmosphereMiniMapData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
+  v01:=aData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
 
   WrapOctahedralTexelCoordinatesEx(xi,yi+1,fAtmosphereMiniMapResolution,fAtmosphereMiniMapResolution,tx,ty);
-  v10:=fData.fAtmosphereMiniMapData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
+  //v10:=fData.fAtmosphereMiniMapData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
+  v10:=aData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
 
   WrapOctahedralTexelCoordinatesEx(xi+1,yi+1,fAtmosphereMiniMapResolution,fAtmosphereMiniMapResolution,tx,ty);
-  v11:=fData.fAtmosphereMiniMapData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
+  //v11:=fData.fAtmosphereMiniMapData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
+  v11:=aData[(ty*fAtmosphereMiniMapResolution)+tx]*c1d255;
 
   ixf:=1.0-xf;
   result:=(((v00*ixf)+(v01*xf))*(1.0-yf))+(((v10*ixf)+(v11*xf))*yf);
