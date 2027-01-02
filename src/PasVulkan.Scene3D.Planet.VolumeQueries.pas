@@ -228,6 +228,10 @@ type { TpvScene3DPlanetVolumeQueries }
        fVolume:TpvScene3DPlanetVolumeData;
        fMesher:TpvScene3DPlanetVolumeMesher;
        fRevision:TpvUInt64;
+       // The revision of what the volume itself holds: raised with fRevision by every change but one of the stamp
+       // alone (the height map and the mask around the volume, see Synchronize). The caches that read only the samples
+       // and the stored heights of the volume go by it (see NoteHeightChange).
+       fContentRevision:TpvUInt64;
        fState:TState;
        fStamp:TpvUInt64;
        fViewDepth:TpvInt32;
@@ -294,6 +298,11 @@ type { TpvScene3DPlanetVolumeQueries }
        destructor Destroy; override;
        procedure Synchronize(const aVolume:TpvScene3DPlanetVolumeData;const aLoadPending:Boolean;const aStamp:TpvUInt64);
        procedure NoteChange;
+       // A change of the height map or the mask alone (the stamp of Synchronize): a new revision for every answer that
+       // reads them, while the edited and surface columns, the pages near a point and whether the volume has content
+       // stay as they are, as they read only the samples and the stored heights of the volume (a column without a
+       // stored height is unedited, its samples compose as the plain ground whatever height it has)
+       procedure NoteHeightChange;
        // Under the volume lock. Any number of consumers, each with the serial it read up to (aCursor, 0 at first): the
        // changes since then, and the serial up to them; a false return (the changes since then no longer all kept)
        // requests a full rescan from that consumer.
@@ -339,6 +348,8 @@ type { TpvScene3DPlanetVolumeQueries }
        // The volume the answers are about (nil without one); read under a view only
        property Volume:TpvScene3DPlanetVolumeData read fVolume;
        property Revision:TpvUInt64 read fRevision;
+       // See fContentRevision
+       property ContentRevision:TpvUInt64 read fContentRevision;
        property State:TState read fState;
        // Whether the volume has any change of the ground in it; without it every question about the volume says no
        property HasVolume:Boolean read GetHasVolume;
@@ -452,6 +463,7 @@ begin
  fVolume:=nil;
  fMesher:=nil;
  fRevision:=1;
+ fContentRevision:=1;
  fState:=TState.None;
  fStamp:=0;
  fViewDepth:=0;
@@ -529,15 +541,34 @@ begin
  if assigned(fVolume) then begin
   SetRadii(fVolume.BottomRadius,fVolume.TopRadius);
  end;
- if (fState<>NewState) or (fStamp<>aStamp) then begin
+{if (fState<>NewState) or (fStamp<>aStamp) then begin
   fState:=NewState;
   fStamp:=aStamp;
   NoteChange;
+ end;}
+ if fState<>NewState then begin
+  fState:=NewState;
+  fStamp:=aStamp;
+  NoteChange;
+ end else if fStamp<>aStamp then begin
+  // The height map or the mask changed, the volume did not
+  fStamp:=aStamp;
+  NoteHeightChange;
  end;
 end;
 
 // A change of the volume taken over (under the lock): every answer from now on belongs to a new revision
 procedure TpvScene3DPlanetVolumeQueries.NoteChange;
+begin
+ inc(fRevision);
+ inc(fContentRevision);
+ fColumnValid:=false;
+ if assigned(fMesher) then begin
+  fMesher.ClearCaches;
+ end;
+end;
+
+procedure TpvScene3DPlanetVolumeQueries.NoteHeightChange;
 begin
  inc(fRevision);
  fColumnValid:=false;
@@ -703,9 +734,13 @@ begin
  if (fState<>TState.Ready) or not assigned(fVolume) then begin
   result:=false;
  end else begin
-  if fHasContentRevision<>fRevision then begin
+  {if fHasContentRevision<>fRevision then begin
    fHasContent:=fVolume.HasContent;
    fHasContentRevision:=fRevision;
+  end;}
+  if fHasContentRevision<>fContentRevision then begin
+   fHasContent:=fVolume.HasContent;
+   fHasContentRevision:=fContentRevision;
   end;
   result:=fHasContent;
  end;
@@ -788,7 +823,11 @@ begin
   end else begin
    Height:=fVolume.ColumnHeight(ColumnX,ColumnY);
   end;}
-  Height:=fVolume.GetComposeHeight(ColumnX,ColumnY,aPageZ shl TpvScene3DPlanetVolumeData.PageShift);
+  //Height:=fVolume.GetComposeHeight(ColumnX,ColumnY,aPageZ shl TpvScene3DPlanetVolumeData.PageShift);
+  // Without a stored basis the samples compose to plain ground at any map height.
+  if not fVolume.GetStoredComposeHeight(ColumnX,ColumnY,aPageZ shl TpvScene3DPlanetVolumeData.PageShift,Height) then begin
+   continue;
+  end;
   for LocalLevel:=0 to TpvScene3DPlanetVolumeData.PageSize-1 do begin
    Level:=(aPageZ shl TpvScene3DPlanetVolumeData.PageShift)+LocalLevel;
    if (Level<=0) or (Level>=(fVolume.CountLevels-1)) then begin
@@ -826,7 +865,8 @@ var Key:TpvUInt32;
 begin
  Key:=(TpvUInt32(aPageY)*TpvUInt32(fVolume.PagesPerAxis))+TpvUInt32(aPageX)+1;
  Entry:=@fEditedEntries[((Key*TpvUInt32(2654435761)) shr 20) and (EditedCacheSize-1)];
- if (Entry^.Key=Key) and (Entry^.Revision=fRevision) then begin
+ //if (Entry^.Key=Key) and (Entry^.Revision=fRevision) then begin
+ if (Entry^.Key=Key) and (Entry^.Revision=fContentRevision) then begin
   result:=Entry^.Mask;
   exit;
  end;
@@ -838,7 +878,8 @@ begin
   end;
  end;
  Entry^.Key:=Key;
- Entry^.Revision:=fRevision;
+ //Entry^.Revision:=fRevision;
+ Entry^.Revision:=fContentRevision;
  Entry^.Mask:=result;
 end;
 
@@ -887,7 +928,8 @@ begin
  Key:=((((TpvUInt64(aPageY)*TpvUInt64(fVolume.PagesPerAxis))+TpvUInt64(aPageX))*TpvUInt64(fVolume.PageLayers))+
        TpvUInt64(aPageZ))+1;
  Entry:=@fSurfaceEntries[(((TpvUInt32(Key) xor TpvUInt32(Key shr 32))*TpvUInt32(2654435761)) shr 16) and (SurfaceCacheSize-1)];
- if (Entry^.Key=Key) and (Entry^.Revision=fRevision) then begin
+ //if (Entry^.Key=Key) and (Entry^.Revision=fRevision) then begin
+ if (Entry^.Key=Key) and (Entry^.Revision=fContentRevision) then begin
   result:=Entry^.Mask;
   exit;
  end;
@@ -896,8 +938,13 @@ begin
   for Column:=0 to TpvScene3DPlanetVolumeData.PageColumns-1 do begin
    ColumnX:=(aPageX shl TpvScene3DPlanetVolumeData.PageShift)+(Column and TpvScene3DPlanetVolumeData.PageMask);
    ColumnY:=(aPageY shl TpvScene3DPlanetVolumeData.PageShift)+(Column shr TpvScene3DPlanetVolumeData.PageShift);
-   Height:=0.0;
-   HeightKnown:=false;
+   // Avoid comparing two live map reads on an unedited column.
+   //Height:=0.0;
+   //HeightKnown:=false;
+   if not fVolume.GetStoredComposeHeight(ColumnX,ColumnY,aPageZ shl TpvScene3DPlanetVolumeData.PageShift,Height) then begin
+    continue;
+   end;
+   HeightKnown:=true;
    for LocalLevel:=0 to TpvScene3DPlanetVolumeData.PageSize-1 do begin
     Level:=(aPageZ shl TpvScene3DPlanetVolumeData.PageShift)+LocalLevel;
     if (Level<=0) or (Level>=(fVolume.CountLevels-1)) then begin
@@ -911,7 +958,8 @@ begin
   end;
  end;
  Entry^.Key:=Key;
- Entry^.Revision:=fRevision;
+ //Entry^.Revision:=fRevision;
+ Entry^.Revision:=fContentRevision;
  Entry^.Mask:=result;
 end;
 
@@ -930,7 +978,8 @@ begin
  Key:=(((TpvUInt64(ColumnY shr TpvScene3DPlanetVolumeData.PageShift)*TpvUInt64(fVolume.PagesPerAxis))+
         TpvUInt64(ColumnX shr TpvScene3DPlanetVolumeData.PageShift))*TpvUInt64(fVolume.PageLayers+1))+
       TpvUInt64(Level shr TpvScene3DPlanetVolumeData.PageShift);
- if (Key=fNearKey) and (fNearRevision=fRevision) then begin
+ //if (Key=fNearKey) and (fNearRevision=fRevision) then begin
+ if (Key=fNearKey) and (fNearRevision=fContentRevision) then begin
   result:=fNearResult;
   exit;
  end;
@@ -958,7 +1007,8 @@ begin
   end;
  end;
  fNearKey:=Key;
- fNearRevision:=fRevision;
+ //fNearRevision:=fRevision;
+ fNearRevision:=fContentRevision;
  fNearResult:=result;
 end;
 

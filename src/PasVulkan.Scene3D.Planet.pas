@@ -31729,6 +31729,10 @@ begin
  Count:=fData.CollectUndoSamples(aJournalID,Samples);
  if Count=0 then begin
   fData.ForgetJournal(aJournalID);
+  // No readback follows this undo. The journal alone may have kept HasVolume true.
+  if not fData.HasContent then begin
+   fPlanet.fVolumeQueries.NoteChange;
+  end;
   exit;
  end;
 
@@ -77715,6 +77719,10 @@ begin
     if fVolume.HasJournal(aOperation.JournalID) then begin
      CommitVolumeControlEvent(aOperation,TpvScene3DPlanetVolumeEventKind.ForgetJournal);
      fVolume.ForgetJournal(aOperation.JournalID);
+     // No page changed, but the last imported journal may have been the entire content.
+     if not fVolume.HasContent then begin
+      fVolumeQueries.NoteChange;
+     end;
      result:=TpvScene3DPlanetVolumeOperationState.Done;
     end else begin
      result:=TpvScene3DPlanetVolumeOperationState.Rejected;
