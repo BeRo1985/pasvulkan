@@ -1796,6 +1796,10 @@ type TpvScene3DPlanets=class;
               {$ifdef DEBUG}
               procedure PrepareWaterTest(const aCapture:Boolean);
               {$endif}
+              // Discard the volume and the storeys belonging to it, retaining the surface water.
+              procedure DiscardVolume;
+              // For an inactive planet, without loading its maps. Returns true only for a changed stream.
+              class function StripVolumeChunks(const aStream:TMemoryStream;const aNoCompression:Boolean):Boolean; static;
               procedure LoadFromStream(const aStream:TStream);
               procedure SaveToStream(const aStream:TStream;const aCompressionMethod:TpvCompressionMethod=TpvCompressionMethod.None;const aCompressionLevel:TpvUInt32=5;const aParts:TpvUInt32=0);
               procedure LoadFromFile(const aFileName:String);
@@ -8062,6 +8066,7 @@ type TpvScene3DPlanets=class;
        function RunVolumeDiagnosticBatch(const aWhere:string;const aBlockKeys:TVolumeWords;const aHostBuffer:TpvVulkanBuffer;
                                          out aRecordedTime,aWaitedTime:TpvHighResolutionTime):Boolean;
        procedure WriteVolumeSave(const aStream:TMemoryStream);
+       function EmptyVolumeStream(const aStream:TStream):Boolean;
        procedure ReadVolumeSave(const aStream:TMemoryStream);
        procedure InvalidateVolumeWorld;
        procedure WriteVolumeWithHistory(const aStream:TStream);
@@ -16603,6 +16608,7 @@ var Header:TpvScene3DPlanetWaterSave.THeader;
     Words:TpvScene3DPlanetWaterWords;
     Index:TpvSizeInt;
     Offset:TpvUInt32;
+    LevelHeight:TpvDouble;
 begin
  fWaterStoreysData.SetSize(0);
  if assigned(fPlanet.fPendingWaterData) then begin
@@ -16623,9 +16629,23 @@ begin
   end;
   FillChar(Header,SizeOf(Header),#0);
   Header.ExtractionVersion:=1;
+  (*
   Header.VolumeResolution:=fPlanet.fVolume.ColumnResolution;
   Header.Levels:=fPlanet.fVolume.CountLevels;
   Header.UnitsPerBound:=TpvScene3DPlanetWaterStoreys.UnitsPerBound(fPlanet.fVolume.LevelHeight);
+  *)
+  if fVolumeData.Size>0 then begin
+   TpvScene3DPlanetVolumeData.ReadStreamGrid(fVolumeData,Header.VolumeResolution,Header.Levels,LevelHeight);
+  end else if assigned(fPlanet.fVolume) then begin
+   Header.VolumeResolution:=fPlanet.fVolume.ColumnResolution;
+   Header.Levels:=fPlanet.fVolume.CountLevels;
+   LevelHeight:=fPlanet.fVolume.LevelHeight;
+  end else begin
+   Header.VolumeResolution:=TpvScene3DPlanet.VolumeColumnResolution;
+   Header.Levels:=TpvScene3DPlanet.VolumeCountLevels;
+   LevelHeight:=(fPlanet.fTopRadius-fPlanet.fBottomRadius)/(TpvScene3DPlanet.VolumeCountLevels-1);
+  end;
+  Header.UnitsPerBound:=TpvScene3DPlanetWaterStoreys.UnitsPerBound(LevelHeight);
   Header.AreaConvention:=Ord(assigned(fPlanet.fData.fWaterMetricMapBuffer) and fPlanet.fWaterSimulationMetricCompensation);
   Header.TerrainRevision:=fPlanet.fWaterGraph.Live.Publication;
   //Header.Tick:=fPlanet.fData.fWaterFrameIndex;
@@ -19262,6 +19282,110 @@ begin
   result:=Hash.Final;
  finally
   FreeAndNil(Hash);
+ end;
+end;
+
+procedure TpvScene3DPlanet.TSerializedData.DiscardVolume;
+var Output:TMemoryStream;
+begin
+ if fVolumeData.Size>0 then begin
+  // With storeys, LoadFromStream defers resampling to Upload. Once the storeys are gone the surface
+  // follows the same path as an ordinary dense map without storeys, even on a different grid.
+  if (fWaterStoreysData.Size>0) and (fWaterSourceResolution<>fWaterMapResolution) then begin
+   Output:=TMemoryStream.Create;
+   try
+    Output.SetSize(TpvInt64(fWaterMapResolution)*fWaterMapResolution*SizeOf(TpvFloat));
+    ResizeMonoFloat2D(fWaterHeightMapData.Memory,fWaterSourceResolution,fWaterSourceResolution,
+                      Output.Memory,fWaterMapResolution,fWaterMapResolution);
+    fWaterHeightMapData.Clear;
+    fWaterHeightMapData.CopyFrom(Output,Output.Size);
+   finally
+    FreeAndNil(Output);
+   end;
+  end;
+  fWaterSourceResolution:=fWaterMapResolution;
+  fWaterSourceMetric:=false;
+  fVolumeData.Clear;
+  fWaterStoreysData.Clear;
+ end;
+end;
+
+class function TpvScene3DPlanet.TSerializedData.StripVolumeChunks(const aStream:TMemoryStream;const aNoCompression:Boolean):Boolean;
+var Data:TMemoryStream;
+    Header:THeader;
+    Chunk:TChunk;
+    Start,Next,Dest:TpvSizeInt;
+    Pass:TpvInt32;
+begin
+ result:=false;
+ Data:=aStream;
+ try
+  if (aStream.Size>=SizeOf(TSignature)) and (PSignature(aStream.Memory)^=CompressedSignature) then begin
+   Data:=TMemoryStream.Create;
+   aStream.Position:=0;
+   // An emergency save cannot wait for workers, even for an old planet kept in the archive.
+   if not DecompressStreamWithWorkers(aStream,Data,not aNoCompression) then begin
+    raise EpvScene3DPlanet.Create('Invalid compressed archived planet');
+   end;
+  end;
+  Data.Position:=0;
+  Data.ReadBuffer(Header,SizeOf(Header));
+  if (Header.Signature<>Signature) or (Header.Version<>Version) or
+     (Header.Size<>TpvUInt64(Data.Size-SizeOf(Header))) or (Data.Size>High(TpvSizeInt)) then begin
+   raise EpvScene3DPlanet.Create('Invalid archived planet header');
+  end;
+  // First establish whether a volume is present. A water chunk alone belongs to the pumps.
+  // Then close the gaps in place, keeping all other chunks byte for byte, including unknown ones.
+  for Pass:=0 to 1 do begin
+   Data.Position:=SizeOf(Header);
+   Dest:=SizeOf(Header);
+   while Data.Position<Data.Size do begin
+    Start:=Data.Position;
+    Data.ReadBuffer(Chunk,SizeOf(Chunk));
+    if Chunk.Size>TpvUInt64(Data.Size-Data.Position) then begin
+     raise EpvScene3DPlanet.Create('Invalid archived planet chunk');
+    end;
+    Next:=Data.Position+TpvInt64(Chunk.Size);
+    if Chunk.Signature=ChunkSignatureVolumeData then begin
+     result:=true;
+    end else if (Pass=1) and (Chunk.Signature<>ChunkSignatureWaterStoreys) then begin
+     if Dest<>Start then begin
+      Move(PpvUInt8(TpvPtrUInt(Data.Memory)+TpvPtrUInt(Start))^,PpvUInt8(TpvPtrUInt(Data.Memory)+TpvPtrUInt(Dest))^,Next-Start);
+     end;
+     inc(Dest,Next-Start);
+    end;
+    Data.Position:=Next;
+   end;
+   if Pass=0 then begin
+    if not result then begin
+     exit;
+    end;
+    if PlanetDataChecksum(Data,0,Data.Size)<>Header.CheckSum then begin
+     raise EpvScene3DPlanet.Create('Invalid archived planet checksum');
+    end;
+   end;
+  end;
+  Data.SetSize(Dest);
+  Header.Size:=Dest-SizeOf(Header);
+  Data.Position:=0;
+  Data.WriteBuffer(Header,SizeOf(Header));
+  Header.CheckSum:=PlanetDataChecksum(Data,0,Data.Size);
+  Data.Position:=0;
+  Data.WriteBuffer(Header,SizeOf(Header));
+  Data.Position:=0;
+  if Data<>aStream then begin
+   aStream.Clear;
+   if aNoCompression then begin
+    aStream.CopyFrom(Data,Data.Size);
+   end else if not CompressStream(Data,aStream,TpvCompressionMethod.LZBRSX,1,1) then begin
+    raise EpvScene3DPlanet.Create('Cannot compress archived planet');
+   end;
+  end;
+ finally
+  if Data<>aStream then begin
+   Data.Free;
+  end;
+  aStream.Position:=0;
  end;
 end;
 
@@ -70036,9 +70160,24 @@ end;
 procedure TpvScene3DPlanet.LoadVolumeSnapshot(const aInFlightFrameIndex:TpvSizeInt;const aStream:TStream;const aExpected:TpvScene3DPlanetVolumeHistory.PRevisionMark);
 begin
  //ReplaceVolume(aStream);
- GetVolume;
+//GetVolume;
  fVolumeLock.Acquire;
  try
+  if (not assigned(fVolume)) and (not assigned(fPendingVolumeData)) and
+     EmptyVolumeStream(aStream) then begin
+   if (aInFlightFrameIndex<0) or (aInFlightFrameIndex>=MaxInFlightFrames) then begin
+    raise EpvScene3DPlanetVolume.Create('Invalid volume recovery frame');
+   end;
+   if assigned(aExpected) and ((aExpected^.Revision<>0) or (aExpected^.AnswerNumber<>0)) then begin
+    raise EpvScene3DPlanetVolumeHistory.Create('Volume transport and history marks differ');
+   end;
+   EndVolumeGeneration;
+   fVolumeHistory.Clear;
+   InvalidateVolumeWorld;
+   aStream.Position:=aStream.Size;
+   exit;
+  end;
+  GetVolume;
   //ReplaceVolumeLocked(aInFlightFrameIndex,aStream);
   ReplaceVolumeLocked(aInFlightFrameIndex,aStream,true,aExpected);
  finally
@@ -70394,9 +70533,32 @@ begin
  end;
 end;
 
+// A history can be the only content, even with no events (a journal id handed out or a request
+// answered). Only a checked initial history can be treated as absent.
+function TpvScene3DPlanet.EmptyVolumeStream(const aStream:TStream):Boolean;
+var Offset:TpvSizeInt;
+    Position:TpvInt64;
+    History:TpvScene3DPlanetVolumeHistory;
+begin
+ result:=TpvScene3DPlanetVolumeData.IsEmptyGrid(aStream,fTileMapResolution,Offset);
+ if result and (Offset<>0) then begin
+  Position:=aStream.Position;
+  History:=TpvScene3DPlanetVolumeHistory.Create;
+  try
+   aStream.Position:=Offset;
+   History.LoadBehindVolume(aStream,true);
+   result:=(aStream.Position=aStream.Size) and (History.CountJournals=0) and History.IsInitial;
+  finally
+   History.Free;
+   aStream.Position:=Position;
+  end;
+ end;
+end;
+
 procedure TpvScene3DPlanet.ReadVolumeSave(const aStream:TMemoryStream);
 begin
- if aStream.Size>0 then begin
+//if aStream.Size>0 then begin
+ if (aStream.Size>0) and not EmptyVolumeStream(aStream) then begin
   ReplaceVolume(aStream);
   exit;
  end;
@@ -70453,7 +70615,8 @@ end;
 // The volume as saved: the first version where its history is initial (nothing but imported journals), else the second
 // version with the history behind it; the volume lock held
 procedure TpvScene3DPlanet.WriteVolumeWithHistory(const aStream:TStream);
-var Data,Empty:TpvScene3DPlanetVolumeData;
+//var Data,Empty:TpvScene3DPlanetVolumeData;
+var Version:TpvUInt32;
 begin
  // Preserve the original bytes until conversion or restoration of column bases.
  if assigned(fPendingVolumeData) then begin
@@ -70463,6 +70626,20 @@ begin
  end;
  // Write a normal empty grid, without installing a volume or changing the
  // state observed by local queries just because a snapshot was requested.
+ if fVolumeHistory.IsInitial then begin
+  Version:=TpvScene3DPlanetVolumeData.StreamVersionPlain;
+ end else begin
+  Version:=TpvScene3DPlanetVolumeData.StreamVersionWithHistory;
+ end;
+ if assigned(fVolume) then begin
+  fVolume.SaveToStream(aStream,Version);
+ end else begin
+  TpvScene3DPlanetVolumeData.SaveEmptyToStream(aStream,Version,VolumeColumnResolution,VolumeCountLevels,fBottomRadius,fTopRadius);
+ end;
+ if Version=TpvScene3DPlanetVolumeData.StreamVersionWithHistory then begin
+  fVolumeHistory.SaveToStream(aStream);
+ end;
+ (*
  Empty:=nil;
  try
   Data:=fVolume;
@@ -70479,6 +70656,7 @@ begin
  finally
   FreeAndNil(Empty);
  end;
+ *)
  (*
  if fVolumeHistory.IsInitial then begin
   fVolume.SaveToStream(aStream,TpvScene3DPlanetVolumeData.StreamVersionPlain);
@@ -74243,7 +74421,8 @@ begin
    fWaterReservePumps:=0;
    exit;
   end;
-  GetVolume;
+  // A pump or a reservoir needs a water graph even on a planet with no volume.
+//GetVolume;
   fWaterGraph:=CreateWaterProcessor(VolumeInt64Native);
   fWaterGraph.CaptureGeometry:=fCaptureWaterGeometry;
   fWaterGraph.Coupled:=true;
@@ -74283,7 +74462,8 @@ begin
    exit;
   end;
   // A sealed reservoir or a pump may survive the last volume page.
-  GetVolume;
+  // A pump or a reservoir needs a water graph even on a planet with no volume.
+//GetVolume;
   fWaterGraph:=CreateWaterProcessor(VolumeInt64Native);
   fWaterGraph.CaptureGeometry:=fCaptureWaterGeometry;
   fWaterGraph.Coupled:=true;

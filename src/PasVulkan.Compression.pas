@@ -145,6 +145,7 @@ procedure BackwardTransformRGBA32OrderData(const aStream:TStream); overload;
 function CompressStream(const aInStream:TStream;const aOutStream:TStream;const aCompressionMethod:TpvCompressionMethod=TpvCompressionMethod.LZBRRC;const aCompressionLevel:TpvUInt32=5;const aParts:TpvUInt32=0):boolean;
 
 function DecompressStream(const aInStream:TStream;const aOutStream:TStream):boolean;
+function DecompressStreamWithWorkers(const aInStream:TStream;const aOutStream:TStream;const aUseWorkers:Boolean):Boolean;
 
 implementation
 
@@ -1801,6 +1802,11 @@ begin
 end;
 
 function DecompressStream(const aInStream:TStream;const aOutStream:TStream):boolean;
+begin
+ result:=DecompressStreamWithWorkers(aInStream,aOutStream,true);
+end;
+
+function DecompressStreamWithWorkers(const aInStream:TStream;const aOutStream:TStream;const aUseWorkers:Boolean):Boolean;
 var InData,OutData:Pointer;
     InSize,OutSize,Offset,Size,RemainSize,PartSize:TpvUInt64;
     PartIndex:TpvSizeInt;
@@ -1870,7 +1876,8 @@ begin
          end;
 
          if FileHeader.Parts>1 then begin
-          if assigned(pvCompressionPasMPInstance) then begin
+//        if assigned(pvCompressionPasMPInstance) then begin
+          if aUseWorkers and assigned(pvCompressionPasMPInstance) then begin
            // Use multiple threads for multiple parts
            pvCompressionPasMPInstance.Invoke(pvCompressionPasMPInstance.ParallelFor(@DecompressionPartJobs[0],0,length(DecompressionPartJobs)-1,DecompressPartJob,1,PasMPDefaultDepth,nil,0,0));
           end else begin

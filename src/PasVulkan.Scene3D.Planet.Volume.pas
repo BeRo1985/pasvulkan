@@ -722,6 +722,10 @@ type // Raised for volume data that cannot be read or does not fit
        function HasContent:Boolean;
        function HasGeometry:Boolean;
        procedure Clear;
+       class procedure SaveEmptyToStream(const aStream:TStream;const aVersion:TpvUInt32;const aColumnResolution,aCountLevels:TpvInt32;
+                                         const aBottomRadius,aTopRadius:TpvDouble); static;
+       class function IsEmptyGrid(const aStream:TStream;const aTileMapResolution:TpvInt32;out aHistoryOffset:TpvSizeInt):Boolean; static;
+       class procedure ReadStreamGrid(const aStream:TStream;out aColumnResolution,aCountLevels:TpvUInt32;out aLevelHeight:TpvDouble); static;
        procedure SaveToStream(const aStream:TStream;const aVersion:TpvUInt32=StreamVersionPlain);
        // If the two accompanying maps are still being loaded, defer any legacy uniform
        // columns until KeepColumnBases. Conversion to a different grid needs the maps now.
@@ -4718,6 +4722,72 @@ begin
  fSyncKeys:=nil;
  fCountSyncKeys:=0;
  fSyncAll:=true;
+end;
+
+// The same header as SaveToStream for a grid with no entries or journals. An empty network snapshot
+// still needs the ordinary header even if the planet never made a volume.
+class procedure TpvScene3DPlanetVolumeData.SaveEmptyToStream(const aStream:TStream;const aVersion:TpvUInt32;const aColumnResolution,aCountLevels:TpvInt32;
+                                                           const aBottomRadius,aTopRadius:TpvDouble);
+var Header:TVolumeStreamHeader;
+begin
+ FillChar(Header,SizeOf(Header),#0);
+ Header.Signature:=StreamSignature;
+ Header.Reserved:=StreamColumnBases;
+ Header.Version:=aVersion;
+ Header.ColumnResolution:=aColumnResolution;
+ Header.CountLevels:=aCountLevels;
+ Header.PageSize:=PageSize;
+ Header.LevelHeight:=(aTopRadius-aBottomRadius)/(aCountLevels-1);
+ Header.BottomRadius:=aBottomRadius;
+ Header.TopRadius:=aTopRadius;
+ aStream.WriteBuffer(Header,SizeOf(Header));
+end;
+
+procedure ReadVolumeStreamHeader(const aStream:TStream;out aHeader:TVolumeStreamHeader);
+var Position:TpvInt64;
+begin
+ Position:=aStream.Position;
+ try
+  aStream.Position:=0;
+  aStream.ReadBuffer(aHeader,SizeOf(aHeader));
+ finally
+  aStream.Position:=Position;
+ end;
+end;
+
+// An empty grid. The owner must also check the history where the header announces one.
+class function TpvScene3DPlanetVolumeData.IsEmptyGrid(const aStream:TStream;const aTileMapResolution:TpvInt32;out aHistoryOffset:TpvSizeInt):Boolean;
+var Header:TVolumeStreamHeader;
+begin
+ aHistoryOffset:=0;
+ result:=aStream.Size>=SizeOf(Header);
+ if result then begin
+  ReadVolumeStreamHeader(aStream,Header);
+  result:=CompareMem(@Header.Signature,@StreamSignature,SizeOf(TVolumeStreamSignature)) and
+          (Header.Version<=StreamVersion) and (Header.PageSize=PageSize) and
+          ((Header.Reserved=StreamColumnBases) or (Header.Reserved=0)) and (Header.Reserved2=0) and
+          (Header.CountEntries=0) and (Header.CountJournals=0) and (Header.CountPieces=0) and
+          (Header.ColumnResolution>=PageSize) and ((Header.ColumnResolution and PageMask)=0) and
+          (aTileMapResolution>0) and (((Header.ColumnResolution shr PageShift) mod aTileMapResolution)=0) and
+          (Header.CountLevels>=2) and (Header.TopRadius>Header.BottomRadius);
+  if result then begin
+   if Header.Version=StreamVersionWithHistory then begin
+    aHistoryOffset:=SizeOf(Header);
+   end else begin
+    result:=aStream.Size=SizeOf(Header);
+   end;
+  end;
+ end;
+end;
+
+// The grid of the volume saved alongside the water, which may differ from the runtime grid.
+class procedure TpvScene3DPlanetVolumeData.ReadStreamGrid(const aStream:TStream;out aColumnResolution,aCountLevels:TpvUInt32;out aLevelHeight:TpvDouble);
+var Header:TVolumeStreamHeader;
+begin
+ ReadVolumeStreamHeader(aStream,Header);
+ aColumnResolution:=Header.ColumnResolution;
+ aCountLevels:=Header.CountLevels;
+ aLevelHeight:=(Header.TopRadius-Header.BottomRadius)/(aCountLevels-1);
 end;
 
 // Writes the volume: a head with the grid, then each table entry that is not untouched, tile by tile, with its page
